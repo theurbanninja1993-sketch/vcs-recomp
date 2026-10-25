@@ -97,10 +97,26 @@ namespace
 void GSGpuBackend::enqueue(Command &&command, bool urgent)
 {
     std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
+    enqueueLocked(std::move(command), urgent);
+}
+
+void GSGpuBackend::enqueueLocked(Command &&command, bool urgent)
+{
     m_pending.push_back(std::move(command));
     if (!urgent && m_pending.size() < kBatchCommands)
         return;
     flushPendingLocked();
+}
+
+GSGpuBackend::Command GSGpuBackend::makeLocked(CommandType type)
+{
+    if (m_freePayloads.empty())
+        return Command::make(type);
+    Command command;
+    command.type = type;
+    command.payload = std::move(m_freePayloads.back());
+    m_freePayloads.pop_back();
+    return command;
 }
 
 void GSGpuBackend::flushPendingLocked()
@@ -110,6 +126,14 @@ void GSGpuBackend::flushPendingLocked()
         std::unique_lock<std::mutex> lock(m_mutex);
         m_space.wait(lock, [this]()
                      { return m_queue.size() < kMaxQueuedCommands; });
+        if (m_freePayloads.empty())
+            m_freePayloads.swap(m_spentPayloads);
+        else if (!m_spentPayloads.empty())
+        {
+            for (auto &payload : m_spentPayloads)
+                m_freePayloads.push_back(std::move(payload));
+            m_spentPayloads.clear();
+        }
         wasEmpty = m_queue.empty();
         if (wasEmpty)
             m_queue.swap(m_pending);
@@ -196,10 +220,16 @@ void GSGpuBackend::renderLoop()
     }
 #endif
     std::vector<Command> batch;
+    std::vector<std::unique_ptr<Payload>> spent;
     for (;;)
     {
         {
             std::unique_lock<std::mutex> lock(m_mutex);
+            // Back to the producer for reuse (see makeLocked), up to a bound.
+            for (auto &payload : spent)
+                if (m_spentPayloads.size() < 4096u)
+                    m_spentPayloads.push_back(std::move(payload));
+            spent.clear();
             m_workAvailable.wait(lock, [this]()
                                  { return m_stop || !m_queue.empty(); });
             if (m_queue.empty() && m_stop)
@@ -209,7 +239,18 @@ void GSGpuBackend::renderLoop()
         if (batch.size() >= kMaxQueuedCommands)
             m_space.notify_all(); // a producer may be waiting for room
         for (Command &command : batch)
+        {
             execute(command);
+            if (Payload *payload = command.payload.get())
+            {
+                payload->call = nullptr;
+                if (payload->data.capacity() > (256u << 10))
+                    std::vector<uint8_t>().swap(payload->data);
+                else
+                    payload->data.clear();
+                spent.push_back(std::move(command.payload));
+            }
+        }
         batch.clear();
     }
     m_renderer.reset(); // GL objects die with the context, on this thread
@@ -274,7 +315,7 @@ void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
     std::lock_guard<std::mutex> lock(m_pendingMutex);
     if (!m_haveLastState || std::memcmp(&m_lastState, &batch.state, sizeof(GSDrawState)) != 0)
     {
-        Command state = Command::make(CommandType::State);
+        Command state = makeLocked(CommandType::State);
         state.payload->state = batch.state;
         m_pending.push_back(std::move(state));
         m_lastState = batch.state;
@@ -290,24 +331,27 @@ void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
 
 void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
-    Command command = Command::make(CommandType::LoadClut);
+    std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
+    Command command = makeLocked(CommandType::LoadClut);
     command.payload->tex0 = tex0;
     command.payload->texclut = texclut;
-    enqueue(std::move(command));
+    enqueueLocked(std::move(command));
 }
 
 void GSGpuBackend::BeginTransfer(const GSTransferCommand &transfer)
 {
-    Command command = Command::make(CommandType::BeginTransfer);
+    std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
+    Command command = makeLocked(CommandType::BeginTransfer);
     command.payload->transfer = transfer;
-    enqueue(std::move(command));
+    enqueueLocked(std::move(command));
 }
 
 void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
-    Command command = Command::make(CommandType::UploadImage);
+    std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
+    Command command = makeLocked(CommandType::UploadImage);
     command.payload->data.assign(data, data + sizeBytes);
-    enqueue(std::move(command));
+    enqueueLocked(std::move(command));
 }
 
 void GSGpuBackend::Flush()

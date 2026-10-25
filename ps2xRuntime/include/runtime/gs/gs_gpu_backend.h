@@ -152,7 +152,14 @@ private:
     // queue every kBatchCommands, or at once when `urgent` (anything that
     // waits for or must promptly reach the render thread).
     void enqueue(Command &&command, bool urgent = false);
+    void enqueueLocked(Command &&command, bool urgent = false); // m_pendingMutex held
     void flushPendingLocked(); // m_pendingMutex held
+    // A command with a payload from the recycled ones (m_pendingMutex held).
+    // Payloads are freed on the render thread otherwise, and a free on another
+    // thread than the malloc contends for the producer's heap lock: hundreds of
+    // state changes and palette loads a frame made that a fifth of the render
+    // thread's time.
+    Command makeLocked(CommandType type);
     // Runs `fn` on the render thread after everything queued before it.
     void runSync(const std::function<void()> &fn, const char *why = "other") const;
     void renderLoop();
@@ -172,8 +179,10 @@ private:
     mutable std::condition_variable m_workAvailable;
     mutable std::condition_variable m_space;
     mutable std::vector<Command> m_queue;
+    mutable std::vector<std::unique_ptr<Payload>> m_spentPayloads; // under m_mutex: render thread is done with them
     std::mutex m_pendingMutex;
     std::vector<Command> m_pending;
+    std::vector<std::unique_ptr<Payload>> m_freePayloads; // under m_pendingMutex
     bool m_stop = false;
     std::thread m_thread;
 };
