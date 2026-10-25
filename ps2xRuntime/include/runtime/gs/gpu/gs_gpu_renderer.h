@@ -565,7 +565,7 @@ namespace gsgpu
             uint32_t program = ~0u, framebuffer = ~0u, vao = ~0u;
             int32_t viewport[4] = {INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN};
             int32_t scissor[4] = {INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN};
-            int32_t scissorTest = -1, depthTest = -1, blend = -1;
+            int32_t scissorTest = -1, depthTest = -1, blend = -1, blendEquation = -1;
             int32_t depthFunc = -1, depthMask = -1;
             int32_t colorMask[4] = {-1, -1, -1, -1};
         };
@@ -574,6 +574,8 @@ namespace gsgpu
         void invalidateGlState() { m_glState = GlStateCache{}; }
         void useProgram(GLuint program)
         {
+            if (m_pendingUpload)
+                flushPendingUpload(); // everything run with a program can read VRAM
             if (m_glState.program == program) { ++m_glStateSkips; ++g_gsGpuStateSkips; return; }
             m_glState.program = program;
             m_context.gl.glUseProgram(program);
@@ -664,8 +666,12 @@ namespace gsgpu
         // the GPU since it was last brought up to date).
         bool cpuVramCurrent(uint32_t beginByte, uint32_t endByte) const;
         void bufferUpdateBarrier(bool &shaderWrite);
-        // A host->local upload sent from the CPU copy, not yet given to the GPU.
-        uint32_t m_pendingUploadBegin = ~0u, m_pendingUploadEnd = 0u;
+        // VRAM pages written by uploads from the CPU copy and not yet given to the
+        // GPU. They go together right before the GPU next uses VRAM (flushBatch,
+        // useProgram, the dispatches), so the many small uploads between two
+        // draws cost one buffer update per page run, not one each.
+        uint64_t m_pendingUploadPages[8] = {};
+        bool m_pendingUpload = false;
         void flushPendingUpload();
         void vramBarrierBeforeRead();
         void resolveBarrierBegin();

@@ -10,10 +10,81 @@
 
 #include <cstdio>
 
+#include <algorithm>
+#include <cstdlib>
+#include <utility>
+#include <vector>
+
 namespace gsgpu
 {
     std::atomic<uintptr_t> g_hostSharedGlContext{0u};
     std::atomic<uintptr_t> g_hostSharedGlDisplay{0u};
+
+    // PS2X_GS_GL_CALLS=1: every GL entry point goes through a counter, and
+    // reportGlCalls prints the busiest ones per present. Driver CPU time scales
+    // with the calls made, and the NVIDIA driver cannot be profiled from here.
+    namespace
+    {
+        enum GlFunctionId
+        {
+#define GSGPU_ID(type, name) kGl_##name,
+            GSGPU_GL_FUNCTIONS(GSGPU_ID)
+#undef GSGPU_ID
+                kGlFunctionCount
+        };
+        const char *const kGlFunctionNames[] = {
+#define GSGPU_NAME(type, name) #name,
+            GSGPU_GL_FUNCTIONS(GSGPU_NAME)
+#undef GSGPU_NAME
+        };
+        uint64_t g_glCalls[kGlFunctionCount] = {};
+
+        template <int Id, typename F>
+        struct GlCounter;
+        template <int Id, typename R, typename... A>
+        struct GlCounter<Id, R(APIENTRY *)(A...)>
+        {
+            static inline R(APIENTRY *real)(A...) = nullptr;
+            static R APIENTRY call(A... args)
+            {
+                ++g_glCalls[Id];
+                return real(args...);
+            }
+        };
+
+        void countGlCalls(GL &gl)
+        {
+            static const bool s_count = std::getenv("PS2X_GS_GL_CALLS") != nullptr;
+            if (!s_count)
+                return;
+#define GSGPU_WRAP(type, name)                                \
+    GlCounter<kGl_##name, type>::real = gl.name;              \
+    gl.name = &GlCounter<kGl_##name, type>::call;
+            GSGPU_GL_FUNCTIONS(GSGPU_WRAP)
+#undef GSGPU_WRAP
+        }
+    }
+
+    void reportGlCalls(uint32_t presents)
+    {
+        if (presents == 0u)
+            return;
+        std::vector<std::pair<uint64_t, int>> calls;
+        uint64_t total = 0;
+        for (int i = 0; i < kGlFunctionCount; ++i)
+        {
+            total += g_glCalls[i];
+            if (g_glCalls[i] != 0u)
+                calls.emplace_back(g_glCalls[i], i);
+            g_glCalls[i] = 0u;
+        }
+        std::sort(calls.rbegin(), calls.rend());
+        std::fprintf(stderr, "[gs:glcalls] per present: total=%.0f", static_cast<double>(total) / presents);
+        for (size_t i = 0; i < calls.size() && i < 24u; ++i)
+            std::fprintf(stderr, " %s=%.1f", kGlFunctionNames[calls[i].second] + 2,
+                         static_cast<double>(calls[i].first) / presents);
+        std::fprintf(stderr, "\n");
+    }
 }
 
 #if defined(_WIN32)
@@ -233,6 +304,7 @@ namespace gsgpu
     }
         GSGPU_GL_FUNCTIONS(GSGPU_LOAD)
 #undef GSGPU_LOAD
+        countGlCalls(gl);
         return true;
     }
 
@@ -368,6 +440,7 @@ namespace gsgpu
     }
         GSGPU_GL_FUNCTIONS(GSGPU_LOAD)
 #undef GSGPU_LOAD
+        countGlCalls(gl);
         return true;
     }
 
@@ -451,6 +524,7 @@ namespace gsgpu
     }
         GSGPU_GL_FUNCTIONS(GSGPU_LOAD)
 #undef GSGPU_LOAD
+        countGlCalls(gl);
         return true;
     }
 

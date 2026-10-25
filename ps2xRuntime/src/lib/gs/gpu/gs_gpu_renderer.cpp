@@ -1562,6 +1562,11 @@ void main()
 
     void Renderer::resolveGroupEnd()
     {
+        // Nothing resolved (resolveRange runs before every upload and usually
+        // finds nothing dirty): VRAM was not written, and flagging it anyway put
+        // a barrier before each of the thousands of uploads LCS makes a frame.
+        if (!m_resolveGroupOpen)
+            return;
         m_resolveGroupOpen = false;
         // Not a barrier here: the write is only ordered when something reads
         // VRAM, which is vramBarrierBeforeRead(). Resolves outnumber reads, so
@@ -1673,7 +1678,6 @@ void main()
 
     void Renderer::resolveRange(uint32_t beginByte, uint32_t endByte)
     {
-        flushPendingUpload();
         if (!m_gpu)
             return;
         if (!m_inFlush)
@@ -2031,8 +2035,19 @@ void main()
                 equation = GL_FUNC_SUBTRACT; // Cs*as - Cd*|ad|
             else if (sk < 0.0f && sc == 0.0f)
                 equation = GL_FUNC_REVERSE_SUBTRACT; // Cd*ad - Cs*|as|
-            gl.glBlendEquationSeparate(equation, GL_FUNC_ADD);
-            gl.glBlendFuncSeparate(GL_ONE, GL_SRC1_COLOR, GL_ONE, GL_ZERO);
+            if (m_glState.blendEquation != static_cast<int32_t>(equation))
+            {
+                // The function is the same for every draw: set with the first equation.
+                if (m_glState.blendEquation == -1)
+                    gl.glBlendFuncSeparate(GL_ONE, GL_SRC1_COLOR, GL_ONE, GL_ZERO);
+                m_glState.blendEquation = static_cast<int32_t>(equation);
+                gl.glBlendEquationSeparate(equation, GL_FUNC_ADD);
+            }
+            else
+            {
+                ++m_glStateSkips;
+                ++g_gsGpuStateSkips;
+            }
         }
         else
         {
@@ -2189,7 +2204,6 @@ void main()
 
     void Renderer::flushBatch()
     {
-        flushPendingUpload();
         if (!m_gpu || m_vertices.empty())
         {
             m_vertices.clear();
@@ -2680,7 +2694,6 @@ void main()
 
     void Renderer::loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
     {
-        flushPendingUpload();
         if (!m_gpu)
         {
             m_cpu->LoadClut(tex0, texclut);
@@ -2875,7 +2888,6 @@ void main()
 
     void Renderer::beginTransfer(const GSTransferCommand &command)
     {
-        flushPendingUpload();
         if (!m_gpu)
         {
             m_cpu->BeginTransfer(command);
@@ -2957,16 +2969,7 @@ void main()
         if (pixels == 0u)
             return;
         const uint32_t streamBytes = bits == 4u ? (pixels + 1u) / 2u : pixels * (bits / 8u);
-        {
-            // The earlier chunks of this same transfer stay pending (nothing can be
-            // queued to draw in the middle of a transfer: beginTransfer flushed it).
-            const uint32_t pendingBegin = m_pendingUploadBegin, pendingEnd = m_pendingUploadEnd;
-            m_pendingUploadBegin = ~0u;
-            m_pendingUploadEnd = 0u;
-            flushBatch();
-            m_pendingUploadBegin = pendingBegin;
-            m_pendingUploadEnd = pendingEnd;
-        }
+        flushBatch();
         const auto &buf = m_transfer.bitbltbuf;
         uint32_t begin = 0, end = 0;
         bufferRange(buf.dbp, buf.dbw, static_cast<uint32_t>(m_transfer.trxpos.dsay) + m_transfer.trxreg.rrh, buf.dpsm,
@@ -2995,8 +2998,10 @@ void main()
                                        static_cast<uint64_t>(m_transfer.trxpos.dsay / shape.height) * pagesWide * kPageBytes;
             const uint32_t tightBegin = std::max<uint32_t>(
                 begin, static_cast<uint32_t>(std::min<uint64_t>(rowsBegin, end)) & ~(kPageBytes - 1u));
-            m_pendingUploadBegin = std::min(m_pendingUploadBegin, tightBegin);
-            m_pendingUploadEnd = std::max(m_pendingUploadEnd, end);
+            const uint32_t lastPage = std::min<uint32_t>((end - 1u) / kPageBytes, 511u);
+            for (uint32_t page = tightBegin / kPageBytes; page <= lastPage; ++page)
+                m_pendingUploadPages[page >> 6] |= uint64_t{1} << (page & 63u);
+            m_pendingUpload = true;
         }
         else
         {
@@ -3011,7 +3016,6 @@ void main()
         {
             m_transferState.direction = 3u;
             m_transferState.totalPixels = 0u;
-            flushPendingUpload();
         }
         else
         {
@@ -3036,13 +3040,25 @@ void main()
 
     void Renderer::flushPendingUpload()
     {
-        if (m_pendingUploadBegin >= m_pendingUploadEnd)
+        if (!m_pendingUpload)
             return;
-        const uint32_t begin = m_pendingUploadBegin, end = m_pendingUploadEnd;
-        m_pendingUploadBegin = ~0u;
-        m_pendingUploadEnd = 0u;
+        m_pendingUpload = false;
         bufferUpdateBarrier(m_vramShaderWriteSinceUpdate);
-        m_context.gl.glNamedBufferSubData(m_vramBuffer, begin, end - begin, m_vram + begin);
+        for (uint32_t page = 0; page < 512u;)
+        {
+            if ((m_pendingUploadPages[page >> 6] & (uint64_t{1} << (page & 63u))) == 0u)
+            {
+                ++page;
+                continue;
+            }
+            uint32_t last = page;
+            while (last < 512u && (m_pendingUploadPages[last >> 6] & (uint64_t{1} << (last & 63u))) != 0u)
+                ++last;
+            m_context.gl.glNamedBufferSubData(m_vramBuffer, page * kPageBytes, (last - page) * kPageBytes,
+                                              m_vram + page * kPageBytes);
+            page = last;
+        }
+        std::fill(std::begin(m_pendingUploadPages), std::end(m_pendingUploadPages), uint64_t{0});
     }
 
     bool Renderer::cpuVramCurrent(uint32_t beginByte, uint32_t endByte) const
@@ -3652,6 +3668,11 @@ void main()
         }
         ++m_presentIndex;
         m_frameDrawIndex = 0;
+        {
+            static const bool s_glCalls = std::getenv("PS2X_GS_GL_CALLS") != nullptr;
+            if (s_glCalls && m_presentIndex % 300u == 0u)
+                reportGlCalls(300u);
+        }
         // The overlay mask is what keeps the HUD out of the motion blur, so it is
         // built whenever the blur is on; PS2X_OVERLAY_MASK forces it for testing.
         {

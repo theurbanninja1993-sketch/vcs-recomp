@@ -125,6 +125,10 @@ namespace gsgpu
 #undef GSGPU_DECLARE
     };
 
+    // PS2X_GS_GL_CALLS=1: prints the GL calls made per present since the last
+    // report (and resets the counts). Does nothing otherwise.
+    void reportGlCalls(uint32_t presents);
+
     // The host window's native GL context (raylib's), published by the main
     // thread before the renderer starts. When set, the renderer creates its
     // context in that context's share group, so the composed display texture
