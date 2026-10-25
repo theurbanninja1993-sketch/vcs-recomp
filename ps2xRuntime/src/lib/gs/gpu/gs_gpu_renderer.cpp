@@ -1355,7 +1355,8 @@ void main()
         gl.glNamedBufferStorage(m_swizzleBuffer, static_cast<GLsizeiptr>(swizzle.size() * sizeof(uint32_t)), swizzle.data(), 0);
         const std::vector<uint32_t> clut(512u, 0u);
         gl.glCreateBuffers(1, &m_clutBuffer);
-        gl.glNamedBufferStorage(m_clutBuffer, static_cast<GLsizeiptr>(clut.size() * sizeof(uint32_t)), clut.data(), 0);
+        gl.glNamedBufferStorage(m_clutBuffer, static_cast<GLsizeiptr>(clut.size() * sizeof(uint32_t)), clut.data(),
+                                GL_DYNAMIC_STORAGE_BIT); // updated from the CPU (loadClut)
         gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_vramBuffer);
         gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_swizzleBuffer);
         gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_clutBuffer);
@@ -1566,6 +1567,7 @@ void main()
         // VRAM, which is vramBarrierBeforeRead(). Resolves outnumber reads, so
         // this is where the count comes down.
         m_vramWriteSinceBarrier = true;
+        m_vramShaderWriteSinceUpdate = true;
     }
 
     void Renderer::vramBarrierBeforeRead()
@@ -1671,6 +1673,7 @@ void main()
 
     void Renderer::resolveRange(uint32_t beginByte, uint32_t endByte)
     {
+        flushPendingUpload();
         if (!m_gpu)
             return;
         if (!m_inFlush)
@@ -2186,6 +2189,7 @@ void main()
 
     void Renderer::flushBatch()
     {
+        flushPendingUpload();
         if (!m_gpu || m_vertices.empty())
         {
             m_vertices.clear();
@@ -2617,6 +2621,7 @@ void main()
 
     void Renderer::readbackVram()
     {
+        flushPendingUpload();
         vramBarrierBeforeRead(); // this reads VRAM
         if (!m_gpu || !m_vram)
             return;
@@ -2675,6 +2680,7 @@ void main()
 
     void Renderer::loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
     {
+        flushPendingUpload();
         if (!m_gpu)
         {
             m_cpu->LoadClut(tex0, texclut);
@@ -2725,6 +2731,51 @@ void main()
         ++m_statClutLoads;
         ++m_clutVersion;
         GL &gl = m_context.gl;
+        // From the CPU copy when it is current there (the palette came by upload, as
+        // they nearly always do): the entries this load writes go in as a plain
+        // buffer update. A compute dispatch between draws makes the GPU drain and
+        // switch modes; LCS loads hundreds of palettes a frame, and on NVIDIA that
+        // alone was most of a frame's GPU time.
+        static const bool s_computeOnly = std::getenv("PS2X_GS_GPU_COMPUTE_TRANSFERS") != nullptr;
+        if (!s_computeOnly && replacementsActive() && cpuVramCurrent(begin, end))
+        {
+            // The same entries the clut-load shader writes (GSCpuBackend::LoadClutUnlocked
+            // has just written them to the CPU table).
+            const auto &table = m_cpu->clutTable();
+            const bool sixteen = tex0.cpsm == PSM_CT16 || tex0.cpsm == PSM_CT16S;
+            const uint32_t entryCount = fourBit ? 16u : 256u;
+            const uint32_t destinationBase = (tex0.csa & (sixteen ? 0x1Fu : 0x0Fu)) << 4;
+            const bool csm1Suffix = tex0.csm == 0u && !sixteen && !fourBit;
+            const uint32_t firstEntry = csm1Suffix ? destinationBase : 0u;
+            bool dirty[512] = {};
+            for (uint32_t entry = firstEntry; entry < entryCount; ++entry)
+            {
+                const uint32_t destination = (csm1Suffix ? entry : destinationBase + entry) & (sixteen ? 0x1FFu : 0x0FFu);
+                dirty[destination] = true;
+                if (!sixteen)
+                    dirty[destination + 256u] = true;
+            }
+            bufferUpdateBarrier(m_clutShaderWriteSinceUpdate);
+            uint32_t values[512];
+            for (uint32_t i = 0; i < 512u; ++i)
+                values[i] = table[i];
+            for (uint32_t i = 0; i < 512u;)
+            {
+                if (!dirty[i])
+                {
+                    ++i;
+                    continue;
+                }
+                uint32_t j = i;
+                while (j < 512u && dirty[j])
+                    ++j;
+                gl.glNamedBufferSubData(m_clutBuffer, static_cast<GLintptr>(i * 4u), static_cast<GLsizeiptr>((j - i) * 4u),
+                                        values + i);
+                i = j;
+            }
+            return;
+        }
+        m_clutShaderWriteSinceUpdate = true;
         // Draws already submitted still read the old CLUT/VRAM: without this
         // the compute write can overtake their fragment shaders (write after read).
         gl.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
@@ -2740,6 +2791,7 @@ void main()
 
     void Renderer::dispatchHostToLocal(const uint8_t *data, uint32_t pixels, uint32_t streamBytes)
     {
+        flushPendingUpload();
         GL &gl = m_context.gl;
         const size_t bytes = (streamBytes + 3u) & ~3u;
         size_t ringOffset = SIZE_MAX;
@@ -2795,6 +2847,7 @@ void main()
 
     void Renderer::dispatchLocalToLocal(const GSTransferCommand &command)
     {
+        flushPendingUpload();
         const auto &buf = command.bitbltbuf;
         const uint32_t rrw = command.trxreg.rrw, rrh = command.trxreg.rrh;
         if (rrw == 0u || rrh == 0u)
@@ -2822,6 +2875,7 @@ void main()
 
     void Renderer::beginTransfer(const GSTransferCommand &command)
     {
+        flushPendingUpload();
         if (!m_gpu)
         {
             m_cpu->BeginTransfer(command);
@@ -2868,6 +2922,7 @@ void main()
         else if (command.direction == 2u)
         {
             dispatchLocalToLocal(command);
+            m_vramShaderWriteSinceUpdate = true;
             uint32_t begin = 0, end = 0;
             bufferRange(buf.dbp, buf.dbw, static_cast<uint32_t>(command.trxpos.dsay) + command.trxreg.rrh, buf.dpsm,
                         begin, end);
@@ -2902,19 +2957,52 @@ void main()
         if (pixels == 0u)
             return;
         const uint32_t streamBytes = bits == 4u ? (pixels + 1u) / 2u : pixels * (bits / 8u);
-        flushBatch();
-        dispatchHostToLocal(data, pixels, streamBytes);
-        if (replacementsActive())
+        {
+            // The earlier chunks of this same transfer stay pending (nothing can be
+            // queued to draw in the middle of a transfer: beginTransfer flushed it).
+            const uint32_t pendingBegin = m_pendingUploadBegin, pendingEnd = m_pendingUploadEnd;
+            m_pendingUploadBegin = ~0u;
+            m_pendingUploadEnd = 0u;
+            flushBatch();
+            m_pendingUploadBegin = pendingBegin;
+            m_pendingUploadEnd = pendingEnd;
+        }
+        const auto &buf = m_transfer.bitbltbuf;
+        uint32_t begin = 0, end = 0;
+        bufferRange(buf.dbp, buf.dbw, static_cast<uint32_t>(m_transfer.trxpos.dsay) + m_transfer.trxreg.rrh, buf.dpsm,
+                    begin, end);
+        const bool mirrored = replacementsActive();
+        if (mirrored)
         {
             ScopeTimer timer{g_texreplMirrorSecs};
             m_cpu->UploadImage(data, sizeBytes);
             g_texreplMirrorBytes[m_transfer.bitbltbuf.dpsm & 0x3Fu] += streamBytes;
         }
-
-        const auto &buf = m_transfer.bitbltbuf;
-        uint32_t begin = 0, end = 0;
-        bufferRange(buf.dbp, buf.dbw, static_cast<uint32_t>(m_transfer.trxpos.dsay) + m_transfer.trxreg.rrh, buf.dpsm,
-                    begin, end);
+        // From the CPU copy when it is current over the whole destination: a plain
+        // buffer update instead of a compute dispatch (see loadClut).
+        static const bool s_computeOnly = std::getenv("PS2X_GS_GPU_COMPUTE_TRANSFERS") != nullptr;
+        if (!s_computeOnly && mirrored && cpuVramCurrent(begin, end))
+        {
+            // Sent once the transfer is complete (or before anything else touches
+            // VRAM on the GPU): a big image arrives in many chunks, and copying the
+            // whole destination for each one made loading screens slower.
+            // Only from the page row the image starts on: bufferRange covers the
+            // buffer from its first row, and a small image low in a big buffer
+            // would send all of it.
+            const PageShape shape = pageShape(buf.dpsm);
+            const uint32_t pagesWide = (std::max<uint32_t>(buf.dbw, 1u) * 64u + shape.width - 1u) / shape.width;
+            const uint64_t rowsBegin = static_cast<uint64_t>(buf.dbp) * 256u +
+                                       static_cast<uint64_t>(m_transfer.trxpos.dsay / shape.height) * pagesWide * kPageBytes;
+            const uint32_t tightBegin = std::max<uint32_t>(
+                begin, static_cast<uint32_t>(std::min<uint64_t>(rowsBegin, end)) & ~(kPageBytes - 1u));
+            m_pendingUploadBegin = std::min(m_pendingUploadBegin, tightBegin);
+            m_pendingUploadEnd = std::max(m_pendingUploadEnd, end);
+        }
+        else
+        {
+            dispatchHostToLocal(data, pixels, streamBytes);
+            m_vramShaderWriteSinceUpdate = true;
+        }
         vramWroteRange(begin, end);
         markPagesWritten(begin, end, false);
 
@@ -2923,6 +3011,7 @@ void main()
         {
             m_transferState.direction = 3u;
             m_transferState.totalPixels = 0u;
+            flushPendingUpload();
         }
         else
         {
@@ -2944,6 +3033,36 @@ void main()
     }
 
     // ------------------------------------------------------ texture replacement
+
+    void Renderer::flushPendingUpload()
+    {
+        if (m_pendingUploadBegin >= m_pendingUploadEnd)
+            return;
+        const uint32_t begin = m_pendingUploadBegin, end = m_pendingUploadEnd;
+        m_pendingUploadBegin = ~0u;
+        m_pendingUploadEnd = 0u;
+        bufferUpdateBarrier(m_vramShaderWriteSinceUpdate);
+        m_context.gl.glNamedBufferSubData(m_vramBuffer, begin, end - begin, m_vram + begin);
+    }
+
+    bool Renderer::cpuVramCurrent(uint32_t beginByte, uint32_t endByte) const
+    {
+        if (!m_vram || beginByte >= endByte)
+            return false;
+        const uint32_t first = beginByte / kPageBytes, last = std::min<uint32_t>((endByte - 1u) / kPageBytes, 511u);
+        for (uint32_t page = first; page <= last; ++page)
+            if (m_pageCpuStale[page])
+                return false;
+        return true;
+    }
+
+    void Renderer::bufferUpdateBarrier(bool &shaderWrite)
+    {
+        if (!shaderWrite)
+            return;
+        shaderWrite = false;
+        m_context.gl.glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    }
 
     void Renderer::markPagesWritten(uint32_t beginByte, uint32_t endByte, bool cpuStale)
     {

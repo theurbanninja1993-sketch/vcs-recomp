@@ -656,6 +656,17 @@ namespace gsgpu
         // Every reader funnels through loadRows() and readbackVram(), so the
         // barrier is issued there - one per read instead of one per resolve.
         bool m_vramWriteSinceBarrier = false;
+        // Shader (compute) writes to VRAM / the CLUT buffer since the last
+        // GL_BUFFER_UPDATE_BARRIER_BIT: an API update of the same buffer waits for them.
+        bool m_vramShaderWriteSinceUpdate = false;
+        bool m_clutShaderWriteSinceUpdate = false;
+        // Whether the CPU copy of VRAM is current over [begin, end) (no page drawn by
+        // the GPU since it was last brought up to date).
+        bool cpuVramCurrent(uint32_t beginByte, uint32_t endByte) const;
+        void bufferUpdateBarrier(bool &shaderWrite);
+        // A host->local upload sent from the CPU copy, not yet given to the GPU.
+        uint32_t m_pendingUploadBegin = ~0u, m_pendingUploadEnd = 0u;
+        void flushPendingUpload();
         void vramBarrierBeforeRead();
         void resolveBarrierBegin();
         void resolveGroupEnd();
