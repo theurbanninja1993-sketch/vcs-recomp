@@ -445,6 +445,52 @@ bool is16BitPsm(uint psm)
 }
 )";
 
+        // The draw program's per-draw values, one std140 block uploaded only when
+        // it changes (DrawParams on the CPU side must match it member for member).
+        // The defines keep the shader's old uniform names.
+        const char *kDrawParamsGlsl = R"(
+layout(std140, binding = 0) uniform DrawParams
+{
+    uvec4 p_tex;     // TBP0, TBW, PSM, CPSM
+    uvec4 p_tex2;    // CSM, CSA, WMS | WMT << 2, linear
+    ivec4 p_region;  // MINU, MAXU, MINV, MAXV
+    vec4 p_blend;    // s_k, s_c, d_k, d_c
+    uvec4 p_texa;    // TA0, TA1, AEM
+    ivec4 p_texSize; // width, height
+    vec4 p_fog;      // fog colour, FIX
+    vec4 p_target;   // target width, height
+    ivec4 p_flags0;  // TME, TFX, TCC, FGE
+    ivec4 p_flags1;  // ATE, ATST, AREF, AFAIL
+    ivec4 p_flags2;  // ABE, CSEL, PABE, DATE
+    ivec4 p_flags3;  // DATM, FBA, replace, rtScale
+};
+#define u_tex p_tex
+#define u_tex2 p_tex2
+#define u_region p_region
+#define u_blend p_blend
+#define u_texa p_texa.xyz
+#define u_texSize p_texSize.xy
+#define u_fogColor p_fog.xyz
+#define u_fix p_fog.w
+#define u_targetSize p_target.xy
+#define u_tme p_flags0.x
+#define u_tfx p_flags0.y
+#define u_tcc p_flags0.z
+#define u_fge p_flags0.w
+#define u_ate p_flags1.x
+#define u_atst p_flags1.y
+#define u_aref p_flags1.z
+#define u_afail p_flags1.w
+#define u_abe p_flags2.x
+#define u_csel p_flags2.y
+#define u_pabe p_flags2.z
+#define u_date p_flags2.w
+#define u_datm p_flags3.x
+#define u_fba p_flags3.y
+#define u_replace p_flags3.z
+#define u_rtScale p_flags3.w
+)";
+
         const char *kVertexShader = R"(#version 450 core
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in uint a_z;
@@ -474,20 +520,10 @@ layout(location = 0, index = 1) out vec4 o_factor;
 layout(binding = 1) uniform sampler2D u_target;
 layout(binding = 3) uniform sampler2D u_rtTex;
 layout(binding = 4) uniform sampler2D u_replTex;
-uniform int u_replace; // the texture is a replacement image (texels with GS-scale alpha)
-uniform int u_rtScale; // 0: texture read from local memory; else sampled from a render target at this scale
+// u_replace: the texture is a replacement image (texels with GS-scale alpha).
+// u_rtScale: 0, texture read from local memory; else sampled from a render target at this scale.
+// u_blend: s_k, s_c, d_k, d_c (alpha_s = C*s_k + s_c, alpha_d = C*d_k + d_c). All in DrawParams.
 layout(std430, binding = 2) readonly buffer ClutBuffer { uint clut[]; };
-uniform int u_tme, u_tfx, u_tcc, u_fge;
-uniform uvec4 u_tex;      // TBP0, TBW, PSM, CPSM
-uniform uvec4 u_tex2;     // CSM, CSA, WMS | WMT << 2, linear
-uniform ivec4 u_region;   // MINU, MAXU, MINV, MAXV
-uniform ivec2 u_texSize;
-uniform uvec3 u_texa;     // TA0, TA1, AEM
-uniform int u_ate, u_atst, u_aref, u_afail;
-uniform int u_abe, u_csel, u_pabe, u_date, u_datm, u_fba;
-uniform vec4 u_blend; // s_k, s_c, d_k, d_c (alpha_s = C*s_k + s_c, alpha_d = C*d_k + d_c)
-uniform float u_fix;
-uniform vec3 u_fogColor;
 
 uint applyTexa(uint psm, uint texel)
 {
@@ -1218,6 +1254,10 @@ void main()
             destroyReadbackRing();
             destroyStreamRing(m_vertexRing);
             destroyStreamRing(m_stagingRing);
+            destroyStreamRing(m_uniformRing);
+            if (m_drawParamsBuffer)
+                m_context.gl.glDeleteBuffers(1, &m_drawParamsBuffer);
+            m_drawParamsBuffer = 0;
         }
         if (std::getenv("PS2X_TEXREPL_STATS") && replacementsActive())
             emitTexreplStats();
@@ -1310,8 +1350,15 @@ void main()
         gl.glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
 
         const std::string header = std::string("#version 450 core\n") + kVramGlsl;
-        m_draw.id = linkProgram(gl, {compileShader(gl, GL_VERTEX_SHADER, kVertexShader),
-                                     compileShader(gl, GL_FRAGMENT_SHADER, header + kFragmentShader)});
+        {
+            // The draw program's vertex stage reads u_targetSize from DrawParams;
+            // the mask programs keep the plain-uniform kVertexShader.
+            std::string drawVertex = kVertexShader;
+            const std::string plain = "uniform vec2 u_targetSize;\n";
+            drawVertex.replace(drawVertex.find(plain), plain.size(), kDrawParamsGlsl);
+            m_draw.id = linkProgram(gl, {compileShader(gl, GL_VERTEX_SHADER, drawVertex.c_str()),
+                                         compileShader(gl, GL_FRAGMENT_SHADER, header + kDrawParamsGlsl + kFragmentShader)});
+        }
         m_loadColor.id = linkProgram(gl, {compileShader(gl, GL_VERTEX_SHADER, kFullscreenVertexShader),
                                           compileShader(gl, GL_FRAGMENT_SHADER, header + kLoadColorShader)});
         m_loadDepth.id = linkProgram(gl, {compileShader(gl, GL_VERTEX_SHADER, kFullscreenVertexShader),
@@ -1367,6 +1414,8 @@ void main()
             m_streamRing = env == nullptr || std::atoi(env) != 0;
             gl.glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &m_ssboAlign);
             m_ssboAlign = std::max<GLint>(m_ssboAlign, 4);
+            gl.glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &m_uboAlign);
+            m_uboAlign = std::max<GLint>(m_uboAlign, 16);
             for (int i = 0; i < 8; ++i)
             {
                 const bool linear = (i & 4) != 0, clampS = (i & 2) != 0, clampT = (i & 1) != 0;
@@ -2020,9 +2069,11 @@ void main()
         setColorMask((fbmsk & 0xFFu) != 0xFFu, (fbmsk & 0xFF00u) != 0xFF00u, (fbmsk & 0xFF0000u) != 0xFF0000u,
                        (fbmsk & 0xFF000000u) != 0xFF000000u && ctx.frame.psm != PSM_CT24);
 
+        // Every value the draw shader reads, as one block (see kDrawParamsGlsl). It
+        // starts from the last draw's, so a draw without texturing keeps the
+        // texture fields as they were and more draws find the block unchanged.
+        DrawParams params = m_drawParams;
         // Blend: Cv = (A - B) * C / 128 + D, A/B/D in {Cs, Cd, 0}, C in {As, Ad, FIX}.
-        auto set1 = [&](const char *name, int value)
-        { setUniform1i(p, uniform(p, name), value); };
         const uint64_t alpha = ctx.alpha;
         const uint32_t a = alpha & 3u, b = (alpha >> 2) & 3u, c = (alpha >> 4) & 3u, d = (alpha >> 6) & 3u;
         const float sk = float(a == 0u) - float(b == 0u), sc = float(d == 0u);
@@ -2053,24 +2104,27 @@ void main()
         {
             setBlend(false);
         }
-        setUniform4f(p, uniform(p, "u_blend"), sk, sc, dk, dc);
-        set1("u_abe", state.prim.abe ? 1 : 0);
-        set1("u_csel", static_cast<int>(c));
-        set1("u_pabe", state.pabe ? 1 : 0);
-        setUniform2f(p, uniform(p, "u_targetSize"), static_cast<float>(color.width),
-                              static_cast<float>(color.height));
-        setUniform1f(p, uniform(p, "u_fix"), static_cast<float>((alpha >> 32) & 0xFFu));
+        params.blend[0] = sk;
+        params.blend[1] = sc;
+        params.blend[2] = dk;
+        params.blend[3] = dc;
+        params.flags2[0] = state.prim.abe ? 1 : 0;
+        params.flags2[1] = static_cast<int32_t>(c);
+        params.flags2[2] = state.pabe ? 1 : 0;
+        params.target[0] = static_cast<float>(color.width);
+        params.target[1] = static_cast<float>(color.height);
+        params.fog[3] = static_cast<float>((alpha >> 32) & 0xFFu);
 
         // Tests.
         const uint64_t test = ctx.test;
-        set1("u_ate", static_cast<int>(test & 1u));
-        set1("u_atst", static_cast<int>((test >> 1) & 7u));
-        set1("u_aref", static_cast<int>((test >> 4) & 0xFFu));
-        set1("u_afail", static_cast<int>((test >> 12) & 3u));
+        params.flags1[0] = static_cast<int32_t>(test & 1u);
+        params.flags1[1] = static_cast<int32_t>((test >> 1) & 7u);
+        params.flags1[2] = static_cast<int32_t>((test >> 4) & 0xFFu);
+        params.flags1[3] = static_cast<int32_t>((test >> 12) & 3u);
         const bool date = ((test >> 14) & 1u) != 0u;
-        set1("u_date", date ? 1 : 0);
-        set1("u_datm", static_cast<int>((test >> 15) & 1u));
-        set1("u_fba", (ctx.fba & 1u) != 0u && ctx.frame.psm == PSM_CT32 ? 1 : 0);
+        params.flags2[3] = date ? 1 : 0;
+        params.flags3[0] = static_cast<int32_t>((test >> 15) & 1u);
+        params.flags3[1] = (ctx.fba & 1u) != 0u && ctx.frame.psm == PSM_CT32 ? 1 : 0;
 
         // Destination reads (DATE, Ad blending) sample the bound target.
         const bool readsTarget = date || (state.prim.abe && c == 1u);
@@ -2082,28 +2136,39 @@ void main()
         }
 
         // Texture.
-        set1("u_tme", state.prim.tme ? 1 : 0);
-        set1("u_fge", state.prim.fge ? 1 : 0);
-        set1("u_tfx", static_cast<int>(ctx.tex0.tfx));
-        set1("u_tcc", static_cast<int>(ctx.tex0.tcc));
-        setUniform3f(p, uniform(p, "u_fogColor"), float(state.fogR), float(state.fogG), float(state.fogB));
+        params.flags0[0] = state.prim.tme ? 1 : 0;
+        params.flags0[1] = static_cast<int32_t>(ctx.tex0.tfx);
+        params.flags0[2] = static_cast<int32_t>(ctx.tex0.tcc);
+        params.flags0[3] = state.prim.fge ? 1 : 0;
+        params.fog[0] = float(state.fogR);
+        params.fog[1] = float(state.fogG);
+        params.fog[2] = float(state.fogB);
         if (state.prim.tme)
         {
             const uint64_t clamp = ctx.clamp;
-            setUniform4ui(p, uniform(p, "u_tex"), ctx.tex0.tbp0, ctx.tex0.tbw, ctx.tex0.psm, ctx.tex0.cpsm);
-            setUniform4ui(p, uniform(p, "u_tex2"), ctx.tex0.csm, ctx.tex0.csa,
-                                   static_cast<uint32_t>(clamp & 0xFu), state.linearFilter ? 1u : 0u);
-            setUniform4i(p, uniform(p, "u_region"), static_cast<int>((clamp >> 4) & 0x3FFu),
-                                  static_cast<int>((clamp >> 14) & 0x3FFu), static_cast<int>((clamp >> 24) & 0x3FFu),
-                                  static_cast<int>((clamp >> 34) & 0x3FFu));
-            setUniform2i(p, uniform(p, "u_texSize"), static_cast<int>(state.textureWidth),
-                                  static_cast<int>(state.textureHeight));
-            setUniform3ui(p, uniform(p, "u_texa"), state.texa.ta0, state.texa.ta1, state.texa.aem ? 1u : 0u);
+            params.tex[0] = ctx.tex0.tbp0;
+            params.tex[1] = ctx.tex0.tbw;
+            params.tex[2] = ctx.tex0.psm;
+            params.tex[3] = ctx.tex0.cpsm;
+            params.tex2[0] = ctx.tex0.csm;
+            params.tex2[1] = ctx.tex0.csa;
+            params.tex2[2] = static_cast<uint32_t>(clamp & 0xFu);
+            params.tex2[3] = state.linearFilter ? 1u : 0u;
+            params.region[0] = static_cast<int32_t>((clamp >> 4) & 0x3FFu);
+            params.region[1] = static_cast<int32_t>((clamp >> 14) & 0x3FFu);
+            params.region[2] = static_cast<int32_t>((clamp >> 24) & 0x3FFu);
+            params.region[3] = static_cast<int32_t>((clamp >> 34) & 0x3FFu);
+            params.texSize[0] = static_cast<int32_t>(state.textureWidth);
+            params.texSize[1] = static_cast<int32_t>(state.textureHeight);
+            params.texa[0] = state.texa.ta0;
+            params.texa[1] = state.texa.ta1;
+            params.texa[2] = state.texa.aem ? 1u : 0u;
         }
-        set1("u_rtScale", textureSource != 0 ? scale : 0);
+        params.flags3[3] = textureSource != 0 ? scale : 0;
         if (textureSource != 0)
             gl.glBindTextureUnit(3, textureSource);
-        set1("u_replace", replacement != 0 ? 1 : 0);
+        params.flags3[2] = replacement != 0 ? 1 : 0;
+        setDrawParams(params);
         if (replacement != 0)
         {
             // The game's filter and wrap modes (region modes never get here).
@@ -5427,6 +5492,39 @@ void main()
         std::fprintf(stderr, " busy=%.2f ringStalls=%u\n", total / 1e6 / m_gpuTimerFrames, m_ringStalls);
         m_ringStalls = 0;
         m_gpuTimerFrames = 0;
+    }
+
+    void Renderer::setDrawParams(const DrawParams &params)
+    {
+        // As PCSX2's GSDeviceOGL does for its constant buffers: only a block that
+        // differs from the bound one is written (to the stream ring) and bound,
+        // one call in place of the ~27 glProgramUniform* a draw used to need.
+        if (m_drawParamsBound && std::memcmp(&params, &m_drawParams, sizeof(DrawParams)) == 0)
+            return;
+        m_drawParams = params;
+        m_drawParamsBound = true;
+        GL &gl = m_context.gl;
+        if (m_streamRing)
+        {
+            bool recreated = false;
+            const size_t offset =
+                ringAlloc(m_uniformRing, sizeof(DrawParams), static_cast<size_t>(m_uboAlign), 4u << 20, recreated);
+            if (offset != SIZE_MAX)
+            {
+                std::memcpy(m_uniformRing.base + offset, &params, sizeof(DrawParams));
+                gl.glBindBufferRange(GL_UNIFORM_BUFFER, 0, m_uniformRing.buffer, static_cast<GLintptr>(offset),
+                                     sizeof(DrawParams));
+                return;
+            }
+        }
+        // No persistent mapping: one small buffer, updated in place.
+        if (m_drawParamsBuffer == 0)
+        {
+            gl.glCreateBuffers(1, &m_drawParamsBuffer);
+            gl.glNamedBufferStorage(m_drawParamsBuffer, sizeof(DrawParams), nullptr, GL_DYNAMIC_STORAGE_BIT);
+        }
+        gl.glNamedBufferSubData(m_drawParamsBuffer, 0, sizeof(DrawParams), &params);
+        gl.glBindBufferBase(GL_UNIFORM_BUFFER, 0, m_drawParamsBuffer);
     }
 
     size_t Renderer::ringAlloc(StreamRing &ring, size_t bytes, size_t align, size_t initialSize, bool &recreated)

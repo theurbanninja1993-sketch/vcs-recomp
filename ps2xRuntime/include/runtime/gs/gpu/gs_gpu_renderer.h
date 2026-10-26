@@ -525,13 +525,30 @@ namespace gsgpu
             int segment = 0;
             GLsync fence[8] = {};
         };
-        StreamRing m_vertexRing, m_stagingRing;
+        StreamRing m_vertexRing, m_stagingRing, m_uniformRing;
         // Offset of `bytes` in the ring (aligned, within one segment), or
         // SIZE_MAX if it cannot be mapped. `recreated`: the buffer is new.
         size_t ringAlloc(StreamRing &ring, size_t bytes, size_t align, size_t initialSize, bool &recreated);
         void destroyStreamRing(StreamRing &ring);
         bool m_streamRing = true;
         GLint m_ssboAlign = 256;
+        GLint m_uboAlign = 256;
+        // The draw program's per-draw values; layout matches kDrawParamsGlsl (std140).
+        struct DrawParams
+        {
+            uint32_t tex[4] = {}, tex2[4] = {};
+            int32_t region[4] = {};
+            float blend[4] = {};
+            uint32_t texa[4] = {};
+            int32_t texSize[4] = {};
+            float fog[4] = {}, target[4] = {};
+            int32_t flags0[4] = {}, flags1[4] = {}, flags2[4] = {}, flags3[4] = {};
+        };
+        static_assert(sizeof(DrawParams) == 12 * 16, "DrawParams must match the std140 block");
+        DrawParams m_drawParams{};      // the block bound now
+        bool m_drawParamsBound = false; // false: bind the next one whatever it holds
+        GLuint m_drawParamsBuffer = 0;  // used when the stream ring cannot be mapped
+        void setDrawParams(const DrawParams &params);
         uint32_t m_ringStalls = 0; // fence waits that had to wait (PS2X_GS_GPU_TIMERS)
         GLint m_firstVertex = 0; // of the batch in the vertex buffer (mask draws reuse it)
         // Replacement texture filtering/wrap as sampler objects (index: linear*4
@@ -573,7 +590,11 @@ namespace gsgpu
         };
         GlStateCache m_glState;
         uint64_t m_glStateSkips = 0; // GL state calls the cache avoided
-        void invalidateGlState() { m_glState = GlStateCache{}; }
+        void invalidateGlState()
+        {
+            m_glState = GlStateCache{};
+            m_drawParamsBound = false;
+        }
         void useProgram(GLuint program)
         {
             if (m_pendingUpload)
