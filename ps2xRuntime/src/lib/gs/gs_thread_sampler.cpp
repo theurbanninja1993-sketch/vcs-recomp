@@ -1,0 +1,148 @@
+#include "runtime/gs/gs_thread_sampler.h"
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace
+{
+    constexpr int kMaxFrames = 24;
+
+    std::string moduleName(DWORD64 address, std::unordered_map<HMODULE, std::string> &names)
+    {
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(address), &module) ||
+            module == nullptr)
+            return "?";
+        auto it = names.find(module);
+        if (it != names.end())
+            return it->second;
+        char path[MAX_PATH] = {};
+        GetModuleFileNameA(module, path, MAX_PATH);
+        std::string name = path;
+        const size_t slash = name.find_last_of("\\/");
+        if (slash != std::string::npos)
+            name = name.substr(slash + 1);
+        names.emplace(module, name);
+        return name;
+    }
+
+    void samplerLoop(HANDLE target, std::string path, std::string label)
+    {
+        const DWORD64 exeBase = reinterpret_cast<DWORD64>(GetModuleHandleW(nullptr));
+        std::unordered_map<HMODULE, std::string> names;
+        std::unordered_map<std::string, uint64_t> leafModules;
+        std::unordered_map<DWORD64, uint64_t> leafExe, firstExe, secondExe;
+        uint64_t samples = 0;
+        for (;;)
+        {
+            Sleep(1);
+            // Nothing that can take a lock (the heap included) while the target
+            // is suspended: it may be holding it.
+            DWORD64 frames[kMaxFrames];
+            int count = 0;
+            if (SuspendThread(target) == static_cast<DWORD>(-1))
+                return; // the thread is gone
+            CONTEXT context{};
+            context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+            if (GetThreadContext(target, &context))
+            {
+                for (; count < kMaxFrames && context.Rip != 0; ++count)
+                {
+                    frames[count] = context.Rip;
+                    DWORD64 imageBase = 0;
+                    PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
+                    if (function == nullptr)
+                    {
+                        // A leaf function: the return address is at the stack top.
+                        context.Rip = *reinterpret_cast<DWORD64 *>(context.Rsp);
+                        context.Rsp += 8;
+                        continue;
+                    }
+                    PVOID handlerData = nullptr;
+                    DWORD64 establisher = 0;
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, function, &context, &handlerData,
+                                     &establisher, nullptr);
+                }
+            }
+            ResumeThread(target);
+            if (count == 0)
+                continue;
+            ++samples;
+            leafModules[moduleName(frames[0], names)]++;
+            const std::string exeName = moduleName(exeBase, names);
+            int exeSeen = 0;
+            for (int i = 0; i < count && exeSeen < 2; ++i)
+            {
+                if (moduleName(frames[i], names) != exeName)
+                    continue;
+                const DWORD64 rva = frames[i] - exeBase;
+                if (i == 0)
+                    leafExe[rva]++;
+                (exeSeen == 0 ? firstExe : secondExe)[rva]++;
+                ++exeSeen;
+            }
+            if (samples % 2000u == 0u)
+            {
+                FILE *out = std::fopen(path.c_str(), "w");
+                if (out == nullptr)
+                    continue;
+                std::fprintf(out, "label %s\nsamples %llu\nexe %s\n", label.c_str(),
+                             static_cast<unsigned long long>(samples), exeName.c_str());
+                auto dump = [&](const char *kind, const auto &map)
+                {
+                    std::vector<std::pair<uint64_t, std::string>> rows;
+                    for (const auto &[key, value] : map)
+                    {
+                        char text[64];
+                        if constexpr (std::is_same_v<std::decay_t<decltype(key)>, std::string>)
+                            std::snprintf(text, sizeof(text), "%s", key.c_str());
+                        else
+                            std::snprintf(text, sizeof(text), "%llx", static_cast<unsigned long long>(key));
+                        rows.emplace_back(value, text);
+                    }
+                    std::sort(rows.rbegin(), rows.rend());
+                    for (size_t i = 0; i < rows.size() && i < 400u; ++i)
+                        std::fprintf(out, "%s %s %llu\n", kind, rows[i].second.c_str(),
+                                     static_cast<unsigned long long>(rows[i].first));
+                };
+                dump("module", leafModules);
+                dump("leaf", leafExe);
+                dump("first", firstExe);
+                dump("second", secondExe);
+                std::fclose(out);
+            }
+        }
+    }
+}
+
+void ps2StartThreadSampler(const char *label)
+{
+    const char *path = std::getenv("PS2X_GSGPU_SAMPLE");
+    if (path == nullptr || *path == '\0')
+        return;
+    HANDLE self = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self,
+                         THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0))
+        return;
+    std::thread(samplerLoop, self, std::string(path), std::string(label)).detach();
+}
+#else
+void ps2StartThreadSampler(const char *)
+{
+}
+#endif

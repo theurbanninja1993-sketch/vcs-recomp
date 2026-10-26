@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include "runtime/gs/gs_gpu_backend.h"
+#include "runtime/gs/gs_thread_sampler.h"
 #if defined(__linux__)
 #include <pthread.h>
 #include <sys/syscall.h>
@@ -237,6 +238,7 @@ void GSGpuBackend::runSync(const std::function<void()> &fn, const char *why) con
 void GSGpuBackend::renderLoop()
 {
     ThreadNaming::SetCurrentThreadName("GsGpu");
+    ps2StartThreadSampler("GsGpu"); // PS2X_GSGPU_SAMPLE (Windows)
 #if defined(__linux__)
     clockid_t cpuClock{};
     if (pthread_getcpuclockid(pthread_self(), &cpuClock) == 0)
