@@ -2557,12 +2557,49 @@ void main()
             m_cpu->Submit(batch);
             return;
         }
-        const GSDrawState &state = batch.state;
+        submitPrimitive(batch.state, batch.vertices.data(), batch.vertexCount, true);
+    }
+
+    void Renderer::submitPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount,
+                                   bool stateChanged)
+    {
+        if (!m_gpu)
+        {
+            GSPrimitiveBatch batch;
+            batch.state = state;
+            batch.vertexCount = vertexCount;
+            std::copy(vertices, vertices + std::min<uint8_t>(vertexCount, 3u), batch.vertices.begin());
+            m_cpu->Submit(batch);
+            return;
+        }
         const GSContext &ctx = state.context;
         const GSPrimType type = state.prim.type;
         if (type == GS_PRIM_POINT || type == GS_PRIM_LINE || type == GS_PRIM_LINESTRIP)
             return; // TODO: points and lines (unused by VCS so far)
 
+        if (stateChanged || !m_submitKeyValid || m_submitKeyClut != m_clutVersion || m_submitKeyScale != m_scale)
+        {
+            m_submitKey = buildDrawKey(state);
+            m_submitKeyValid = true;
+            m_submitKeyClut = m_clutVersion;
+            m_submitKeyScale = m_scale;
+            if (m_haveKey && !(m_submitKey == m_key))
+                flushBatch();
+        }
+        // Unchanged since the last submit: the batch under way, if any, was started
+        // with this same key.
+        if (!m_haveKey)
+        {
+            m_key = m_submitKey;
+            m_keyState = state;
+            m_haveKey = true;
+        }
+        appendPrimitive(state, vertices, vertexCount);
+    }
+
+    Renderer::DrawKey Renderer::buildDrawKey(const GSDrawState &state) const
+    {
+        const GSContext &ctx = state.context;
         DrawKey key{};
         key.frameBlock = ctx.frame.fbp * 32u;
         key.frameBw = ctx.frame.fbw;
@@ -2609,15 +2646,13 @@ void main()
         }
         if (state.prim.fge)
             key.fogColor = state.fogR | (state.fogG << 8) | (state.fogB << 16);
+        return key;
+    }
 
-        if (m_haveKey && !(key == m_key))
-            flushBatch();
-        if (!m_haveKey)
-        {
-            m_key = key;
-            m_keyState = state;
-            m_haveKey = true;
-        }
+    void Renderer::appendPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount)
+    {
+        const GSContext &ctx = state.context;
+        const GSPrimType type = state.prim.type;
 
         // GS pixel centres are at integer coordinates, GL's at +0.5: shifting
         // vertices by half a pixel makes GL sample where the GS does (off by
@@ -2654,10 +2689,10 @@ void main()
 
         if (type == GS_PRIM_SPRITE)
         {
-            if (batch.vertexCount < 2u)
+            if (vertexCount < 2u)
                 return;
-            const GSVertex &v0 = batch.vertices[0];
-            const GSVertex &v1 = batch.vertices[1];
+            const GSVertex &v0 = vertices[0];
+            const GSVertex &v1 = vertices[1];
             Vertex a = makeVertex(v0, v1);
             Vertex b = makeVertex(v1, v1);
             // Sprite corners: texel coordinates per corner (STQ divided per vertex).
@@ -2694,12 +2729,12 @@ void main()
             return;
         }
 
-        if (batch.vertexCount < 3u)
+        if (vertexCount < 3u)
             return;
         // Flat shading uses the last vertex's colour.
-        const GSVertex &flat = batch.vertices[2];
+        const GSVertex &flat = vertices[2];
         for (int i = 0; i < 3; ++i)
-            m_vertices.push_back(makeVertex(batch.vertices[i], state.prim.iip ? batch.vertices[i] : flat));
+            m_vertices.push_back(makeVertex(vertices[i], state.prim.iip ? vertices[i] : flat));
     }
 
     // ------------------------------------------------------------- memory side
@@ -2752,6 +2787,7 @@ void main()
         m_lastClutValid = false;
         resetClutPool();
         m_clutCbp[0] = m_clutCbp[1] = 0u;
+        m_submitKeyValid = false;
         m_transferState = {};
         m_transferState.direction = 3u;
         m_cpuTransfer = false;

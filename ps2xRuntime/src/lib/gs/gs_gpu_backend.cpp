@@ -296,16 +296,13 @@ void GSGpuBackend::execute(Command &command)
     {
     case CommandType::State:
         m_currentState = command.payload->state;
+        m_stateChanged = true;
         break;
     case CommandType::Submit:
-    {
-        GSPrimitiveBatch batch;
-        batch.vertices = command.vertices;
-        batch.vertexCount = command.vertexCount;
-        batch.state = m_currentState;
-        m_renderer->submit(batch);
+        // By reference: a primitive used to copy the whole draw state.
+        m_renderer->submitPrimitive(m_currentState, command.vertices.data(), command.vertexCount, m_stateChanged);
+        m_stateChanged = false;
         break;
-    }
     case CommandType::LoadClut:
         m_renderer->loadClut(command.payload->tex0, command.payload->texclut);
         break;

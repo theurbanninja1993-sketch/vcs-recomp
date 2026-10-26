@@ -147,6 +147,7 @@ private:
     bool m_haveLastState = false;
     // Render thread: state of the next Submit.
     GSDrawState m_currentState{};
+    bool m_stateChanged = true; // a State command since the last Submit
 
     // Commands collect in a producer-side batch that moves to the render
     // queue every kBatchCommands, or at once when `urgent` (anything that

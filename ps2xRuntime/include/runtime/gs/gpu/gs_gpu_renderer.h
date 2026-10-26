@@ -45,6 +45,10 @@ namespace gsgpu
         void reset();
 
         void submit(const GSPrimitiveBatch &batch);
+        // As submit, without the batch copy: `stateChanged` false says `state` is
+        // the one the previous call had, so the batch key is not rebuilt.
+        void submitPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount, bool stateChanged);
+        void appendPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount);
         void loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
         void beginTransfer(const GSTransferCommand &command);
         void uploadImage(const uint8_t *data, uint32_t sizeBytes);
@@ -148,6 +152,7 @@ namespace gsgpu
             uint32_t linear;
             bool operator==(const DrawKey &other) const;
         };
+        DrawKey buildDrawKey(const GSDrawState &state) const;
 
         // Uniform values, cached per program and indexed by location so the
         // lookup is a vector index rather than a map probe on the hot path.
@@ -781,6 +786,13 @@ namespace gsgpu
         void resolveGroupEnd();
         DrawKey m_key{};
         GSDrawState m_keyState{};
+        // The last submit's key, reused while the draw state, palette and scale
+        // stay the same (most primitives): building and comparing it per primitive
+        // was a good part of the render thread's time.
+        DrawKey m_submitKey{};
+        bool m_submitKeyValid = false;
+        uint64_t m_submitKeyClut = 0;
+        uint32_t m_submitKeyScale = 0;
         Target *m_drawColor = nullptr;
         Target *m_drawDepth = nullptr;
         int32_t m_drawY0 = 0, m_drawY1 = 0;
