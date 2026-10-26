@@ -277,7 +277,9 @@ namespace gsgpu
         uint64_t hashClut(const GSDrawState &state);
         // CPU-copy bookkeeping for [begin, end): a write happened; `cpuStale`:
         // only VRAM holds it (GPU writes) until the next readback.
-        void markPagesWritten(uint32_t beginByte, uint32_t endByte, bool cpuStale);
+        // `blocks`: also stamp every 256-byte block of the range in m_blockWriteSeq
+        // (a whole-image upload stamps just its own blocks instead).
+        void markPagesWritten(uint32_t beginByte, uint32_t endByte, bool cpuStale, bool blocks = true);
         void replacementWorker();
         void uploadLoadedReplacements();
         void stopReplacementWorker();
@@ -670,6 +672,44 @@ namespace gsgpu
         // GPU. They go together right before the GPU next uses VRAM (flushBatch,
         // useProgram, the dispatches), so the many small uploads between two
         // draws cost one buffer update per page run, not one each.
+        // Whole images uploaded from the CPU copy, by destination: their hash and
+        // the write sequence of their pages right after. The same image sent to
+        // the same place again, with nothing written there since, is already in
+        // both copies of VRAM (LCS resends over half of what it uploads).
+        struct UploadKey
+        {
+            uint32_t dbp, dbw, dpsm, dsax, dsay, rrw, rrh;
+            bool operator==(const UploadKey &o) const
+            {
+                return dbp == o.dbp && dbw == o.dbw && dpsm == o.dpsm && dsax == o.dsax && dsay == o.dsay &&
+                       rrw == o.rrw && rrh == o.rrh;
+            }
+        };
+        struct UploadKeyHash
+        {
+            size_t operator()(const UploadKey &k) const
+            {
+                return (static_cast<size_t>(k.dbp) * 0x9E3779B1u) ^ (static_cast<size_t>(k.dsax) << 20) ^
+                       (static_cast<size_t>(k.dsay) << 8) ^ (static_cast<size_t>(k.rrw) * 31u + k.rrh) ^
+                       (static_cast<size_t>(k.dpsm) << 40) ^ (static_cast<size_t>(k.dbw) << 48);
+            }
+        };
+        struct UploadRecord
+        {
+            uint64_t hash = 0, seq = 0;
+        };
+        std::unordered_map<UploadKey, UploadRecord, UploadKeyHash> m_lastUploads;
+        // Write sequence of each 256-byte block (markPagesWritten). Blocks, not
+        // pages: many small textures share a page, and each would otherwise
+        // count as a write to all the others.
+        std::vector<uint64_t> m_blockWriteSeq = std::vector<uint64_t>(16384, 0u);
+        uint64_t m_writeSeq = 0;
+        std::vector<uint32_t> m_uploadBlocks; // the current image's blocks (uploadBlocks)
+        // The blocks the current host->local image covers; false for a format
+        // without a known block shape.
+        bool uploadBlocks(std::vector<uint32_t> &out) const;
+        uint64_t maxBlockWriteSeq(const std::vector<uint32_t> &blocks) const;
+        void stampBlocks(const std::vector<uint32_t> &blocks);
         uint64_t m_pendingUploadPages[8] = {};
         bool m_pendingUpload = false;
         void flushPendingUpload();
@@ -698,7 +738,7 @@ namespace gsgpu
         bool m_cpuTransfer = false; // local->host: served by m_cpu
 
         uint64_t m_statBlurSkipped = 0; // motion-blur draws dropped
-        uint64_t m_statDraws = 0, m_statResolves = 0, m_statLoads = 0, m_statReadbacks = 0, m_statClutLoads = 0,
+        uint64_t m_statDraws = 0, m_statResolves = 0, m_statLoads = 0, m_statReadbacks = 0, m_statClutLoads = 0, m_statRepeatUploads = 0,
                  m_statTransfers = 0;
         const char *m_syncReason = "other";
         std::unordered_map<std::string, uint64_t> m_statResolveReasons;

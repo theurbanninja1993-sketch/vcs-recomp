@@ -36,6 +36,9 @@ public:
     GSTransferSnapshot GetTransferSnapshot() const override;
     void SetRowBand(uint32_t index, uint32_t count) override;
     void SetUploadWrites(bool enabled) override { m_uploadWrites = enabled; }
+    // Ends the current host->local transfer as if all of its image had arrived,
+    // writing nothing (the caller knows local memory already holds it).
+    void CompleteUploadUnchanged();
 
     // Helpers for the GPU renderer (each takes the backend mutex once).
     // Raw pixel values in the PSM's native width (no format conversion).

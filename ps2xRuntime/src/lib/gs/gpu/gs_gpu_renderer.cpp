@@ -1224,7 +1224,7 @@ void main()
         if (std::getenv("PS2X_GS_GPU_STATS"))
         {
             std::cerr << "[gs:gpu] draws=" << m_statDraws << " resolves=" << m_statResolves << " loads=" << m_statLoads
-                      << " readbacks=" << m_statReadbacks << " clutLoads=" << m_statClutLoads
+                      << " readbacks=" << m_statReadbacks << " clutLoads=" << m_statClutLoads << " repeatUploads=" << m_statRepeatUploads
                       << " transfers=" << m_statTransfers << std::endl;
             std::cerr << "  time: readback=" << m_timeReadback << " draw=" << m_timeDraw << " present=" << m_timePresent
                       << std::endl;
@@ -2677,6 +2677,7 @@ void main()
 
         flushBatch();
         m_cpu->Reset();
+        m_lastUploads.clear();
         m_clutCbp[0] = m_clutCbp[1] = 0u;
         m_transferState = {};
         m_transferState.direction = 3u;
@@ -2975,6 +2976,41 @@ void main()
         bufferRange(buf.dbp, buf.dbw, static_cast<uint32_t>(m_transfer.trxpos.dsay) + m_transfer.trxreg.rrh, buf.dpsm,
                     begin, end);
         const bool mirrored = replacementsActive();
+        static const bool s_computeOnly = std::getenv("PS2X_GS_GPU_COMPUTE_TRANSFERS") != nullptr;
+        static const bool s_noRepeatSkip = std::getenv("PS2X_GS_NO_REPEAT_SKIP") != nullptr;
+        // A whole image in this one piece, into memory both copies hold: it may be
+        // a repeat of the last image sent there (see m_lastUploads).
+        const bool wholeImage = !s_computeOnly && !s_noRepeatSkip && mirrored && m_transferState.copiedPixels == 0u &&
+                                pixels == m_transferState.totalPixels && cpuVramCurrent(begin, end) &&
+                                uploadBlocks(m_uploadBlocks);
+        UploadKey key{};
+        uint64_t hash = 0;
+        if (wholeImage)
+        {
+            key = UploadKey{buf.dbp, buf.dbw, buf.dpsm, m_transfer.trxpos.dsax, m_transfer.trxpos.dsay,
+                            m_transfer.trxreg.rrw, m_transfer.trxreg.rrh};
+            hash = XXH3_64bits(data, streamBytes);
+            const auto it = m_lastUploads.find(key);
+            if (it != m_lastUploads.end() && it->second.hash == hash && maxBlockWriteSeq(m_uploadBlocks) <= it->second.seq)
+            {
+                // Already there. The rest is what the upload does besides writing.
+                ++m_statRepeatUploads;
+                m_cpu->CompleteUploadUnchanged();
+                const uint64_t before = m_writeSeq;
+                vramWroteRange(begin, end);
+                const bool overwritten = maxBlockWriteSeq(m_uploadBlocks) > before; // a target resolved into it
+                markPagesWritten(begin, end, false, false);
+                stampBlocks(m_uploadBlocks);
+                if (overwritten)
+                    m_lastUploads.erase(key);
+                else
+                    m_lastUploads[key] = UploadRecord{hash, m_writeSeq};
+                m_transferState.copiedPixels = m_transferState.totalPixels;
+                m_transferState.direction = 3u;
+                m_transferState.totalPixels = 0u;
+                return;
+            }
+        }
         if (mirrored)
         {
             ScopeTimer timer{g_texreplMirrorSecs};
@@ -2983,7 +3019,6 @@ void main()
         }
         // From the CPU copy when it is current over the whole destination: a plain
         // buffer update instead of a compute dispatch (see loadClut).
-        static const bool s_computeOnly = std::getenv("PS2X_GS_GPU_COMPUTE_TRANSFERS") != nullptr;
         if (!s_computeOnly && mirrored && cpuVramCurrent(begin, end))
         {
             // Sent once the transfer is complete (or before anything else touches
@@ -3008,8 +3043,22 @@ void main()
             dispatchHostToLocal(data, pixels, streamBytes);
             m_vramShaderWriteSinceUpdate = true;
         }
+        const uint64_t before = m_writeSeq;
         vramWroteRange(begin, end);
-        markPagesWritten(begin, end, false);
+        const bool overwritten = wholeImage && maxBlockWriteSeq(m_uploadBlocks) > before;
+        markPagesWritten(begin, end, false, !wholeImage);
+        if (wholeImage)
+        {
+            stampBlocks(m_uploadBlocks);
+            if (overwritten)
+                m_lastUploads.erase(key);
+            else
+            {
+                if (m_lastUploads.size() >= 16384u)
+                    m_lastUploads.clear();
+                m_lastUploads[key] = UploadRecord{hash, m_writeSeq};
+            }
+        }
 
         m_transferState.copiedPixels += pixels;
         if (m_transferState.copiedPixels >= m_transferState.totalPixels)
@@ -3080,18 +3129,62 @@ void main()
         m_context.gl.glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     }
 
-    void Renderer::markPagesWritten(uint32_t beginByte, uint32_t endByte, bool cpuStale)
+    void Renderer::markPagesWritten(uint32_t beginByte, uint32_t endByte, bool cpuStale, bool blocks)
     {
         if (!replacementsActive() || beginByte >= endByte)
             return;
         const uint32_t first = beginByte / kPageBytes, last = std::min<uint32_t>((endByte - 1u) / kPageBytes, 511u);
         // An upload makes the CPU copy current there again (a page only
         // partly rewritten hashes mixed data: a miss, never a wrong match).
+        ++m_writeSeq;
         for (uint32_t page = first; page <= last; ++page)
         {
             ++m_pageGeneration[page];
             m_pageCpuStale[page] = cpuStale ? 1u : 0u;
         }
+        if (blocks)
+        {
+            const uint32_t lastBlock = std::min<uint32_t>((endByte - 1u) / 256u, 16383u);
+            for (uint32_t block = beginByte / 256u; block <= lastBlock; ++block)
+                m_blockWriteSeq[block] = m_writeSeq;
+        }
+    }
+
+    bool Renderer::uploadBlocks(std::vector<uint32_t> &out) const
+    {
+        uint32_t bw = 0, bh = 0;
+        switch (m_transfer.bitbltbuf.dpsm & 0x3Fu)
+        {
+        case PSM_CT32: case PSM_CT24: case 0x30u: case 0x31u: case 0x1Bu: case 0x24u: case 0x2Cu:
+            bw = 8u; bh = 8u; break; // the 32-bit layout (Z32/Z24, T8H/T4HL/T4HH)
+        case PSM_CT16: case PSM_CT16S: case 0x32u: case 0x3Au:
+            bw = 16u; bh = 8u; break;
+        case 0x13u: bw = 16u; bh = 16u; break; // T8
+        case 0x14u: bw = 32u; bh = 16u; break; // T4
+        default: return false;
+        }
+        const auto &buf = m_transfer.bitbltbuf;
+        const uint32_t x0 = m_transfer.trxpos.dsax, y0 = m_transfer.trxpos.dsay;
+        const uint32_t x1 = x0 + m_transfer.trxreg.rrw, y1 = y0 + m_transfer.trxreg.rrh;
+        out.clear();
+        for (uint32_t y = y0 - y0 % bh; y < y1; y += bh)
+            for (uint32_t x = x0 - x0 % bw; x < x1; x += bw)
+                out.push_back(GSMem::PixelByteAddress(buf.dpsm, buf.dbp, buf.dbw, x, y) >> 8);
+        return !out.empty();
+    }
+
+    uint64_t Renderer::maxBlockWriteSeq(const std::vector<uint32_t> &blocks) const
+    {
+        uint64_t seq = 0;
+        for (const uint32_t block : blocks)
+            seq = std::max(seq, m_blockWriteSeq[block & 16383u]);
+        return seq;
+    }
+
+    void Renderer::stampBlocks(const std::vector<uint32_t> &blocks)
+    {
+        for (const uint32_t block : blocks)
+            m_blockWriteSeq[block & 16383u] = m_writeSeq;
     }
 
     void Renderer::updateReplacements()
@@ -3144,6 +3237,7 @@ void main()
             // it up to date; uploads keep it so from here on.
             readbackVram();
             std::fill(m_pageGeneration.begin(), m_pageGeneration.end(), 0u);
+            m_lastUploads.clear(); // page writes were not tracked while inactive
         }
         if (!m_replThread.joinable())
         {
@@ -3635,7 +3729,8 @@ void main()
                   << " loaded=" << m_statReplLoaded << " hashed=" << m_statReplHashes
                   << " textures=" << m_textureHashes.size() << " pendingUploads=" << m_replPendingUploads.size()
                   << " mirrorMs=" << static_cast<int>(g_texreplMirrorSecs * 1000.0)
-                  << " hashMs=" << static_cast<int>(g_texreplHashSecs * 1000.0);
+                  << " hashMs=" << static_cast<int>(g_texreplHashSecs * 1000.0)
+                  << " repeatUploads=" << m_statRepeatUploads;
         for (int pass = 0; pass < 2; ++pass)
         {
             uint64_t *bytes = pass == 0 ? g_texreplMirrorBytes : g_texreplHashBytes;

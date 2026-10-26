@@ -430,6 +430,73 @@ namespace GSMem
         std::memcpy(&data[blockBase & (MEMORY_SIZE - 1u)], block, 256u);
     }
 
+    namespace
+    {
+        // In-block byte offset of each pixel of a block, row-major (bw x bh).
+        struct BlockLayout
+        {
+            u32 bw = 0, bh = 0, bytesPerPixel = 0;
+            u8 offset[256] = {};
+        };
+
+        BlockLayout BuildBlockLayout(PixelStorageMode psm, u32 bw, u32 bh, u32 bytesPerPixel)
+        {
+            BlockLayout layout{bw, bh, bytesPerPixel, {}};
+            for (u32 y = 0; y < bh; ++y)
+                for (u32 x = 0; x < bw; ++x)
+                    layout.offset[y * bw + x] = static_cast<u8>(PixelByteAddress(static_cast<u32>(psm), 0u, 1u, x, y) & 255u);
+            return layout;
+        }
+
+        template <u32 BytesPerPixel>
+        void WriteBlocksT(const BlockLayout& layout, u32 psm, u8* data, u32 bp, u32 bw, u32 x0, u32 y0, u32 w, u32 h,
+                          const u8* src, u32 srcRowBytes)
+        {
+            u8 block[256];
+            for (u32 by = 0; by < h; by += layout.bh)
+                for (u32 bx = 0; bx < w; bx += layout.bw)
+                {
+                    const u8* blockSrc = src + by * srcRowBytes + bx * BytesPerPixel;
+                    u32 i = 0;
+                    for (u32 y = 0; y < layout.bh; ++y)
+                    {
+                        const u8* row = blockSrc + y * srcRowBytes;
+                        for (u32 x = 0; x < layout.bw; ++x, ++i)
+                            std::memcpy(block + layout.offset[i], row + x * BytesPerPixel, BytesPerPixel);
+                    }
+                    const u32 base = PixelByteAddress(psm, bp, bw, x0 + bx, y0 + by) & ~255u;
+                    std::memcpy(&data[base & (MEMORY_SIZE - 1u)], block, 256u);
+                }
+        }
+    }
+
+    bool WriteBlocks(u32 psm, u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, const u8* src, u32 srcRowBytes)
+    {
+        static const BlockLayout c32 = BuildBlockLayout(C32, 8u, 8u, 4u);
+        static const BlockLayout c16 = BuildBlockLayout(C16, 16u, 8u, 2u);
+        static const BlockLayout c16s = BuildBlockLayout(C16S, 16u, 8u, 2u);
+        static const BlockLayout p8 = BuildBlockLayout(P8, 16u, 16u, 1u);
+        const BlockLayout* layout = nullptr;
+        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
+        {
+        case C32: layout = &c32; break;
+        case C16: layout = &c16; break;
+        case C16S: layout = &c16s; break;
+        case P8: layout = &p8; break;
+        default: return false;
+        }
+        if (w == 0u || h == 0u || (x % layout->bw) != 0u || (y % layout->bh) != 0u || (w % layout->bw) != 0u ||
+            (h % layout->bh) != 0u)
+            return false;
+        switch (layout->bytesPerPixel)
+        {
+        case 4u: WriteBlocksT<4u>(*layout, psm, data, bp, bw, x, y, w, h, src, srcRowBytes); break;
+        case 2u: WriteBlocksT<2u>(*layout, psm, data, bp, bw, x, y, w, h, src, srcRowBytes); break;
+        default: WriteBlocksT<1u>(*layout, psm, data, bp, bw, x, y, w, h, src, srcRowBytes); break;
+        }
+        return true;
+    }
+
     // Kept for callers that mirror a single tile.
     void WriteT4Tile(u8* data, u32 bp, u32 bw, u32 tileX, u32 tileY, const u8* src, u32 srcRowBytes)
     {

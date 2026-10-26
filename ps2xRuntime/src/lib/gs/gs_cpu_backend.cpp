@@ -1637,6 +1637,16 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
         PerformLocalToHostTransfer();
 }
 
+void GSCpuBackend::CompleteUploadUnchanged()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_transferState.direction != 0u)
+        return;
+    m_transferState.copiedPixels = m_transferState.totalPixels;
+    m_transferState.direction = 3u;
+    m_transferState.totalPixels = 0u;
+}
+
 void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -1672,6 +1682,28 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
         m_transferState.direction = 3u;
         m_transferState.totalPixels = 0u;
         return;
+    }
+    // Whole-image CT32/CT16/T8 uploads on block boundaries go block by block
+    // too (LCS mirrors hundreds of MB of CT16 a minute).
+    if (writes && m_transferState.copiedPixels == 0u)
+    {
+        uint32_t bytesPerPixel = 0u;
+        switch (dpsm & 0x3Fu)
+        {
+        case GS_PSM_CT32: bytesPerPixel = 4u; break;
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S: bytesPerPixel = 2u; break;
+        case GS_PSM_T8: bytesPerPixel = 1u; break;
+        default: break;
+        }
+        if (bytesPerPixel != 0u && sizeBytes >= static_cast<uint64_t>(total) * bytesPerPixel &&
+            GSMem::WriteBlocks(dpsm, m_vram, dbp, dbw, dsax, m_transfer.trxpos.dsay, rrw, rrh, data, rrw * bytesPerPixel))
+        {
+            m_transferState.copiedPixels = total;
+            m_transferState.direction = 3u;
+            m_transferState.totalPixels = 0u;
+            return;
+        }
     }
     // Row-wise: x/y advance incrementally (no divide per pixel) and the
     // format's writer is looked up once - this runs for every texture upload
