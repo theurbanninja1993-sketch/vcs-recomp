@@ -54,6 +54,7 @@ namespace
         const char *depthEnv = std::getenv("PS2X_GSGPU_SAMPLE_DEPTH");
         const int maxFrames = depthEnv != nullptr ? std::clamp(std::atoi(depthEnv), 1, kMaxFrames) : 1;
         std::unordered_map<std::string, uint64_t> phaseModules;
+        std::unordered_map<std::string, uint64_t> dllLeaves;
         for (;;)
         {
             Sleep(1);
@@ -104,6 +105,20 @@ namespace
             ++samples;
             const std::string leafModule = moduleName(frames[0], names);
             leafModules[leafModule]++;
+            {
+                // Leaf offset inside a DLL, to resolve against its exports.
+                HMODULE module = nullptr;
+                if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       reinterpret_cast<LPCWSTR>(frames[0]), &module) &&
+                    module != nullptr && reinterpret_cast<DWORD64>(module) != exeBase)
+                {
+                    char text[96];
+                    std::snprintf(text, sizeof(text), "%s+%llx %s", leafModule.c_str(),
+                                  static_cast<unsigned long long>(frames[0] - reinterpret_cast<DWORD64>(module)),
+                                  phase != nullptr ? phase : "none");
+                    dllLeaves[text]++;
+                }
+            }
             phaseModules[std::string(phase != nullptr ? phase : "none") + " " + leafModule]++;
             const std::string exeName = moduleName(exeBase, names);
             int exeSeen = 0;
@@ -143,6 +158,7 @@ namespace
                 };
                 dump("module", leafModules);
                 dump("phase", phaseModules);
+                dump("dllleaf", dllLeaves);
                 dump("leaf", leafExe);
                 dump("first", firstExe);
                 dump("second", secondExe);
