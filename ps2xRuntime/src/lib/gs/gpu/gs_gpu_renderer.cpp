@@ -100,6 +100,9 @@ namespace
     std::mutex g_captureMutex;
     std::map<std::string, std::string> g_captureRequests; // key name -> PNG path
     std::atomic<bool> g_captureWanted{false};
+    // Bumped whenever g_captureRequests changes, so the render thread re-reads its
+    // parsed copy of the keys only then (see Renderer::captureKeyRequested).
+    std::atomic<uint64_t> g_captureGeneration{0};
 }
 
 void gsTextureCaptureRequest(const std::string &keyName, const std::string &path)
@@ -107,6 +110,7 @@ void gsTextureCaptureRequest(const std::string &keyName, const std::string &path
     std::lock_guard<std::mutex> lock(g_captureMutex);
     g_captureRequests[keyName] = path;
     g_captureWanted.store(true, std::memory_order_release);
+    g_captureGeneration.fetch_add(1u, std::memory_order_release);
 }
 
 // ------------------------------------------------------------- dump worker
@@ -3803,6 +3807,37 @@ void main()
         return true;
     }
 
+    bool Renderer::captureKeyRequested(const gsrepl::Key &key)
+    {
+        // A request that never matches (VCS's font sheet asked for in LCS) stays
+        // pending for good: comparing parsed keys keeps that free per draw, where
+        // formatting the name and locking the request map was not.
+        const uint64_t generation = g_captureGeneration.load(std::memory_order_acquire);
+        if (generation != m_captureGeneration)
+        {
+            m_captureGeneration = generation;
+            m_captureKeys.clear();
+            std::lock_guard<std::mutex> lock(g_captureMutex);
+            for (const auto &[name, path] : g_captureRequests)
+            {
+                unsigned long long tex0 = 0, clut = 0;
+                unsigned bits = 0;
+                if (std::sscanf(name.c_str(), "%16llx-%16llx-%8x", &tex0, &clut, &bits) == 3)
+                {
+                    gsrepl::Key parsed;
+                    parsed.tex0Hash = tex0;
+                    parsed.clutHash = clut;
+                    parsed.bits = bits;
+                    m_captureKeys.push_back(parsed);
+                }
+            }
+        }
+        for (const gsrepl::Key &wanted : m_captureKeys)
+            if (wanted == key)
+                return true;
+        return false;
+    }
+
     GLuint Renderer::replacementTexture(const GSDrawState &state)
     {
         const Ps2SamplerPhase samplerPhase{"replacement"};
@@ -3876,10 +3911,12 @@ void main()
             key.clutHash = 0u;
         key.bits = gsrepl::makeBits(psm, tex0.tw, tex0.th, texa ? state.texa.ta0 : 0u, texa ? state.texa.aem : 0u,
                                     texa ? state.texa.ta1 : 0u);
-        if (const char *dumpDir = std::getenv("PS2X_TEXREPL_DUMP"); dumpDir && *dumpDir &&
-                                                                        m_dumpedTextures.insert(key).second)
+        // Read once: getenv per draw takes the C runtime's environment lock on
+        // Windows and was a visible share of the render thread there.
+        static const char *s_dumpDir = std::getenv("PS2X_TEXREPL_DUMP");
+        if (s_dumpDir != nullptr && *s_dumpDir && m_dumpedTextures.insert(key).second)
             dumpReplacementTexture(state, key);
-        if (g_captureWanted.load(std::memory_order_acquire))
+        if (g_captureWanted.load(std::memory_order_acquire) && captureKeyRequested(key))
         {
             char name[64];
             std::snprintf(name, sizeof(name), "%016llx-%016llx-%08x.png", static_cast<unsigned long long>(key.tex0Hash),
@@ -3893,6 +3930,7 @@ void main()
                     path = it->second;
                     g_captureRequests.erase(it);
                     g_captureWanted.store(!g_captureRequests.empty(), std::memory_order_release);
+                    g_captureGeneration.fetch_add(1u, std::memory_order_release);
                 }
             }
             std::vector<uint8_t> rgba;

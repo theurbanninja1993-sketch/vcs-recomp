@@ -271,6 +271,10 @@ namespace gsgpu
         void updateReplacements(); // between frames: a new set of packs
         bool replacementsActive() const { return m_replIndex && !m_replIndex->files.empty(); }
         GLuint replacementTexture(const GSDrawState &state);
+        // Whether a texture capture (gsTextureCaptureRequest) wants this key.
+        bool captureKeyRequested(const gsrepl::Key &key);
+        std::vector<gsrepl::Key> m_captureKeys;
+        uint64_t m_captureGeneration = ~0ull;
         // PS2X_TEXREPL_DUMP=<dir>: write every texture the matcher sees as a
         // PNG named by its replacement key (<tex0Hash>-<clutHash>-<bits>.png),
         // the same naming PCSX2 uses. For authoring packs (e.g. button-prompt
