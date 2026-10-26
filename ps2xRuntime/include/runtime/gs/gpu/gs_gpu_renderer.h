@@ -543,8 +543,9 @@ namespace gsgpu
             int32_t texSize[4] = {};
             float fog[4] = {}, target[4] = {};
             int32_t flags0[4] = {}, flags1[4] = {}, flags2[4] = {}, flags3[4] = {};
+            int32_t clut[4] = {};
         };
-        static_assert(sizeof(DrawParams) == 12 * 16, "DrawParams must match the std140 block");
+        static_assert(sizeof(DrawParams) == 13 * 16, "DrawParams must match the std140 block");
         DrawParams m_drawParams{};      // the block bound now
         bool m_drawParamsBound = false; // false: bind the next one whatever it holds
         GLuint m_drawParamsBuffer = 0;  // used when the stream ring cannot be mapped
@@ -747,6 +748,24 @@ namespace gsgpu
                        cbw == o.cbw && cou == o.cou && cov == o.cov;
             }
         };
+        // The palette pool, after PCSX2's GSTextureCache::PaletteMap: palettes stay
+        // resident on the GPU, kClutSlots of them, and a draw reads its own slot
+        // (DrawParams.clut). A load whose whole table is known on the CPU (every
+        // entry trusted) is found by content, so a palette already resident costs
+        // no upload; LCS alternates between a few palettes hundreds of times a
+        // frame. Entries a compute load wrote are untrusted until a CPU-side load
+        // rewrites them, and such palettes get an unkeyed slot.
+        static constexpr uint32_t kClutSlots = 4096u;
+        std::vector<uint16_t> m_clutSlotData = std::vector<uint16_t>(kClutSlots * 512u, 0u);
+        std::vector<uint64_t> m_clutSlotHash = std::vector<uint64_t>(kClutSlots, 0u);
+        std::vector<uint8_t> m_clutSlotKeyed = std::vector<uint8_t>(kClutSlots, 0u);
+        std::vector<uint32_t> m_clutSlotGeneration = std::vector<uint32_t>(kClutSlots, 0u);
+        std::unordered_map<uint64_t, uint32_t> m_clutByHash;
+        std::array<uint8_t, 512> m_clutEntryTrusted{};
+        uint32_t m_clutUntrusted = 0, m_clutNextSlot = 1, m_currentClutSlot = 0;
+        uint32_t allocClutSlot();
+        void selectClutSlot(uint32_t slot);
+        void resetClutPool();
         ClutLoadKey m_lastClut{};
         bool m_lastClutValid = false;
         uint64_t m_lastClutSeq = 0;
@@ -782,7 +801,7 @@ namespace gsgpu
         bool m_cpuTransfer = false; // local->host: served by m_cpu
 
         uint64_t m_statBlurSkipped = 0; // motion-blur draws dropped
-        uint64_t m_statDraws = 0, m_statResolves = 0, m_statLoads = 0, m_statReadbacks = 0, m_statClutLoads = 0, m_statRepeatUploads = 0, m_statClutSkips = 0,
+        uint64_t m_statDraws = 0, m_statResolves = 0, m_statLoads = 0, m_statReadbacks = 0, m_statClutLoads = 0, m_statRepeatUploads = 0, m_statClutSkips = 0, m_statClutPoolHits = 0,
                  m_statTransfers = 0;
         const char *m_syncReason = "other";
         std::unordered_map<std::string, uint64_t> m_statResolveReasons;

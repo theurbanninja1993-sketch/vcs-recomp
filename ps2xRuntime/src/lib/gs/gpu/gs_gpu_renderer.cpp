@@ -463,6 +463,7 @@ layout(std140, binding = 0) uniform DrawParams
     ivec4 p_flags1;  // ATE, ATST, AREF, AFAIL
     ivec4 p_flags2;  // ABE, CSEL, PABE, DATE
     ivec4 p_flags3;  // DATM, FBA, replace, rtScale
+    ivec4 p_clut;    // first entry of the palette slot in the pool
 };
 #define u_tex p_tex
 #define u_tex2 p_tex2
@@ -549,6 +550,7 @@ uint lookupClut(uint index)
     uint clutIndex = (clutBase + sourceIndex) & (sixteenBit ? 0x1FFu : 0x0FFu);
     if (!sixteenBit && csm == 0u && eightBit)
         clutIndex = min((sourceIndex & 0xF0u) + clutBase, 240u) + (sourceIndex & 0x0Fu);
+    clutIndex += uint(p_clut.x); // the draw's palette slot in the pool
     if (cpsm == 0x00u)
         return clut[clutIndex] | (clut[clutIndex + 256u] << 16);
     if (cpsm == 0x01u)
@@ -1120,6 +1122,7 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 2) buffer ClutBuffer { uint clut[]; };
 uniform uvec4 u_clut;  // CPSM, CBP, CSM, CSA
 uniform uvec4 u_clut2; // CBW, COU, COV, four-bit
+uniform uint u_clutBase; // the pool slot being written (entry index)
 void main()
 {
     uint entry = gl_LocalInvocationID.x;
@@ -1149,12 +1152,12 @@ void main()
     uint destination = (csm1Suffix ? entry : destinationBase + entry) & (sixteenBit ? 0x1FFu : 0x0FFu);
     if (sixteenBit)
     {
-        clut[destination] = raw & 0xFFFFu;
+        clut[u_clutBase + destination] = raw & 0xFFFFu;
     }
     else
     {
-        clut[destination] = raw & 0xFFFFu;
-        clut[destination + 256u] = raw >> 16;
+        clut[u_clutBase + destination] = raw & 0xFFFFu;
+        clut[u_clutBase + destination + 256u] = raw >> 16;
     }
 }
 )";
@@ -1400,10 +1403,12 @@ void main()
         const std::vector<uint32_t> swizzle = buildSwizzleTables();
         gl.glCreateBuffers(1, &m_swizzleBuffer);
         gl.glNamedBufferStorage(m_swizzleBuffer, static_cast<GLsizeiptr>(swizzle.size() * sizeof(uint32_t)), swizzle.data(), 0);
-        const std::vector<uint32_t> clut(512u, 0u);
+        // The palette pool: kClutSlots palettes of 512 entries (see m_clutSlots).
+        const std::vector<uint32_t> clut(static_cast<size_t>(kClutSlots) * 512u, 0u);
         gl.glCreateBuffers(1, &m_clutBuffer);
         gl.glNamedBufferStorage(m_clutBuffer, static_cast<GLsizeiptr>(clut.size() * sizeof(uint32_t)), clut.data(),
                                 GL_DYNAMIC_STORAGE_BIT); // updated from the CPU (loadClut)
+        resetClutPool();
         gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_vramBuffer);
         gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_swizzleBuffer);
         gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_clutBuffer);
@@ -2168,6 +2173,7 @@ void main()
         if (textureSource != 0)
             gl.glBindTextureUnit(3, textureSource);
         params.flags3[2] = replacement != 0 ? 1 : 0;
+        params.clut[0] = static_cast<int32_t>(m_currentClutSlot * 512u);
         setDrawParams(params);
         if (replacement != 0)
         {
@@ -2744,6 +2750,7 @@ void main()
         m_cpu->Reset();
         m_lastUploads.clear();
         m_lastClutValid = false;
+        resetClutPool();
         m_clutCbp[0] = m_clutCbp[1] = 0u;
         m_transferState = {};
         m_transferState.direction = 3u;
@@ -2834,9 +2841,9 @@ void main()
         if (!load || unchanged)
             return;
 
-        flushBatch(); // queued draws use the previous CLUT
         m_syncReason = "clut";
-        resolveRange(begin, end);
+        if (dirtyTargetOverlaps(begin, end))
+            resolveRange(begin, end); // flushes the batch itself
         // Recorded after the resolve: a target resolved into the palette's blocks
         // above is part of what this load read.
         m_lastClut = key;
@@ -2844,64 +2851,152 @@ void main()
         m_lastClutSeq = m_writeSeq;
 
         ++m_statClutLoads;
-        ++m_clutVersion;
         GL &gl = m_context.gl;
-        // From the CPU copy when it is current there (the palette came by upload, as
-        // they nearly always do): the entries this load writes go in as a plain
-        // buffer update. A compute dispatch between draws makes the GPU drain and
-        // switch modes; LCS loads hundreds of palettes a frame, and on NVIDIA that
-        // alone was most of a frame's GPU time.
+        // The entries this load writes (as GSCpuBackend::LoadClutUnlocked and the
+        // clut-load shader do).
+        const uint32_t entryCount = fourBit ? 16u : 256u;
+        const uint32_t destinationBase = (tex0.csa & (sixteenBit ? 0x1Fu : 0x0Fu)) << 4;
+        const bool csm1Suffix = tex0.csm == 0u && !sixteenBit && !fourBit;
+        const uint32_t firstEntry = csm1Suffix ? destinationBase : 0u;
+        bool written[512] = {};
+        for (uint32_t entry = firstEntry; entry < entryCount; ++entry)
+        {
+            const uint32_t destination = (csm1Suffix ? entry : destinationBase + entry) & (sixteenBit ? 0x1FFu : 0x0FFu);
+            written[destination] = true;
+            if (!sixteenBit)
+                written[destination + 256u] = true;
+        }
+        // The palette pool (see m_clutSlots). From the CPU copy when it is current
+        // there (the palette came by upload, as they nearly always do): a compute
+        // dispatch between draws makes the GPU drain and switch modes, and LCS loads
+        // hundreds of palettes a frame.
         static const bool s_computeOnly = std::getenv("PS2X_GS_GPU_COMPUTE_TRANSFERS") != nullptr;
         if (!s_computeOnly && replacementsActive() && cpuVramCurrent(begin, end))
         {
-            // The same entries the clut-load shader writes (GSCpuBackend::LoadClutUnlocked
-            // has just written them to the CPU table).
-            const auto &table = m_cpu->clutTable();
-            const bool sixteen = tex0.cpsm == PSM_CT16 || tex0.cpsm == PSM_CT16S;
-            const uint32_t entryCount = fourBit ? 16u : 256u;
-            const uint32_t destinationBase = (tex0.csa & (sixteen ? 0x1Fu : 0x0Fu)) << 4;
-            const bool csm1Suffix = tex0.csm == 0u && !sixteen && !fourBit;
-            const uint32_t firstEntry = csm1Suffix ? destinationBase : 0u;
-            bool dirty[512] = {};
-            for (uint32_t entry = firstEntry; entry < entryCount; ++entry)
-            {
-                const uint32_t destination = (csm1Suffix ? entry : destinationBase + entry) & (sixteen ? 0x1FFu : 0x0FFu);
-                dirty[destination] = true;
-                if (!sixteen)
-                    dirty[destination + 256u] = true;
-            }
-            bufferUpdateBarrier(m_clutShaderWriteSinceUpdate);
-            uint32_t values[512];
+            const auto &table = m_cpu->clutTable(); // LoadClutUnlocked has just written it
             for (uint32_t i = 0; i < 512u; ++i)
-                values[i] = table[i];
+                if (written[i] && !m_clutEntryTrusted[i])
+                {
+                    m_clutEntryTrusted[i] = 1u;
+                    --m_clutUntrusted;
+                }
+            if (m_clutUntrusted == 0u)
+            {
+                // Every entry of the CPU table matches the GPU's: the palette is
+                // known by its contents, and one already in the pool costs nothing.
+                const uint64_t hash = XXH3_64bits(table.data(), sizeof(uint16_t) * 512u);
+                const auto it = m_clutByHash.find(hash);
+                if (it != m_clutByHash.end() &&
+                    std::memcmp(&m_clutSlotData[it->second * 512u], table.data(), sizeof(uint16_t) * 512u) == 0)
+                {
+                    ++m_statClutPoolHits;
+                    selectClutSlot(it->second);
+                    return;
+                }
+                const uint32_t slot = allocClutSlot();
+                std::memcpy(&m_clutSlotData[slot * 512u], table.data(), sizeof(uint16_t) * 512u);
+                m_clutByHash[hash] = slot;
+                m_clutSlotHash[slot] = hash;
+                m_clutSlotKeyed[slot] = 1u;
+                uint32_t values[512];
+                for (uint32_t i = 0; i < 512u; ++i)
+                    values[i] = table[i];
+                bufferUpdateBarrier(m_clutShaderWriteSinceUpdate);
+                gl.glNamedBufferSubData(m_clutBuffer, static_cast<GLintptr>(slot) * 2048, 2048, values);
+                selectClutSlot(slot);
+                return;
+            }
+            // Some entries came from a compute load the CPU table could not follow:
+            // a slot of its own, the current palette with this load's entries.
+            const uint32_t slot = allocClutSlot();
+            bufferUpdateBarrier(m_clutShaderWriteSinceUpdate);
+            gl.glCopyNamedBufferSubData(m_clutBuffer, m_clutBuffer, static_cast<GLintptr>(m_currentClutSlot) * 2048,
+                                        static_cast<GLintptr>(slot) * 2048, 2048);
             for (uint32_t i = 0; i < 512u;)
             {
-                if (!dirty[i])
+                if (!written[i])
                 {
                     ++i;
                     continue;
                 }
                 uint32_t j = i;
-                while (j < 512u && dirty[j])
+                uint32_t values[512];
+                while (j < 512u && written[j])
+                {
+                    values[j - i] = table[j];
                     ++j;
-                gl.glNamedBufferSubData(m_clutBuffer, static_cast<GLintptr>(i * 4u), static_cast<GLsizeiptr>((j - i) * 4u),
-                                        values + i);
+                }
+                gl.glNamedBufferSubData(m_clutBuffer, static_cast<GLintptr>(slot) * 2048 + i * 4,
+                                        static_cast<GLsizeiptr>((j - i) * 4u), values);
                 i = j;
             }
+            selectClutSlot(slot);
             return;
         }
+        for (uint32_t i = 0; i < 512u; ++i)
+            if (written[i] && m_clutEntryTrusted[i])
+            {
+                m_clutEntryTrusted[i] = 0u;
+                ++m_clutUntrusted;
+            }
+        const uint32_t slot = allocClutSlot();
+        bufferUpdateBarrier(m_clutShaderWriteSinceUpdate);
+        gl.glCopyNamedBufferSubData(m_clutBuffer, m_clutBuffer, static_cast<GLintptr>(m_currentClutSlot) * 2048,
+                                    static_cast<GLintptr>(slot) * 2048, 2048);
         m_clutShaderWriteSinceUpdate = true;
-        // Draws already submitted still read the old CLUT/VRAM: without this
-        // the compute write can overtake their fragment shaders (write after read).
-        gl.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        // Draws already submitted may still read a reused slot: without this the
+        // compute write can overtake their fragment shaders (write after read).
+        gl.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
         useProgram(m_clutLoad.id);
         setUniform4ui(m_clutLoad, uniform(m_clutLoad, "u_clut"), tex0.cpsm, tex0.cbp, tex0.csm, tex0.csa);
         setUniform4ui(m_clutLoad, uniform(m_clutLoad, "u_clut2"), texclut.cbw, texclut.cou, texclut.cov,
                                fourBit ? 1u : 0u);
+        setUniform1ui(m_clutLoad, uniform(m_clutLoad, "u_clutBase"), slot * 512u);
         gpuMark(GpuWork::Transfer);
         gl.glDispatchCompute(1u, 1u, 1u);
         gpuEnd();
         gl.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        selectClutSlot(slot);
+    }
+
+    void Renderer::resetClutPool()
+    {
+        // Slot 0 holds the reset palette (all zero, as the CPU table after Reset).
+        m_clutByHash.clear();
+        std::fill(m_clutSlotKeyed.begin(), m_clutSlotKeyed.end(), uint8_t{0});
+        std::fill(m_clutEntryTrusted.begin(), m_clutEntryTrusted.end(), uint8_t{1});
+        m_clutUntrusted = 0u;
+        m_clutNextSlot = 1u;
+        m_currentClutSlot = 0u;
+        ++m_clutSlotGeneration[0];
+        m_clutVersion = (static_cast<uint64_t>(m_clutSlotGeneration[0]) << 13) | 1u;
+    }
+
+    uint32_t Renderer::allocClutSlot()
+    {
+        // Round robin over the pool; slot 0 is the reset palette and stays. A slot
+        // reused while queued draws still read it is ordered by GL for buffer
+        // updates; the compute path barriers above.
+        const uint32_t slot = m_clutNextSlot;
+        m_clutNextSlot = m_clutNextSlot + 1u < kClutSlots ? m_clutNextSlot + 1u : 1u;
+        if (m_clutSlotKeyed[slot])
+        {
+            m_clutByHash.erase(m_clutSlotHash[slot]);
+            m_clutSlotKeyed[slot] = 0u;
+        }
+        ++m_clutSlotGeneration[slot];
+        return slot;
+    }
+
+    void Renderer::selectClutSlot(uint32_t slot)
+    {
+        const uint64_t version = (static_cast<uint64_t>(m_clutSlotGeneration[slot]) << 13) | (slot + 1u);
+        if (version == m_clutVersion)
+            return;
+        flushBatch(); // queued draws read the current slot (DrawParams)
+        m_currentClutSlot = slot;
+        // Batch key and palette hash cache (hashClut): equal for equal palettes.
+        m_clutVersion = version;
     }
 
     void Renderer::dispatchHostToLocal(const uint8_t *data, uint32_t pixels, uint32_t streamBytes)
@@ -3852,7 +3947,7 @@ void main()
                   << " mirrorMs=" << static_cast<int>(g_texreplMirrorSecs * 1000.0)
                   << " hashMs=" << static_cast<int>(g_texreplHashSecs * 1000.0)
                   << " repeatUploads=" << m_statRepeatUploads << " clutLoads=" << m_statClutLoads
-                  << " clutSkips=" << m_statClutSkips;
+                  << " clutSkips=" << m_statClutSkips << " clutPoolHits=" << m_statClutPoolHits;
         for (int pass = 0; pass < 2; ++pass)
         {
             uint64_t *bytes = pass == 0 ? g_texreplMirrorBytes : g_texreplHashBytes;

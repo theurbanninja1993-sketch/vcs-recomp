@@ -106,6 +106,7 @@ namespace gsgpu
     X(PFNGLGENQUERIESPROC, glGenQueries)                                   \
     X(PFNGLBEGINQUERYPROC, glBeginQuery)                                   \
     X(PFNGLBINDBUFFERRANGEPROC, glBindBufferRange)                         \
+    X(PFNGLCOPYNAMEDBUFFERSUBDATAPROC, glCopyNamedBufferSubData)           \
     X(PFNGLCREATESAMPLERSPROC, glCreateSamplers)                           \
     X(PFNGLDELETESAMPLERSPROC, glDeleteSamplers)                           \
     X(PFNGLSAMPLERPARAMETERIPROC, glSamplerParameteri)                     \
