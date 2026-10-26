@@ -253,11 +253,16 @@ void GSGpuBackend::renderLoop()
     {
         {
             std::unique_lock<std::mutex> lock(m_mutex);
-            // Back to the producer for reuse (see makeLocked), up to a bound.
-            for (auto &payload : spent)
-                if (m_spentPayloads.size() < 4096u)
+            // Back to the producer for reuse (see makeLocked). Not capped: a cap
+            // freed the excess here, and a heavy frame (thousands of uploads, CLUT
+            // loads and state changes) was back to a malloc on one thread for a
+            // free on the other. They are bounded by what is in flight anyway.
+            {
+                const Ps2SamplerPhase recyclePhase{"recycle"};
+                for (auto &payload : spent)
                     m_spentPayloads.push_back(std::move(payload));
-            spent.clear();
+                spent.clear();
+            }
             m_workAvailable.wait(lock, [this]()
                                  { return m_stop || !m_queue.empty(); });
             if (m_queue.empty() && m_stop)
@@ -266,6 +271,7 @@ void GSGpuBackend::renderLoop()
         }
         if (batch.size() >= kMaxQueuedCommands)
             m_space.notify_all(); // a producer may be waiting for room
+        const Ps2SamplerPhase dispatchPhase{"dispatch"};
         for (Command &command : batch)
         {
             execute(command);
@@ -374,6 +380,16 @@ void GSGpuBackend::BeginTransfer(const GSTransferCommand &transfer)
 void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
+    // The frontend hands an image over one GIF packet at a time: LCS sent ~8000
+    // pieces a frame, each paying for a command, a payload and the renderer's
+    // per-upload work. A piece right after another of the same transfer (a new
+    // transfer always has its BeginTransfer between them) joins it instead.
+    if (!m_pending.empty() && m_pending.back().type == CommandType::UploadImage)
+    {
+        auto &pending = m_pending.back().payload->data;
+        pending.insert(pending.end(), data, data + sizeBytes);
+        return;
+    }
     Command command = makeLocked(CommandType::UploadImage);
     command.payload->data.assign(data, data + sizeBytes);
     enqueueLocked(std::move(command));

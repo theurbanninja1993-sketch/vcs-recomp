@@ -194,11 +194,25 @@ namespace gsgpu
     namespace
     {
         // Adds the scope's duration to a stats counter.
+        // Only with PS2X_TEXREPL_STATS (or PS2X_GS_GPU_STATS): two clock reads per
+        // upload otherwise showed in the render thread's profile on Windows.
+        bool timersWanted()
+        {
+            static const bool s_wanted =
+                std::getenv("PS2X_TEXREPL_STATS") != nullptr || std::getenv("PS2X_GS_GPU_STATS") != nullptr;
+            return s_wanted;
+        }
         struct ScopeTimer
         {
             double &total;
-            std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-            ~ScopeTimer() { total += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); }
+            bool active = timersWanted();
+            std::chrono::steady_clock::time_point start = active ? std::chrono::steady_clock::now()
+                                                                 : std::chrono::steady_clock::time_point{};
+            ~ScopeTimer()
+            {
+                if (active)
+                    total += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            }
         };
 
         // PS2X_TEXREPL_STATS: replacement-related render-thread time (seconds),
