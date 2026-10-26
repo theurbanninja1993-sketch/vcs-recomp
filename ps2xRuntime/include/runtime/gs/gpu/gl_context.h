@@ -136,6 +136,12 @@ namespace gsgpu
     // Linux: GLXContext + Display*, Windows: HGLRC + HDC.
     extern std::atomic<uintptr_t> g_hostSharedGlContext;
     extern std::atomic<uintptr_t> g_hostSharedGlDisplay;
+    // Windows: the renderer's context, already made in the host's share group by
+    // the main thread (publishHostGlContext), for the render thread to take and
+    // make current. NVIDIA refuses to create a context sharing with one that is
+    // current on another thread (ERROR_INVALID_OPERATION), which the host's
+    // always is; creating it on the host's own thread is what it accepts.
+    extern std::atomic<uintptr_t> g_hostPreparedGlContext;
 
     // Owns the context. create() makes it current on the calling thread and
     // loads `gl`; all GL use must stay on that thread.

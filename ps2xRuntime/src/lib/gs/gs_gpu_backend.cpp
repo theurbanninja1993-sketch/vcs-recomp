@@ -1,6 +1,7 @@
 #include <cstring>
 #include "ThreadNaming.h"
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <optional>
@@ -58,7 +59,32 @@ namespace gsgpu
         // DC as raylib's. WGL shares reliably only between contexts with
         // compatible pixel formats, and a private window picks its own.
         HWND hwnd = glfwGetWin32Window(window);
-        g_hostSharedGlDisplay.store(reinterpret_cast<uintptr_t>(hwnd ? GetDC(hwnd) : nullptr), std::memory_order_relaxed);
+        HDC dc = hwnd ? GetDC(hwnd) : nullptr;
+        g_hostSharedGlDisplay.store(reinterpret_cast<uintptr_t>(dc), std::memory_order_relaxed);
+        // The renderer's context, made here while the host's is current on this
+        // thread (see g_hostPreparedGlContext). Once: the render thread keeps it.
+        static bool s_prepared = false;
+        HGLRC host = glfwGetWGLContext(window);
+        if (!s_prepared && dc != nullptr && host != nullptr && std::getenv("PS2X_GL_NO_PREPARED") == nullptr)
+        {
+            s_prepared = true;
+            using CreateContextAttribsFn = HGLRC(WINAPI *)(HDC, HGLRC, const int *);
+            auto createContextAttribs =
+                reinterpret_cast<CreateContextAttribsFn>(wglGetProcAddress("wglCreateContextAttribsARB"));
+            for (int minor = 6; minor >= 5 && createContextAttribs != nullptr; --minor)
+            {
+                const int attributes[] = {0x2091 /* WGL_CONTEXT_MAJOR_VERSION_ARB */, 4,
+                                          0x2092 /* WGL_CONTEXT_MINOR_VERSION_ARB */, minor,
+                                          0x9126 /* WGL_CONTEXT_PROFILE_MASK_ARB */, 1 /* core */, 0};
+                if (HGLRC context = createContextAttribs(dc, host, attributes))
+                {
+                    g_hostPreparedGlContext.store(reinterpret_cast<uintptr_t>(context), std::memory_order_relaxed);
+                    break;
+                }
+                std::fprintf(stderr, "[gs:gpu] host thread: shared 4.%d core refused (Windows error %lu)\n", minor,
+                             static_cast<unsigned long>(GetLastError()));
+            }
+        }
 #else
         (void)0;
 #endif

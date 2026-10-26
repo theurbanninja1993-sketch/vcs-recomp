@@ -19,6 +19,7 @@ namespace gsgpu
 {
     std::atomic<uintptr_t> g_hostSharedGlContext{0u};
     std::atomic<uintptr_t> g_hostSharedGlDisplay{0u};
+    std::atomic<uintptr_t> g_hostPreparedGlContext{0u};
 
     // PS2X_GS_GL_CALLS=1: every GL entry point goes through a counter, and
     // reportGlCalls prints the busiest ones per present. Driver CPU time scales
@@ -221,6 +222,12 @@ namespace gsgpu
         // share, and the present path must not be told otherwise or it will hand the
         // host a texture from a context it cannot see.
         bool usedShare = false;
+        if (!ownDc && shareContext != nullptr)
+        {
+            // Made by the host thread (see g_hostPreparedGlContext): taken once.
+            context = reinterpret_cast<HGLRC>(g_hostPreparedGlContext.exchange(0u, std::memory_order_relaxed));
+            usedShare = context != nullptr;
+        }
         for (int minor = requestedMinor; minor >= 5 && context == nullptr; --minor)
         {
             if (createContextAttribs == nullptr)
