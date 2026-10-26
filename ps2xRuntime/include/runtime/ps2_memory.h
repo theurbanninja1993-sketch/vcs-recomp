@@ -479,7 +479,15 @@ public:
     std::condition_variable m_gsSpaceCv;
     std::deque<GsWorkItem> m_gsQueue;
     std::vector<std::vector<uint8_t>> m_gsFreeBuffers; // guarded by m_gsQueueMutex
+    // Packet buffers the producer (the VU1 worker, the only thread that defers GS
+    // work) took from m_gsFreeBuffers while it held the lock to enqueue anyway,
+    // so taking one per packet needs no lock of its own.
+    std::vector<std::vector<uint8_t>> m_gsProducerBuffers;
     bool m_gsStop = false;
+    // Who is asleep on the queue (under m_gsQueueMutex): a notify is sent only
+    // when someone is waiting for it, not once per packet.
+    bool m_gsConsumerWaiting = false;
+    uint32_t m_gsProducersWaiting = 0;
     uint32_t m_gsPendingBatches = 0; // guarded by m_vif1QueueMutex
     void raiseDStatChannelBit(uint32_t channelBit);
     bool m_asyncVif1 = false;

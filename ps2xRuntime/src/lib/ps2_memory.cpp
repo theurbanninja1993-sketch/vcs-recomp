@@ -349,6 +349,7 @@ PS2Memory::~PS2Memory()
             m_gsStop = true;
         }
         m_gsQueueCv.notify_all();
+        m_gsSpaceCv.notify_all();
         m_gsThread.join();
     }
     if (m_rdram)
@@ -1958,20 +1959,32 @@ bool PS2Memory::deferGsWork() const
 void PS2Memory::enqueueGsWork(GsWorkItem &&item)
 {
     item.streamPos = t_streamPos;
+    bool wake = false;
     {
         std::unique_lock<std::mutex> lock(m_gsQueueMutex);
         // Bounded so the VU1 worker cannot run far ahead of the GS.
         constexpr size_t kMaxQueued = 4096u;
         if (m_gsQueue.size() >= kMaxQueued)
+        {
             g_ps2GsSpaceBlocks.fetch_add(1u, std::memory_order_relaxed);
-        m_gsSpaceCv.wait(lock, [this]()
-                         { return m_gsQueue.size() < kMaxQueued || m_gsStop; });
+            ++m_gsProducersWaiting;
+            m_gsSpaceCv.wait(lock, [this]()
+                             { return m_gsQueue.size() < kMaxQueued || m_gsStop; });
+            --m_gsProducersWaiting;
+        }
         m_gsQueue.push_back(std::move(item));
+        while (m_gsProducerBuffers.size() < 16u && !m_gsFreeBuffers.empty())
+        {
+            m_gsProducerBuffers.push_back(std::move(m_gsFreeBuffers.back()));
+            m_gsFreeBuffers.pop_back();
+        }
         if (!m_gsThread.joinable())
             m_gsThread = std::thread([this]()
                                      { gsFrontendLoop(); });
+        wake = m_gsConsumerWaiting;
     }
-    m_gsQueueCv.notify_one();
+    if (wake)
+        m_gsQueueCv.notify_one();
 }
 
 void PS2Memory::gsFrontendLoop()
@@ -1984,85 +1997,102 @@ void PS2Memory::gsFrontendLoop()
     double idleSeconds = 0.0, packetSeconds = 0.0, otherSeconds = 0.0;
     uint64_t packets = 0, packetBytes = 0;
     auto statStart = Clock::now();
+    // Everything queued is taken in one go, and the buffers of the packets done
+    // go back in the same lock: per packet, the queue lock and a wake-up each way
+    // cost the VU1 worker and this thread a good part of their time on a laptop.
+    std::deque<GsWorkItem> batch;
+    std::vector<std::vector<uint8_t>> spent;
     for (;;)
     {
-        GsWorkItem item;
         const auto waitStart = s_stats ? Clock::now() : Clock::time_point{};
+        bool wakeProducers = false;
         {
             std::unique_lock<std::mutex> lock(m_gsQueueMutex);
-            m_gsQueueCv.wait(lock, [this]()
-                             { return m_gsStop || !m_gsQueue.empty(); });
+            for (auto &buffer : spent)
+                if (m_gsFreeBuffers.size() < 64u)
+                    m_gsFreeBuffers.push_back(std::move(buffer));
+            spent.clear();
+            if (m_gsQueue.empty() && !m_gsStop)
+            {
+                m_gsConsumerWaiting = true;
+                m_gsQueueCv.wait(lock, [this]()
+                                 { return m_gsStop || !m_gsQueue.empty(); });
+                m_gsConsumerWaiting = false;
+            }
             if (m_gsQueue.empty())
                 return;
-            item = std::move(m_gsQueue.front());
-            m_gsQueue.pop_front();
+            batch.swap(m_gsQueue);
+            wakeProducers = m_gsProducersWaiting != 0u;
         }
-        m_gsSpaceCv.notify_one();
+        if (wakeProducers)
+            m_gsSpaceCv.notify_all();
         const auto workStart = s_stats ? Clock::now() : Clock::time_point{};
         if (s_stats)
             idleSeconds += std::chrono::duration<double>(workStart - waitStart).count();
-        switch (item.kind)
+        for (GsWorkItem &item : batch)
         {
-        case GsWorkItem::Kind::Packet:
-            t_streamPos = item.streamPos;
-            submitGifPacketNow(item.path, item.data.data(), static_cast<uint32_t>(item.data.size()), item.drain,
-                               item.path2DirectHl);
-            break;
-        case GsWorkItem::Kind::FlushMaskedPath3:
-        {
-            std::lock_guard<Ps2SpinLock> gifLock(m_gifArbiterMutex);
-            flushMaskedPath3Packets();
-            break;
-        }
-        case GsWorkItem::Kind::BatchEnd:
-        {
+            switch (item.kind)
+            {
+            case GsWorkItem::Kind::Packet:
+                t_streamPos = item.streamPos;
+                submitGifPacketNow(item.path, item.data.data(), static_cast<uint32_t>(item.data.size()), item.drain,
+                                   item.path2DirectHl);
+                break;
+            case GsWorkItem::Kind::FlushMaskedPath3:
             {
                 std::lock_guard<Ps2SpinLock> gifLock(m_gifArbiterMutex);
-                if (m_gifArbiter)
-                    m_gifArbiter->drain();
+                flushMaskedPath3Packets();
+                break;
             }
-            m_vif1Finished.fetch_add(1u, std::memory_order_release);
+            case GsWorkItem::Kind::BatchEnd:
             {
-                std::lock_guard<std::mutex> lock(m_vif1QueueMutex);
-                --m_gsPendingBatches;
+                {
+                    std::lock_guard<Ps2SpinLock> gifLock(m_gifArbiterMutex);
+                    if (m_gifArbiter)
+                        m_gifArbiter->drain();
+                }
+                m_vif1Finished.fetch_add(1u, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(m_vif1QueueMutex);
+                    --m_gsPendingBatches;
+                }
+                m_vif1IdleCv.notify_all();
+                break;
             }
-            m_vif1IdleCv.notify_all();
-            break;
-        }
-        }
-        if (s_stats)
-        {
-            const auto now = Clock::now();
-            const double seconds = std::chrono::duration<double>(now - workStart).count();
-            if (item.kind == GsWorkItem::Kind::Packet)
+            }
+            if (s_stats)
             {
-                packetSeconds += seconds;
-                ++packets;
-                packetBytes += item.data.size();
+                const auto now = Clock::now();
+                const double seconds = std::chrono::duration<double>(now - workStart).count();
+                if (item.kind == GsWorkItem::Kind::Packet)
+                {
+                    packetSeconds += seconds;
+                    ++packets;
+                    packetBytes += item.data.size();
+                }
+                else
+                {
+                    otherSeconds += seconds;
+                }
+                const double window = std::chrono::duration<double>(now - statStart).count();
+                if (window >= 5.0)
+                {
+                    std::fprintf(stderr, "[gsfront] f=%llu window=%.2fs idle=%.2fs packets=%.2fs (%llu, %.1f MB) other=%.2fs\n",
+                                 static_cast<unsigned long long>(g_ps2PresentedFrameCounter.load(std::memory_order_relaxed)),
+                                 window, idleSeconds, packetSeconds, static_cast<unsigned long long>(packets),
+                                 packetBytes / 1048576.0, otherSeconds);
+                    idleSeconds = packetSeconds = otherSeconds = 0.0;
+                    packets = packetBytes = 0;
+                    statStart = now;
+                }
             }
-            else
+            if (item.data.capacity() != 0u)
             {
-                otherSeconds += seconds;
-            }
-            const double window = std::chrono::duration<double>(now - statStart).count();
-            if (window >= 5.0)
-            {
-                std::fprintf(stderr, "[gsfront] f=%llu window=%.2fs idle=%.2fs packets=%.2fs (%llu, %.1f MB) other=%.2fs\n",
-                             static_cast<unsigned long long>(g_ps2PresentedFrameCounter.load(std::memory_order_relaxed)),
-                             window, idleSeconds, packetSeconds, static_cast<unsigned long long>(packets),
-                             packetBytes / 1048576.0, otherSeconds);
-                idleSeconds = packetSeconds = otherSeconds = 0.0;
-                packets = packetBytes = 0;
-                statStart = now;
+                item.data.clear();
+                spent.push_back(std::move(item.data));
             }
         }
-        if (!item.data.empty() || item.data.capacity() != 0u)
-        {
-            item.data.clear();
-            std::lock_guard<std::mutex> lock(m_gsQueueMutex);
-            if (m_gsFreeBuffers.size() < 64u)
-                m_gsFreeBuffers.push_back(std::move(item.data));
-        }
+        batch.clear();
     }
 }
 
@@ -2568,13 +2598,10 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
         item.path = pathId;
         item.drain = drainImmediately;
         item.path2DirectHl = path2DirectHl;
+        if (!m_gsProducerBuffers.empty())
         {
-            std::lock_guard<std::mutex> lock(m_gsQueueMutex);
-            if (!m_gsFreeBuffers.empty())
-            {
-                item.data = std::move(m_gsFreeBuffers.back());
-                m_gsFreeBuffers.pop_back();
-            }
+            item.data = std::move(m_gsProducerBuffers.back());
+            m_gsProducerBuffers.pop_back();
         }
         item.data.assign(data, data + sizeBytes);
         enqueueGsWork(std::move(item));
