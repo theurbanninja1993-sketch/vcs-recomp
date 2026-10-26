@@ -41,7 +41,7 @@ namespace
         return name;
     }
 
-    void samplerLoop(HANDLE target, std::string path, std::string label)
+    void samplerLoop(HANDLE target, DWORD64 stackLow, DWORD64 stackHigh, std::string path, std::string label)
     {
         const DWORD64 exeBase = reinterpret_cast<DWORD64>(GetModuleHandleW(nullptr));
         std::unordered_map<HMODULE, std::string> names;
@@ -61,7 +61,11 @@ namespace
             context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
             if (GetThreadContext(target, &context))
             {
-                for (; count < kMaxFrames && context.Rip != 0; ++count)
+                // Every read of the target's stack stays inside its stack region: an
+                // unwind that goes wrong must end the walk, not fault the process.
+                auto onStack = [&](DWORD64 address)
+                { return address >= stackLow && address + 8u <= stackHigh && (address & 7u) == 0u; };
+                for (; count < kMaxFrames && context.Rip != 0 && onStack(context.Rsp); ++count)
                 {
                     frames[count] = context.Rip;
                     DWORD64 imageBase = 0;
@@ -73,10 +77,13 @@ namespace
                         context.Rsp += 8;
                         continue;
                     }
+                    const DWORD64 rspBefore = context.Rsp;
                     PVOID handlerData = nullptr;
                     DWORD64 establisher = 0;
                     RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, function, &context, &handlerData,
                                      &establisher, nullptr);
+                    if (context.Rsp <= rspBefore) // frames only go up the stack
+                        break;
                 }
             }
             ResumeThread(target);
@@ -139,7 +146,14 @@ void ps2StartThreadSampler(const char *label)
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self,
                          THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0))
         return;
-    std::thread(samplerLoop, self, std::string(path), std::string(label)).detach();
+    // This thread's stack region (stacks grow down from its top).
+    MEMORY_BASIC_INFORMATION region{};
+    const DWORD64 here = reinterpret_cast<DWORD64>(&region);
+    if (VirtualQuery(&region, &region, sizeof(region)) == 0)
+        return;
+    const DWORD64 stackHigh = reinterpret_cast<DWORD64>(region.BaseAddress) + region.RegionSize;
+    const DWORD64 stackLow = here > (8u << 20) ? here - (8u << 20) : 0u; // generous: frames below `here` come and go
+    std::thread(samplerLoop, self, stackLow, stackHigh, std::string(path), std::string(label)).detach();
 }
 #else
 void ps2StartThreadSampler(const char *)
