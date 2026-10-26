@@ -2678,6 +2678,7 @@ void main()
         flushBatch();
         m_cpu->Reset();
         m_lastUploads.clear();
+        m_lastClutValid = false;
         m_clutCbp[0] = m_clutCbp[1] = 0u;
         m_transferState = {};
         m_transferState.direction = 3u;
@@ -2700,47 +2701,82 @@ void main()
             m_cpu->LoadClut(tex0, texclut);
             return;
         }
-        if (replacementsActive())
-            m_cpu->LoadClut(tex0, texclut); // the palette hash reads the CPU CLUT
         const bool fourBit = tex0.psm == PSM_T4 || tex0.psm == PSM_T4HL || tex0.psm == PSM_T4HH;
         const bool eightBit = tex0.psm == PSM_T8 || tex0.psm == PSM_T8H;
-        if (!fourBit && !eightBit)
-            return;
-        switch (tex0.cld)
+        bool load = fourBit || eightBit;
+        if (load)
         {
-        case 1u:
-            break;
-        case 2u:
-            m_clutCbp[0] = tex0.cbp;
-            break;
-        case 3u:
-            m_clutCbp[1] = tex0.cbp;
-            break;
-        case 4u:
-            if (m_clutCbp[0] == tex0.cbp)
-                return;
-            m_clutCbp[0] = tex0.cbp;
-            break;
-        case 5u:
-            if (m_clutCbp[1] == tex0.cbp)
-                return;
-            m_clutCbp[1] = tex0.cbp;
-            break;
-        default:
-            return;
+            switch (tex0.cld)
+            {
+            case 1u:
+                break;
+            case 2u:
+                m_clutCbp[0] = tex0.cbp;
+                break;
+            case 3u:
+                m_clutCbp[1] = tex0.cbp;
+                break;
+            case 4u:
+                load = m_clutCbp[0] != tex0.cbp;
+                m_clutCbp[0] = tex0.cbp;
+                break;
+            case 5u:
+                load = m_clutCbp[1] != tex0.cbp;
+                m_clutCbp[1] = tex0.cbp;
+                break;
+            default:
+                load = false;
+                break;
+            }
         }
         const bool sixteenBit = tex0.cpsm == PSM_CT16 || tex0.cpsm == PSM_CT16S;
         const bool thirtyTwoBit = tex0.cpsm == PSM_CT32 || tex0.cpsm == PSM_CT24;
-        if (!sixteenBit && !thirtyTwoBit)
-            return;
+        load = load && (sixteenBit || thirtyTwoBit);
 
-        flushBatch(); // queued draws use the previous CLUT
         uint32_t begin = 0, end = 0;
         const uint32_t sourceWidth = tex0.csm == 0u ? 1u : std::max<uint32_t>(texclut.cbw, 1u);
         const uint32_t sourceRows = tex0.csm == 0u ? 16u : static_cast<uint32_t>(texclut.cov) + 1u;
         bufferRange(tex0.cbp, sourceWidth, sourceRows, tex0.cpsm, begin, end);
+
+        // The same palette as the last load, from blocks nobody wrote since (see
+        // m_lastClut). Block writes are only tracked while replacements are active.
+        static const bool s_noClutSkip = std::getenv("PS2X_GS_NO_CLUT_SKIP") != nullptr;
+        const ClutLoadKey key{tex0.cbp, tex0.cpsm, tex0.csm, tex0.csa, fourBit ? 1u : 0u,
+                              tex0.csm == 0u ? 0u : texclut.cbw, tex0.csm == 0u ? 0u : texclut.cou,
+                              tex0.csm == 0u ? 0u : texclut.cov};
+        bool trackable = false;
+        if (load && !s_noClutSkip && replacementsActive())
+        {
+            const uint32_t entries = fourBit ? 16u : 256u;
+            if (tex0.csm == 0u)
+                trackable = rectBlocks(tex0.cpsm, tex0.cbp, 1u, 0u, 0u, fourBit ? 8u : 16u, fourBit ? 2u : 16u, m_clutBlocks);
+            else
+                trackable = rectBlocks(tex0.cpsm, tex0.cbp, std::max<uint32_t>(texclut.cbw, 1u),
+                                       static_cast<uint32_t>(texclut.cou) * 16u, texclut.cov, entries, 1u, m_clutBlocks);
+        }
+        const bool unchanged = trackable && m_lastClutValid && key == m_lastClut &&
+                               maxBlockWriteSeq(m_clutBlocks) <= m_lastClutSeq && !dirtyTargetOverlaps(begin, end);
+        if (replacementsActive())
+        {
+            // The palette hash reads the CPU CLUT, which follows the same loads.
+            if (unchanged)
+                m_cpu->ApplyClutRegisters(tex0);
+            else
+                m_cpu->LoadClut(tex0, texclut);
+        }
+        if (unchanged)
+            ++m_statClutSkips;
+        if (!load || unchanged)
+            return;
+
+        flushBatch(); // queued draws use the previous CLUT
         m_syncReason = "clut";
         resolveRange(begin, end);
+        // Recorded after the resolve: a target resolved into the palette's blocks
+        // above is part of what this load read.
+        m_lastClut = key;
+        m_lastClutValid = trackable;
+        m_lastClutSeq = m_writeSeq;
 
         ++m_statClutLoads;
         ++m_clutVersion;
@@ -3152,8 +3188,16 @@ void main()
 
     bool Renderer::uploadBlocks(std::vector<uint32_t> &out) const
     {
+        const auto &buf = m_transfer.bitbltbuf;
+        return rectBlocks(buf.dpsm, buf.dbp, buf.dbw, m_transfer.trxpos.dsax, m_transfer.trxpos.dsay,
+                          m_transfer.trxreg.rrw, m_transfer.trxreg.rrh, out);
+    }
+
+    bool Renderer::rectBlocks(uint8_t psm, uint32_t bp, uint32_t bufferWidth, uint32_t x0, uint32_t y0, uint32_t w,
+                              uint32_t h, std::vector<uint32_t> &out)
+    {
         uint32_t bw = 0, bh = 0;
-        switch (m_transfer.bitbltbuf.dpsm & 0x3Fu)
+        switch (psm & 0x3Fu)
         {
         case PSM_CT32: case PSM_CT24: case 0x30u: case 0x31u: case 0x1Bu: case 0x24u: case 0x2Cu:
             bw = 8u; bh = 8u; break; // the 32-bit layout (Z32/Z24, T8H/T4HL/T4HH)
@@ -3163,14 +3207,26 @@ void main()
         case 0x14u: bw = 32u; bh = 16u; break; // T4
         default: return false;
         }
-        const auto &buf = m_transfer.bitbltbuf;
-        const uint32_t x0 = m_transfer.trxpos.dsax, y0 = m_transfer.trxpos.dsay;
-        const uint32_t x1 = x0 + m_transfer.trxreg.rrw, y1 = y0 + m_transfer.trxreg.rrh;
+        const uint32_t x1 = x0 + w, y1 = y0 + h;
         out.clear();
         for (uint32_t y = y0 - y0 % bh; y < y1; y += bh)
             for (uint32_t x = x0 - x0 % bw; x < x1; x += bw)
-                out.push_back(GSMem::PixelByteAddress(buf.dpsm, buf.dbp, buf.dbw, x, y) >> 8);
+                out.push_back(GSMem::PixelByteAddress(psm, bp, bufferWidth, x, y) >> 8);
         return !out.empty();
+    }
+
+    bool Renderer::dirtyTargetOverlaps(uint32_t beginByte, uint32_t endByte)
+    {
+        for (auto &target : m_targets)
+        {
+            if (!target->gpuDirty())
+                continue;
+            uint32_t begin = 0, end = 0;
+            rowsToBytes(*target, target->dirtyY0, target->dirtyY1, begin, end);
+            if (begin < endByte && beginByte < end)
+                return true;
+        }
+        return false;
     }
 
     uint64_t Renderer::maxBlockWriteSeq(const std::vector<uint32_t> &blocks) const
@@ -3730,7 +3786,8 @@ void main()
                   << " textures=" << m_textureHashes.size() << " pendingUploads=" << m_replPendingUploads.size()
                   << " mirrorMs=" << static_cast<int>(g_texreplMirrorSecs * 1000.0)
                   << " hashMs=" << static_cast<int>(g_texreplHashSecs * 1000.0)
-                  << " repeatUploads=" << m_statRepeatUploads;
+                  << " repeatUploads=" << m_statRepeatUploads << " clutLoads=" << m_statClutLoads
+                  << " clutSkips=" << m_statClutSkips;
         for (int pass = 0; pass < 2; ++pass)
         {
             uint64_t *bytes = pass == 0 ? g_texreplMirrorBytes : g_texreplHashBytes;

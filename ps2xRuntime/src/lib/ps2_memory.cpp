@@ -2031,6 +2031,7 @@ void PS2Memory::gsFrontendLoop()
             idleSeconds += std::chrono::duration<double>(workStart - waitStart).count();
         for (GsWorkItem &item : batch)
         {
+            const auto itemStart = s_stats ? Clock::now() : Clock::time_point{};
             switch (item.kind)
             {
             case GsWorkItem::Kind::Packet:
@@ -2063,7 +2064,7 @@ void PS2Memory::gsFrontendLoop()
             if (s_stats)
             {
                 const auto now = Clock::now();
-                const double seconds = std::chrono::duration<double>(now - workStart).count();
+                const double seconds = std::chrono::duration<double>(now - itemStart).count();
                 if (item.kind == GsWorkItem::Kind::Packet)
                 {
                     packetSeconds += seconds;

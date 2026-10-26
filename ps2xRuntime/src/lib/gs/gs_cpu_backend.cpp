@@ -568,41 +568,48 @@ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
     DrawPrimitive(batch);
 }
 
+bool GSCpuBackend::clutLoadWanted(const GSTex0Reg &tex0)
+{
+    switch (tex0.cld)
+    {
+    case 1u:
+        return true;
+    case 2u:
+        m_clutCbp[0] = tex0.cbp;
+        return true;
+    case 3u:
+        m_clutCbp[1] = tex0.cbp;
+        return true;
+    case 4u:
+        if (m_clutCbp[0] == tex0.cbp)
+            return false;
+        m_clutCbp[0] = tex0.cbp;
+        return true;
+    case 5u:
+        if (m_clutCbp[1] == tex0.cbp)
+            return false;
+        m_clutCbp[1] = tex0.cbp;
+        return true;
+    default: // 0, 6, 7
+        return false;
+    }
+}
+
 void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
         return;
+    if (clutLoadWanted(tex0))
+        LoadClutUnlocked(tex0, texclut);
+}
 
-    switch (tex0.cld)
-    {
-    case 0u:
-    case 6u:
-    case 7u:
+void GSCpuBackend::ApplyClutRegisters(const GSTex0Reg &tex0)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
         return;
-    case 1u:
-        break;
-    case 2u:
-        m_clutCbp[0] = tex0.cbp;
-        break;
-    case 3u:
-        m_clutCbp[1] = tex0.cbp;
-        break;
-    case 4u:
-        if (m_clutCbp[0] == tex0.cbp)
-            return;
-        m_clutCbp[0] = tex0.cbp;
-        break;
-    case 5u:
-        if (m_clutCbp[1] == tex0.cbp)
-            return;
-        m_clutCbp[1] = tex0.cbp;
-        break;
-    default:
-        return;
-    }
-
-    LoadClutUnlocked(tex0, texclut);
+    (void)clutLoadWanted(tex0);
 }
 
 void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut)

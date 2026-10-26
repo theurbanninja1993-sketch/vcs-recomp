@@ -39,6 +39,9 @@ public:
     // Ends the current host->local transfer as if all of its image had arrived,
     // writing nothing (the caller knows local memory already holds it).
     void CompleteUploadUnchanged();
+    // TEX0/TEX2's CLD side effects (the CBP0/CBP1 registers) without loading: the
+    // caller knows the palette this load would produce is the one already there.
+    void ApplyClutRegisters(const GSTex0Reg &tex0);
 
     // Helpers for the GPU renderer (each takes the backend mutex once).
     // Raw pixel values in the PSM's native width (no format conversion).
@@ -94,6 +97,8 @@ private:
     std::array<WriteVramFunc, kPsmHandlerCount> m_writeVramFuncs{};
     std::array<uint16_t, 512> m_clut{};
     std::array<uint32_t, 2> m_clutCbp{};
+    // CLD: updates m_clutCbp and says whether this TEX0 loads the palette.
+    bool clutLoadWanted(const GSTex0Reg &tex0);
     GSMem::TexturePageCache m_texturePageCache;
     uint32_t m_bandIndex = 0;
     uint32_t m_bandCount = 1;

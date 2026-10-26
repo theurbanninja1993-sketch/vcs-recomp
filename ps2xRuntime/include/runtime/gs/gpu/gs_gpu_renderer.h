@@ -708,6 +708,29 @@ namespace gsgpu
         // The blocks the current host->local image covers; false for a format
         // without a known block shape.
         bool uploadBlocks(std::vector<uint32_t> &out) const;
+        // The 256-byte blocks of a w x h rectangle at (x, y); false for a format
+        // without a known block shape.
+        static bool rectBlocks(uint8_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                               std::vector<uint32_t> &out);
+        // The last palette actually loaded, and the write sequence right after.
+        // A TEX0 that would load the same palette from memory nobody wrote since
+        // is skipped, as PCSX2's GSClut does (WriteState::IsDirty): no batch flush,
+        // no CPU table rebuild, no buffer update. LCS reloads the same palettes
+        // hundreds of times a frame, each one ending the draw batch.
+        struct ClutLoadKey
+        {
+            uint32_t cbp = 0, cpsm = 0, csm = 0, csa = 0, fourBit = 0, cbw = 0, cou = 0, cov = 0;
+            bool operator==(const ClutLoadKey &o) const
+            {
+                return cbp == o.cbp && cpsm == o.cpsm && csm == o.csm && csa == o.csa && fourBit == o.fourBit &&
+                       cbw == o.cbw && cou == o.cou && cov == o.cov;
+            }
+        };
+        ClutLoadKey m_lastClut{};
+        bool m_lastClutValid = false;
+        uint64_t m_lastClutSeq = 0;
+        std::vector<uint32_t> m_clutBlocks;
+        bool dirtyTargetOverlaps(uint32_t beginByte, uint32_t endByte);
         uint64_t maxBlockWriteSeq(const std::vector<uint32_t> &blocks) const;
         void stampBlocks(const std::vector<uint32_t> &blocks);
         uint64_t m_pendingUploadPages[8] = {};
@@ -738,7 +761,7 @@ namespace gsgpu
         bool m_cpuTransfer = false; // local->host: served by m_cpu
 
         uint64_t m_statBlurSkipped = 0; // motion-blur draws dropped
-        uint64_t m_statDraws = 0, m_statResolves = 0, m_statLoads = 0, m_statReadbacks = 0, m_statClutLoads = 0, m_statRepeatUploads = 0,
+        uint64_t m_statDraws = 0, m_statResolves = 0, m_statLoads = 0, m_statReadbacks = 0, m_statClutLoads = 0, m_statRepeatUploads = 0, m_statClutSkips = 0,
                  m_statTransfers = 0;
         const char *m_syncReason = "other";
         std::unordered_map<std::string, uint64_t> m_statResolveReasons;
