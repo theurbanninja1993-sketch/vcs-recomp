@@ -1175,7 +1175,9 @@ bool PS2Runtime::syncCoreSubsystems()
     m_memory.setVu1MscalCallback([this, asyncVif1EeContext, setVu1StopBits](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
                                      ps2Vu1TraceMscal(m_memory.getVU1Data(), startPC, top, itop);
-                                     if (const char *dumpDir = std::getenv("PS2X_VU1_DUMP_DIR"))
+                                     // Read once: per MSCAL it was a visible share of the VU1 worker.
+                                     static const char *s_vu1DumpDir = std::getenv("PS2X_VU1_DUMP_DIR");
+                                     if (const char *dumpDir = s_vu1DumpDir)
                                      {
                                          // Microcode changes via MPG, so dump it with every traced MSCAL.
                                          const int32_t traceIndex = g_ps2Vu1TraceRemaining.load();

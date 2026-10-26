@@ -1972,6 +1972,7 @@ void PS2Memory::enqueueGsWork(GsWorkItem &&item)
                              { return m_gsQueue.size() < kMaxQueued || m_gsStop; });
             --m_gsProducersWaiting;
         }
+        const bool urgent = item.kind != GsWorkItem::Kind::Packet;
         m_gsQueue.push_back(std::move(item));
         while (m_gsProducerBuffers.size() < 16u && !m_gsFreeBuffers.empty())
         {
@@ -1981,7 +1982,13 @@ void PS2Memory::enqueueGsWork(GsWorkItem &&item)
         if (!m_gsThread.joinable())
             m_gsThread = std::thread([this]()
                                      { gsFrontendLoop(); });
-        wake = m_gsConsumerWaiting;
+        // Waking the frontend is a system call, and it drains the queue faster than
+        // packets come, so it was asleep for nearly each of ~500k packets a second
+        // (a tenth of the VU1 worker's time). Wake it for a batch's end and other
+        // non-packet work at once, otherwise once some packets have gathered; it
+        // also wakes by itself within a millisecond (gsFrontendLoop).
+        constexpr size_t kWakeBatch = 32u;
+        wake = m_gsConsumerWaiting && (urgent || m_gsQueue.size() >= kWakeBatch);
     }
     if (wake)
         m_gsQueueCv.notify_one();
@@ -2012,11 +2019,12 @@ void PS2Memory::gsFrontendLoop()
                 if (m_gsFreeBuffers.size() < 64u)
                     m_gsFreeBuffers.push_back(std::move(buffer));
             spent.clear();
-            if (m_gsQueue.empty() && !m_gsStop)
+            while (m_gsQueue.empty() && !m_gsStop)
             {
+                // Timed: packets below the wake batch (enqueueGsWork) are picked up
+                // within a millisecond even if no more follow.
                 m_gsConsumerWaiting = true;
-                m_gsQueueCv.wait(lock, [this]()
-                                 { return m_gsStop || !m_gsQueue.empty(); });
+                m_gsQueueCv.wait_for(lock, std::chrono::milliseconds(1));
                 m_gsConsumerWaiting = false;
             }
             if (m_gsQueue.empty())
