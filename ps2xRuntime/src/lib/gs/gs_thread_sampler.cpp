@@ -1,5 +1,7 @@
 #include "runtime/gs/gs_thread_sampler.h"
 
+std::atomic<const char *> g_ps2SamplerPhase{nullptr};
+
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -48,6 +50,10 @@ namespace
         std::unordered_map<std::string, uint64_t> leafModules;
         std::unordered_map<DWORD64, uint64_t> leafExe, firstExe, secondExe;
         uint64_t samples = 0;
+        // PS2X_GSGPU_SAMPLE_DEPTH: frames to unwind (1: just where the thread is).
+        const char *depthEnv = std::getenv("PS2X_GSGPU_SAMPLE_DEPTH");
+        const int maxFrames = depthEnv != nullptr ? std::clamp(std::atoi(depthEnv), 1, kMaxFrames) : 1;
+        std::unordered_map<std::string, uint64_t> phaseModules;
         for (;;)
         {
             Sleep(1);
@@ -57,6 +63,7 @@ namespace
             int count = 0;
             if (SuspendThread(target) == static_cast<DWORD>(-1))
                 return; // the thread is gone
+            const char *phase = g_ps2SamplerPhase.load(std::memory_order_relaxed);
             CONTEXT context{};
             context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
             if (GetThreadContext(target, &context))
@@ -65,9 +72,14 @@ namespace
                 // unwind that goes wrong must end the walk, not fault the process.
                 auto onStack = [&](DWORD64 address)
                 { return address >= stackLow && address + 8u <= stackHigh && (address & 7u) == 0u; };
-                for (; count < kMaxFrames && context.Rip != 0 && onStack(context.Rsp); ++count)
+                for (; count < maxFrames && context.Rip != 0 && onStack(context.Rsp); ++count)
                 {
                     frames[count] = context.Rip;
+                    if (count + 1 == maxFrames)
+                    {
+                        ++count;
+                        break;
+                    }
                     DWORD64 imageBase = 0;
                     PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
                     if (function == nullptr)
@@ -90,7 +102,9 @@ namespace
             if (count == 0)
                 continue;
             ++samples;
-            leafModules[moduleName(frames[0], names)]++;
+            const std::string leafModule = moduleName(frames[0], names);
+            leafModules[leafModule]++;
+            phaseModules[std::string(phase != nullptr ? phase : "none") + " " + leafModule]++;
             const std::string exeName = moduleName(exeBase, names);
             int exeSeen = 0;
             for (int i = 0; i < count && exeSeen < 2; ++i)
@@ -128,6 +142,7 @@ namespace
                                      static_cast<unsigned long long>(rows[i].first));
                 };
                 dump("module", leafModules);
+                dump("phase", phaseModules);
                 dump("leaf", leafExe);
                 dump("first", firstExe);
                 dump("second", secondExe);

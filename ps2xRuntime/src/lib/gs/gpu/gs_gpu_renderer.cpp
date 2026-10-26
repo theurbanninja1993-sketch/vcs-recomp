@@ -1,5 +1,6 @@
 #include <map>
 #include "runtime/gs/gpu/gs_gpu_renderer.h"
+#include "runtime/gs/gs_thread_sampler.h"
 
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_gpu_backend.h"
@@ -1536,6 +1537,7 @@ void main()
 
     void Renderer::loadRows(Target &target, uint32_t y0, uint32_t rows)
     {
+        const Ps2SamplerPhase samplerPhase{"loadRows"};
         if (rows == 0u)
             return;
         vramBarrierBeforeRead(); // this reads VRAM
@@ -1646,6 +1648,7 @@ void main()
 
     void Renderer::resolveTarget(Target &target)
     {
+        const Ps2SamplerPhase samplerPhase{"resolve"};
         if (!target.gpuDirty())
             return;
         // PS2X_GS_GPU_SKIP_RESOLVE: diagnostic only, gives the ceiling. Local
@@ -1897,6 +1900,7 @@ void main()
 
     void Renderer::prepareTargetForDraw(Target &target, int32_t drawY0, int32_t drawY1)
     {
+        const Ps2SamplerPhase samplerPhase{"prepareTarget"};
         growTarget(target, static_cast<uint32_t>(std::max(0, drawY1 + 1)));
         if (drawY1 >= drawY0 && drawY1 >= 0 && target.usedRows != 0u)
         {
@@ -1960,6 +1964,7 @@ void main()
 
     void Renderer::applyDrawState(const DrawKey &key, const GSDrawState &state)
     {
+        const Ps2SamplerPhase samplerPhase{"drawState"};
         GL &gl = m_context.gl;
         const GSContext &ctx = state.context;
 
@@ -2275,6 +2280,7 @@ void main()
 
     void Renderer::flushBatch()
     {
+        const Ps2SamplerPhase samplerPhase{"flushBatch"};
         if (!m_gpu || m_vertices.empty())
         {
             m_vertices.clear();
@@ -2563,6 +2569,7 @@ void main()
     void Renderer::submitPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount,
                                    bool stateChanged)
     {
+        const Ps2SamplerPhase samplerPhase{"submit"};
         if (!m_gpu)
         {
             GSPrimitiveBatch batch;
@@ -2741,6 +2748,7 @@ void main()
 
     void Renderer::readbackVram()
     {
+        const Ps2SamplerPhase samplerPhase{"readbackVram"};
         flushPendingUpload();
         vramBarrierBeforeRead(); // this reads VRAM
         if (!m_gpu || !m_vram)
@@ -2804,6 +2812,7 @@ void main()
 
     void Renderer::loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
     {
+        const Ps2SamplerPhase samplerPhase{"clut"};
         if (!m_gpu)
         {
             m_cpu->LoadClut(tex0, texclut);
@@ -3093,6 +3102,7 @@ void main()
 
     void Renderer::dispatchLocalToLocal(const GSTransferCommand &command)
     {
+        const Ps2SamplerPhase samplerPhase{"localToLocal"};
         flushPendingUpload();
         const auto &buf = command.bitbltbuf;
         const uint32_t rrw = command.trxreg.rrw, rrh = command.trxreg.rrh;
@@ -3121,6 +3131,7 @@ void main()
 
     void Renderer::beginTransfer(const GSTransferCommand &command)
     {
+        const Ps2SamplerPhase samplerPhase{"beginTransfer"};
         if (!m_gpu)
         {
             m_cpu->BeginTransfer(command);
@@ -3184,6 +3195,7 @@ void main()
 
     void Renderer::uploadImage(const uint8_t *data, uint32_t sizeBytes)
     {
+        const Ps2SamplerPhase samplerPhase{"upload"};
         if (!m_gpu)
         {
             m_cpu->UploadImage(data, sizeBytes);
@@ -3321,6 +3333,7 @@ void main()
 
     void Renderer::flushPendingUpload()
     {
+        const Ps2SamplerPhase samplerPhase{"pendingUpload"};
         if (!m_pendingUpload)
             return;
         m_pendingUpload = false;
@@ -3792,6 +3805,7 @@ void main()
 
     GLuint Renderer::replacementTexture(const GSDrawState &state)
     {
+        const Ps2SamplerPhase samplerPhase{"replacement"};
         const GSContext &ctx = state.context;
         const GSTex0Reg &tex0 = ctx.tex0;
         const uint32_t psm = tex0.psm;
@@ -4010,6 +4024,7 @@ void main()
 
     PresentationFrame Renderer::present(const GSPresentationRequest &request)
     {
+        const Ps2SamplerPhase samplerPhase{"present"};
         {
             static const bool s_timers = std::getenv("PS2X_GS_GPU_TIMERS") != nullptr;
             m_gpuTimers = s_timers && m_gpu;
