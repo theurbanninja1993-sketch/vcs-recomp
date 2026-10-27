@@ -5089,14 +5089,21 @@ void main()
         // not. Correctness first: PS2X_GS_PRESENT_SHARE=1 opts in (and =0 is now
         // the same as unset). The renderer still shares the window's context
         // either way, which is what the synthesized frame needs.
-        const bool sharePresent = m_context.sharedWithHost() && s_sharePresent == 1;
+        // Automatic (unset): shared when it cannot shimmer - frame interpolation
+        // off - and there is enough to copy for the readback to cost more than the
+        // serialised contexts, internal scale 2 or more. On the NVIDIA laptop at 3x
+        // the readback's copy out of GPU-written memory was ~30% of the render
+        // thread (test 11), once the shared context worked there.
+        const bool autoShare = s_sharePresent < 0 && m_scale >= 2u &&
+                               !g_gsFrameInterp.load(std::memory_order_relaxed);
+        const bool sharePresent = m_context.sharedWithHost() && (s_sharePresent == 1 || autoShare);
         {
-            // Say once which path is in use: the choice depends on the internal
-            // scale, so it is not obvious from the outside.
-            static bool s_reported = false;
-            if (!s_reported)
+            // Say which path is in use when it changes: it depends on the scale and
+            // the frame rate setting, so it is not obvious from the outside.
+            static int s_reportedPath = -1;
+            if (s_reportedPath != (sharePresent ? 1 : 0))
             {
-                s_reported = true;
+                s_reportedPath = sharePresent ? 1 : 0;
                 std::cerr << "[gs] present: " << (sharePresent ? "shared texture" : "readback")
                           << " (scale " << m_scale << ", "
                           << (s_sharePresent < 0 ? "automatic" : "forced by PS2X_GS_PRESENT_SHARE") << ")" << std::endl;
@@ -5619,6 +5626,7 @@ void main()
 
     bool Renderer::collectPendingReadback(PresentationFrame &frame)
     {
+        const Ps2SamplerPhase samplerPhase{"present"};
         if (!m_gpu)
             return false;
         ReadbackSlot *ready = newestFinishedReadback();
