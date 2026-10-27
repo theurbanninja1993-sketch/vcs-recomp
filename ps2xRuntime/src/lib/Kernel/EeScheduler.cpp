@@ -636,7 +636,16 @@ void ps2PerfLogVBlank(double lateMs, uint64_t eeCycle)
         if (s_each)
             std::fprintf(s_file, "late f=%llu %.1f ms\n", static_cast<unsigned long long>(g_ps2PresentedFrameCounter.load()), lateMs);
     }
-    if (s_count % 600u != 0u)
+    // PS2X_PERF_LOG_PERIOD=<VBlanks>: one record per that many (default 600,
+    // ~10 s). 60 shows a one-second burst - a cutscene start, a drive-off -
+    // that a 10 s average flattens.
+    static const uint64_t s_period = []()
+    {
+        const char *env = std::getenv("PS2X_PERF_LOG_PERIOD");
+        const long value = env != nullptr ? std::atol(env) : 0;
+        return value >= 10 ? static_cast<uint64_t>(value) : uint64_t{600};
+    }();
+    if (s_count % s_period != 0u)
         return;
     const auto now = std::chrono::steady_clock::now();
     const double seconds = std::chrono::duration<double>(now - s_lastTime).count();
@@ -646,9 +655,10 @@ void ps2PerfLogVBlank(double lateMs, uint64_t eeCycle)
     // running at real speed (10000 = 60.0 fps) or behind (12000 = 50 fps). The
     // late/lostMs figures say the same thing indirectly, and this is the number
     // to trust: fps = 600000 / wallMs.
-    std::fprintf(s_file, "frame=%llu wallMs=%d fps=%.1f late=%llu/600 lostMs=%d rss=%zuMB",
+    std::fprintf(s_file, "frame=%llu wallMs=%d fps=%.1f late=%llu/%llu lostMs=%d rss=%zuMB",
                  static_cast<unsigned long long>(g_ps2PresentedFrameCounter.load()), static_cast<int>(seconds * 1000.0),
-                 seconds > 0.0 ? 600.0 / seconds : 0.0, static_cast<unsigned long long>(s_late), static_cast<int>(s_lostMs),
+                 seconds > 0.0 ? static_cast<double>(s_period) / seconds : 0.0, static_cast<unsigned long long>(s_late),
+                 static_cast<unsigned long long>(s_period), static_cast<int>(s_lostMs),
                  ps2ProcessResidentMb());
     {
         // The lateness distribution: how many late VBlanks fell in each bucket
@@ -792,7 +802,8 @@ void ps2PerfLogVBlank(double lateMs, uint64_t eeCycle)
     for (const Ps2ThreadCpu &thread : ps2ThreadCpuTicks())
     {
         const uint64_t delta = thread.ticks - std::min(thread.ticks, s_lastTicks[thread.id]);
-        const int percent = static_cast<int>(static_cast<double>(delta) / 10.0);
+        // Ticks are 1/100 s and s_period VBlanks are s_period/60 s: delta/10 at 600.
+        const int percent = static_cast<int>(static_cast<double>(delta) * 60.0 / static_cast<double>(s_period));
         if (percent >= 3)
             std::fprintf(s_file, " %s=%d%%", thread.label.c_str(), percent);
         ticks[thread.id] = thread.ticks;
