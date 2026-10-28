@@ -15,6 +15,29 @@
 #include <limits>
 #include <vector>
 
+// Generated programs sit between PS2X_VU1_BEGIN and PS2X_VU1_END. The build
+// compiles them a second time with PS2X_VU1_AVX defined: the same programs in
+// namespace ps2x_vu1_avx, as AVX code, which the runtime picks when the CPU has
+// AVX (VEX encoding alone made them ~6% faster). Only the generated functions
+// are retargeted; this header's helpers stay baseline code, so the copies of
+// them the linker keeps are safe to run anywhere.
+#if defined(PS2X_VU1_AVX) && defined(__clang__)
+#define PS2X_VU1_BEGIN                                                                          \
+    _Pragma("clang attribute push(__attribute__((target(\"avx\"))), apply_to = function)") \
+        namespace ps2x_vu1_avx                                                                  \
+    {
+#define PS2X_VU1_END \
+    }                \
+    _Pragma("clang attribute pop")
+#elif defined(PS2X_VU1_AVX)
+// GCC drops what follows a _Pragma in a macro, so the braces go before them.
+#define PS2X_VU1_BEGIN namespace ps2x_vu1_avx { _Pragma("GCC push_options") _Pragma("GCC target(\"avx\")")
+#define PS2X_VU1_END } _Pragma("GCC pop_options")
+#else
+#define PS2X_VU1_BEGIN
+#define PS2X_VU1_END
+#endif
+
 // Pairs reachable from startPC: `normal` are executed as ordinary pairs (branch
 // targets, fall-throughs), `delay` as branch / E-bit delay slots.
 void ps2Vu1ProgramPairs(const uint8_t *code, uint32_t codeSize, uint32_t startPC, std::vector<uint32_t> &normal,
@@ -661,6 +684,39 @@ struct VU1Jit
         for (uint32_t c = 0; c < 4u; ++c)
             if (laneMask & lane(c))
                 std::memcpy(&memory[c], &words[c], 4);
+    }
+
+    // DIV / SQRT / RSQRT: the interpreter's results and Q pipeline (queueQ),
+    // compiled in: a DIV per vertex made the interpreter call one of the
+    // costliest things a transform program did. Operands arrive normalized.
+    __attribute__((always_inline)) static inline void queueQ(V &vu, uint64_t cyc, float value, uint32_t latency, uint32_t statusDi)
+    {
+        vu.m_fdiv.valid = true;
+        vu.m_fdiv.readyCycle = cyc + latency;
+        vu.m_nextCommitCycle = std::min(vu.m_nextCommitCycle, vu.m_fdiv.readyCycle);
+        vu.m_fdiv.value = N(value);
+        vu.m_fdiv.statusDi = statusDi & 0x30u;
+    }
+    __attribute__((always_inline)) static inline void div(V &vu, uint64_t cyc, float num, float den)
+    {
+        if (den == 0.0f)
+            queueQ(vu, cyc, std::signbit(num) != std::signbit(den) ? -std::numeric_limits<float>::max() : std::numeric_limits<float>::max(),
+                   7u, num == 0.0f ? 0x10u : 0x20u);
+        else
+            queueQ(vu, cyc, N(num / den), 7u, 0u);
+    }
+    __attribute__((always_inline)) static inline void sqrt(V &vu, uint64_t cyc, float value)
+    {
+        queueQ(vu, cyc, std::sqrt(std::fabs(value)), 7u, value < 0.0f ? 0x10u : 0u);
+    }
+    __attribute__((always_inline)) static inline void rsqrt(V &vu, uint64_t cyc, float num, float radicand)
+    {
+        const float den = std::sqrt(std::fabs(radicand));
+        if (den != 0.0f)
+            queueQ(vu, cyc, N(num / den), 13u, radicand < 0.0f ? 0x10u : 0u);
+        else
+            queueQ(vu, cyc, std::signbit(num) ? -std::numeric_limits<float>::max() : std::numeric_limits<float>::max(), 13u,
+                   num == 0.0f ? 0x10u : 0x20u);
     }
 
     // Uncommon instructions run through the interpreter's own implementation.

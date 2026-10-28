@@ -832,6 +832,22 @@ if(NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA)
         if(TARGET ps2EntryRunner)
             target_link_libraries(ps2EntryRunner PRIVATE ps2_vu1_programs)
         endif()
+        # The same programs again as AVX code in their own namespace, used when the
+        # CPU has AVX (see PS2X_VU1_BEGIN in ps2_vu1_jit.h). Only for generated
+        # files that carry the markers: older ones would define every symbol twice.
+        file(STRINGS "${PS2X_VU1_PROGRAMS}/vu1_programs.cpp" PS2X_VU1_MARKED REGEX "^PS2X_VU1_BEGIN" LIMIT_COUNT 1)
+        if(PS2X_VU1_MARKED AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64" AND
+           CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            add_library(ps2_vu1_programs_avx OBJECT ${PS2X_VU1_PROGRAM_SOURCES})
+            target_include_directories(ps2_vu1_programs_avx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu)
+            target_link_libraries(ps2_vu1_programs_avx PRIVATE ps2_runtime)
+            target_compile_definitions(ps2_vu1_programs_avx PRIVATE PS2X_VU1_AVX)
+            target_compile_options(ps2_vu1_programs_avx PRIVATE -ffp-contract=off -frounding-math -O2)
+            target_link_libraries(vu1_replay PRIVATE ps2_vu1_programs_avx)
+            if(TARGET ps2EntryRunner)
+                target_link_libraries(ps2EntryRunner PRIVATE ps2_vu1_programs_avx)
+            endif()
+        endif()
     endif()
 
     # PS2X_VU1_PLUGIN_PROGRAMS: vu1_recomp output built as a plugin

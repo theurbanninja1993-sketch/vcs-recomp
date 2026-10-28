@@ -79,9 +79,62 @@ extern const VU1CompiledProgram g_ps2Vu1CompiledPrograms[] __attribute__((weak))
 extern const size_t g_ps2Vu1CompiledProgramCount __attribute__((weak));
 extern const VU1CompiledRegion g_ps2Vu1CompiledRegions[] __attribute__((weak));
 extern const size_t g_ps2Vu1CompiledRegionCount __attribute__((weak));
+// The same programs compiled as AVX code (PS2X_VU1_BEGIN in ps2_vu1_jit.h).
+namespace ps2x_vu1_avx
+{
+    extern const VU1CompiledProgram g_ps2Vu1CompiledPrograms[] __attribute__((weak));
+    extern const size_t g_ps2Vu1CompiledProgramCount __attribute__((weak));
+    extern const VU1CompiledRegion g_ps2Vu1CompiledRegions[] __attribute__((weak));
+    extern const size_t g_ps2Vu1CompiledRegionCount __attribute__((weak));
+}
 
 namespace
 {
+    // The AVX copy when it was built and this CPU (and OS) can run it;
+    // PS2X_VU1_AVX=0 keeps the baseline code.
+    bool useAvxPrograms()
+    {
+        static const bool s_avx = []()
+        {
+            if (&ps2x_vu1_avx::g_ps2Vu1CompiledProgramCount == nullptr || &ps2x_vu1_avx::g_ps2Vu1CompiledRegionCount == nullptr)
+                return false;
+            const char *env = std::getenv("PS2X_VU1_AVX");
+            if (env && *env == '0')
+                return false;
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+            __builtin_cpu_init();
+            const bool avx = __builtin_cpu_supports("avx");
+#else
+            const bool avx = false;
+#endif
+            std::cerr << "[vu1] compiled programs: " << (avx ? "AVX" : "baseline") << std::endl;
+            return avx;
+        }();
+        return s_avx;
+    }
+    const VU1CompiledProgram *programTable(size_t &count)
+    {
+        if (useAvxPrograms())
+        {
+            count = ps2x_vu1_avx::g_ps2Vu1CompiledProgramCount;
+            return ps2x_vu1_avx::g_ps2Vu1CompiledPrograms;
+        }
+        const bool present = &g_ps2Vu1CompiledProgramCount != nullptr && &g_ps2Vu1CompiledPrograms != nullptr;
+        count = present ? g_ps2Vu1CompiledProgramCount : 0u;
+        return present ? g_ps2Vu1CompiledPrograms : nullptr;
+    }
+    const VU1CompiledRegion *regionTable(size_t &count)
+    {
+        if (useAvxPrograms())
+        {
+            count = ps2x_vu1_avx::g_ps2Vu1CompiledRegionCount;
+            return ps2x_vu1_avx::g_ps2Vu1CompiledRegions;
+        }
+        const bool present = &g_ps2Vu1CompiledRegionCount != nullptr && &g_ps2Vu1CompiledRegions != nullptr;
+        count = present ? g_ps2Vu1CompiledRegionCount : 0u;
+        return present ? g_ps2Vu1CompiledRegions : nullptr;
+    }
+
     uint32_t loadWord(const uint8_t *code, uint32_t offset)
     {
         uint32_t word = 0;
@@ -94,9 +147,10 @@ namespace
         static const std::unordered_multimap<uint64_t, const VU1CompiledProgram *> s_programs = []()
         {
             std::unordered_multimap<uint64_t, const VU1CompiledProgram *> programs;
-            if (&g_ps2Vu1CompiledProgramCount != nullptr && &g_ps2Vu1CompiledPrograms != nullptr)
-                for (size_t i = 0; i < g_ps2Vu1CompiledProgramCount; ++i)
-                    programs.emplace(g_ps2Vu1CompiledPrograms[i].key, &g_ps2Vu1CompiledPrograms[i]);
+            size_t count = 0;
+            const VU1CompiledProgram *table = programTable(count);
+            for (size_t i = 0; i < count; ++i)
+                programs.emplace(table[i].key, &table[i]);
             size_t pluginCount = 0;
             if (const VU1CompiledProgram *plugin = VU1PluginHost::load(pluginCount))
                 for (size_t i = 0; i < pluginCount; ++i)
@@ -321,8 +375,9 @@ uint64_t ps2Vu1ProgramKey(const uint8_t *code, uint32_t codeSize, uint32_t start
 VU1CompiledFn VU1Interpreter::lookupCompiled(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t startPC)
 {
     const auto &programs = compiledPrograms();
-    static const bool s_regions = &g_ps2Vu1CompiledRegionCount != nullptr && g_ps2Vu1CompiledRegionCount > 0u &&
-                                  !std::getenv("PS2X_VU_NO_REGIONS");
+    static size_t s_regionCount = 0;
+    static const VU1CompiledRegion *const s_regionTable = regionTable(s_regionCount);
+    static const bool s_regions = s_regionTable != nullptr && s_regionCount > 0u && !std::getenv("PS2X_VU_NO_REGIONS");
     if ((programs.empty() && !s_regions) || memory == nullptr)
         return nullptr;
     // VU0 and VU1 are the same interpreter class and the same generated code;
@@ -388,9 +443,9 @@ VU1CompiledFn VU1Interpreter::lookupCompiled(const uint8_t *vuCode, uint32_t cod
     const VU1CompiledRegion *region = nullptr;
     if (!chosen && s_regions)
     {
-        for (size_t i = 0; i < g_ps2Vu1CompiledRegionCount && !region; ++i)
+        for (size_t i = 0; i < s_regionCount && !region; ++i)
         {
-            const VU1CompiledRegion &r = g_ps2Vu1CompiledRegions[i];
+            const VU1CompiledRegion &r = s_regionTable[i];
             if (r.codeSize != codeSize || startPC < r.start || startPC >= r.end)
                 continue;
             const uint32_t *at = std::lower_bound(r.entries, r.entries + r.entryCount, startPC);
