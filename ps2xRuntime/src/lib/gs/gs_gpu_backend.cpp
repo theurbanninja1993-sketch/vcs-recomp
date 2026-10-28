@@ -344,7 +344,10 @@ void GSGpuBackend::Reset()
 void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
 {
     std::lock_guard<std::mutex> lock(m_pendingMutex);
-    if (!m_haveLastState || std::memcmp(&m_lastState, &batch.state, sizeof(GSDrawState)) != 0)
+    // Member-wise: a memcmp also compared GSDrawState's padding, which the Windows
+    // build leaves undefined, so nearly every primitive looked like a state change
+    // (a State command, a 177-byte copy and a new draw key per primitive).
+    if (!m_haveLastState || !(m_lastState == batch.state))
     {
         Command state = makeLocked(CommandType::State);
         state.payload->state = batch.state;
