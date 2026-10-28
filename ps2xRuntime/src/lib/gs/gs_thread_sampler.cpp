@@ -59,6 +59,12 @@ namespace
         // usually the return address of the exe function that called into it (a
         // stack scan, not an unwind, which was not reliable under Wine).
         std::unordered_map<std::string, uint64_t> dllCallers;
+        // <file>.timeline: per ~1000 samples (about a second), the window's busiest
+        // phases and exe leaves, appended - so a burst is not averaged into the run.
+        std::unordered_map<std::string, uint64_t> windowPhases;
+        std::unordered_map<DWORD64, uint64_t> windowLeaves;
+        const DWORD windowStart = GetTickCount();
+        FILE *timeline = std::fopen((path + ".timeline").c_str(), "w");
         DWORD64 exeCodeBegin = exeBase, exeCodeEnd = exeBase;
         {
             const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(exeBase);
@@ -148,6 +154,31 @@ namespace
                 }
             }
             phaseModules[std::string(phase != nullptr ? phase : "none") + " " + leafModule]++;
+            windowPhases[std::string(phase != nullptr ? phase : "none") + "/" + leafModule]++;
+            if (moduleName(frames[0], names) == moduleName(exeBase, names))
+                windowLeaves[frames[0] - exeBase]++;
+            if (timeline != nullptr && samples % 1000u == 0u)
+            {
+                std::vector<std::pair<uint64_t, std::string>> rows;
+                for (const auto &[key, value] : windowPhases)
+                    rows.emplace_back(value, key);
+                std::sort(rows.rbegin(), rows.rend());
+                std::fprintf(timeline, "t=%.1f", (GetTickCount() - windowStart) / 1000.0);
+                for (size_t i = 0; i < rows.size() && i < 8u; ++i)
+                    std::fprintf(timeline, " %s=%llu", rows[i].second.c_str(), static_cast<unsigned long long>(rows[i].first));
+                std::vector<std::pair<uint64_t, DWORD64>> leaves;
+                for (const auto &[key, value] : windowLeaves)
+                    leaves.emplace_back(value, key);
+                std::sort(leaves.rbegin(), leaves.rend());
+                std::fprintf(timeline, " |");
+                for (size_t i = 0; i < leaves.size() && i < 6u; ++i)
+                    std::fprintf(timeline, " %llx=%llu", static_cast<unsigned long long>(leaves[i].second),
+                                 static_cast<unsigned long long>(leaves[i].first));
+                std::fprintf(timeline, "\n");
+                std::fflush(timeline);
+                windowPhases.clear();
+                windowLeaves.clear();
+            }
             const std::string exeName = moduleName(exeBase, names);
             int exeSeen = 0;
             for (int i = 0; i < count && exeSeen < 2; ++i)
