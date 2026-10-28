@@ -1986,8 +1986,10 @@ void PS2Memory::enqueueGsWork(GsWorkItem &&item)
         // packets come, so it was asleep for nearly each of ~500k packets a second
         // (a tenth of the VU1 worker's time). Wake it for a batch's end and other
         // non-packet work at once, otherwise once some packets have gathered; it
-        // also wakes by itself within a millisecond (gsFrontendLoop).
-        constexpr size_t kWakeBatch = 32u;
+        // also wakes by itself within a millisecond (gsFrontendLoop). At 32 the
+        // wake-ups were still ~3% of the VU1 worker; 256 packets are about half
+        // that millisecond's worth.
+        constexpr size_t kWakeBatch = 256u;
         wake = m_gsConsumerWaiting && (urgent || m_gsQueue.size() >= kWakeBatch);
     }
     if (wake)
