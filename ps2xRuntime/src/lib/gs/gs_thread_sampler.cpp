@@ -55,6 +55,17 @@ namespace
         const int maxFrames = depthEnv != nullptr ? std::clamp(std::atoi(depthEnv), 1, kMaxFrames) : 1;
         std::unordered_map<std::string, uint64_t> phaseModules;
         std::unordered_map<std::string, uint64_t> dllLeaves;
+        // Inside a DLL: the first word on the stack that points into the exe's code,
+        // usually the return address of the exe function that called into it (a
+        // stack scan, not an unwind, which was not reliable under Wine).
+        std::unordered_map<std::string, uint64_t> dllCallers;
+        DWORD64 exeCodeBegin = exeBase, exeCodeEnd = exeBase;
+        {
+            const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(exeBase);
+            const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(exeBase + dos->e_lfanew);
+            exeCodeBegin = exeBase + nt->OptionalHeader.BaseOfCode;
+            exeCodeEnd = exeCodeBegin + nt->OptionalHeader.SizeOfCode;
+        }
         for (;;)
         {
             Sleep(1);
@@ -62,6 +73,7 @@ namespace
             // is suspended: it may be holding it.
             DWORD64 frames[kMaxFrames];
             int count = 0;
+            DWORD64 scannedCaller = 0;
             if (SuspendThread(target) == static_cast<DWORD>(-1))
                 return; // the thread is gone
             const char *phase = g_ps2SamplerPhase.load(std::memory_order_relaxed);
@@ -73,6 +85,16 @@ namespace
                 // unwind that goes wrong must end the walk, not fault the process.
                 auto onStack = [&](DWORD64 address)
                 { return address >= stackLow && address + 8u <= stackHigh && (address & 7u) == 0u; };
+                if (context.Rip < exeCodeBegin || context.Rip >= exeCodeEnd)
+                    for (DWORD64 at = context.Rsp & ~7ull, i = 0; i < 48u && onStack(at); ++i, at += 8u)
+                    {
+                        const DWORD64 word = *reinterpret_cast<const DWORD64 *>(at);
+                        if (word >= exeCodeBegin && word < exeCodeEnd)
+                        {
+                            scannedCaller = word;
+                            break;
+                        }
+                    }
                 for (; count < maxFrames && context.Rip != 0 && onStack(context.Rsp); ++count)
                 {
                     frames[count] = context.Rip;
@@ -117,6 +139,12 @@ namespace
                                   static_cast<unsigned long long>(frames[0] - reinterpret_cast<DWORD64>(module)),
                                   phase != nullptr ? phase : "none");
                     dllLeaves[text]++;
+                    if (scannedCaller != 0u)
+                    {
+                        std::snprintf(text, sizeof(text), "%s<-%llx %s", leafModule.c_str(),
+                                      static_cast<unsigned long long>(scannedCaller - exeBase), phase != nullptr ? phase : "none");
+                        dllCallers[text]++;
+                    }
                 }
             }
             phaseModules[std::string(phase != nullptr ? phase : "none") + " " + leafModule]++;
@@ -159,6 +187,7 @@ namespace
                 dump("module", leafModules);
                 dump("phase", phaseModules);
                 dump("dllleaf", dllLeaves);
+                dump("dllcaller", dllCallers);
                 dump("leaf", leafExe);
                 dump("first", firstExe);
                 dump("second", secondExe);
