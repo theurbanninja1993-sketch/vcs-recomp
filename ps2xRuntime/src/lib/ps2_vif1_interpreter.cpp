@@ -1,4 +1,6 @@
+#include <array>
 #include <cstdio>
+#include <utility>
 #include <cstdlib>
 #include <tuple>
 #include <set>
@@ -36,6 +38,86 @@ enum VIFCmd : uint8_t
 
 namespace
 {
+    // UNPACK without masking and with CL == WL, so vector i lands at vuAddr + i:
+    // what the general per-vector loop in processVIF1Data computes for that case,
+    // specialised by format and STMOD mode (0 none, 1 offset, 2 difference; 3
+    // behaves as 0). Fields a format does not unpack keep their value, and the
+    // offset modes add ROW to all four, as there.
+    template <uint32_t VN, uint32_t VL, uint32_t Mode>
+    void unpackLinear(uint8_t *vu, uint32_t vuAddr, const uint8_t *src, uint32_t count, bool zeroExtend, uint32_t *row)
+    {
+        constexpr uint32_t components = VN + 1u;
+        constexpr bool rgba5551 = VL == 3u && VN == 3u;
+        constexpr uint32_t bytesPerVector = rgba5551 ? 2u : components * (VL == 0u ? 4u : VL == 1u ? 2u : 1u);
+        for (uint32_t i = 0; i < count; ++i, src += bytesPerVector)
+        {
+            uint8_t *dest = vu + ((vuAddr + i) & 0x3FFu) * 16u;
+            uint32_t lanes[4];
+            if constexpr (components > 1u && components < 4u)
+                std::memcpy(lanes, dest, sizeof(lanes));
+            if constexpr (rgba5551)
+            {
+                uint16_t packed;
+                std::memcpy(&packed, src, sizeof(packed));
+                lanes[0] = (packed & 0x1Fu) << 3;
+                lanes[1] = ((packed >> 5) & 0x1Fu) << 3;
+                lanes[2] = ((packed >> 10) & 0x1Fu) << 3;
+                lanes[3] = ((packed >> 15) & 0x01u) << 7;
+            }
+            else
+            {
+                for (uint32_t c = 0; c < components; ++c)
+                {
+                    uint32_t value;
+                    if constexpr (VL == 0u)
+                        std::memcpy(&value, src + c * 4u, 4);
+                    else if constexpr (VL == 1u)
+                    {
+                        uint16_t raw;
+                        std::memcpy(&raw, src + c * 2u, 2);
+                        value = zeroExtend ? raw : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw)));
+                    }
+                    else
+                    {
+                        const uint8_t raw = src[c];
+                        value = zeroExtend ? raw : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(raw)));
+                    }
+                    lanes[c] = value;
+                }
+                if constexpr (components == 1u)
+                    lanes[1] = lanes[2] = lanes[3] = lanes[0];
+            }
+            if constexpr ((Mode == 1u || Mode == 2u) && !rgba5551)
+            {
+                for (uint32_t field = 0; field < 4u; ++field)
+                {
+                    lanes[field] += row[field];
+                    if constexpr (Mode == 2u)
+                        row[field] = lanes[field];
+                }
+            }
+            std::memcpy(dest, lanes, sizeof(lanes));
+        }
+    }
+
+    using UnpackLinearFn = void (*)(uint8_t *, uint32_t, const uint8_t *, uint32_t, bool, uint32_t *);
+    template <uint32_t Index>
+    constexpr UnpackLinearFn unpackLinearAt()
+    {
+        constexpr uint32_t vn = Index & 3u, vl = (Index >> 2) & 3u, mode = Index >> 4;
+        if constexpr (vl == 3u && vn != 3u)
+            return nullptr; // not a format; the general path keeps its raw copy
+        else
+            return &unpackLinear<vn, vl, mode == 3u ? 0u : mode>;
+    }
+    template <uint32_t... I>
+    constexpr std::array<UnpackLinearFn, sizeof...(I)> unpackLinearTable(std::integer_sequence<uint32_t, I...>)
+    {
+        return {unpackLinearAt<I>()...};
+    }
+    // Indexed by vn | vl << 2 | mode << 4.
+    constexpr auto kUnpackLinear = unpackLinearTable(std::make_integer_sequence<uint32_t, 64>{});
+
     constexpr uint8_t kGifFmtImage = 2u;
 
     uint32_t pendingGifImageQwc(const uint8_t *data, uint32_t sizeBytes)
@@ -674,6 +756,16 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                                     static_cast<size_t>(writeVectorCount - firstVectors) * 16u);
                     pos += totalBytes;
                     continue;
+                }
+                static const bool s_linearUnpack = std::getenv("PS2X_VIF_GENERAL_UNPACK") == nullptr; // testing
+                if (!maskEnable && cl == wl && s_linearUnpack)
+                {
+                    if (const UnpackLinearFn unpack = kUnpackLinear[vn | (vl << 2) | (writeMode << 4)])
+                    {
+                        unpack(m_vu1Data, vuAddr, data + pos, writeVectorCount, zeroExtend, vif1_regs.row);
+                        pos += totalBytes;
+                        continue;
+                    }
                 }
                 const uint8_t *srcBase = data + pos;
                 uint32_t srcIndex = 0u;
