@@ -263,6 +263,10 @@ private:
         uint32_t currentTagEnd = 0;
         uint32_t cycleCredit = 0;
         uint64_t issueCycle = 0;
+        // The last cycle PATH1 has been advanced through. progressXgkick catches up
+        // to m_cycle, so PATH1 can move several cycles in one call (flushPipelines).
+        uint64_t progressCycle = 0;
+        uint64_t endCycle = 0; // the cycle the transfer ended on (set when it ends)
         bool active = false;
         bool currentTagEop = false;
     };
@@ -456,6 +460,7 @@ private:
     void advanceOneCycle();
     void advanceTo(uint64_t targetCycle);
     void flushPipelines();
+    // Advances PATH1 from progressCycle to m_cycle (2 cycles per qword).
     void progressXgkick();
     void finishXgkick();
     uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;

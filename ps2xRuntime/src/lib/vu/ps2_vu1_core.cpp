@@ -196,6 +196,8 @@ namespace
         xgkick.currentTagEnd = 0;
         xgkick.cycleCredit = 0;
         xgkick.issueCycle = 0;
+        xgkick.progressCycle = 0;
+        xgkick.endCycle = 0;
         xgkick.active = false;
         xgkick.currentTagEop = false;
     }
@@ -1025,11 +1027,17 @@ void VU1Interpreter::progressXgkick()
 {
     if (!m_xgkick.active || !m_activeVuData || m_activeVuDataSize == 0u)
         return;
+    if (m_cycle <= m_xgkick.progressCycle)
+        return;
 
-    ++m_xgkick.cycleCredit;
+    // One credit per cycle since the last call, a qword per two credits. Nothing
+    // can change VU memory in between without catching up first, so moving
+    // several cycles at once copies what moving one at a time would.
+    const uint64_t elapsed = m_cycle - m_xgkick.progressCycle;
+    m_xgkick.progressCycle = m_cycle;
+    m_xgkick.cycleCredit = static_cast<uint32_t>(std::min<uint64_t>(m_xgkick.cycleCredit + elapsed, 0x7FFFFFFFu));
     while (m_xgkick.active && m_xgkick.cycleCredit >= 2u)
     {
-        m_xgkick.cycleCredit -= 2u;
         if (m_xgkick.copiedBytes > XgkickPipeline::kBufferSize - 16u)
         {
             reportReservedInstruction(false, 0xFFFFFFFBu);
@@ -1039,19 +1047,34 @@ void VU1Interpreter::progressXgkick()
 
         const uint32_t qwordOffset = m_xgkick.copiedBytes;
         const uint32_t first = (m_xgkick.sourceAddress + m_xgkick.copiedBytes) % m_activeVuDataSize;
-        if (first + 16u <= m_activeVuDataSize)
+        if (m_xgkick.currentTagEnd != 0u && first + 16u <= m_activeVuDataSize)
         {
-            std::memcpy(m_xgkick.packet.data() + m_xgkick.copiedBytes, m_activeVuData + first, 16u);
+            // Inside a tag's data: every qword up to the tag's end, the end of VU
+            // memory or the credit, in one copy.
+            uint32_t qwords = std::min((m_xgkick.currentTagEnd - qwordOffset) / 16u, m_xgkick.cycleCredit / 2u);
+            qwords = std::min(qwords, (m_activeVuDataSize - first) / 16u);
+            qwords = std::max(qwords, 1u);
+            std::memcpy(m_xgkick.packet.data() + qwordOffset, m_activeVuData + first, qwords * 16u);
+            m_xgkick.copiedBytes += qwords * 16u;
+            m_xgkick.cycleCredit -= qwords * 2u;
         }
         else
         {
-            for (uint32_t i = 0; i < 16u; ++i)
+            m_xgkick.cycleCredit -= 2u;
+            if (first + 16u <= m_activeVuDataSize)
             {
-                const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes + i) % m_activeVuDataSize;
-                m_xgkick.packet[m_xgkick.copiedBytes + i] = m_activeVuData[source];
+                std::memcpy(m_xgkick.packet.data() + qwordOffset, m_activeVuData + first, 16u);
             }
+            else
+            {
+                for (uint32_t i = 0; i < 16u; ++i)
+                {
+                    const uint32_t source = (m_xgkick.sourceAddress + qwordOffset + i) % m_activeVuDataSize;
+                    m_xgkick.packet[qwordOffset + i] = m_activeVuData[source];
+                }
+            }
+            m_xgkick.copiedBytes += 16u;
         }
-        m_xgkick.copiedBytes += 16u;
 
         if (m_xgkick.currentTagEnd == 0u)
         {
@@ -1092,7 +1115,11 @@ void VU1Interpreter::progressXgkick()
         if (m_xgkick.copiedBytes >= m_xgkick.currentTagEnd)
         {
             if (m_xgkick.currentTagEop)
+            {
+                // Credit left over was earned after the last qword moved.
+                m_xgkick.endCycle = m_cycle - m_xgkick.cycleCredit;
                 finishXgkick();
+            }
             else
             {
                 // The next transferred qword is another GIFtag.
@@ -1144,6 +1171,7 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
     m_xgkick.sourceAddress = sourceAddress;
     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
     m_xgkick.issueCycle = m_cycle;
+    m_xgkick.progressCycle = m_cycle;
 }
 
 void VU1Interpreter::advanceOneCycle()
@@ -1171,7 +1199,28 @@ bool VU1Interpreter::pipelinesPending() const
 void VU1Interpreter::flushPipelines()
 {
     while (pipelinesPending())
+    {
+        // Only PATH1 left: nothing commits and nothing writes VU memory any more, so
+        // the rest of the transfer moves in one go and the clock lands on the cycle
+        // it ends, as stepping one cycle at a time would (a program's last XGKICK
+        // used to cost a full interpreter cycle per qword pair here).
+        if (m_xgkick.active && !m_fdiv.valid &&
+            (m_flagCount | m_efuMask | m_storeMask | m_vfMask | m_viMask | m_accMask) == 0u)
+        {
+            const uint64_t start = m_cycle;
+            m_cycle = m_xgkick.progressCycle + 2u * (XgkickPipeline::kBufferSize / 16u) + 2u;
+            progressXgkick();
+            if (!m_xgkick.active && m_xgkick.endCycle > start)
+            {
+                m_cycle = m_xgkick.endCycle;
+                m_state.cycles = m_cycle;
+                commitReadyPipelines();
+                continue;
+            }
+            m_cycle = start; // an error ended it: step as before
+        }
         advanceOneCycle();
+    }
 }
 
 uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &decoded) const
