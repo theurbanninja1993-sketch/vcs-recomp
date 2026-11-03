@@ -533,8 +533,6 @@ namespace gsgpu
             size_t size = 0, head = 0;
             int segment = 0;
             GLsync fence[8] = {};
-            size_t minSize = 0;          // grown size (kept across a recreate)
-            bool growRequested = false;  // the GPU was a lap behind: grow next time
         };
         StreamRing m_vertexRing, m_stagingRing, m_uniformRing;
         // Offset of `bytes` in the ring (aligned, within one segment), or

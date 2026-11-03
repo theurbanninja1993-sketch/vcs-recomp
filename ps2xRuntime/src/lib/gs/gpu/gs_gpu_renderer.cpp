@@ -5741,23 +5741,10 @@ void main()
         constexpr int kSegments = 8;
         GL &gl = m_context.gl;
         recreated = false;
-        // A ring the GPU is still a lap behind on grows instead of waiting (see the
-        // segment change below), up to four times its initial size.
-        if (ring.buffer != 0 && ring.growRequested && ring.size < initialSize * 4u)
-        {
-            const size_t grown = ring.size * 2u;
-            std::cerr << "[gs:gpu] stream ring " << (ring.size >> 20) << " -> " << (grown >> 20)
-                      << " MiB (the GPU was a lap behind)" << std::endl;
-            destroyStreamRing(ring);
-            ring.minSize = grown;
-        }
-        ring.growRequested = false;
         if (ring.buffer == 0 || bytes > ring.size / kSegments)
         {
-            const size_t minSize = ring.minSize;
             destroyStreamRing(ring);
-            ring.minSize = minSize;
-            size_t size = std::max(initialSize, minSize);
+            size_t size = initialSize;
             while (bytes > size / kSegments)
                 size *= 2u;
             const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
@@ -5792,20 +5779,8 @@ void main()
             // The one being entered was last used a full lap ago.
             if (ring.fence[segment] != nullptr)
             {
-                // Still in use: move to a ring twice the size instead of waiting (the
-                // old buffer stays valid for the draws still reading it); wait only
-                // once the ring is at its cap. The LCS drive-off at Leone's waited
-                // here for ~3 s on an NVIDIA laptop, every run.
-                if (gl.glClientWaitSync(ring.fence[segment], GL_SYNC_FLUSH_COMMANDS_BIT, 0) == GL_TIMEOUT_EXPIRED)
-                {
+                if (gl.glClientWaitSync(ring.fence[segment], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull) != GL_ALREADY_SIGNALED)
                     ++m_ringStalls;
-                    if (ring.size < initialSize * 4u)
-                    {
-                        ring.growRequested = true;
-                        return ringAlloc(ring, bytes, align, initialSize, recreated);
-                    }
-                    gl.glClientWaitSync(ring.fence[segment], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
-                }
                 gl.glDeleteSync(ring.fence[segment]);
                 ring.fence[segment] = nullptr;
             }
