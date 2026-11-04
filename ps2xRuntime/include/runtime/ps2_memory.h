@@ -470,7 +470,6 @@ public:
     };
     void gsFrontendLoop();
     void enqueueGsWork(GsWorkItem &&item);
-    void flushGsStaged();
     bool deferGsWork() const;
     void submitGifPacketNow(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately, bool path2DirectHl);
     bool m_asyncGs = false;
@@ -479,9 +478,6 @@ public:
     std::condition_variable m_gsQueueCv;
     std::condition_variable m_gsSpaceCv;
     std::deque<GsWorkItem> m_gsQueue;
-    // Packets staged by the producer between queue locks (see enqueueGsWork).
-    // Producer-only, so it needs no lock of its own.
-    std::deque<GsWorkItem> m_gsStaged;
     std::vector<std::vector<uint8_t>> m_gsFreeBuffers; // guarded by m_gsQueueMutex
     // Packet buffers the producer (the VU1 worker, the only thread that defers GS
     // work) took from m_gsFreeBuffers while it held the lock to enqueue anyway,
