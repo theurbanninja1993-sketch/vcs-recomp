@@ -15,14 +15,63 @@ VCS Windows port. Updated as work lands; newest state first.
   - release worktree `/mnt/2TBSSD/tmp/claude-vcs/rel-check`, branch
     `release-native-windows`; `git merge --no-edit stories` there after each commit.
 
-## Next tasks
+## Next tasks (detailed plan, 2026-11-04)
 
-1. **3x on the laptop is GPU-bound at the drive-off** (test 18-2x). To make 3x viable,
-   cut GPU work at high scale: ~7000 render-target resolves/s (`gsRes` in perf.log)
-   copy at scale^2 cost. Measure GPU time per phase on the desktop with
-   `PS2X_GS_GPU_STATS` / GPU timers, find which resolves/copies are avoidable.
-   Until then the owner can play LCS at 2x.
-2. Downtown: VU1 worker still 86-98% (below).
+### Step 1: make 3x lighter on the GPU (the drive-off at Leone's)
+
+Why: at 3x the drive-off makes the GPU thread wait in `ringAlloc` (stream ring fence:
+the GPU is a full 64 MB lap behind); at 2x it is smooth and lateness drops
+8.3% -> 3.2% (test 18 vs 18-2x). So the RTX 3050 runs out of GPU time there.
+
+1a. **Measure on the laptop which GPU work grows with scale.** `PS2X_GS_GPU_TIMERS=1`
+    prints `[gs:gputime] scale=N ms/present: draw load resolve feedback transfer present busy
+    ringStalls` every 300 presents to port.log (renderer `gpuTimersFrameEnd`). Run the
+    test-18 exe at 3x and at 2x over the same route (`lcs-test19-3x.cmd`,
+    `lcs-test19-2x.cmd`). Timers add ~2300 query calls/frame, so judge proportions, not
+    absolute fps. The October run (before shared present etc.) showed transfer ~7 ms
+    and present ~8 ms per present - check whether that is still so.
+1b. **Attack the category that dominates and scales**, in this likely order:
+    - `feedback` (`Renderer::feedbackCopy`): copies the whole render target at
+      scale^2 (width*scale x usedRows*scale) every time a draw samples the framebuffer
+      it renders to. Copy only the rows/rect the draw samples (the draw's UV bounds are
+      already computed for `textureSourceTarget` - needY0/needY1), or reuse the copy
+      while the target has not been drawn since.
+    - `resolve` (`Renderer::resolveTarget`, compute shader, ~7000/s as `gsRes` in
+      perf.log): writes the scaled target back into 1x local memory. Check per
+      `m_statResolveReasons` (alias/texture/stale) which are avoidable - e.g. a texture
+      read of a target that `textureSourceTarget` could sample directly instead of
+      resolving; resolve only the rows the reader needs.
+    - `draw`/`load` at scale: loads (`loadRows`) upload 1x memory into the scaled target.
+    - `transfer`/`present`: scale-independent in October; if still large, see
+      `uploadImage` (host->local compute) and the present path.
+    Measure each change on the desktop with the same timers (LCS Linux run,
+    `lcs_drive2.sh ... PS2X_GS_GPU_TIMERS=1 PS2X_GS_SCALE=3`), then a laptop test.
+1c. Correctness: LCS frames vs the previous run (`compare -metric AE`, small numbers are
+    timing noise) and the VCS ride; resolve/feedback changes are picture-affecting, so
+    look at the frames, not just the numbers.
+1d. Fallback if 3x stays GPU-bound: make the "Auto" internal scale pick 2x on this class
+    of GPU (`ps2HostSettingsEffectiveScale` in ps2_host_settings.cpp).
+
+### Step 2: the remaining downtown stutter (VU1 worker 86-98%)
+
+The VU1 worker runs VIF unpack, the VU1 programs and GIF packet hand-off in sequence.
+Programs are ~65% of its busy time, one transform program (`vu1p_99ffa1fa545a1fc6`) most
+of that. Micro-tweaks are exhausted (see "VU1 programs" below); the remaining levers
+are structural changes to `tools/vu1_recomp.cpp`:
+
+2a. **N4 CSE within a block**: keep a normalized `__m128` local per VF register from its
+    first use until it is written or the block ends, instead of `J::N4(J::load4(...))`
+    at every use. Upper bound for all N4 is ~8%; matrix rows and reused vertex
+    registers are the repeats.
+2b. **VF registers in locals within a straight-line block** (the generator already
+    splits blocks at jump entries, see `generate()`): load at block entry/first use,
+    write back at block exit, exits and helper calls. Removes the memcpy shuffles
+    around upper/lower same-register pairs (`upperVfShadowReg`) and lets the compiler
+    keep values in registers.
+2c. Off the programs: `processVIF1Data` self ~8.5%, GIF submission
+    (`submitGifPacket`/`enqueueGsWork`, copy + lock) ~10% of the worker.
+Every step: `vu1_replay` bit-exact on all five captures (both AVX and baseline,
+`PS2X_VU1_AVX=0/1`), A/B timing with `taskset -c 3`, then VCS ride + LCS run, then laptop.
 
 ## VU1 programs
 
