@@ -4,14 +4,31 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-## Current state (2026-11-04, test 19 analysed)
+## Current state (2026-11-04, test 20 on the stick)
 
+- **Waiting on the owner: test 20 (`lcs-test20.cmd` + `lcs-test20/` on the stick,
+  exe sha256 `17043237f11460d21d63f8f68907d72641e097e009a39f9bb14a427e6d4c522b`).**
+  Same route as test 19 at 3x with `PS2X_GS_GPU_TIMERS=1`,
+  `PS2X_GSGPU_SAMPLE` and now `PS2X_GS_TRACE_VRAMUP=1`. Two runs would be better
+  than one but one is enough to see whether the `pendingUpload` stall is gone
+  (compare `gsgpu-sample.txt.timeline` against test 19's) and whether late
+  frames move.
+- **Change (commit `e0327c0`, merged to `release-native-windows`):** dirty VRAM
+  pages are staged in a fenced stream ring and copied with
+  `glCopyNamedBufferSubData` instead of `glNamedBufferSubData` into the VRAM
+  mirror. `PS2X_GS_STREAM_RING=0` restores the old blocking path for an A/B.
+  Why: the game defers and flushes texture pages ~400 times a frame
+  (`PS2X_GS_TRACE_VRAMUP` count on the desktop: ~2.3 M flushes in ~97 s), and
+  test 19's samples put the GS thread's largest single stall at `useProgram`
+  right after that flush. Desktop checks: GPU timers unchanged (draw 5.1-5.4 ms,
+  `ringStalls=0`), apartment scene differs from the previous binary no more than
+  two runs of the previous binary differ from each other, and the Windows exe
+  runs under Wine to gameplay (frame 4681, no errors, all flushes staged).
 - **In progress (2026-11-04, OpenCode, taking over from Claude at the owner's
   request).** Branch `stories`; owned files for this task:
   `ps2xRuntime/src/lib/gs/gpu/gs_gpu_renderer.cpp`,
   `ps2xRuntime/include/runtime/gs/gpu/gs_gpu_renderer.h`, this document, and
   `build/` use in `/mnt/2TBSSD/tmp/claude-vcs/stories-lcs`. No other files.
-  Target: the GS-thread host stalls found in test 19 (first item below).
 - **Test 19 result (owner's laptop, test-18 exe + `PS2X_GS_GPU_TIMERS=1`,
   3x and 2x, `lcs-test19-3x` / `lcs-test19-2x` on the stick).** Answer to 1a:
   in gameplay the GPU time is **draw-dominated, and draw barely scales with
@@ -178,6 +195,10 @@ The cmd copies the test exe beside the installed one and deletes it after.
   tag, DLL leaf offsets, and `dllcaller` lines (exe return address found by a stack
   scan - this is how the memmove and ringAlloc stalls were pinned).
 - `.timeline`: the same per ~1000 samples, so short bursts are visible.
+- `port.log` with `PS2X_GS_TRACE_VRAMUP=1`: `[gs:vramup] call=N pages=.. bytes=..
+  runsStaged=.. runsFallback=..`, one line per 128 flushes. `runsFallback` > 0
+  means the ring path did not take; no lines at all means the deferred page
+  upload path never ran in that scene.
 - Wine's DLL offsets resolve with `llvm-objdump -d` on the proton DLLs
   (`/usr/share/steam/compatibilitytools.d/proton-cachyos-native/files/lib/wine/x86_64-windows/`).
 
@@ -219,7 +240,8 @@ The cmd copies the test exe beside the installed one and deletes it after.
 | 16 | sampler timeline (run twice) | drive-off = ringAlloc fence wait; not shader cache |
 | 17 | grow stream rings instead of waiting | **worse**, reverted (RSS +0.8 GB, lateness same) |
 | 18 | cheaper FMAC result check + N4 (53d6e8f) | still some stutter in both spots; downtown = Vu1Worker 86-98%; drive-off = ringAlloc fence wait again (GPU a lap behind) |
-| 19 | test-18 exe + `PS2X_GS_GPU_TIMERS=1` at 3x and 2x (`lcs-test19-3x.cmd`, `lcs-test19-2x.cmd`) | waiting for the owner |
+| 19 | test-18 exe + `PS2X_GS_GPU_TIMERS=1` at 3x and 2x (`lcs-test19-3x.cmd`, `lcs-test19-2x.cmd`) | draw-dominated; draw 8.7 ms (3x) / 7.1 ms (2x); late 3.97/s (3x) / 2.10/s (2x); 3x bursts GS-thread bound, 2x bursts VU1 bound; top GS-thread stall = `flushPendingUpload` inside `useProgram` |
+| 20 | dirty VRAM pages copied through a stream ring instead of `glNamedBufferSubData` (`e0327c0`, `lcs-test20.cmd`) | waiting for the owner |
 | 18-2x | same exe, `PS2X_GS_SCALE=2` (`lcs-test18-2x.cmd`) | drive-off smooth, slight downtown stutter; late 8.3% -> 3.2%. **The drive-off is the RTX 3050's GPU limit at 3x** (ringAlloc waits = GPU a lap behind) |
 
 Older work (tests 1-12: GPU renderer upload/CLUT/UBO/palette pool/present, frontend
