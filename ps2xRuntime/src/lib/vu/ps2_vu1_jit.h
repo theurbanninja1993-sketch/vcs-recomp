@@ -549,11 +549,13 @@ struct VU1Jit
     {
         __m128i bits = _mm_castps_si128(v);
         const __m128i exponent = _mm_and_si128(bits, _mm_set1_epi32(0x7F800000));
-        const __m128i sign = _mm_and_si128(bits, _mm_set1_epi32(static_cast<int>(0x80000000u)));
         const __m128i zero = _mm_cmpeq_epi32(exponent, _mm_setzero_si128());
         const __m128i inf = _mm_cmpeq_epi32(exponent, _mm_set1_epi32(0x7F800000));
-        bits = _mm_or_si128(_mm_andnot_si128(zero, bits), _mm_and_si128(zero, sign));
-        bits = _mm_or_si128(_mm_andnot_si128(inf, bits), _mm_and_si128(inf, _mm_or_si128(sign, _mm_set1_epi32(0x7F7FFFFF))));
+        // Zero/denormal: keep the sign only. Inf/NaN: mantissa all ones, then the
+        // exponent one lower (no borrow reaches the sign) = sign | 0x7F7FFFFF.
+        bits = _mm_andnot_si128(_mm_and_si128(zero, _mm_set1_epi32(0x7FFFFFFF)), bits);
+        bits = _mm_or_si128(bits, _mm_and_si128(inf, _mm_set1_epi32(0x007FFFFF)));
+        bits = _mm_sub_epi32(bits, _mm_and_si128(inf, _mm_set1_epi32(0x00800000)));
         return _mm_castsi128_ps(bits);
     }
 
@@ -637,12 +639,15 @@ struct VU1Jit
     {
         constexpr int dm = destBits(dest);
         const __m128i bits = _mm_castps_si128(r);
-        const __m128i exponent = _mm_and_si128(_mm_srli_epi32(bits, 23), _mm_set1_epi32(0xFF));
-        const __m128i normal = _mm_and_si128(_mm_cmpgt_epi32(exponent, _mm_set1_epi32(1)),
-                                             _mm_cmplt_epi32(exponent, _mm_set1_epi32(254)));
-        const int zeroBits = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_slli_epi32(bits, 1), _mm_setzero_si128()))) &
-                             exactZero & dm;
-        const int normalBits = _mm_movemask_ps(_mm_castsi128_ps(normal)) & dm;
+        // Exponent in [2, 253] in one add and compare: exponent bits + 0x7F000000
+        // lands in [0x80000000, 0xFE000000) - signed, below -0x02000000 - exactly
+        // for those. Every lane normal (the usual case) means no lane is zero either.
+        const __m128i shifted = _mm_add_epi32(_mm_and_si128(bits, _mm_set1_epi32(0x7F800000)), _mm_set1_epi32(0x7F000000));
+        const int normalBits = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(_mm_set1_epi32(-0x02000000), shifted))) & dm;
+        int zeroBits = 0;
+        if (__builtin_expect(normalBits != dm, 0))
+            zeroBits = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_slli_epi32(bits, 1), _mm_setzero_si128()))) &
+                       exactZero & dm;
         if (__builtin_expect(((normalBits | zeroBits) ^ dm) != 0, 0))
         {
             alignas(16) float tmp[4];
