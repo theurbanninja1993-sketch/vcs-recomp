@@ -4,8 +4,26 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-## Current state (2026-11-04, test 20 read: negative, reverted)
+## Current state (2026-11-04, draw batching measured: not viable)
 
+- **The draw count cannot be reduced by merging (desktop merge test).** With
+  `PS2X_GS_MERGE_TEST=2` the batch key ignores every per-draw value *and* the
+  upload-ordering flush is skipped, so consecutive draws would merge if anything
+  could merge: **draws stay ~980/frame against 1086/frame normally** (apartment,
+  3x). `beginTransfer` flushes the batch for every GS transfer and the game
+  issues ~1000 transfers a frame (~6.4 MB of texture streaming); a transfer sits
+  between the draws before it and the draws after it, and only the later ones may
+  read the new data, so a batch can never span it. **Step 1b (fewer/larger
+  batches via per-draw parameters or bindless) is capped at ~1 draw per transfer
+  and is not worth building.** Further needs transfer deferral with a dependency
+  analysis (does the uploaded range overlap what pending draws read?) - a
+  renderer research project.
+- **Timer fix (commit `e0cafcd`).** `[gs:gputime]` opened a query pair per batch;
+  at ~1000 batches a frame that inflated `draw` by about as much as the draws.
+  Consecutive draws now share one span (the next category or the frame end closes
+  it), so `draw` is GPU time in draw spans including the gaps between them.
+  Before/after numbers are not comparable (desktop 3x apartment: 5.4 -> 6.4 ms
+  `draw`, `resolve` 0.68 unchanged). The timed build is also cheaper.
 - **Test 20 (owner's laptop, 3x, `lcs-test20` on the stick) — no gain, reverted.**
   Lateness 3.84/s (284 late, peak 32/60) against test 19's 3.97/s (341, peak
   34/60): within run noise. The cause is now clear from the same logs:
@@ -19,15 +37,12 @@ VCS Windows port. Updated as work lands; newest state first.
     back-pressure from the GPU, not an upload defect.** Any upload mechanism
     that must touch GPU-resident VRAM will wait when the GPU is behind.
   - Reverted in `0083613` (revert of `e0327c0`); `stories` is back to the test-18
-    renderer. Test 20 is withdrawn; **the test-18 exe remains the best build.**
-- **What this means for the plan.** Step 1b's premise was "make the GPU wait
-  cheaper"; the waits are the GPU being saturated. At 3x the GPU does
-  draw 8-12 ms + resolve ~2 ms of a 16.7 ms budget with ~1000-1250 draws a
-  frame, so the only lever left on the count is merging draws, i.e. the
-  per-draw-parameter + bindless route. Everything else in the GS thread is
-  spread thin (`upload` ~20 % of work samples, `clut` ~5 %, `flushBatch`/
-  `submit`/`drawState` ~15 %, `replacement` ~4 %); trimming any of them does
-  not move a GPU-bound frame.
+    renderer. Test 20 is withdrawn.
+- **What is left for 3x.** With batching capped by the transfers, the only
+  remaining GPU levers are (a) cheaper per-draw state/shader work, which the
+  measurements cannot yet separate from the draws themselves, (b) cheaper
+  transfers (the ~1000 a frame at ~6.4 MB) - each one also costs a batch break -
+  and (c) rendering at 2x (where the GPU has room and VU1 is the limiter).
 - **In progress (2026-11-04, OpenCode, taking over from Claude at the owner's
   request).** Branch `stories`; owned files for this task:
   `ps2xRuntime/src/lib/gs/gpu/gs_gpu_renderer.cpp`,
@@ -101,7 +116,11 @@ the GPU is a full 64 MB lap behind); at 2x it is smooth and lateness drops
     **After test 20: the GS-thread host stalls are back-pressure, not defects**
     (see "Current state"): replacing the blocking page upload with a ring copy
     just moved the wait to a ring fence. The GPU is a lap behind at 3x, so
-    upload-path work is off the table. The draw count is the only lever left.
+    upload-path work is off the table.
+    **After the merge test (2026-11-04): batching is capped at ~1 draw per GS
+    transfer (~1000 transfers a frame), so "fewer/larger batches" cannot pay for
+    itself either.** Step 1b as written below is dead; the remaining 3x options
+    are cheaper per-draw state/shader work, cheaper transfers, or 2x.
 1b. **Attack the category that dominates and scales**, in this likely order (if the
     laptop also shows draw-dominated time: fewer/larger draw batches - see which
     DrawKey fields split batches with `PS2X_GS_GPU_STATS`, and the fragment shader
@@ -248,6 +267,7 @@ The cmd copies the test exe beside the installed one and deletes it after.
 | 18 | cheaper FMAC result check + N4 (53d6e8f) | still some stutter in both spots; downtown = Vu1Worker 86-98%; drive-off = ringAlloc fence wait again (GPU a lap behind) |
 | 19 | test-18 exe + `PS2X_GS_GPU_TIMERS=1` at 3x and 2x (`lcs-test19-3x.cmd`, `lcs-test19-2x.cmd`) | draw-dominated; draw 8.7 ms (3x) / 7.1 ms (2x); late 3.97/s (3x) / 2.10/s (2x); 3x bursts GS-thread bound, 2x bursts VU1 bound; top GS-thread stall = `flushPendingUpload` inside `useProgram` |
 | 20 | dirty VRAM pages copied through a stream ring instead of `glNamedBufferSubData` (`e0327c0`, `lcs-test20.cmd`) | **no gain, reverted** (`0083613`): late 3.84/s vs 3.97/s (noise); `ringStalls` 0 -> up to 183/300 presents; the `useProgram` stall moved to `ringAlloc`'s fence wait. The GPU is a lap behind, so this is back-pressure, not an upload defect |
+| 21 | desktop merge test (`PS2X_GS_MERGE_TEST=2`) + coalesced draw timer (`e0cafcd`, `67bcf4f`) | **batching is capped**: 980 draws/frame vs 1086 with every per-draw key field ignored and the upload flush skipped, because `beginTransfer` flushes per GS transfer (~1000/frame). The bindless/per-draw-parameter route cannot pay off; also fixed the per-batch query inflation in `[gs:gputime]` |
 | 18-2x | same exe, `PS2X_GS_SCALE=2` (`lcs-test18-2x.cmd`) | drive-off smooth, slight downtown stutter; late 8.3% -> 3.2%. **The drive-off is the RTX 3050's GPU limit at 3x** (ringAlloc waits = GPU a lap behind) |
 
 Older work (tests 1-12: GPU renderer upload/CLUT/UBO/palette pool/present, frontend
