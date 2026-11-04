@@ -1277,7 +1277,6 @@ void main()
             destroyStreamRing(m_vertexRing);
             destroyStreamRing(m_stagingRing);
             destroyStreamRing(m_uniformRing);
-            destroyStreamRing(m_vramUploadRing);
             if (m_drawParamsBuffer)
                 m_context.gl.glDeleteBuffers(1, &m_drawParamsBuffer);
             m_drawParamsBuffer = 0;
@@ -1288,8 +1287,7 @@ void main()
         {
             std::cerr << "[gs:gpu] draws=" << m_statDraws << " resolves=" << m_statResolves << " loads=" << m_statLoads
                       << " readbacks=" << m_statReadbacks << " clutLoads=" << m_statClutLoads << " repeatUploads=" << m_statRepeatUploads
-                      << " transfers=" << m_statTransfers << " vramUpCalls=" << m_statVramUpCalls
-                      << " vramUpPages=" << m_statVramUpPages << " vramUpBytes=" << m_statVramUpBytes << std::endl;
+                      << " transfers=" << m_statTransfers << std::endl;
             std::cerr << "  time: readback=" << m_timeReadback << " draw=" << m_timeDraw << " present=" << m_timePresent
                       << std::endl;
             for (auto &t : m_targets)
@@ -3358,8 +3356,6 @@ void main()
             return;
         m_pendingUpload = false;
         bufferUpdateBarrier(m_vramShaderWriteSinceUpdate);
-        GL &gl = m_context.gl;
-        uint32_t flushPages = 0, flushBytes = 0, flushFellBack = 0, flushStaged = 0;
         for (uint32_t page = 0; page < 512u;)
         {
             if ((m_pendingUploadPages[page >> 6] & (uint64_t{1} << (page & 63u))) == 0u)
@@ -3370,47 +3366,11 @@ void main()
             uint32_t last = page;
             while (last < 512u && (m_pendingUploadPages[last >> 6] & (uint64_t{1} << (last & 63u))) != 0u)
                 ++last;
-            const size_t offset = static_cast<size_t>(page) * kPageBytes;
-            const size_t bytes = static_cast<size_t>(last - page) * kPageBytes;
-            // Stage, then copy on the GPU. glNamedBufferSubData into the VRAM
-            // mirror makes the driver wait for the GPU to finish reading the old
-            // contents; the copy is queued behind those reads instead (test 19:
-            // that wait was the GS thread's largest single stall, at useProgram).
-            bool staged = false;
-            if (m_streamRing && m_gpu)
-            {
-                bool recreated = false;
-                const size_t ringOffset = ringAlloc(m_vramUploadRing, bytes, static_cast<size_t>(m_ssboAlign),
-                                                    64u << 20, recreated);
-                if (ringOffset != SIZE_MAX)
-                {
-                    std::memcpy(m_vramUploadRing.base + ringOffset, m_vram + offset, bytes);
-                    gl.glCopyNamedBufferSubData(m_vramUploadRing.buffer, m_vramBuffer,
-                                                static_cast<GLintptr>(ringOffset), static_cast<GLintptr>(offset),
-                                                static_cast<GLsizeiptr>(bytes));
-                    staged = true;
-                    ++flushStaged;
-                }
-            }
-            if (!staged)
-            {
-                gl.glNamedBufferSubData(m_vramBuffer, offset, bytes, m_vram + offset);
-                ++flushFellBack;
-            }
-            flushPages += last - page;
-            flushBytes += static_cast<uint32_t>(bytes);
+            m_context.gl.glNamedBufferSubData(m_vramBuffer, page * kPageBytes, (last - page) * kPageBytes,
+                                              m_vram + page * kPageBytes);
             page = last;
         }
         std::fill(std::begin(m_pendingUploadPages), std::end(m_pendingUploadPages), uint64_t{0});
-        // No barrier: the copy is ordered before the later draws in this context.
-        ++m_statVramUpCalls;
-        m_statVramUpPages += flushPages;
-        m_statVramUpBytes += flushBytes;
-        static const bool s_traceVramUp = std::getenv("PS2X_GS_TRACE_VRAMUP") != nullptr;
-        if (s_traceVramUp && (m_statVramUpCalls & 127u) == 0u)
-            std::fprintf(stderr, "[gs:vramup] call=%llu pages=%u bytes=%u runsStaged=%u runsFallback=%u\n",
-                         static_cast<unsigned long long>(m_statVramUpCalls), flushPages, flushBytes, flushStaged,
-                         flushFellBack);
     }
 
     bool Renderer::cpuVramCurrent(uint32_t beginByte, uint32_t endByte) const

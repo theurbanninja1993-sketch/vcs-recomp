@@ -535,11 +535,6 @@ namespace gsgpu
             GLsync fence[8] = {};
         };
         StreamRing m_vertexRing, m_stagingRing, m_uniformRing;
-        // Dirty VRAM pages, staged and copied on the GPU. Writing them straight
-        // into the VRAM mirror with glNamedBufferSubData made the driver block
-        // the render thread until the GPU had finished reading the old contents
-        // (test 19: the biggest single stall on the GS thread, at useProgram).
-        StreamRing m_vramUploadRing;
         // Offset of `bytes` in the ring (aligned, within one segment), or
         // SIZE_MAX if it cannot be mapped. `recreated`: the buffer is new.
         size_t ringAlloc(StreamRing &ring, size_t bytes, size_t align, size_t initialSize, bool &recreated);
@@ -822,8 +817,6 @@ namespace gsgpu
         bool m_cpuTransfer = false; // local->host: served by m_cpu
 
         uint64_t m_statBlurSkipped = 0; // motion-blur draws dropped
-        // Dirty VRAM pages flushed to the mirror (counts, for the perf checks).
-        uint64_t m_statVramUpCalls = 0, m_statVramUpPages = 0, m_statVramUpBytes = 0;
         uint64_t m_statDraws = 0, m_statResolves = 0, m_statLoads = 0, m_statReadbacks = 0, m_statClutLoads = 0, m_statRepeatUploads = 0, m_statClutSkips = 0, m_statClutPoolHits = 0,
                  m_statTransfers = 0;
         const char *m_syncReason = "other";
