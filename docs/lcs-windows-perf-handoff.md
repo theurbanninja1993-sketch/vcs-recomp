@@ -4,29 +4,28 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-## Current state (2026-11-04, test 22 on the stick: GS queue batching, 2x)
+## Current state (2026-11-04, test 22 read: no gain, reverted; 2x stands)
 
-- **Waiting on the owner: test 22 (`lcs-test22.cmd` + `lcs-test22/` on the stick,
-  exe sha256 `9842cf1e830351f218fbe11d2d294a46d412ce700ad4a3d235292a6ab5472b54`).**
-  Same route as test 19, but **at 2x** (the direction the owner chose;
-  `PS2X_GS_SCALE=2` is set in the cmd, and F2 -> Internal resolution -> 2x
-  persists it). Logs: `perf.log`, `port.log`, `gsgpu-sample.txt` + timeline.
-  What to look for: `Vu1Worker` % and late frames against test 18-2x/19-2x, and
-  the worker's stall tags against test 19's.
-- **Change (commit `433d062`):** `enqueueGsWork` staged up to 16 packets and took
-  the GS queue lock once per group instead of once per packet, with the producer
-  buffer pool refilled to 32. Profiled before the change with `eu-stack` on the
-  VU1 worker (desktop, 2x, gameplay, 300 samples): `pthread_mutex_lock`,
-  `lll_lock_wait`, `malloc` and `memcpy` were ~12 % of its samples; after, 8.3 %
-  with no mutex in the top ten. Ordering is unchanged (a non-packet item flushes
-  what came before it) and end-to-end desktop checks only confirm correctness
-  (frames within run-to-run noise, no audio drops), so the laptop decides.
-- **VU1 profile, for the next round (desktop, 2x, gameplay, 300 samples):**
-  `vu1p_99ffa1fa545a1fc6` 30 %, waiting 17-19 %, `processVIF1Data` 7 %,
-  other VU1 programs ~15 %, `memcpy` 4 %, interpreter plumbing (`run`,
-  `advanceTo`, `commitReadyPipelines`) ~7 %. The program is still the largest
-  single item and 2a/2b are measured dead ends, so the remaining work is in the
-  VIF/GIF plumbing and, after that, accepting 2x as it is.
+- **Test 22 (owner's laptop, 2x, `lcs-test22`) -- no gain, reverted (`ce8f4d2`).**
+  The perf log holds **two runs** (it appends; `port.log` keeps only the last).
+  Split by the frame counter reset:
+  - run 2 (warm): 2.81 late/s, `Vu1Worker` mean 73.0, max 100, against test
+    19-2x 2.10 / 65.9 / 100 and test 18-2x 1.94 / 67.9 / 102. No better, and the
+    worker runs 5-13 points higher at matched frames.
+  - run 1 (first after the stick was plugged in): 7.70 late/s with `Vu1Worker`
+    96-98 % -- that is the machine state (cold CPU/boost), not the change: same
+    draws per frame as the warm run.
+  Mechanism: each packet now passes through the staging deque *and* the queue
+  (two container inserts, two moves) to save one uncontended mutex, so the
+  profile win (lock/malloc/memcpy 12 % -> 8.3 % of samples) does not survive
+  contact with the frame. Reverted; the tree is back to `bad99e4`'s renderer
+  and runtime.
+- **Worker micro-optimisation is exhausted for now.** The profile (desktop, 2x)
+  is transform program 30 %, waiting 17-19 %, other VU1 programs ~15 %,
+  `processVIF1Data` 7 %, `memcpy` 4 %, interpreter plumbing ~7 %, locks/malloc
+  8-12 %. 2a/2b are measured dead ends and the plumbing tweak just measured
+  neutral. The next real step would be inside the transform program or its
+  callers, not in this glue.
 
 - **Owner's decision (2026-11-04): run 2x and do the VU1 work (plan step 2);
   revisit the deep 3x renderer project later.** How to get 2x: in game press F2,
@@ -274,6 +273,10 @@ The cmd copies the test exe beside the installed one and deletes it after.
   runsStaged=.. runsFallback=..`, one line per 128 flushes. `runsFallback` > 0
   means the ring path did not take; no lines at all means the deferred page
   upload path never ran in that scene.
+- Run the cmd **once per session** or move `perf.log` aside between runs: the
+  runtime appends to `PS2X_PERF_LOG`, so two runs land in one file and only
+  `port.log` (`>` redirection) is truncated. Test 22's log held two runs; the
+  frame counter reset is the tell.
 - Wine's DLL offsets resolve with `llvm-objdump -d` on the proton DLLs
   (`/usr/share/steam/compatibilitytools.d/proton-cachyos-native/files/lib/wine/x86_64-windows/`).
 
@@ -319,7 +322,7 @@ The cmd copies the test exe beside the installed one and deletes it after.
 | 20 | dirty VRAM pages copied through a stream ring instead of `glNamedBufferSubData` (`e0327c0`, `lcs-test20.cmd`) | **no gain, reverted** (`0083613`): late 3.84/s vs 3.97/s (noise); `ringStalls` 0 -> up to 183/300 presents; the `useProgram` stall moved to `ringAlloc`'s fence wait. The GPU is a lap behind, so this is back-pressure, not an upload defect |
 | 21 | desktop merge test (`PS2X_GS_MERGE_TEST=2`) + coalesced draw timer (`e0cafcd`, `67bcf4f`) | **batching is capped**: 980 draws/frame vs 1086 with every per-draw key field ignored and the upload flush skipped, because `beginTransfer` flushes per GS transfer (~1000/frame). The bindless/per-draw-parameter route cannot pay off; also fixed the per-batch query inflation in `[gs:gputime]` |
 | 2a | N4 CSE per straight-line block in `vu1_recomp.cpp` | **dropped**: bit-exact, but +2% slower (4.84 vs 4.73 us/call). Keeping the normalized values live across instructions costs more in spills than the loads save. Reverted; 2b is the same idea with more pressure |
-| 22 | GS packets handed to the queue in groups of 16 (`433d062`, `lcs-test22.cmd`, 2x) | waiting for the owner: worker profile says lock/malloc/memcpy 12% -> 8.3% of its samples, no mutex in the top ten |
+| 22 | GS packets handed to the queue in groups of 16 (`433d062`, `lcs-test22.cmd`, 2x) | **no gain, reverted** (`ce8f4d2`): warm run 2.81 late/s vs 2.10 (test 19-2x), worker 5-13 points higher at matched frames. Two inserts per packet to save one mutex is a wash; the profile win does not reach the frame |
 | 18-2x | same exe, `PS2X_GS_SCALE=2` (`lcs-test18-2x.cmd`) | drive-off smooth, slight downtown stutter; late 8.3% -> 3.2%. **The drive-off is the RTX 3050's GPU limit at 3x** (ringAlloc waits = GPU a lap behind) |
 
 Older work (tests 1-12: GPU renderer upload/CLUT/UBO/palette pool/present, frontend
