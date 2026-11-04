@@ -631,6 +631,12 @@ else()
     target_include_directories(ps2EntryRunner PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xBuilder/include
     )
+    # The ISO reader pulls in windows.h on Windows, whose wingdi Rectangle
+    # collides with raylib's when a unity build puts them in one translation unit.
+    set_source_files_properties(
+        src/lib/ps2_disc_prepare.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xBuilder/src/ps2x_iso9660.cpp
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 endif()
 
 if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
