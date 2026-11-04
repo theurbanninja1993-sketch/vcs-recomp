@@ -30,7 +30,16 @@ the GPU is a full 64 MB lap behind); at 2x it is smooth and lateness drops
     `lcs-test19-2x.cmd`). Timers add ~2300 query calls/frame, so judge proportions, not
     absolute fps. The October run (before shared present etc.) showed transfer ~7 ms
     and present ~8 ms per present - check whether that is still so.
-1b. **Attack the category that dominates and scales**, in this likely order:
+    Desktop (RX 9070 XT, LCS apartment scene, `lcs_drive2.sh` + `PS2X_GS_GPU_TIMERS=1`),
+    ms/present: 1x draw 3.75 resolve 0.50 | 2x draw 4.15 resolve 0.55 | 3x draw 5.0
+    resolve 0.67; load/feedback/transfer/present ~0. So draws dominate and are mostly
+    a per-draw cost (~1000 draws/frame, `gsDraws` ~58k/s), not fill - but the timers
+    add a query per batch, which inflates that. Laptop runs (test 19 at 3x and 2x on the
+    stick) pending.
+1b. **Attack the category that dominates and scales**, in this likely order (if the
+    laptop also shows draw-dominated time: fewer/larger draw batches - see which
+    DrawKey fields split batches with `PS2X_GS_GPU_STATS`, and the fragment shader
+    cost at 3x):
     - `feedback` (`Renderer::feedbackCopy`): copies the whole render target at
       scale^2 (width*scale x usedRows*scale) every time a draw samples the framebuffer
       it renders to. Copy only the rows/rect the draw samples (the draw's UV bounds are
@@ -167,6 +176,7 @@ The cmd copies the test exe beside the installed one and deletes it after.
 | 16 | sampler timeline (run twice) | drive-off = ringAlloc fence wait; not shader cache |
 | 17 | grow stream rings instead of waiting | **worse**, reverted (RSS +0.8 GB, lateness same) |
 | 18 | cheaper FMAC result check + N4 (53d6e8f) | still some stutter in both spots; downtown = Vu1Worker 86-98%; drive-off = ringAlloc fence wait again (GPU a lap behind) |
+| 19 | test-18 exe + `PS2X_GS_GPU_TIMERS=1` at 3x and 2x (`lcs-test19-3x.cmd`, `lcs-test19-2x.cmd`) | waiting for the owner |
 | 18-2x | same exe, `PS2X_GS_SCALE=2` (`lcs-test18-2x.cmd`) | drive-off smooth, slight downtown stutter; late 8.3% -> 3.2%. **The drive-off is the RTX 3050's GPU limit at 3x** (ringAlloc waits = GPU a lap behind) |
 
 Older work (tests 1-12: GPU renderer upload/CLUT/UBO/palette pool/present, frontend
