@@ -4,6 +4,8 @@ State as of 2026-10-18 (`vcs-bringup` is the tip the `release` branch players bu
 from was cut at, tagged `stories-v0.1.6`; the launcher is its own repo at `4fb059a` =
 `v0.1.21`). Read this before changing anything. A reviewer will check work against it.
 
+**LCS Windows performance work (2026-10/11): see `docs/lcs-windows-perf-handoff.md`** - current state, the owner's test loop, and what to do next.
+
 ## 2026-10-18 night (Claude): making the Windows build actually run - five bugs
 
 The owner worked through the Windows build story with me, one report at a time. Every
