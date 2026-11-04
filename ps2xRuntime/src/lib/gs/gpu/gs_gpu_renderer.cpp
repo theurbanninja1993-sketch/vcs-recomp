@@ -3284,7 +3284,18 @@ void main()
         if (pixels == 0u)
             return;
         const uint32_t streamBytes = bits == 4u ? (pixels + 1u) / 2u : pixels * (bits / 8u);
-        flushBatch();
+        // Diagnostic (PS2X_GS_MERGE_TEST=2): skip the ordering flush so draws can
+        // merge across the upload, which is what a per-draw texture-parameter
+        // renderer could do when the uploads land outside the pending draws'
+        // textures. Wrong picture by design; only the draw count and GPU timers
+        // are meaningful.
+        static const int s_mergeTest = []()
+        {
+            const char *env = std::getenv("PS2X_GS_MERGE_TEST");
+            return env ? std::atoi(env) : 0;
+        }();
+        if (s_mergeTest < 2)
+            flushBatch();
         const auto &buf = m_transfer.bitbltbuf;
         uint32_t begin = 0, end = 0;
         bufferRange(buf.dbp, buf.dbw, static_cast<uint32_t>(m_transfer.trxpos.dsay) + m_transfer.trxreg.rrh, buf.dpsm,
