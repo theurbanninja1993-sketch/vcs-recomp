@@ -4,8 +4,29 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-## Current state (2026-11-04, draw batching measured: not viable)
+## Current state (2026-11-04, direction set: 2x + VU1; 3x project parked)
 
+- **Owner's decision (2026-11-04): run 2x and do the VU1 work (plan step 2);
+  revisit the deep 3x renderer project later.** How to get 2x: in game press F2,
+  set **Internal resolution = 2x**; it persists as `internal_scale=2` in
+  `settings.ini`. `Auto` is window-driven (1080p -> 3x) and is left alone - the
+  owner asked for 2x, not for a new GPU-class heuristic, and a bad heuristic
+  would cap fast machines too. (Idea for later: cap Auto by measured frame time
+  rather than by GPU name.)
+- **Parked for later, with the evidence:** the deep 3x renderer project. It needs
+  (1) transfer deferral with a dependency analysis - does the uploaded range
+  overlap what pending draws read - so batches can span transfers, (2) per-draw
+  parameters in one buffer bound once per frame (the step-1 failure was the
+  per-batch rebind), (3) per-draw texture-source decisions. The merge test says
+  (2)+(3) alone are capped at ~10%; (1) is the gate.
+- **VU1 baseline (desktop, `taskset -c 3`, 10 passes, 2026-11-04):**
+  `vu1_replay` on `logs/vu1-lcs-gameplay.bin` gives `mismatches=0`,
+  `gifHash=38ed53807e0afe53` (10 passes), `vu1Only 4.69-4.78 us/call`;
+  1 pass gives `a0beffc3f790ba6e` / 5.70 us/record.
+  `vu1-lcs-baseline.bin` gives `5ddabba3f6761061` / 6.15 us/record. Program
+  `0x30` (`vu1p_99ffa1fa545a1fc6`) is 93.9% of calls with 6.25 us/call.
+  Program set: `/mnt/2TBSSD/tmp/claude-vcs/lcs-vu-avx`. Any generator change must
+  keep every capture `mismatches=0` with the same 1-pass hash.
 - **The draw count cannot be reduced by merging (desktop merge test).** With
   `PS2X_GS_MERGE_TEST=2` the batch key ignores every per-draw value *and* the
   upload-ordering flush is skipped, so consecutive draws would merge if anything
@@ -15,9 +36,7 @@ VCS Windows port. Updated as work lands; newest state first.
   between the draws before it and the draws after it, and only the later ones may
   read the new data, so a batch can never span it. **Step 1b (fewer/larger
   batches via per-draw parameters or bindless) is capped at ~1 draw per transfer
-  and is not worth building.** Further needs transfer deferral with a dependency
-  analysis (does the uploaded range overlap what pending draws read?) - a
-  renderer research project.
+  and is not worth building.**
 - **Timer fix (commit `e0cafcd`).** `[gs:gputime]` opened a query pair per batch;
   at ~1000 batches a frame that inflated `draw` by about as much as the draws.
   Consecutive draws now share one span (the next category or the frame end closes
@@ -43,18 +62,15 @@ VCS Windows port. Updated as work lands; newest state first.
   measurements cannot yet separate from the draws themselves, (b) cheaper
   transfers (the ~1000 a frame at ~6.4 MB) - each one also costs a batch break -
   and (c) rendering at 2x (where the GPU has room and VU1 is the limiter).
-- **Idle (2026-11-04, OpenCode; test 20 read and the batching question settled).**
-  Branch `stories`, no build claimed. Area: `gs_gpu_renderer.{cpp,h}` and this
-  document; nothing else touched. Next depends on the owner's choice below.
-- **Decision for the owner.** 3x on this laptop is GPU-bound and the renderer
-  cannot reduce the draw count (see the batching result above), so a locked 60 at
-  3x needs one of:
-  - **2x instead** (lateness 2.10/s vs 3.97/s in test 19), then Step 2 (VU1,
-    bit-exact, bounded) to take the remaining downtown bursts;
-  - **the deep renderer route** (transfer deferral with a dependency analysis,
-    per-draw parameters, texture cache) - days to weeks, uncertain, and the
-    measurements say the easy half of it is capped;
-  - **stop performance work** and keep the current 3x build.
+- **In progress (2026-11-04, OpenCode): plan step 2, VU1.** Branch `stories`.
+  Claimed files: `ps2xRuntime/tools/vu1_recomp.cpp`,
+  `ps2xRuntime/src/lib/vu/ps2_vu1_jit.h`, the regenerated VU1 program set,
+  `gs_gpu_renderer.{cpp,h}` (only if a renderer hook is needed) and this
+  document. Baseline above; first change is 2a (N4 CSE inside a straight-line
+  block), then 2b (VF registers in locals per block) if 2a pays.
+  Validation per change: `vu1_replay` bit-exact on all captures (1-pass hashes
+  above), `taskset -c 3` A/B against a saved old binary, then a desktop run, then
+  a laptop test.
 - **Test 19 result (owner's laptop, test-18 exe + `PS2X_GS_GPU_TIMERS=1`,
   3x and 2x, `lcs-test19-3x` / `lcs-test19-2x` on the stick).** Answer to 1a:
   in gameplay the GPU time is **draw-dominated, and draw barely scales with
