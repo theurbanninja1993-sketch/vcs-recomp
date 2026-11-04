@@ -2540,7 +2540,8 @@ void main()
         }
         gpuMark(GpuWork::Draw);
         gl.glDrawArrays(GL_TRIANGLES, m_firstVertex, static_cast<GLsizei>(m_vertices.size()));
-        gpuEnd();
+        // The draw span stays open: the next draw adds to it, and any other
+        // category (or the frame end) closes it.
         if (m_maskEnabled && m_drawColor != nullptr)
         {
             // An overlay marks itself; a copy of another target carries that
@@ -2671,6 +2672,57 @@ void main()
         }
         if (state.prim.fge)
             key.fogColor = state.fogR | (state.fogG << 8) | (state.fogB << 16);
+        // Diagnostic only (PS2X_GS_MERGE_TEST): build the key as if every
+        // per-draw value could come from the per-draw parameter table, so only
+        // framebuffer state, scissor and depth decide a batch. The picture is
+        // wrong by design - the point is the draw count and GPU timers, which
+        // say what a real per-draw-parameter renderer could save.
+        static const int s_mergeTest = []()
+        {
+            const char *env = std::getenv("PS2X_GS_MERGE_TEST");
+            return env ? std::atoi(env) : 0;
+        }();
+        if (s_mergeTest >= 1)
+        {
+            key.fbmsk = 0;
+            key.zmask = 0;
+            key.zte = 0;
+            key.test = 0;
+            key.alpha = 0;
+            key.fba = 0;
+            key.tme = 0;
+            key.fge = 0;
+            key.abe = 0;
+            key.pabe = 0;
+            key.tbp0 = 0;
+            key.tbw = 0;
+            key.tpsm = 0;
+            key.tw = 0;
+            key.th = 0;
+            key.tcc = 0;
+            key.tfx = 0;
+            key.cbp = 0;
+            key.cpsm = 0;
+            key.csm = 0;
+            key.csa = 0;
+            key.clutVersion = 0;
+            key.ta0 = 0;
+            key.ta1 = 0;
+            key.aem = 0;
+            key.linear = 0;
+            key.fogColor = 0;
+            key.clamp = 0;
+            key.tex1 = 0;
+            if (s_mergeTest >= 2)
+            {
+                // Also merge across scissor and depth-target changes: those need
+                // a shader-side scissor and a per-draw depth target to be real,
+                // so this level is a pure upper bound.
+                key.scissor[0] = key.scissor[1] = key.scissor[2] = key.scissor[3] = 0;
+                key.zBlock = 0;
+                key.zPsm = 0;
+            }
+        }
         return key;
     }
 
@@ -5641,6 +5693,12 @@ void main()
     {
         if (!m_gpuTimers)
             return;
+        // Consecutive draws share one span. A query pair per draw costs about
+        // as much GPU time as the draw itself at ~1000 draws a frame, which
+        // made `draw` in the [gs:gputime] line meaningless (test 19/20 read
+        // 8-12 ms on the laptop while merging draws changed nothing).
+        if (m_gpuQueryOpen && m_gpuOpenWork == work && work == GpuWork::Draw)
+            return;
         GL &gl = m_context.gl;
         if (m_gpuQueryOpen)
             gl.glEndQuery(GL_TIME_ELAPSED);
@@ -5654,6 +5712,7 @@ void main()
             gl.glGenQueries(1, &query);
         gl.glBeginQuery(GL_TIME_ELAPSED, query);
         m_gpuQueryOpen = true;
+        m_gpuOpenWork = work;
         m_gpuMarks.push_back({query, work});
     }
 
@@ -5663,6 +5722,7 @@ void main()
             return;
         m_context.gl.glEndQuery(GL_TIME_ELAPSED);
         m_gpuQueryOpen = false;
+        m_gpuOpenWork = GpuWork::Idle;
     }
 
     void Renderer::gpuTimersFrameEnd()

@@ -498,6 +498,7 @@ namespace gsgpu
         void gpuMark(GpuWork work);
         void gpuEnd();
         bool m_gpuQueryOpen = false;
+        GpuWork m_gpuOpenWork = GpuWork::Idle;
         void gpuTimersFrameEnd();
         bool m_gpuTimers = false;
         GpuWork m_gpuWork = GpuWork::Idle;
