@@ -4,26 +4,30 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-## Current state (2026-11-04, test 20 on the stick)
+## Current state (2026-11-04, test 20 read: negative, reverted)
 
-- **Waiting on the owner: test 20 (`lcs-test20.cmd` + `lcs-test20/` on the stick,
-  exe sha256 `17043237f11460d21d63f8f68907d72641e097e009a39f9bb14a427e6d4c522b`).**
-  Same route as test 19 at 3x with `PS2X_GS_GPU_TIMERS=1`,
-  `PS2X_GSGPU_SAMPLE` and now `PS2X_GS_TRACE_VRAMUP=1`. Two runs would be better
-  than one but one is enough to see whether the `pendingUpload` stall is gone
-  (compare `gsgpu-sample.txt.timeline` against test 19's) and whether late
-  frames move.
-- **Change (commit `e0327c0`, merged to `release-native-windows`):** dirty VRAM
-  pages are staged in a fenced stream ring and copied with
-  `glCopyNamedBufferSubData` instead of `glNamedBufferSubData` into the VRAM
-  mirror. `PS2X_GS_STREAM_RING=0` restores the old blocking path for an A/B.
-  Why: the game defers and flushes texture pages ~400 times a frame
-  (`PS2X_GS_TRACE_VRAMUP` count on the desktop: ~2.3 M flushes in ~97 s), and
-  test 19's samples put the GS thread's largest single stall at `useProgram`
-  right after that flush. Desktop checks: GPU timers unchanged (draw 5.1-5.4 ms,
-  `ringStalls=0`), apartment scene differs from the previous binary no more than
-  two runs of the previous binary differ from each other, and the Windows exe
-  runs under Wine to gameplay (frame 4681, no errors, all flushes staged).
+- **Test 20 (owner's laptop, 3x, `lcs-test20` on the stick) — no gain, reverted.**
+  Lateness 3.84/s (284 late, peak 32/60) against test 19's 3.97/s (341, peak
+  34/60): within run noise. The cause is now clear from the same logs:
+  - `ringStalls` went from **0 in every record (test 19)** to 1, 101, 37, 41,
+    183 in the gameplay records, and the sampler's top `pendingUpload` caller
+    moved from `useProgram` (test 19) to **`ringAlloc +0x1c1`** — the
+    `glClientWaitSync` on segment entry. So the driver wait was replaced by a
+    ring wait, not removed. RSS 1245 -> 1327 MB.
+  - Read: ~400 page flushes a frame (≈6.4 MB) cannot be staged ahead of a GPU
+    that is a full lap behind. **The `useProgram` stall in test 19 was
+    back-pressure from the GPU, not an upload defect.** Any upload mechanism
+    that must touch GPU-resident VRAM will wait when the GPU is behind.
+  - Reverted in `0083613` (revert of `e0327c0`); `stories` is back to the test-18
+    renderer. Test 20 is withdrawn; **the test-18 exe remains the best build.**
+- **What this means for the plan.** Step 1b's premise was "make the GPU wait
+  cheaper"; the waits are the GPU being saturated. At 3x the GPU does
+  draw 8-12 ms + resolve ~2 ms of a 16.7 ms budget with ~1000-1250 draws a
+  frame, so the only lever left on the count is merging draws, i.e. the
+  per-draw-parameter + bindless route. Everything else in the GS thread is
+  spread thin (`upload` ~20 % of work samples, `clut` ~5 %, `flushBatch`/
+  `submit`/`drawState` ~15 %, `replacement` ~4 %); trimming any of them does
+  not move a GPU-bound frame.
 - **In progress (2026-11-04, OpenCode, taking over from Claude at the owner's
   request).** Branch `stories`; owned files for this task:
   `ps2xRuntime/src/lib/gs/gpu/gs_gpu_renderer.cpp`,
@@ -93,9 +97,11 @@ the GPU is a full 64 MB lap behind); at 2x it is smooth and lateness drops
     add a query per batch, which inflates that. **Laptop runs (test 19 at 3x and 2x)
     are in "Current state": draw-dominated as well, draw only ~1.2x from 2x to 3x,
     resolve steady at ~2 ms, everything else negligible.** So no work on
-    `feedback`/`transfer`/`present`; the live items are the draw count and the
-    GS-thread host stalls (VRAM page uploads blocking in `useProgram`, CLUT loads,
-    compute uploads).
+    `feedback`/`transfer`/`present`; the draw count is the live item.
+    **After test 20: the GS-thread host stalls are back-pressure, not defects**
+    (see "Current state"): replacing the blocking page upload with a ring copy
+    just moved the wait to a ring fence. The GPU is a lap behind at 3x, so
+    upload-path work is off the table. The draw count is the only lever left.
 1b. **Attack the category that dominates and scales**, in this likely order (if the
     laptop also shows draw-dominated time: fewer/larger draw batches - see which
     DrawKey fields split batches with `PS2X_GS_GPU_STATS`, and the fragment shader
@@ -241,7 +247,7 @@ The cmd copies the test exe beside the installed one and deletes it after.
 | 17 | grow stream rings instead of waiting | **worse**, reverted (RSS +0.8 GB, lateness same) |
 | 18 | cheaper FMAC result check + N4 (53d6e8f) | still some stutter in both spots; downtown = Vu1Worker 86-98%; drive-off = ringAlloc fence wait again (GPU a lap behind) |
 | 19 | test-18 exe + `PS2X_GS_GPU_TIMERS=1` at 3x and 2x (`lcs-test19-3x.cmd`, `lcs-test19-2x.cmd`) | draw-dominated; draw 8.7 ms (3x) / 7.1 ms (2x); late 3.97/s (3x) / 2.10/s (2x); 3x bursts GS-thread bound, 2x bursts VU1 bound; top GS-thread stall = `flushPendingUpload` inside `useProgram` |
-| 20 | dirty VRAM pages copied through a stream ring instead of `glNamedBufferSubData` (`e0327c0`, `lcs-test20.cmd`) | waiting for the owner |
+| 20 | dirty VRAM pages copied through a stream ring instead of `glNamedBufferSubData` (`e0327c0`, `lcs-test20.cmd`) | **no gain, reverted** (`0083613`): late 3.84/s vs 3.97/s (noise); `ringStalls` 0 -> up to 183/300 presents; the `useProgram` stall moved to `ringAlloc`'s fence wait. The GPU is a lap behind, so this is back-pressure, not an upload defect |
 | 18-2x | same exe, `PS2X_GS_SCALE=2` (`lcs-test18-2x.cmd`) | drive-off smooth, slight downtown stutter; late 8.3% -> 3.2%. **The drive-off is the RTX 3050's GPU limit at 3x** (ringAlloc waits = GPU a lap behind) |
 
 Older work (tests 1-12: GPU renderer upload/CLUT/UBO/palette pool/present, frontend
