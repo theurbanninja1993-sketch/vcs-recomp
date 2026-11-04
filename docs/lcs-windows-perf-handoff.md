@@ -4,7 +4,29 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-## Current state (2026-11-04, direction set: 2x + VU1; 3x project parked)
+## Current state (2026-11-04, test 22 on the stick: GS queue batching, 2x)
+
+- **Waiting on the owner: test 22 (`lcs-test22.cmd` + `lcs-test22/` on the stick,
+  exe sha256 `9842cf1e830351f218fbe11d2d294a46d412ce700ad4a3d235292a6ab5472b54`).**
+  Same route as test 19, but **at 2x** (the direction the owner chose;
+  `PS2X_GS_SCALE=2` is set in the cmd, and F2 -> Internal resolution -> 2x
+  persists it). Logs: `perf.log`, `port.log`, `gsgpu-sample.txt` + timeline.
+  What to look for: `Vu1Worker` % and late frames against test 18-2x/19-2x, and
+  the worker's stall tags against test 19's.
+- **Change (commit `433d062`):** `enqueueGsWork` staged up to 16 packets and took
+  the GS queue lock once per group instead of once per packet, with the producer
+  buffer pool refilled to 32. Profiled before the change with `eu-stack` on the
+  VU1 worker (desktop, 2x, gameplay, 300 samples): `pthread_mutex_lock`,
+  `lll_lock_wait`, `malloc` and `memcpy` were ~12 % of its samples; after, 8.3 %
+  with no mutex in the top ten. Ordering is unchanged (a non-packet item flushes
+  what came before it) and end-to-end desktop checks only confirm correctness
+  (frames within run-to-run noise, no audio drops), so the laptop decides.
+- **VU1 profile, for the next round (desktop, 2x, gameplay, 300 samples):**
+  `vu1p_99ffa1fa545a1fc6` 30 %, waiting 17-19 %, `processVIF1Data` 7 %,
+  other VU1 programs ~15 %, `memcpy` 4 %, interpreter plumbing (`run`,
+  `advanceTo`, `commitReadyPipelines`) ~7 %. The program is still the largest
+  single item and 2a/2b are measured dead ends, so the remaining work is in the
+  VIF/GIF plumbing and, after that, accepting 2x as it is.
 
 - **Owner's decision (2026-11-04): run 2x and do the VU1 work (plan step 2);
   revisit the deep 3x renderer project later.** How to get 2x: in game press F2,
@@ -64,13 +86,12 @@ VCS Windows port. Updated as work lands; newest state first.
   and (c) rendering at 2x (where the GPU has room and VU1 is the limiter).
 - **In progress (2026-11-04, OpenCode): plan step 2, VU1.** Branch `stories`.
   Claimed files: `ps2xRuntime/tools/vu1_recomp.cpp`,
-  `ps2xRuntime/src/lib/vu/ps2_vu1_jit.h`, the regenerated VU1 program set,
-  `gs_gpu_renderer.{cpp,h}` (only if a renderer hook is needed) and this
-  document. Baseline above; first change is 2a (N4 CSE inside a straight-line
-  block), then 2b (VF registers in locals per block) if 2a pays.
-  Validation per change: `vu1_replay` bit-exact on all captures (1-pass hashes
-  above), `taskset -c 3` A/B against a saved old binary, then a desktop run, then
-  a laptop test.
+  `ps2xRuntime/src/lib/vu/ps2_vu1_jit.h`, `ps2xRuntime/src/lib/ps2_memory.cpp`,
+  `ps2xRuntime/include/runtime/ps2_memory.h`, the regenerated VU1 program set and
+  this document. 2a is measured and dropped; the GS-queue batching (`433d062`) is
+  the current laptop test. Validation per change: `vu1_replay` bit-exact on all
+  captures (1-pass hashes above) for generator work, a desktop run with
+  screenshots for runtime work, then a laptop test at 2x.
 - **Test 19 result (owner's laptop, test-18 exe + `PS2X_GS_GPU_TIMERS=1`,
   3x and 2x, `lcs-test19-3x` / `lcs-test19-2x` on the stick).** Answer to 1a:
   in gameplay the GPU time is **draw-dominated, and draw barely scales with
@@ -297,7 +318,8 @@ The cmd copies the test exe beside the installed one and deletes it after.
 | 19 | test-18 exe + `PS2X_GS_GPU_TIMERS=1` at 3x and 2x (`lcs-test19-3x.cmd`, `lcs-test19-2x.cmd`) | draw-dominated; draw 8.7 ms (3x) / 7.1 ms (2x); late 3.97/s (3x) / 2.10/s (2x); 3x bursts GS-thread bound, 2x bursts VU1 bound; top GS-thread stall = `flushPendingUpload` inside `useProgram` |
 | 20 | dirty VRAM pages copied through a stream ring instead of `glNamedBufferSubData` (`e0327c0`, `lcs-test20.cmd`) | **no gain, reverted** (`0083613`): late 3.84/s vs 3.97/s (noise); `ringStalls` 0 -> up to 183/300 presents; the `useProgram` stall moved to `ringAlloc`'s fence wait. The GPU is a lap behind, so this is back-pressure, not an upload defect |
 | 21 | desktop merge test (`PS2X_GS_MERGE_TEST=2`) + coalesced draw timer (`e0cafcd`, `67bcf4f`) | **batching is capped**: 980 draws/frame vs 1086 with every per-draw key field ignored and the upload flush skipped, because `beginTransfer` flushes per GS transfer (~1000/frame). The bindless/per-draw-parameter route cannot pay off; also fixed the per-batch query inflation in `[gs:gputime]` |
-| 22 | 2a: N4 CSE per straight-line block in `vu1_recomp.cpp` | **dropped**: bit-exact, but +2% slower (4.84 vs 4.73 us/call). Keeping the normalized values live across instructions costs more in spills than the loads save. Reverted; next is 2c (VIF unpack / GIF hand-off), since 2b is the same idea with more pressure |
+| 2a | N4 CSE per straight-line block in `vu1_recomp.cpp` | **dropped**: bit-exact, but +2% slower (4.84 vs 4.73 us/call). Keeping the normalized values live across instructions costs more in spills than the loads save. Reverted; 2b is the same idea with more pressure |
+| 22 | GS packets handed to the queue in groups of 16 (`433d062`, `lcs-test22.cmd`, 2x) | waiting for the owner: worker profile says lock/malloc/memcpy 12% -> 8.3% of its samples, no mutex in the top ten |
 | 18-2x | same exe, `PS2X_GS_SCALE=2` (`lcs-test18-2x.cmd`) | drive-off smooth, slight downtown stutter; late 8.3% -> 3.2%. **The drive-off is the RTX 3050's GPU limit at 3x** (ringAlloc waits = GPU a lap behind) |
 
 Older work (tests 1-12: GPU renderer upload/CLUT/UBO/palette pool/present, frontend
