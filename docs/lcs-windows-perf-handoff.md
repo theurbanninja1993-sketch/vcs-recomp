@@ -43,11 +43,18 @@ VCS Windows port. Updated as work lands; newest state first.
   measurements cannot yet separate from the draws themselves, (b) cheaper
   transfers (the ~1000 a frame at ~6.4 MB) - each one also costs a batch break -
   and (c) rendering at 2x (where the GPU has room and VU1 is the limiter).
-- **In progress (2026-11-04, OpenCode, taking over from Claude at the owner's
-  request).** Branch `stories`; owned files for this task:
-  `ps2xRuntime/src/lib/gs/gpu/gs_gpu_renderer.cpp`,
-  `ps2xRuntime/include/runtime/gs/gpu/gs_gpu_renderer.h`, this document, and
-  `build/` use in `/mnt/2TBSSD/tmp/claude-vcs/stories-lcs`. No other files.
+- **Idle (2026-11-04, OpenCode; test 20 read and the batching question settled).**
+  Branch `stories`, no build claimed. Area: `gs_gpu_renderer.{cpp,h}` and this
+  document; nothing else touched. Next depends on the owner's choice below.
+- **Decision for the owner.** 3x on this laptop is GPU-bound and the renderer
+  cannot reduce the draw count (see the batching result above), so a locked 60 at
+  3x needs one of:
+  - **2x instead** (lateness 2.10/s vs 3.97/s in test 19), then Step 2 (VU1,
+    bit-exact, bounded) to take the remaining downtown bursts;
+  - **the deep renderer route** (transfer deferral with a dependency analysis,
+    per-draw parameters, texture cache) - days to weeks, uncertain, and the
+    measurements say the easy half of it is capped;
+  - **stop performance work** and keep the current 3x build.
 - **Test 19 result (owner's laptop, test-18 exe + `PS2X_GS_GPU_TIMERS=1`,
   3x and 2x, `lcs-test19-3x` / `lcs-test19-2x` on the stick).** Answer to 1a:
   in gameplay the GPU time is **draw-dominated, and draw barely scales with
