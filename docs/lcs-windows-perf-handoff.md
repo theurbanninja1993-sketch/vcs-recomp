@@ -108,7 +108,8 @@ The cmd copies the test exe beside the installed one and deletes it after.
 | 15 | `GSDrawState` compared member-wise (memcmp saw padding garbage on Windows: a state change per primitive) | cutscene fixed |
 | 16 | sampler timeline (run twice) | drive-off = ringAlloc fence wait; not shader cache |
 | 17 | grow stream rings instead of waiting | **worse**, reverted (RSS +0.8 GB, lateness same) |
-| 18 | cheaper FMAC result check + N4 (53d6e8f) | waiting for the owner |
+| 18 | cheaper FMAC result check + N4 (53d6e8f) | still some stutter in both spots; downtown = Vu1Worker 86-98%; drive-off = ringAlloc fence wait again (GPU a lap behind) |
+| 18-2x | same exe, `PS2X_GS_SCALE=2` (`lcs-test18-2x.cmd`) | waiting: does the drive-off go away at 2x (= GPU limit)? |
 
 Older work (tests 1-12: GPU renderer upload/CLUT/UBO/palette pool/present, frontend
 batching) is in the commit log and `docs/gpu-renderer.md`.
