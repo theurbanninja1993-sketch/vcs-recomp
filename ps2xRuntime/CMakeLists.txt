@@ -620,6 +620,17 @@ else()
     add_executable(ps2EntryRunner
         ${RUNNER_SRC_FILES}
     )
+
+    # RecompLauncher's setup step (`--prepare`): unpack the player's own disc
+    # image into game/ before the first start. Reuses the builder's ISO9660
+    # reader, so an .iso, .bin/.cue or (when built with it) .chd both work.
+    target_sources(ps2EntryRunner PRIVATE
+        src/lib/ps2_disc_prepare.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xBuilder/src/ps2x_iso9660.cpp
+    )
+    target_include_directories(ps2EntryRunner PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xBuilder/include
+    )
 endif()
 
 if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
