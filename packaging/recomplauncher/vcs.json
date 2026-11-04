@@ -1,0 +1,111 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Grand Theft Auto: Vice City Stories",
+  "repo": "theurbanninja1993-sketch/vcs-recomp",
+  "game": {
+    "kind": "iso",
+    "label": "Your own Vice City Stories disc image (.iso), USA release, serial SLUS-215.90.",
+    "check": { "iso9660": "SLUS_215.90" }
+  },
+  "prepare": {
+    "program": ["ps2EntryRunner.exe", "ps2EntryRunner"],
+    "args": ["--prepare", "--game", "{game}"],
+    "label": "Unpacking your disc (about 2 GB)",
+    "timeout": 1800
+  },
+  "start": {
+    "program": ["ps2EntryRunner.exe", "ps2EntryRunner"]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        { "path": "{install}/config/settings.ini", "if": "{install}/portable.txt" },
+        { "path": "{config}/ps2recomp/settings.ini" }
+      ],
+      "new": {
+        "internal_scale": "1",
+        "display_mode": "0",
+        "aspect": "0",
+        "vsync": "1",
+        "motion_blur": "0",
+        "show_fps": "0"
+      }
+    }
+  ],
+  "settings": [
+    {
+      "id": "resolution",
+      "label": "Internal resolution",
+      "help": "What the game draws at, before it is fitted to your screen. Auto follows the window; 1x is the console's own 640x448 and the lightest.",
+      "choices": [
+        { "label": "Auto", "set": { "internal_scale": "0" } },
+        { "label": "1x (console)", "set": { "internal_scale": "1" } },
+        { "label": "2x", "set": { "internal_scale": "2" } },
+        { "label": "3x", "set": { "internal_scale": "3" } }
+      ],
+      "defaults": { "internal_scale": "1" }
+    },
+    {
+      "id": "window",
+      "label": "Window",
+      "help": "Fullscreen covers your screen without changing its mode. Exclusive gives the game the screen to itself.",
+      "choices": [
+        { "label": "Windowed", "set": { "display_mode": "0" } },
+        { "label": "Fullscreen", "set": { "display_mode": "1" } },
+        { "label": "Exclusive", "set": { "display_mode": "2" } }
+      ],
+      "defaults": { "display_mode": "0" }
+    },
+    {
+      "id": "vsync",
+      "label": "V-Sync",
+      "help": "Keeps the picture from tearing by waiting for the screen. Turn it off only if the game feels late.",
+      "choices": [
+        { "label": "On", "set": { "vsync": "1" } },
+        { "label": "Off", "set": { "vsync": "0" } }
+      ],
+      "defaults": { "vsync": "1" }
+    },
+    {
+      "id": "motion_blur",
+      "label": "Motion blur",
+      "help": "The trail the game adds when the camera turns. Off is sharper and costs a little less.",
+      "choices": [
+        { "label": "As on console", "set": { "motion_blur": "0" } },
+        { "label": "Off", "set": { "motion_blur": "1" } }
+      ],
+      "defaults": { "motion_blur": "0" }
+    },
+    {
+      "id": "aspect",
+      "label": "Aspect ratio",
+      "help": "4:3 is how the PlayStation 2 drew it. 16:9 pairs with the game's own widescreen option in its display menu.",
+      "choices": [
+        { "label": "4:3", "set": { "aspect": "0" } },
+        { "label": "16:9", "set": { "aspect": "1" } },
+        { "label": "Stretch", "set": { "aspect": "2" } }
+      ],
+      "defaults": { "aspect": "0" }
+    },
+    {
+      "id": "fps",
+      "label": "Show FPS",
+      "help": "The frame rate over the picture.",
+      "choices": [
+        { "label": "Off", "set": { "show_fps": "0" } },
+        { "label": "On", "set": { "show_fps": "1" } }
+      ],
+      "defaults": { "show_fps": "0" }
+    }
+  ],
+  "saves": [
+    "{install}/mc0",
+    "{install}/mc1",
+    "{install}/config/settings.ini",
+    "{install}/config/achievements.unlocked",
+    "{install}/config/achievements.state"
+  ]
+}
