@@ -1959,12 +1959,31 @@ bool PS2Memory::deferGsWork() const
 void PS2Memory::enqueueGsWork(GsWorkItem &&item)
 {
     item.streamPos = t_streamPos;
+    const bool urgent = item.kind != GsWorkItem::Kind::Packet;
+    m_gsStaged.push_back(std::move(item));
+    // Taking the queue lock (and recomputing the wake) once per packet was a
+    // measurable part of the VU1 worker (profiled 2026-11-04: pthread_mutex_lock,
+    // lll_lock_wait and malloc together ~8% of its samples). Hand a few packets
+    // over per lock instead; the frontend waits at most a millisecond for
+    // anything below its wake batch anyway (gsFrontendLoop), so this adds only
+    // those packets' worth of latency. Order is preserved: a non-packet item
+    // (BatchEnd, FlushMaskedPath3) flushes what came before it.
+    constexpr size_t kStagePackets = 16u;
+    if (!urgent && m_gsStaged.size() < kStagePackets)
+        return;
+    flushGsStaged();
+}
+
+void PS2Memory::flushGsStaged()
+{
+    if (m_gsStaged.empty())
+        return;
     bool wake = false;
     {
         std::unique_lock<std::mutex> lock(m_gsQueueMutex);
         // Bounded so the VU1 worker cannot run far ahead of the GS.
         constexpr size_t kMaxQueued = 4096u;
-        if (m_gsQueue.size() >= kMaxQueued)
+        if (m_gsQueue.size() + m_gsStaged.size() >= kMaxQueued)
         {
             g_ps2GsSpaceBlocks.fetch_add(1u, std::memory_order_relaxed);
             ++m_gsProducersWaiting;
@@ -1972,9 +1991,14 @@ void PS2Memory::enqueueGsWork(GsWorkItem &&item)
                              { return m_gsQueue.size() < kMaxQueued || m_gsStop; });
             --m_gsProducersWaiting;
         }
-        const bool urgent = item.kind != GsWorkItem::Kind::Packet;
-        m_gsQueue.push_back(std::move(item));
-        while (m_gsProducerBuffers.size() < 16u && !m_gsFreeBuffers.empty())
+        bool urgent = false;
+        for (GsWorkItem &item : m_gsStaged)
+        {
+            urgent = urgent || item.kind != GsWorkItem::Kind::Packet;
+            m_gsQueue.push_back(std::move(item));
+        }
+        m_gsStaged.clear();
+        while (m_gsProducerBuffers.size() < 32u && !m_gsFreeBuffers.empty())
         {
             m_gsProducerBuffers.push_back(std::move(m_gsFreeBuffers.back()));
             m_gsFreeBuffers.pop_back();
