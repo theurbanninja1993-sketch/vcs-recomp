@@ -4,7 +4,46 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-## Current state (2026-11-04, test 18 on the stick)
+## Current state (2026-11-04, test 19 analysed)
+
+- **In progress (2026-11-04, OpenCode, taking over from Claude at the owner's
+  request).** Branch `stories`; owned files for this task:
+  `ps2xRuntime/src/lib/gs/gpu/gs_gpu_renderer.cpp`,
+  `ps2xRuntime/include/runtime/gs/gpu/gs_gpu_renderer.h`, this document, and
+  `build/` use in `/mnt/2TBSSD/tmp/claude-vcs/stories-lcs`. No other files.
+  Target: the GS-thread host stalls found in test 19 (first item below).
+- **Test 19 result (owner's laptop, test-18 exe + `PS2X_GS_GPU_TIMERS=1`,
+  3x and 2x, `lcs-test19-3x` / `lcs-test19-2x` on the stick).** Answer to 1a:
+  in gameplay the GPU time is **draw-dominated, and draw barely scales with
+  resolution**; `feedback`, `transfer` and `present` are irrelevant in play.
+  GPU ms/present (gameplay records):
+  - 3x: draw 5.8-11.3 (~8.7), load 0.35-0.62, resolve 0.4-2.5 (~1.8),
+    feedback 0.03, transfer 0.04-0.10, present 0.09-1.5, busy 11-15.
+  - 2x: draw 5.6-8.8 (~7.1), load 0.33-0.76, resolve 1.4-3.0 (~2.4),
+    feedback 0.02, transfer 0.13-0.31, present 0.2-1.7, busy 10-12.
+  The 14-33 ms `present` figures in the early records are the boot movie/menu,
+  not driving.
+  Lateness: 3x 341 late over 86 records (3.97/s, peak 34/60); 2x 143 over 68
+  (2.10/s, peak 28/60). **2x is better but still stutters**, and the 2x run is
+  ~20 s shorter, so treat the totals as indicative.
+  - 3x bursts (frames ~3595-3835 and ~4403-4604): GsGpu 91-101 %,
+    GameThread 95-99 %, Vu1Worker 52-95 % → **GS thread bound**.
+  - 2x bursts (frames ~2606-2658 and ~3347-3382): Vu1Worker 78-100 %,
+    GsGpu 56-76 % → **VU1 bound**.
+  `ringStalls=0` everywhere, so the drive-off is **not** the ring fence this
+  time. GPU-thread samples in the bursts resolve to: `useProgram` inside
+  `flushPendingUpload` (the deferred VRAM page `glNamedBufferSubData` blocking
+  in the driver, ~2.9k of ~8.5k working samples), `uploadImage` compute uploads
+  (2.25k), `clut`/`loadClut` (577), `flushBatch` (865), `submit` (843),
+  `dispatch` (815), texture-replacement XXH3 (~500).
+  Conclusion for the plan: 1b's `feedback` and `transfer`/`present` bullets are
+  dead; **draw count and the GS-thread upload/CLUT host path are the live
+  ones**. (The GPU-side draw time itself is only ~1.2x from 2x to 3x, so the
+  draw cost is per-draw overhead, not fill - which is why bindless/batching is
+  the only lever on the count and why the correct step-1 rebuild is still the
+  gate for that route.)
+
+## Previous state (2026-11-04, test 18 on the stick)
 
 - Office cutscene: fixed (owner, test 15).
 - Remaining: a spike when first driving off from Leone's house, and slow seconds in
@@ -34,8 +73,12 @@ the GPU is a full 64 MB lap behind); at 2x it is smooth and lateness drops
     ms/present: 1x draw 3.75 resolve 0.50 | 2x draw 4.15 resolve 0.55 | 3x draw 5.0
     resolve 0.67; load/feedback/transfer/present ~0. So draws dominate and are mostly
     a per-draw cost (~1000 draws/frame, `gsDraws` ~58k/s), not fill - but the timers
-    add a query per batch, which inflates that. Laptop runs (test 19 at 3x and 2x on the
-    stick) pending.
+    add a query per batch, which inflates that. **Laptop runs (test 19 at 3x and 2x)
+    are in "Current state": draw-dominated as well, draw only ~1.2x from 2x to 3x,
+    resolve steady at ~2 ms, everything else negligible.** So no work on
+    `feedback`/`transfer`/`present`; the live items are the draw count and the
+    GS-thread host stalls (VRAM page uploads blocking in `useProgram`, CLUT loads,
+    compute uploads).
 1b. **Attack the category that dominates and scales**, in this likely order (if the
     laptop also shows draw-dominated time: fewer/larger draw batches - see which
     DrawKey fields split batches with `PS2X_GS_GPU_STATS`, and the fragment shader
