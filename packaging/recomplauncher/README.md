@@ -30,23 +30,25 @@ port uses, and why its release is an installer rather than a prebuilt game.
 
 ## Building a release
 
-A release is the port's source plus the two drivers and the manifest:
-
 ```sh
-REL=dist-rel/LCS-Recomp-v0.1.0-Windows-x64
-mkdir -p "$REL"
-git archive HEAD | tar -x -C "$REL" --one-top-level=src     # PS2Recomp-stories source
-cp ../ps2x-launcher/build-driver-win/ps2x_build.exe "$REL/"
-cp ../ps2x-launcher/build-driver/ps2x_build        "$REL/"
-cp packaging/recomplauncher/lcs.json               "$REL/recomplauncher.json"
+packaging/recomplauncher/make_release.sh lcs windows /path/to/out
+packaging/recomplauncher/make_release.sh lcs linux   /path/to/out
+# and the same for vcs
 ```
 
-(`ps2x_build` is the `ps2x_build` target in `ps2x-launcher`.) Nothing else: no
-`game/`, no `build/`, no toolchain. The toolchain is fetched by `prepare` into
-`toolchains/` on first use.
+The script puts the port's source, the driver (`ps2x_build`), the manifest, a
+README and a **placeholder** at `src/build/ps2xRuntime/ps2EntryRunner` in the
+folder. The placeholder is there for one reason: RecompLauncher checks that
+`start.program` exists when a build is added, and the game does not exist until
+the setup step has built it. The build overwrites the placeholder, and if it is
+ever started early it says what to do.
 
-Naming is what the launcher reads: `-Windows-x64`, `-Linux-x64`, `-Windows-arm64`
-and so on. One folder at the top of the zip is fine - the launcher unwraps it.
+Environment: `PS2X_LAUNCHER_DIR` (the launcher checkout with the built drivers),
+`MINGW_PREFIX` (for the Windows placeholder's compiler; defaults to the
+launcher's `toolchains/llvm-mingw-*`), `VERSION` (folder name).
+
+Naming is what the launcher reads: `-Windows-x64`, `-Linux-x64`,
+`-Windows-arm64`. One folder at the top of the archive is fine.
 
 ## Releases and repositories
 
