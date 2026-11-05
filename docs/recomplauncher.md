@@ -8,6 +8,15 @@ SDK: <https://recomplauncher.com/sdk>.
 
 ## Done
 
+- **Published v0.1.2** (2026-11-05), full releases:
+  - <https://github.com/theurbanninja1993-sketch/lcs-recomp/releases/tag/v0.1.2>
+    - `LCS-Recomp-v0.1.2-Windows-x64.zip`, `LCS-Recomp-v0.1.2-Linux-x64.tar.gz`
+  - <https://github.com/theurbanninja1993-sketch/vcs-recomp/releases/tag/v0.1.2>
+    - `VCS-Recomp-v0.1.2-Windows-x64.zip`, `VCS-Recomp-v0.1.2-Linux-x64.tar.gz`
+  - `lcs-recomp` was created for this (public, README); `vcs-recomp` already existed.
+  - Manifests offer Auto and 1x-4x internal resolution (4x was missing and made a
+    player's file match no choice).
+
 - **Both games build and play through RecompLauncher on Windows** (owner's test,
   2026-11-04, release v0.1.1): added as local dev builds, setup ran, the game was
   compiled from the player's own disc, and it ran. LCS and VCS both. The VU1
@@ -41,7 +50,9 @@ SDK: <https://recomplauncher.com/sdk>.
   stay in one repository.
 - **`game.dumps`** (verified-dump badge): needs the Redump size and CRC32 for
   each USA release.
-- **Publishing.** The folders/zips are made; publishing is the owner's step.
+- **Publishing.** Done for v0.1.2. Submitting the two repositories to
+  RecompLauncher (recomplauncher.com/submit?platform=pc, level 3) is the owner's
+  step; until then the launcher cannot list them.
 - **First-run cost** moves to the player: toolchain download, then a build
   (5-6 minutes here; a laptop will be slower). Documented in the release README.
 
