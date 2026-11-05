@@ -8,6 +8,12 @@ SDK: <https://recomplauncher.com/sdk>.
 
 ## Done
 
+- **Both games build and play through RecompLauncher on Windows** (owner's test,
+  2026-11-04, release v0.1.1): added as local dev builds, setup ran, the game was
+  compiled from the player's own disc, and it ran. LCS and VCS both. The VU1
+  learn passes are silent (`PS2X_NO_AUDIO=1` set by the shared builder, so the
+  collection launcher's wizard gets it too).
+
 - **Builder release shape** (`d68fd55` in `ps2x-launcher`): a release ships the
   port's source, two small drivers and the manifest - no game data, no generated
   code, no toolchain. `prepare` runs `ps2x_build --prepare --game {game} --id <lcs|vcs>`,
@@ -23,9 +29,9 @@ SDK: <https://recomplauncher.com/sdk>.
   `prepare`, `start` on the built runner, portable-mode settings and saves.
 - **`--prepare` extraction** in the runtime (`0a48bac`) stays as the fallback /
   for a player who already has an extracted tree; the build does its own.
-- **Verified**: the driver builds the game from the ISO end to end on Linux; the
-  Windows driver is built and being exercised under Wine; release folders made
-  for both games.
+- **Verified**: the driver builds the game from the ISO end to end on Linux and
+  on Windows (Wine), and the owner's RecompLauncher run built and played both
+  games. Release folders and archives exist for both games and platforms.
 
 ## Not done
 
