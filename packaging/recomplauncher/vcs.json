@@ -9,21 +9,21 @@
     "check": { "iso9660": "SLUS_215.90" }
   },
   "prepare": {
-    "program": ["ps2EntryRunner.exe", "ps2EntryRunner"],
-    "args": ["--prepare", "--game", "{game}"],
-    "label": "Unpacking your disc (about 2 GB)",
-    "timeout": 1800
+    "program": ["ps2x_build.exe", "ps2x_build"],
+    "args": ["--prepare", "--game", "{game}", "--id", "vcs"],
+    "label": "Building the game from your disc (a few minutes)",
+    "timeout": 3600
   },
   "start": {
-    "program": ["ps2EntryRunner.exe", "ps2EntryRunner"]
+    "program": ["src/build/ps2xRuntime/ps2EntryRunner.exe", "src/build/ps2xRuntime/ps2EntryRunner"],
+    "args": ["{install}/src/build/disc/SLUS_215.90"]
   },
   "config": [
     {
       "id": "main",
       "format": "ini",
       "file": [
-        { "path": "{install}/config/settings.ini", "if": "{install}/portable.txt" },
-        { "path": "{config}/ps2recomp/settings.ini" }
+        { "path": "{install}/src/build/ps2xRuntime/config/settings.ini" }
       ],
       "new": {
         "internal_scale": "1",
@@ -39,12 +39,12 @@
     {
       "id": "resolution",
       "label": "Internal resolution",
-      "help": "What the game draws at, before it is fitted to your screen. Auto follows the window; 1x is the console's own 640x448 and the lightest.",
+      "help": "What the game draws at, before it is fitted to your screen. 1x is the console's own 640x448 and the lightest; Auto follows the window.",
       "choices": [
-        { "label": "Auto", "set": { "internal_scale": "0" } },
         { "label": "1x (console)", "set": { "internal_scale": "1" } },
         { "label": "2x", "set": { "internal_scale": "2" } },
-        { "label": "3x", "set": { "internal_scale": "3" } }
+        { "label": "3x", "set": { "internal_scale": "3" } },
+        { "label": "Auto", "set": { "internal_scale": "0" } }
       ],
       "defaults": { "internal_scale": "1" }
     },
@@ -102,10 +102,10 @@
     }
   ],
   "saves": [
-    "{install}/mc0",
-    "{install}/mc1",
-    "{install}/config/settings.ini",
-    "{install}/config/achievements.unlocked",
-    "{install}/config/achievements.state"
+    "{install}/src/build/ps2xRuntime/mc0",
+    "{install}/src/build/ps2xRuntime/mc1",
+    "{install}/src/build/ps2xRuntime/config/settings.ini",
+    "{install}/src/build/ps2xRuntime/config/achievements.unlocked",
+    "{install}/src/build/ps2xRuntime/config/achievements.state"
   ]
 }

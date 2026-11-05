@@ -8,36 +8,41 @@ SDK: <https://recomplauncher.com/sdk>.
 
 ## Done
 
-- **`--prepare` setup step** (`0a48bac`): `ps2EntryRunner --prepare --game
-  <image> [--out <dir>]` unpacks the player's disc into `game/` beside the port
-  and prints the launcher's `progress` lines. `--check` identifies the image
-  without writing. Reuses the builder's ISO9660 reader (`.iso`, `.bin`/`.cue`,
-  CHD builds).
-- **Verified**: LCS (SLUS_214.23, 1850 MiB) and VCS (SLUS_215.90, 2060 MiB) both
-  identify and unpack; an unpacked LCS tree boots to gameplay in the runtime;
-  the Windows build's `--prepare --check` works under Wine.
-- **Manifests** (`lcs.json`, `vcs.json`): level 3 - disc check by serial, the
-  setup step, portable-mode settings (resolution, window, V-Sync, motion blur,
-  aspect, FPS) and saves.
-- **Unity-build fix**: the ISO reader is kept out of the runner's unity build
-  (`windows.h`'s `Rectangle` vs raylib's).
+- **Builder release shape** (`d68fd55` in `ps2x-launcher`): a release ships the
+  port's source, two small drivers and the manifest - no game data, no generated
+  code, no toolchain. `prepare` runs `ps2x_build --prepare --game {game} --id <lcs|vcs>`,
+  which fetches the toolchain once (~200 MB), extracts the disc, recompiles and
+  builds, printing the launcher's `progress` lines from the engine's steps.
+  Measured here: an LCS build from the ISO took **5 min 48 s** (8 steps, exit 0),
+  and the built runner reads `src/build/disc/` with settings and saves kept
+  beside it (`portable.txt`).
+- **Same engine as the collection launcher's wizard** (`builder.cpp`), so the two
+  front ends cannot drift; the launcher keeps both games, the releases are per
+  game because RecompLauncher entries are.
+- **Manifests** (`lcs.json`, `vcs.json`): the disc check by serial, the build as
+  `prepare`, `start` on the built runner, portable-mode settings and saves.
+- **`--prepare` extraction** in the runtime (`0a48bac`) stays as the fallback /
+  for a player who already has an extracted tree; the build does its own.
+- **Verified**: the driver builds the game from the ISO end to end on Linux; the
+  Windows driver is built and being exercised under Wine; release folders made
+  for both games.
 
 ## Not done
 
-- **Repositories.** Each game needs its own GitHub repository (or at least its
-  own release line): RecompLauncher picks the release asset by platform words,
-  so two games' zips in one repository can cross-update. The manifests name
-  `theurbanninja1993-sketch/lcs-recomp` and `.../vcs-recomp` as a placeholder -
-  change them to the real ones.
+- **Repositories.** `lcs-recomp` and `vcs-recomp`, one each (the launcher always
+  installs the newest full release of the repo in `repo`, and picks the asset by
+  platform words, so two games in one release line cross-update). The source can
+  stay in one repository.
 - **`game.dumps`** (verified-dump badge): needs the Redump size and CRC32 for
-  each USA release. Not filled in from a local dump, because the point of the
-  field is to match a known-good reference.
-- **Publishing.** The release zips are made with
-  `tools/make_portable_build.sh --no-game-data` (no `game/`, no saves) plus the
-  manifest; publishing is the owner's step.
-- **Distribution policy.** This project has distributed source only, with the
-  game built from the player's own disc on their machine ("never a built game",
-  `ps2x-launcher/README.md`). RecompLauncher installs built releases, so
-  publishing for it means publishing binaries that contain the recompiled game
-  code. That is the owner's call; the release still ships no disc files, and
-  `prepare` unpacks the player's own image.
+  each USA release.
+- **Publishing.** The folders/zips are made; publishing is the owner's step.
+- **First-run cost** moves to the player: toolchain download, then a build
+  (5-6 minutes here; a laptop will be slower). Documented in the release README.
+
+## Legal shape
+
+Nothing derived from the game is distributed: the release is our source and
+tools, and `prepare` builds from the player's own disc on their machine. That is
+the model the God of War (2005) port uses, and it is why its release is an
+installer rather than a prebuilt game. It also matches this project's existing
+"never a built game" rule.
