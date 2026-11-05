@@ -44,6 +44,7 @@
         { "label": "1x (console)", "set": { "internal_scale": "1" } },
         { "label": "2x", "set": { "internal_scale": "2" } },
         { "label": "3x", "set": { "internal_scale": "3" } },
+        { "label": "4x", "set": { "internal_scale": "4" } },
         { "label": "Auto", "set": { "internal_scale": "0" } }
       ],
       "defaults": { "internal_scale": "1" }
