@@ -1727,6 +1727,14 @@ namespace
         if (besideHasSaves)
             return beside;
 
+        // A build layout that keeps the runner and the disc side by side (the
+        // RecompLauncher setup step writes portable.txt beside the runner): the
+        // card belongs beside the program, not in the extracted disc tree.
+        std::error_code exeEc;
+        const std::filesystem::path exeDir = ps2ExecutableDirectory();
+        if (!exeDir.empty() && std::filesystem::exists(exeDir / "portable.txt", exeEc) && !exeEc)
+            return exeDir / "mc0";
+
         const std::filesystem::path parent = gameDir.parent_path();
         if (!parent.empty() && std::filesystem::exists(parent / "portable.txt", ec) && !ec)
             return parent / "mc0";
