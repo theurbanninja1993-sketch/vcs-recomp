@@ -4243,19 +4243,28 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
             // on; counting presented frames instead reads double once the host
             // loop is faster than the game.
             static uint64_t s_lastTicks = 0;
+            static uint64_t s_lastDrawn = 0;
             static double s_lastSample = 0.0;
             static int s_gameFps = 0;
+            static int s_drawnFps = 0;
             const uint64_t ticks = m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0u;
+            const uint64_t drawn = m_gs.latchedPresentationFrameId();
             const double now = GetTime();
             const double elapsed = now - s_lastSample;
             if (elapsed >= 0.5)
             {
                 s_gameFps = static_cast<int>((ticks - s_lastTicks) / elapsed + 0.5);
+                s_drawnFps = static_cast<int>((drawn - s_lastDrawn) / elapsed + 0.5);
                 s_lastTicks = ticks;
+                s_lastDrawn = drawn;
                 s_lastSample = now;
             }
+            // "game" is the emulated clock and "host" the present rate; neither is
+            // what the player sees when a present repeats or the game draws less
+            // often than it presents. "drawn" counts new pictures.
             DrawText(TextFormat("game %d fps", s_gameFps), 10, 10, 20, LIME);
-            DrawText(TextFormat("host %d fps  %.1f ms", GetFPS(), GetFrameTime() * 1000.0f), 10, 34, 20, RAYWHITE);
+            DrawText(TextFormat("drawn %d fps", s_drawnFps), 10, 34, 20, ORANGE);
+            DrawText(TextFormat("host %d fps  %.1f ms", GetFPS(), GetFrameTime() * 1000.0f), 10, 58, 20, RAYWHITE);
         }
         // The unlock banner, over the game and under nothing: it is drawn whether
         // or not the fps overlay is on, because it is the game talking to the
@@ -4277,16 +4286,23 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
                     // overlay uses - logging it here makes the two checkable
                     // together without a visible window.
                     static uint64_t s_lastTickLog = 0;
+                    static uint64_t s_lastDrawnLog = 0;
                     static double s_lastTickTime = 0.0;
                     const uint64_t tickNow = m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0u;
+                    const uint64_t drawnNow = m_gs.latchedPresentationFrameId();
                     const int gameFps =
                         s_lastTickTime > 0.0
                             ? static_cast<int>((tickNow - s_lastTickLog) / (hostNow - s_lastTickTime) + 0.5)
                             : 0;
+                    const int drawnFps =
+                        s_lastTickTime > 0.0
+                            ? static_cast<int>((drawnNow - s_lastDrawnLog) / (hostNow - s_lastTickTime) + 0.5)
+                            : 0;
                     s_lastTickLog = tickNow;
+                    s_lastDrawnLog = drawnNow;
                     s_lastTickTime = hostNow;
-                    std::fprintf(f, "[host] fps=%d frameMs=%.2f gameFps=%d\n", GetFPS(), GetFrameTime() * 1000.0f,
-                                 gameFps);
+                    std::fprintf(f, "[host] fps=%d frameMs=%.2f gameFps=%d drawnFps=%d\n", GetFPS(),
+                                 GetFrameTime() * 1000.0f, gameFps, drawnFps);
                     std::fclose(f);
                 }
             }

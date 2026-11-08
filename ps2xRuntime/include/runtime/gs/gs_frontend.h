@@ -145,6 +145,10 @@ public:
     // copyLatchedHostPresentationFrame). The texture belongs to the renderer
     // and stays valid until it is reused a couple of frames later.
     uint32_t latchedHostPresentationGlTexture(uint32_t &outWidth, uint32_t &outHeight) const;
+    // Counts pictures the backend actually produced, not presents: a repeat
+    // present (the game drawing slower than the host presents) does not move it.
+    // Hosts use the difference to report what the player sees.
+    uint64_t latchedPresentationFrameId() const { return m_hostPresentationFrameId.load(std::memory_order_relaxed); }
 
     // Frame interpolation: ask the renderer for a frame synthesized from the last
     // composed one, warped forward by half the last camera motion, and hand back
@@ -278,7 +282,7 @@ private:
     uint64_t m_gsInputSeq = 0;
     // Sentinel: the first latch always presents.
     uint64_t m_hostPresentationInputSeq = ~0ull;
-    uint64_t m_hostPresentationFrameId = 0;
+    std::atomic<uint64_t> m_hostPresentationFrameId{0};
     uint64_t m_nativeImageUploadCount = 0;
     uint64_t m_nativePackedGIFPacketCount = 0;
 
