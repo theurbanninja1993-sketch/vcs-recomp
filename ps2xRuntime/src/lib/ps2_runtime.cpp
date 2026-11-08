@@ -590,7 +590,8 @@ static FILE *ps2VuLearnFile(int unit)
         return nullptr;
     }
     std::cerr << "[vu" << unit << ":learn] recording a program with no compiled version to " << path.string()
-              << (marker.empty() ? "" : " (run Optimize to compile it)") << std::endl;
+              << (marker.empty() ? "" : " (it runs interpreted until the launcher's Optimize or setup compiles it)")
+              << std::endl;
     if (!marker.empty())
         if (FILE *m = std::fopen(marker.string().c_str(), "w"))
             std::fclose(m);
