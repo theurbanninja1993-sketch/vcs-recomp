@@ -25,4 +25,14 @@ interpreted, about ten times slower). Compile them with:
 
     ps2x_build --optimize
 
+Credits
+-------
+Button-prompt art: AL2009man's Gamepad Prompt Asset Pack and Controller Asset
+Pack (MIT) - https://github.com/AL2009man/Gamepad-Prompt-Asset-Pack and
+https://github.com/AL2009man/Controller-Asset-Pack. The licence travels with the
+packs in src/games/@ID@/prompts/LICENSE-AL2009man.txt.
+
+The port was written with AI coding assistants under human direction, and every
+change was built and run before it was kept.
+
 Keep your own copy of the disc private; nothing derived from it is distributed.
