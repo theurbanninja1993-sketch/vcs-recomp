@@ -8,6 +8,13 @@ SDK: <https://recomplauncher.com/sdk>.
 
 ## Done
 
+- **v0.1.3 published** (2026-11-08), both repos, full releases: adds
+  `ps2x_build --optimize` (compiles VU programs recorded during play, which
+  otherwise run interpreted ~10x slower), makes `--prepare` compile pending
+  recordings too, and rewords the runtime message that pointed at the collection
+  launcher's Optimize button. Release README now recommends Internal resolution
+  2x when a machine feels slow.
+
 - **Published v0.1.2** (2026-11-05), full releases:
   - <https://github.com/theurbanninja1993-sketch/lcs-recomp/releases/tag/v0.1.2>
     - `LCS-Recomp-v0.1.2-Windows-x64.zip`, `LCS-Recomp-v0.1.2-Linux-x64.tar.gz`
