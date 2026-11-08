@@ -264,7 +264,10 @@ The cmd copies the test exe beside the installed one and deletes it after.
 ### Reading the logs
 
 - `perf.log`: `late=N/60` (VBlanks late that second), per-thread `%` (`Vu1Worker`,
-  `GsGpu`, `GsFrontend`, `GameThread`), `underrun` (audio crackle), `rss`.
+  `GsGpu`, `GsFrontend`, `GameThread`), `underrun` (audio crackle), `rss`. The
+  `[host]` line carries `fps=` (presents), `gameFps=` (emulated clock) and, since
+  v0.1.4, `drawnFps=` (distinct pictures): a repeat present reads 60/60 with a
+  lower drawn rate, which is why "60 fps but feels like 30" can be true.
 - `gsgpu-sample.txt` (Windows only, `PS2X_GSGPU_SAMPLE`): GPU-thread samples by phase
   tag, DLL leaf offsets, and `dllcaller` lines (exe return address found by a stack
   scan - this is how the memmove and ringAlloc stalls were pinned).

@@ -8,6 +8,11 @@ SDK: <https://recomplauncher.com/sdk>.
 
 ## Done
 
+- **v0.1.4 published** (2026-11-08): the FPS overlay shows `game` (emulated
+  clock), `drawn` (distinct pictures) and `host` (present rate), and the perf log
+  records `drawnFps=`. Added after a report of "60 fps but feels like 20-30": a
+  repeat present keeps the last picture while the counter reads 60.
+
 - **v0.1.3 published** (2026-11-08), both repos, full releases: adds
   `ps2x_build --optimize` (compiles VU programs recorded during play, which
   otherwise run interpreted ~10x slower), makes `--prepare` compile pending
