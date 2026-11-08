@@ -8,6 +8,13 @@ SDK: <https://recomplauncher.com/sdk>.
 
 ## Done
 
+- **v0.1.5 published** (2026-11-08): button-prompt art ships with the build.
+  LCS had the prompt system from the shared runtime but no packs, so it fell back
+  to runtime-drawn glyphs; both games use the same button textures, so VCS's
+  AL2009man packs (MIT) apply unchanged. `games/lcs/prompts` was added, the
+  builder already copies `games/<id>/prompts`, and the credit is in the prompts
+  README and the release README.
+
 - **v0.1.4 published** (2026-11-08): the FPS overlay shows `game` (emulated
   clock), `drawn` (distinct pictures) and `host` (present rate), and the perf log
   records `drawnFps=`. Added after a report of "60 fps but feels like 20-30": a
