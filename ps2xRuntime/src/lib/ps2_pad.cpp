@@ -738,7 +738,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         {
             for (int k = 32; k <= 348; ++k)
                 if (IsKeyPressed(k))
-                    std::fprintf(stderr, "[pad] key=%d\n", k);
+                    std::fprintf(stderr, "[pad] key=%d KEY_M=%d\n", k, (int)KEY_M);
         }
         // M: a tap toggles, and so does a hold - one toggle per press either way,
         // reset on release. (The hold used to be the only way, which made a tap do
@@ -751,9 +751,16 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             const bool mDown = IsKeyDown(KEY_M);
             const bool mPressed = IsKeyPressed(KEY_M);
             const bool debugPad = std::getenv("PS2X_PAD_DEBUG") != nullptr;
-            if (debugPad && (mPressed || mDown))
-                std::fprintf(stderr, "[pad] M seen KEY_M=%d down=%d pressed=%d enabled=%d\n", (int)KEY_M,
-                             mDown ? 1 : 0, mPressed ? 1 : 0, settings.radioOffEnabled ? 1 : 0);
+            if (debugPad)
+            {
+                static double s_heartbeat = 0.0;
+                if (mNow - s_heartbeat >= 0.5)
+                {
+                    s_heartbeat = mNow;
+                    std::fprintf(stderr, "[pad] M heartbeat KEY_M=%d down=%d pressed=%d enabled=%d\n", (int)KEY_M,
+                                 mDown ? 1 : 0, mPressed ? 1 : 0, settings.radioOffEnabled ? 1 : 0);
+                }
+            }
             if (settings.radioOffEnabled && (mPressed || mDown))
             {
                 if (s_mDownSince == 0.0)
