@@ -742,8 +742,8 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             const bool mDown = IsKeyDown(KEY_M);
             const bool mPressed = IsKeyPressed(KEY_M);
             const bool debugPad = std::getenv("PS2X_PAD_DEBUG") != nullptr;
-            if (mPressed != mDown && debugPad)
-                std::fprintf(stderr, "[pad] M down=%d pressed=%d\n", mDown ? 1 : 0, mPressed ? 1 : 0);
+            if (debugPad && mDown != s_mDownLast)
+                std::fprintf(stderr, "[pad] M %s (pressed=%d)\n", mDown ? "down" : "up", mPressed ? 1 : 0);
             if (settings.radioOffEnabled && (mPressed || mDown))
             {
                 if (s_mDownSince == 0.0)
