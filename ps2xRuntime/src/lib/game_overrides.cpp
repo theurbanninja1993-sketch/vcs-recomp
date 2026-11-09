@@ -4,6 +4,7 @@ void ps2CameraStreamPush(const Ps2CameraState &camera); // gs_frontend.cpp
 void ps2InterpEvent(char event); // gs_frontend.cpp
 #include "runtime/ps2_audio.h"
 #include "runtime/ps2_mods.h" // ps2CurrentPromptSet (button-prompt text)
+#include "runtime/ps2_prompt_art.h" // per-game button-prompt tables
 #include "game_overrides.h"
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_music_station.h"
@@ -3506,6 +3507,49 @@ namespace
     // re-tuned to that slot once and keeps its real name.
     constexpr uint32_t kLcsRadioField = 0x2A0u;
     constexpr uint8_t kLcsSilentSlot = 10u;
+    // ---------------------------------------------------------------- prompts
+    // The button glyphs Liberty City Stories itself uploads, captured from a
+    // live run (the dump names an upload <tex0hash>-<cluthash>-<tex0bits>).
+    // The replacement pipeline keys on exactly that name, so a texture here is
+    // swapped for the host's glyph of whichever button it reaches.
+    //
+    // Separate 16x16 tiles are what the pause menu's legend and the dialogs
+    // draw; the HUD tutorial prompts live as cells in the font atlases below.
+    // (There is no separate circle tile: the menu never shows it.)
+    const Ps2PromptTextureArt kLcsPromptTextures[] = {
+        {"04b0fbf6eba64679-ce13bc31d28273c4-00001114.png", 14}, // Cross
+        {"78b5342568a073b0-b351d9fb58cfa8d9-00001113.png", 12}, // Triangle
+        {"063b3b49e8c2b6d2-2804086ede69f1bf-00001114.png", 4},  // D-pad Up
+        {"067bef7bfc2f3134-3d42397e72d32775-00001114.png", 6},  // D-pad Down
+        {"cdba748fbab26c67-5eb70b9e3b4b21b3-00001114.png", 7},  // D-pad Left
+        {"758800ad4315eba6-4c580eee904204bb-00001114.png", 5},  // D-pad Right
+        {"bde2c5160e43d599-691ab4a947dbf0b9-00001114.png", 15}, // Square
+        {"b186c527e1c47076-a9b7a7fca4593171-00001114.png", 10}, // L1 (map zoom)
+        {"256c2f68e5dceb63-c617938e5d1b4a12-00001114.png", 11}, // R1 (map zoom)
+    };
+
+    // Both 256x256 font atlases put the face buttons and the page arrows on
+    // their last row at a 16 px pitch (the coloured atlases' glyphs sit two
+    // pixels in because of their glow, so the cells are the pitch, not the ink).
+    const Ps2PromptSheetCell kLcsFontCells[] = {
+        {0, 239, 16, 16, 12},  // triangle
+        {16, 239, 16, 16, 15}, // square
+        {32, 239, 16, 16, 14}, // cross
+        {48, 239, 16, 16, 13}, // circle
+        {64, 239, 16, 16, 7},  // page left
+        {80, 239, 16, 16, 6},  // page down
+        {96, 239, 16, 16, 5},  // page right
+    };
+    const Ps2PromptSheetArt kLcsPromptSheets[] = {
+        {"59b8327de0f05f67-9be6429a8fe9ca57-00002214.png", kLcsFontCells,
+         sizeof(kLcsFontCells) / sizeof(kLcsFontCells[0])},
+        {"c66cfb5f7143099a-b4c6dc072d1649c0-00002214.png", kLcsFontCells,
+         sizeof(kLcsFontCells) / sizeof(kLcsFontCells[0])},
+    };
+    const Ps2PromptArtTables kLcsPromptTables{
+        kLcsPromptTextures, sizeof(kLcsPromptTextures) / sizeof(kLcsPromptTextures[0]), kLcsPromptSheets,
+        sizeof(kLcsPromptSheets) / sizeof(kLcsPromptSheets[0])};
+
     constexpr uint32_t kLcsPauseMenuOpen = 0x003D9CB4u; // 1 while the pause menu is up
     constexpr uint32_t kLcsCutsceneRunning = 0x003D70CCu; // nonzero during in-engine cutscenes
     std::atomic<uint32_t> g_lcsRadioStation{0xFFu};
@@ -3720,6 +3764,7 @@ namespace
         // its motion-blur trail is one blend from the 512x512 copy at TEX0 12288
         // or straight from the front buffer, rather than VCS's two buffers.
         ps2_stubs::setMpegAudioThrottle(1u);
+        ps2PromptArtSetTables(&kLcsPromptTables);
         g_gsMotionBlurBase[0].store(12288u, std::memory_order_relaxed);
         g_gsMotionBlurBase[1].store(12288u, std::memory_order_relaxed);
         g_gsMotionBlurFrontTrail.store(true, std::memory_order_relaxed);

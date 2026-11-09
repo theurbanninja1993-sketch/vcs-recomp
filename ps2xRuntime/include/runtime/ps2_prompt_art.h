@@ -1,7 +1,44 @@
 #ifndef PS2_PROMPT_ART_H
 #define PS2_PROMPT_ART_H
 
+#include <cstddef>
 #include <string>
+
+// Which game's art the prompt tables describe. Each PS2 title uploads its own
+// textures, so the replacement keys differ per game and the tables live where
+// the game's identity is known (game_overrides.cpp), not here.
+struct Ps2PromptTextureArt
+{
+    const char *fileName; // <tex0hash>-<cluthash>-<tex0bits>.png as the dump names it
+    int ps2Button;
+};
+
+struct Ps2PromptSheetCell
+{
+    int x, y, w, h;
+    int ps2Button;
+};
+
+// One font atlas whose cells hold button glyphs (the HUD tutorial prompts).
+struct Ps2PromptSheetArt
+{
+    const char *fileName;
+    const Ps2PromptSheetCell *cells;
+    size_t cellCount;
+};
+
+struct Ps2PromptArtTables
+{
+    const Ps2PromptTextureArt *textures;
+    size_t textureCount;
+    const Ps2PromptSheetArt *sheets;
+    size_t sheetCount;
+};
+
+// Selects the tables for the running game. Called once from the game override
+// that matches the disc (Vice City's are the built-in default, so only the
+// other titles need to call this). Passing null restores the default.
+void ps2PromptArtSetTables(const Ps2PromptArtTables *tables);
 
 // Runtime-generated prompt art.
 //
