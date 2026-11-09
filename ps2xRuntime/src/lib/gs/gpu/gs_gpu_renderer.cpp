@@ -3821,12 +3821,14 @@ void main()
         if (width == 0u || height == 0u)
             return false;
         // Skip very large textures while hunting glyphs: copying 1-4 MB
-        // buffers per dump stutters the render thread. Raise via
-        // PS2X_TEXREPL_DUMP_MAX (edge length, default 512) when needed.
+        // buffers per dump stutters the render thread. 1024 is the largest a
+        // texture can be, and Stories titles draw their UI from 1024x1024
+        // atlases - at 512 they were dropped, and finding them needed
+        // PS2X_TEXREPL_DUMP_MAX lifted by hand. Lower it to skip them again.
         static const uint32_t s_maxEdge = []()
         {
             const char *env = std::getenv("PS2X_TEXREPL_DUMP_MAX");
-            return env ? static_cast<uint32_t>(std::strtoul(env, nullptr, 10)) : 512u;
+            return env ? static_cast<uint32_t>(std::strtoul(env, nullptr, 10)) : 1024u;
         }();
         if (width > s_maxEdge || height > s_maxEdge)
             return false;
