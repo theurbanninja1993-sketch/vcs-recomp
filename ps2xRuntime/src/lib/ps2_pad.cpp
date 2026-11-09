@@ -731,6 +731,15 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         static bool s_offFired = false;
         static bool s_dpadPrev[2] = {};
         const int pad = ps2ActiveGamepad();
+        // PS2X_PAD_DEBUG: which key codes the port actually receives. A key that
+        // does nothing may be arriving under a different code (a non-US layout
+        // makes GLFW's KEY_M the physical US position).
+        if (std::getenv("PS2X_PAD_DEBUG") != nullptr)
+        {
+            for (int k = 32; k <= 348; ++k)
+                if (IsKeyPressed(k))
+                    std::fprintf(stderr, "[pad] key=%d\n", k);
+        }
         // M: a tap toggles, and so does a hold - one toggle per press either way,
         // reset on release. (The hold used to be the only way, which made a tap do
         // nothing; making the tap the only way would break a held key.)
