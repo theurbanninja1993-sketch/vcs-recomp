@@ -30,6 +30,17 @@ extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 #include <linux/input.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+// <linux/input.h> defines the kernel's own KEY_* scancodes as macros. They
+// shadow raylib's KeyboardKey enum for the rest of this file, silently: KEY_M
+// became 50 (raylib's KEY_TWO), so the "M" radio toggle listened for "2", and
+// KEY_MINUS/KEY_EQUAL/KEY_F7-F9 were wrong the same way. Keep the kernel names
+// for the evdev code below, but not over raylib's.
+#undef KEY_M
+#undef KEY_MINUS
+#undef KEY_EQUAL
+#undef KEY_F7
+#undef KEY_F8
+#undef KEY_F9
 #endif
 
 // GLFW's gamepad mappings (from SDL's database, generated into mappings.h at
@@ -731,15 +742,6 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         static bool s_offFired = false;
         static bool s_dpadPrev[2] = {};
         const int pad = ps2ActiveGamepad();
-        // PS2X_PAD_DEBUG: which key codes the port actually receives. A key that
-        // does nothing may be arriving under a different code (a non-US layout
-        // makes GLFW's KEY_M the physical US position).
-        if (std::getenv("PS2X_PAD_DEBUG") != nullptr)
-        {
-            for (int k = 32; k <= 348; ++k)
-                if (IsKeyPressed(k))
-                    std::fprintf(stderr, "[pad] key=%d KEY_M=%d\n", k, (int)KEY_M);
-        }
         // M: a tap toggles, and so does a hold - one toggle per press either way,
         // reset on release. (The hold used to be the only way, which made a tap do
         // nothing; making the tap the only way would break a held key.)
@@ -750,17 +752,6 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             const double mNow = GetTime();
             const bool mDown = IsKeyDown(KEY_M);
             const bool mPressed = IsKeyPressed(KEY_M);
-            const bool debugPad = std::getenv("PS2X_PAD_DEBUG") != nullptr;
-            if (debugPad)
-            {
-                static double s_heartbeat = 0.0;
-                if (mNow - s_heartbeat >= 0.5)
-                {
-                    s_heartbeat = mNow;
-                    std::fprintf(stderr, "[pad] M heartbeat KEY_M=%d down=%d pressed=%d enabled=%d\n", (int)KEY_M,
-                                 mDown ? 1 : 0, mPressed ? 1 : 0, settings.radioOffEnabled ? 1 : 0);
-                }
-            }
             if (settings.radioOffEnabled && (mPressed || mDown))
             {
                 if (s_mDownSince == 0.0)
