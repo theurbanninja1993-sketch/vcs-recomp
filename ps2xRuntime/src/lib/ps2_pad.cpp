@@ -731,18 +731,39 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         static bool s_offFired = false;
         static bool s_dpadPrev[2] = {};
         const int pad = ps2ActiveGamepad();
-        // M: one press toggles. Debounced so a poll that runs twice in a frame
-        // does not toggle twice.
+        // M: a tap toggles, and so does a hold - one toggle per press either way,
+        // reset on release. (The hold used to be the only way, which made a tap do
+        // nothing; making the tap the only way would break a held key.)
         {
-            static double s_lastMToggle = -10.0;
+            static bool s_mDownLast = false;
+            static bool s_mFired = false;
+            static double s_mDownSince = 0.0;
             const double mNow = GetTime();
-            if (settings.radioOffEnabled && IsKeyPressed(KEY_M) && mNow - s_lastMToggle >= 0.25)
+            const bool mDown = IsKeyDown(KEY_M);
+            const bool mPressed = IsKeyPressed(KEY_M);
+            const bool debugPad = std::getenv("PS2X_PAD_DEBUG") != nullptr;
+            if (mPressed != mDown && debugPad)
+                std::fprintf(stderr, "[pad] M down=%d pressed=%d\n", mDown ? 1 : 0, mPressed ? 1 : 0);
+            if (settings.radioOffEnabled && (mPressed || mDown))
             {
-                s_lastMToggle = mNow;
-                const bool off = !ps2MusicStationRadioOff();
-                ps2MusicStationSetRadioOff(off);
-                std::fprintf(stderr, "[pad] radio %s\n", off ? "off" : "on");
+                if (s_mDownSince == 0.0)
+                    s_mDownSince = mNow;
+                const bool fire = !s_mFired && (mPressed || mNow - s_mDownSince >= 0.75);
+                if (fire)
+                {
+                    s_mFired = true;
+                    const bool off = !ps2MusicStationRadioOff();
+                    ps2MusicStationSetRadioOff(off);
+                    std::fprintf(stderr, "[pad] radio %s (M)\n", off ? "off" : "on");
+                }
             }
+            if (!mDown)
+            {
+                s_mDownSince = 0.0;
+                s_mFired = false;
+            }
+            s_mDownLast = mDown;
+            (void)s_mDownLast;
         }
         const bool heldOff = settings.radioOffEnabled && pad >= 0 &&
                              IsGamepadButtonDown(pad, GAMEPAD_BUTTON_LEFT_FACE_DOWN);
