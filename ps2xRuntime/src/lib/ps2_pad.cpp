@@ -719,8 +719,9 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     data[2] = 0xFF;
     data[3] = 0xFF;
     data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
-    // Radio on/off: hold D-pad Down on the controller or "M" on the keyboard for
-    // 0.75 s (the Mods settings toggle can disable it). Track skip: a single
+    // Radio on/off: hold D-pad Down on the controller for 0.75 s, or press "M" on
+    // the keyboard (a key is tapped, not held - requiring the same hold made M
+    // look broken). The Mods settings toggle can disable both. Track skip: a single
     // press of D-pad Right / Left skips the music folder track (the keyboard
     // uses F10 for next). The D-pad is unmapped in-game, so neither ever
     // reaches the game.
@@ -730,9 +731,21 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         static bool s_offFired = false;
         static bool s_dpadPrev[2] = {};
         const int pad = ps2ActiveGamepad();
-        const bool heldOff =
-            settings.radioOffEnabled &&
-            ((pad >= 0 && IsGamepadButtonDown(pad, GAMEPAD_BUTTON_LEFT_FACE_DOWN)) || IsKeyDown(KEY_M));
+        // M: one press toggles. Debounced so a poll that runs twice in a frame
+        // does not toggle twice.
+        {
+            static double s_lastMToggle = -10.0;
+            const double mNow = GetTime();
+            if (settings.radioOffEnabled && IsKeyPressed(KEY_M) && mNow - s_lastMToggle >= 0.25)
+            {
+                s_lastMToggle = mNow;
+                const bool off = !ps2MusicStationRadioOff();
+                ps2MusicStationSetRadioOff(off);
+                std::fprintf(stderr, "[pad] radio %s\n", off ? "off" : "on");
+            }
+        }
+        const bool heldOff = settings.radioOffEnabled && pad >= 0 &&
+                             IsGamepadButtonDown(pad, GAMEPAD_BUTTON_LEFT_FACE_DOWN);
         if (heldOff)
         {
             const double now = GetTime();

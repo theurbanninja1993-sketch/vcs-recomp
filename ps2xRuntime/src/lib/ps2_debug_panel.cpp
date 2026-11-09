@@ -3279,7 +3279,7 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                         changed = true;
                         ps2MusicStationRescan();
                     }
-                    if (ImGui::Checkbox("Hold D-pad Down / M turns the radio off", &settings.radioOffEnabled))
+                    if (ImGui::Checkbox("Hold D-pad Down, or press M, to turn the radio off", &settings.radioOffEnabled))
                     {
                         changed = true;
                         if (!settings.radioOffEnabled)
