@@ -61,6 +61,12 @@ enum class PS2InputDevice
 };
 PS2InputDevice ps2InputDeviceKind();
 
+// The first time a player gets into a vehicle, a one-off hint names the control
+// that turns the radio off, worded for the device they are using. It is shown
+// once per save (the card's save folder) and forgotten after that; the runtime
+// draws it over the picture for a few seconds.
+bool ps2RadioHintText(char *out, size_t size);
+
 class PSPadBackend
 {
 public:

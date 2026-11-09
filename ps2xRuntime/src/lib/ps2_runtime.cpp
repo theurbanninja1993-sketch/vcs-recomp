@@ -4269,6 +4269,19 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         // The unlock banner, over the game and under nothing: it is drawn whether
         // or not the fps overlay is on, because it is the game talking to the
         // player rather than a debug readout.
+        // The one-off "how do I turn the radio off" hint, after the first car.
+        {
+            char hint[96];
+            if (ps2RadioHintText(hint, sizeof hint))
+            {
+                const int fontSize = 22;
+                const int width = MeasureText(hint, fontSize);
+                const int x = (GetScreenWidth() - width) / 2;
+                const int y = GetScreenHeight() - 96;
+                DrawRectangle(x - 14, y - 9, width + 28, fontSize + 18, Color{0, 0, 0, 180});
+                DrawText(hint, x, y, fontSize, RAYWHITE);
+            }
+        }
         ps2AchievementsDrawOverlay();
         // The host rate in the perf log too, independent of the overlay: the game
         // rate is already there and the two together are how a pacing change is

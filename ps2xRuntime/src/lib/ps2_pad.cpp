@@ -22,6 +22,7 @@ extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 #if defined(__linux__)
 // Reading a device's capabilities to derive a gamepad mapping (ps2BuildEvdevMapping).
@@ -659,6 +660,100 @@ PS2InputDevice ps2InputDeviceKind()
     return gamepadDeviceKind(ps2ActiveGamepad());
 }
 
+namespace
+{
+    // "First time in a car" hint: once per save. The save is identified by the
+    // card's save folder (BASLUS-...), which stays the same when the game writes
+    // to it, so re-saving does not bring the hint back.
+    std::string radioHintSaveKey()
+    {
+        std::error_code ec;
+        std::filesystem::path root;
+        if (const char *env = std::getenv("PS2X_MC_ROOT"); env != nullptr && *env != '\0')
+            root = env;
+        else
+            root = ps2ExecutableDirectory() / "mc0";
+        std::string key;
+        for (const auto &entry : std::filesystem::directory_iterator(root, ec))
+        {
+            if (ec)
+                break;
+            if (!entry.is_directory(ec))
+                continue;
+            if (!key.empty())
+                key += "+";
+            key += entry.path().filename().string();
+        }
+        if (key.empty())
+            key = "default";
+        return key;
+    }
+
+    std::filesystem::path radioHintSeenFile()
+    {
+        return std::filesystem::path(ps2ConfigDirectory()) / "radio_hint_seen.txt";
+    }
+
+    bool radioHintAlreadySeen(const std::string &key)
+    {
+        std::ifstream in(radioHintSeenFile());
+        std::string line;
+        while (std::getline(in, line))
+            if (line == key)
+                return true;
+        return false;
+    }
+
+    void radioHintRemember(const std::string &key)
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(radioHintSeenFile().parent_path(), ec);
+        std::ofstream out(radioHintSeenFile(), std::ios::app);
+        if (out)
+            out << key << "\n";
+    }
+
+    double g_radioHintUntil = 0.0;
+    std::string g_radioHintText;
+
+    void radioHintForce()
+    {
+        const bool keyboard = ps2InputDeviceKind() == PS2InputDevice::Keyboard;
+        g_radioHintText = keyboard ? "Hold M to turn the radio off" : "Hold D-pad Down to turn the radio off";
+        g_radioHintUntil = GetTime() + 7.0;
+    }
+
+    void radioHintVehicleEntered()
+    {
+        static const bool s_off = std::getenv("PS2X_NO_RADIO_HINT") != nullptr;
+        if (s_off)
+            return;
+        const std::string key = radioHintSaveKey();
+        if (radioHintAlreadySeen(key))
+            return;
+        radioHintRemember(key);
+        // Same choice the button prompts make: the last device actually used.
+        const bool keyboard = ps2InputDeviceKind() == PS2InputDevice::Keyboard;
+        g_radioHintText = keyboard ? "Hold M to turn the radio off"
+                                   : "Hold D-pad down to turn the radio off";
+        g_radioHintUntil = GetTime() + 7.0;
+        std::fprintf(stderr, "[radio] hint for save '%s'\n", key.c_str());
+    }
+}
+
+bool ps2RadioHintText(char *out, size_t size)
+{
+    if (out == nullptr || size == 0u || g_radioHintUntil == 0.0)
+        return false;
+    if (GetTime() > g_radioHintUntil)
+    {
+        g_radioHintUntil = 0.0;
+        return false;
+    }
+    std::snprintf(out, size, "%s", g_radioHintText.c_str());
+    return true;
+}
+
 bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
 {
     if (!data || size < 32)
@@ -845,6 +940,25 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     };
 
     const bool driving = m_vehicleProbe && m_rdram && m_vehicleProbe(m_rdram);
+    {
+        static bool s_lastDrivingForHint = false;
+        static bool s_testDone = false;
+        static const bool s_hintTest = std::getenv("PS2X_RADIO_HINT_TEST") != nullptr;
+        if (s_hintTest && !s_testDone)
+        {
+            s_testDone = true;
+            // =1: show it without a car (screenshot test). Anything else: run the
+            // real path, including the once-per-save bookkeeping.
+            g_radioHintUntil = 0.0;
+            if (std::strcmp(std::getenv("PS2X_RADIO_HINT_TEST"), "1") == 0)
+                radioHintForce();
+            else
+                radioHintVehicleEntered();
+        }
+        else if (driving && !s_lastDrivingForHint)
+            radioHintVehicleEntered();
+        s_lastDrivingForHint = driving;
+    }
     const bool inMenu = m_menuProbe && m_menuRdram && m_menuProbe(m_menuRdram);
     static const bool s_debug = std::getenv("PS2X_PAD_DEBUG") != nullptr;
     static bool s_lastDriving = false, s_lastMenu = false;
