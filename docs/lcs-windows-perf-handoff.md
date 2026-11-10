@@ -186,8 +186,16 @@ the GPU is a full 64 MB lap behind); at 2x it is smooth and lateness drops
 1c. Correctness: LCS frames vs the previous run (`compare -metric AE`, small numbers are
     timing noise) and the VCS ride; resolve/feedback changes are picture-affecting, so
     look at the frames, not just the numbers.
-1d. Fallback if 3x stays GPU-bound: make the "Auto" internal scale pick 2x on this class
-    of GPU (`ps2HostSettingsEffectiveScale` in ps2_host_settings.cpp).
+1d. **Done 2026-11-09 (`4b3da49`).** "Auto" now caps at 2x on mobile/integrated GPUs
+    (`ps2HostSettingsEffectiveScale` + `autoScaleCap` in ps2_host_settings.cpp). The
+    renderer name decides: Laptop/Mobile, Intel (not Arc), Apple silicon, AMD APUs,
+    RX <n>M; anything unrecognised keeps the size-based guess, a saved scale wins,
+    and `PS2X_AUTO_SCALE_MAX` overrides. Measured at 1080p: RTX 3050 Laptop, Iris Xe,
+    RX 6600M, Radeon(TM) Graphics and Apple M2 -> 2x; desktop RX 9070 XT and Arc A770
+    -> 3x; 4K -> 2x / 4x; `internal_scale=4` on a laptop stays 4x. `PS2X_GPU_INFO`
+    supplies a name for testing. **Owner laptop run still wanted**: 3x should no
+    longer be what the laptop picks, so the Leone drive-off should be smooth without
+    the player touching the setting.
 
 ### Step 2: the remaining downtown stutter (VU1 worker 86-98%)
 
