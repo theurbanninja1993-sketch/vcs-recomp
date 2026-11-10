@@ -8,10 +8,12 @@
 #include "runtime/gs/gs_gpu_backend.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 
 std::atomic<bool> g_ps2SettingsMenuOpen{false};
 std::atomic<bool> g_ps2LaunchMenuPending{false};
@@ -441,17 +443,91 @@ void ps2HostSettingsLoad()
     ps2HostSettingsApplyRenderer();
 }
 
+bool ps2GpuNameIsMobile(const std::string &gpuInfo)
+{
+    // Matching a driver string is crude, but the alternative - a number that
+    // is true for every GPU - does not exist. Anything not recognised keeps
+    // the size-based guess, so a desktop card is never held back by a miss.
+    std::string name;
+    name.reserve(gpuInfo.size());
+    for (char c : gpuInfo)
+        name.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    auto has = [&name](const char *needle) { return name.find(needle) != std::string::npos; };
+    if (has("laptop")) // NVIDIA mobile parts ("... RTX 3050 Laptop GPU")
+        return true;
+    if (has("mobile")) // AMD mobile parts ("... RX 6600M" is caught below)
+        return true;
+    if (has("intel") && !has("arc")) // an Intel iGPU; Arc is a discrete card
+        return true;
+    if (has("apple m")) // Apple silicon (integrated, shared memory)
+        return true;
+    if (has("radeon(tm) graphics") || has("radeon graphics") || has("vega")) // AMD APUs
+        return true;
+    if (has("mali") || has("adreno")) // ARM parts, should one ever appear
+        return true;
+    // AMD mobile naming: "RX 6600M", "RX 7600M XT" - a digit run ending in 'm'
+    // directly after "rx ".
+    for (size_t at = name.find("rx "); at != std::string::npos; at = name.find("rx ", at + 1))
+    {
+        size_t i = at + 3;
+        while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i])))
+            ++i;
+        if (i > at + 3 && i < name.size() && name[i] == 'm')
+            return true;
+    }
+    return false;
+}
+
+namespace
+{
+    // What Auto picks from the window alone.
+    int autoScaleFromWindow()
+    {
+        const int height = IsWindowReady() ? GetScreenHeight() : 1080;
+        const int wanted = static_cast<int>(std::ceil(0.9 * static_cast<double>(std::max(height, 1)) / 448.0));
+        return std::clamp(wanted, 1, 4);
+    }
+
+    // Auto is a guess from the window, and on a mobile or integrated GPU the
+    // guess is too generous: the downtown scene and the Leone drive-off are
+    // GPU-bound at 3x even on an RTX 3050 Laptop, while 2x is smooth there.
+    // PS2X_AUTO_SCALE_MAX overrides the cap (1-4) for testing and for anyone
+    // whose GPU the name match gets wrong.
+    int autoScaleCap()
+    {
+        if (const char *env = std::getenv("PS2X_AUTO_SCALE_MAX"))
+            return std::clamp(std::atoi(env), 1, 4);
+        return ps2GpuNameIsMobile(ps2HostSettingsGpuInfo()) ? 2 : 4;
+    }
+}
+
 // Auto: the smallest whole multiple of the PS2's 448 lines that roughly covers
 // the window (90% of its height), 1x-4x. 720p -> 2x, 1080p -> 3x (rendered at
 // 1344 lines and scaled down, sharper than a fractional 2.25x would be), 1440p
-// -> 3x, 4K -> 4x. The renderer only works in whole multiples.
+// -> 3x, 4K -> 4x. The renderer only works in whole multiples. Mobile and
+// integrated GPUs stop at 2x (see autoScaleCap).
 int ps2HostSettingsEffectiveScale()
 {
     if (g_settings.internalScale >= 1)
         return g_settings.internalScale;
-    const int height = IsWindowReady() ? GetScreenHeight() : 1080;
-    const int wanted = static_cast<int>(std::ceil(0.9 * static_cast<double>(std::max(height, 1)) / 448.0));
-    return std::clamp(wanted, 1, 4);
+    return std::clamp(std::min(autoScaleFromWindow(), autoScaleCap()), 1, 4);
+}
+
+void ps2HostSettingsGpuIdentified()
+{
+    // The renderer reports its GPU after the settings were first applied, and
+    // Auto's answer depends on it. Derive it again; an explicit scale (saved
+    // or PS2X_GS_SCALE) wins and is left alone.
+    if (g_settings.internalScale >= 1 || std::getenv("PS2X_GS_SCALE") != nullptr)
+        return;
+    const int wanted = autoScaleFromWindow();
+    const int scale = ps2HostSettingsEffectiveScale();
+    g_gsGpuScaleRequest.store(static_cast<uint32_t>(scale), std::memory_order_relaxed);
+    const bool capped = scale < wanted;
+    if (std::getenv("PS2X_AUTO_SCALE_TRACE") != nullptr || capped)
+        std::cerr << "[settings] internal resolution auto: " << scale << "x"
+                  << (capped ? " (capped from " + std::to_string(wanted) + "x for a mobile/integrated GPU)" : " (window)")
+                  << ", GPU '" << ps2HostSettingsGpuInfo() << "'" << std::endl;
 }
 
 void ps2HostSettingsApplyRenderer()
@@ -496,6 +572,10 @@ bool ps2HostSettingsFirstLaunch()
 
 std::string ps2HostSettingsGpuInfo()
 {
+    // A test hook: PS2X_GPU_INFO lets a run see what Auto decides for a GPU
+    // name without owning that GPU.
+    if (const char *env = std::getenv("PS2X_GPU_INFO"); env != nullptr && *env != '\0')
+        return env;
     return g_gsGpuInfo;
 }
 
@@ -582,6 +662,10 @@ void ps2HostSettingsApplyWindow()
     {
         static int s_lastAuto = 0;
         const int scale = ps2HostSettingsEffectiveScale();
+        if (std::getenv("PS2X_AUTO_SCALE_TRACE") != nullptr)
+            std::cerr << "[settings] auto scale: " << scale << "x (window wants " << autoScaleFromWindow()
+                      << "x, cap " << autoScaleCap() << "x, saved " << s.internalScale << ", GPU '"
+                      << ps2HostSettingsGpuInfo() << "')" << std::endl;
         if (scale != s_lastAuto)
         {
             s_lastAuto = scale;

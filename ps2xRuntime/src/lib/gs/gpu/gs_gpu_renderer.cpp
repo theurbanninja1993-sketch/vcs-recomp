@@ -1243,6 +1243,8 @@ void main()
             g_gsGpuActive.store(m_gpu, std::memory_order_relaxed);
             if (const char *env = std::getenv("PS2X_GS_SCALE"))
                 g_gsGpuScaleRequest.store(static_cast<uint32_t>(std::atoi(env)), std::memory_order_relaxed);
+            else
+                ps2HostSettingsGpuIdentified(); // Auto's guess depends on this GPU
             // PS2X_GS_PRESENT_SIZE=<w>x<h>: pretend the host window is this
             // size (tests the readback cap without a window).
             if (const char *env = std::getenv("PS2X_GS_PRESENT_SIZE"))

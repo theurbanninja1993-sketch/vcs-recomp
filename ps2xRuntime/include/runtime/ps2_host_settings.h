@@ -185,10 +185,18 @@ void ps2HostSettingsApplyRenderer();
 // The GPU renderer is in use (internal resolution only applies to it).
 bool ps2HostSettingsGpuRenderer();
 // The internal resolution actually used: the setting, or for Auto (0) the
-// multiple picked from the window height.
+// multiple picked from the window height, capped on mobile/integrated GPUs.
 int ps2HostSettingsEffectiveScale();
 // What the GPU renderer reported at start-up ("" when it did not start).
+// PS2X_GPU_INFO overrides it (tests: see what Auto picks for a given name).
 std::string ps2HostSettingsGpuInfo();
+// The renderer has reported which GPU it is on. Auto's answer depends on it,
+// and the report arrives after the settings were first applied, so this
+// re-derives the internal resolution once more.
+void ps2HostSettingsGpuIdentified();
+// True when the renderer name looks like a mobile or integrated GPU, where
+// Auto's size-based guess (3x at 1080p, 4x at 4K) costs more than it shows.
+bool ps2GpuNameIsMobile(const std::string &gpuInfo);
 
 // The settings menu is open: the game gets neutral input and the mouse is free.
 extern std::atomic<bool> g_ps2SettingsMenuOpen;
