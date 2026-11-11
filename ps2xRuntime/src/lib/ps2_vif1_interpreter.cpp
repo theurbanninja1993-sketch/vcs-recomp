@@ -1,4 +1,6 @@
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <utility>
 #include <cstdlib>
@@ -420,6 +422,34 @@ std::vector<uint8_t> &vif1StreamCarry(const PS2Memory *memory)
     return s_carry[memory];
 }
 
+extern std::atomic<uint64_t> g_vu1ExecNs;
+extern std::atomic<uint64_t> g_vu1ExecCalls;
+// Unpack shape, for the same PS2X_VU1_TIMERS report: how many VIF commands the
+// stream carries and how much of it arrives split across calls (the carry path
+// concatenates, which copies the whole payload again).
+extern std::atomic<uint64_t> g_vif1Commands;
+extern std::atomic<uint64_t> g_vif1OpcodeCounts[128];
+extern std::atomic<uint64_t> g_vif1CarryBytes;
+extern std::atomic<uint64_t> g_vif1CarryCalls;
+
+namespace
+{
+    bool vu1TimerOn()
+    {
+        static const bool s_on = std::getenv("PS2X_VU1_TIMERS") != nullptr;
+        return s_on;
+    }
+
+    void vu1TimerAdd(const std::chrono::steady_clock::time_point &begin)
+    {
+        const auto end = std::chrono::steady_clock::now();
+        g_vu1ExecNs.fetch_add(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count()),
+            std::memory_order_relaxed);
+        g_vu1ExecCalls.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
 void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u)
@@ -433,6 +463,11 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
     std::vector<uint8_t> joined;
     if (!carry.empty())
     {
+        if (vu1TimerOn())
+        {
+            g_vif1CarryBytes.fetch_add(carry.size() + sizeBytes, std::memory_order_relaxed);
+            g_vif1CarryCalls.fetch_add(1u, std::memory_order_relaxed);
+        }
         joined.reserve(carry.size() + sizeBytes);
         joined.insert(joined.end(), carry.begin(), carry.end());
         joined.insert(joined.end(), data, data + sizeBytes);
@@ -452,12 +487,16 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
     while (pos + 4 <= sizeBytes)
     {
         const uint32_t commandStart = pos;
+        if (vu1TimerOn())
+            g_vif1Commands.fetch_add(1u, std::memory_order_relaxed);
 
         uint32_t cmd;
         memcpy(&cmd, data + pos, 4);
         pos += 4;
 
         uint8_t opcode = (cmd >> 24) & 0x7F;
+        if (vu1TimerOn())
+            g_vif1OpcodeCounts[opcode].fetch_add(1u, std::memory_order_relaxed);
         uint16_t imm = cmd & 0xFFFF;
         uint8_t num = (cmd >> 16) & 0xFF;
         const bool irq = (cmd & 0x80000000u) != 0u;
@@ -539,7 +578,18 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
             if (m_vu1MscalCallback)
-                m_vu1MscalCallback(startPC, runTop, runItop);
+            {
+                // PS2X_VU1_TIMERS: the program run is the bulk of this phase;
+                // the worker's report separates it from the unpacking.
+                if (vu1TimerOn())
+                {
+                    const auto begin = std::chrono::steady_clock::now();
+                    m_vu1MscalCallback(startPC, runTop, runItop);
+                    vu1TimerAdd(begin);
+                }
+                else
+                    m_vu1MscalCallback(startPC, runTop, runItop);
+            }
             continue;
         }
         else if (opcode == VIF_MSCNT)
@@ -557,7 +607,16 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
             if (m_vu1MscntCallback)
-                m_vu1MscntCallback(runTop, runItop);
+            {
+                if (vu1TimerOn())
+                {
+                    const auto begin = std::chrono::steady_clock::now();
+                    m_vu1MscntCallback(runTop, runItop);
+                    vu1TimerAdd(begin);
+                }
+                else
+                    m_vu1MscntCallback(runTop, runItop);
+            }
             continue;
         }
         else if (opcode == VIF_STMASK)

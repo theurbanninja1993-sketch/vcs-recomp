@@ -1897,14 +1897,86 @@ uint64_t ps2Vif1StreamPosition()
     return t_streamPos;
 }
 
+// VU1 execution time, nested inside the worker's unpack phase (the MSCAL /
+// MSCNT callbacks in ps2_vif1_interpreter.cpp). Only written when
+// PS2X_VU1_TIMERS is set.
+std::atomic<uint64_t> g_vu1ExecNs{0};
+std::atomic<uint64_t> g_vu1ExecCalls{0};
+std::atomic<uint64_t> g_vif1Commands{0};
+std::atomic<uint64_t> g_vif1CarryBytes{0};
+std::atomic<uint64_t> g_vif1CarryCalls{0};
+std::atomic<uint64_t> g_vif1OpcodeCounts[128];
+
 void PS2Memory::asyncVif1WorkerLoop()
 {
     t_onAsyncVif1Worker = true;
     ThreadNaming::SetCurrentThreadName("Vu1Worker");
     ps2PcSampleCurrentThread();
+    // PS2X_VU1_TIMERS: where the worker's time goes (waiting for a batch,
+    // unpacking it, handing the packets to the GS). Opt-in because it costs
+    // two clock reads per phase; the percentages are what matter, not the
+    // absolute times.
+    static const bool s_timers = std::getenv("PS2X_VU1_TIMERS") != nullptr;
+    using Clock = std::chrono::steady_clock;
+    double timerWait = 0.0, timerUnpack = 0.0, timerGs = 0.0;
+    uint64_t timerBatches = 0, timerBytes = 0, timerTransfers = 0;
+    auto ms = [](Clock::time_point a, Clock::time_point b)
+    { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    auto reportTimers = [&]()
+    {
+        if (!s_timers || timerBatches < 240)
+            return;
+        const double total = timerWait + timerUnpack + timerGs;
+        const double execMs = static_cast<double>(g_vu1ExecNs.exchange(0, std::memory_order_relaxed)) / 1e6;
+        const uint64_t execCalls = g_vu1ExecCalls.exchange(0, std::memory_order_relaxed);
+        const uint64_t commands = g_vif1Commands.exchange(0, std::memory_order_relaxed);
+        const uint64_t carryBytes = g_vif1CarryBytes.exchange(0, std::memory_order_relaxed);
+        const uint64_t carryCalls = g_vif1CarryCalls.exchange(0, std::memory_order_relaxed);
+        uint64_t opcodes[128];
+        for (int i = 0; i < 128; ++i)
+            opcodes[i] = g_vif1OpcodeCounts[i].exchange(0, std::memory_order_relaxed);
+        std::fprintf(stderr,
+                     "[vu1] batches=%llu transfers=%llu bytes=%.1fMB wait=%.1fms unpack=%.1fms (of which VU1 "
+                     "exec %.1fms in %llu kicks) gs=%.1fms | per batch: wait=%.1fus unpack=%.1fus gs=%.1fus "
+                     "(unpack %.1fMB/s) | vif commands=%llu (%.1fB/command) carry=%llu calls %.1fMB\n",
+                     static_cast<unsigned long long>(timerBatches), static_cast<unsigned long long>(timerTransfers),
+                     static_cast<double>(timerBytes) / (1024.0 * 1024.0), timerWait, timerUnpack, execMs,
+                     static_cast<unsigned long long>(execCalls), timerGs,
+                     total > 0.0 ? timerWait * 1000.0 / static_cast<double>(timerBatches) : 0.0,
+                     total > 0.0 ? timerUnpack * 1000.0 / static_cast<double>(timerBatches) : 0.0,
+                     total > 0.0 ? timerGs * 1000.0 / static_cast<double>(timerBatches) : 0.0,
+                     timerUnpack > 0.0 ? (static_cast<double>(timerBytes) / (1024.0 * 1024.0)) / (timerUnpack / 1000.0) : 0.0,
+                     static_cast<unsigned long long>(commands),
+                     commands ? static_cast<double>(timerBytes) / static_cast<double>(commands) : 0.0,
+                     static_cast<unsigned long long>(carryCalls),
+                     static_cast<double>(carryBytes) / (1024.0 * 1024.0));
+        // Top opcodes by count, so the unpack target is chosen from numbers.
+        {
+            std::string top;
+            for (int n = 0; n < 6; ++n)
+            {
+                int best = -1;
+                for (int i = 0; i < 128; ++i)
+                    if (opcodes[i] != 0 && (best < 0 || opcodes[i] > opcodes[best]))
+                        best = i;
+                if (best < 0)
+                    break;
+                char line[64];
+                std::snprintf(line, sizeof line, " 0x%02x=%llu (%.0f%%)", best,
+                              static_cast<unsigned long long>(opcodes[best]),
+                              commands ? 100.0 * static_cast<double>(opcodes[best]) / static_cast<double>(commands) : 0.0);
+                top += line;
+                opcodes[best] = 0;
+            }
+            std::fprintf(stderr, "[vu1]   opcodes:%s\n", top.c_str());
+        }
+        timerWait = timerUnpack = timerGs = 0.0;
+        timerBatches = timerBytes = timerTransfers = 0;
+    };
     for (;;)
     {
         std::vector<PendingTransfer> batch;
+        const auto waitStart = s_timers ? Clock::now() : Clock::time_point();
         {
             std::unique_lock<std::mutex> lock(m_vif1QueueMutex);
             m_vif1QueueCv.wait(lock, [this]()
@@ -1919,11 +1991,24 @@ void PS2Memory::asyncVif1WorkerLoop()
         }
         // A kick waiting for a queue slot (waitForVif1KickSlot) has one now.
         m_vif1IdleCv.notify_all();
+        const auto unpackStart = s_timers ? Clock::now() : Clock::time_point();
+        if (s_timers)
+            timerWait += ms(waitStart, unpackStart);
         for (PendingTransfer &transfer : batch)
         {
             if (!transfer.chainData.empty())
+            {
                 processVIF1Data(transfer.chainData.data(), static_cast<uint32_t>(transfer.chainData.size()));
+                if (s_timers)
+                {
+                    timerBytes += transfer.chainData.size();
+                    ++timerTransfers;
+                }
+            }
         }
+        if (s_timers)
+            timerUnpack += ms(unpackStart, Clock::now());
+        const auto gsStart = s_timers ? Clock::now() : Clock::time_point();
         if (m_asyncGs)
         {
             // Finished once the GS frontend has processed this batch's packets.
@@ -1935,12 +2020,24 @@ void PS2Memory::asyncVif1WorkerLoop()
             GsWorkItem end;
             end.kind = GsWorkItem::Kind::BatchEnd;
             enqueueGsWork(std::move(end));
+            if (s_timers)
+            {
+                timerGs += ms(gsStart, Clock::now());
+                ++timerBatches;
+                reportTimers();
+            }
             continue;
         }
         {
             std::lock_guard<Ps2SpinLock> gifLock(m_gifArbiterMutex);
             if (m_gifArbiter)
                 m_gifArbiter->drain();
+        }
+        if (s_timers)
+        {
+            timerGs += ms(gsStart, Clock::now());
+            ++timerBatches;
+            reportTimers();
         }
         m_vif1Finished.fetch_add(1u, std::memory_order_release);
         {
