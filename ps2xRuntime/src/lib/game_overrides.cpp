@@ -2071,6 +2071,33 @@ namespace
     // because this hook runs every frame with the camera in hand, after the
     // game has updated it.
     Ps2CameraState vcsReadCamera(const uint8_t *rdram, float viewX, float viewY);
+    // Liberty City's camera, the same idea on its own fields. The mouse-look
+    // work established Cams[0] at 0x0043BE10 with the front vector at +0x1C0
+    // and up at +0x1F0; the CCam's source is its first member. Set by
+    // applyGtaLcsUs. Without this the runtime kept reading Vice City's address
+    // (0x6F4540) and got nothing usable, so LCS had no camera at all: no
+    // view-rate counter and no interpolation input.
+    bool g_lcsCamera = false;
+
+    Ps2CameraState lcsReadCamera(const uint8_t *rdram)
+    {
+        constexpr uint32_t kActiveCam = 0x0043BE10u; // TheCamera.Cams[0]
+        Ps2CameraState state;
+        std::memcpy(state.pos, rdram + kActiveCam + 0x000u, 12);
+        std::memcpy(state.front, rdram + kActiveCam + 0x1C0u, 12);
+        std::memcpy(state.up, rdram + kActiveCam + 0x1F0u, 12);
+        state.viewX = 0.7f; // 4:3 defaults; the CCam's own pair is not read yet
+        state.viewY = 0.525f;
+        const auto len3 = [](const float v[3])
+        { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
+        const auto finite3 = [](const float v[3])
+        { return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]); };
+        const auto unit = [&](const float v[3]) { return std::fabs(len3(v) - 1.0f) < 0.05f; };
+        state.valid = finite3(state.front) && finite3(state.pos) && finite3(state.up) && unit(state.front) &&
+                      unit(state.up) && len3(state.pos) > 0.01f;
+        return state;
+    }
+
     void vcsLogCamera(const Ps2CameraState &state);
 
     void vcsPublishCamera(const uint8_t *rdram, float viewX, float viewY)
@@ -2581,11 +2608,23 @@ namespace ps2_game_overrides
     // match the declaration the runtime sees.
     void publishCameraFrame(const uint8_t *rdram)
     {
+        if (g_lcsCamera)
+        {
+            g_ps2Camera = lcsReadCamera(rdram);
+            g_ps2CameraFrame.store(g_ps2PresentedFrameCounter.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+            return;
+        }
         vcsPublishCamera(rdram, g_vcsViewWindowX, g_vcsViewWindowY);
     }
 
     bool readCamera(const uint8_t *rdram, Ps2CameraState &out)
     {
+        if (g_lcsCamera)
+        {
+            out = lcsReadCamera(rdram);
+            return out.valid;
+        }
         out = vcsReadCamera(rdram, g_vcsViewWindowX, g_vcsViewWindowY);
         return out.valid;
     }
@@ -3765,6 +3804,7 @@ namespace
         // or straight from the front buffer, rather than VCS's two buffers.
         ps2_stubs::setMpegAudioThrottle(1u);
         ps2PromptArtSetTables(&kLcsPromptTables);
+        g_lcsCamera = true; // the camera reader above; see lcsReadCamera
         g_gsMotionBlurBase[0].store(12288u, std::memory_order_relaxed);
         g_gsMotionBlurBase[1].store(12288u, std::memory_order_relaxed);
         g_gsMotionBlurFrontTrail.store(true, std::memory_order_relaxed);
