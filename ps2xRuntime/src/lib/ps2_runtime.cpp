@@ -4247,45 +4247,14 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
             static double s_lastSample = 0.0;
             static int s_gameFps = 0;
             static int s_drawnFps = 0;
-            static int s_viewFps = 0;
-            // "view": how often the camera the picture was drawn from actually
-            // changed. A picture can be new while the world state it shows is
-            // the one before it - the engine composes every VBlank but renders
-            // a new view less often - and that is what "60 fps but it feels
-            // like 30" looks like when every counter says 60.
-            static uint64_t s_lastCamFrame = 0;
-            static uint64_t s_viewChanges = 0, s_viewSamples = 0;
-            static Ps2CameraState s_prevCam;
             const uint64_t ticks = m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0u;
             const uint64_t drawn = m_gs.latchedPresentationFrameId();
-            {
-                const uint64_t camFrame = g_ps2CameraFrame.load(std::memory_order_relaxed);
-                if (camFrame != s_lastCamFrame)
-                {
-                    s_lastCamFrame = camFrame;
-                    const Ps2CameraState &cam = g_ps2Camera;
-                    if (cam.valid)
-                    {
-                        bool same = s_viewSamples != 0u && s_prevCam.valid;
-                        for (int i = 0; same && i < 3; ++i)
-                            same = cam.front[i] == s_prevCam.front[i] && cam.pos[i] == s_prevCam.pos[i] &&
-                                   cam.up[i] == s_prevCam.up[i];
-                        if (!same)
-                            ++s_viewChanges;
-                        ++s_viewSamples;
-                        s_prevCam = cam;
-                    }
-                }
-            }
             const double now = GetTime();
             const double elapsed = now - s_lastSample;
             if (elapsed >= 0.5)
             {
                 s_gameFps = static_cast<int>((ticks - s_lastTicks) / elapsed + 0.5);
                 s_drawnFps = static_cast<int>((drawn - s_lastDrawn) / elapsed + 0.5);
-                s_viewFps = static_cast<int>(static_cast<double>(s_viewChanges) / elapsed + 0.5);
-                s_viewChanges = 0;
-                s_viewSamples = 0;
                 s_lastTicks = ticks;
                 s_lastDrawn = drawn;
                 s_lastSample = now;
@@ -4295,8 +4264,7 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
             // often than it presents. "drawn" counts new pictures.
             DrawText(TextFormat("game %d fps", s_gameFps), 10, 10, 20, LIME);
             DrawText(TextFormat("drawn %d fps", s_drawnFps), 10, 34, 20, ORANGE);
-            DrawText(TextFormat("view %d fps", s_viewFps), 10, 58, 20, SKYBLUE);
-            DrawText(TextFormat("host %d fps  %.1f ms", GetFPS(), GetFrameTime() * 1000.0f), 10, 82, 20, RAYWHITE);
+            DrawText(TextFormat("host %d fps  %.1f ms", GetFPS(), GetFrameTime() * 1000.0f), 10, 58, 20, RAYWHITE);
         }
         // The unlock banner, over the game and under nothing: it is drawn whether
         // or not the fps overlay is on, because it is the game talking to the
@@ -4325,20 +4293,45 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         static uint64_t s_lastRunFrame = ~0ull;
         static uint32_t s_runLength = 0;
         static uint32_t s_runBins[5] = {}; // 1, 2, 3, 4, 5+ presents per picture
+        // VBlank spacing between new pictures, and between geometry
+        // submissions. Two ticks for both means the game itself renders a new
+        // view every other field (30 pictures/s on a 60 Hz clock); a mix of 1
+        // and 3 would mean the port lost or bunched pictures instead. The pair
+        // is what tells "the game is 30" from "we drop every other frame".
+        static uint64_t s_lastPicTick = 0;
+        static uint32_t s_picTickBins[5] = {};
+        uint64_t ps2Vif1StreamCommitted(); // ps2_memory.cpp
+        static uint64_t s_lastVifCommit = 0;
+        static uint64_t s_lastVifTick = 0;
+        static uint32_t s_vifTickBins[5] = {};
         if (const char *perfPath = std::getenv("PS2X_PERF_LOG"))
         {
             static double s_lastHostLog = 0.0;
             const double hostNow = GetTime();
             {
                 const uint64_t frameId = m_gs.latchedPresentationFrameId();
+                const uint64_t tickNow = m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0u;
                 if (frameId == s_lastRunFrame)
                     ++s_runLength;
                 else
                 {
                     if (s_lastRunFrame != ~0ull)
+                    {
                         ++s_runBins[std::min<uint32_t>(s_runLength, 5u) - 1u];
+                        if (s_lastPicTick != 0u && tickNow > s_lastPicTick)
+                            ++s_picTickBins[std::min<uint64_t>(tickNow - s_lastPicTick, 5u) - 1u];
+                    }
+                    s_lastPicTick = tickNow;
                     s_lastRunFrame = frameId;
                     s_runLength = 1;
+                }
+                const uint64_t vifCommit = ps2Vif1StreamCommitted();
+                if (vifCommit != s_lastVifCommit)
+                {
+                    if (s_lastVifTick != 0u && tickNow > s_lastVifTick)
+                        ++s_vifTickBins[std::min<uint64_t>(tickNow - s_lastVifTick, 5u) - 1u];
+                    s_lastVifCommit = vifCommit;
+                    s_lastVifTick = tickNow;
                 }
             }
             if (hostNow - s_lastHostLog >= 5.0)
@@ -4365,10 +4358,19 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
                     s_lastTickLog = tickNow;
                     s_lastDrawnLog = drawnNow;
                     s_lastTickTime = hostNow;
-                    char runs[64] = {};
-                    std::snprintf(runs, sizeof runs, "runs 1:%u 2:%u 3:%u 4:%u 5+:%u", s_runBins[0], s_runBins[1],
-                                  s_runBins[2], s_runBins[3], s_runBins[4]);
+                    char runs[224] = {};
+                    std::snprintf(runs, sizeof runs,
+                                  "runs 1:%u 2:%u 3:%u 4:%u 5+:%u | picTicks 1:%u 2:%u 3:%u 4:%u 5+:%u | "
+                                  "vifTicks 1:%u 2:%u 3:%u 4:%u 5+:%u",
+                                  s_runBins[0], s_runBins[1], s_runBins[2], s_runBins[3], s_runBins[4], s_picTickBins[0],
+                                  s_picTickBins[1], s_picTickBins[2], s_picTickBins[3], s_picTickBins[4],
+                                  s_vifTickBins[0], s_vifTickBins[1], s_vifTickBins[2], s_vifTickBins[3],
+                                  s_vifTickBins[4]);
                     for (uint32_t &bin : s_runBins)
+                        bin = 0;
+                    for (uint32_t &bin : s_picTickBins)
+                        bin = 0;
+                    for (uint32_t &bin : s_vifTickBins)
                         bin = 0;
                     std::fprintf(f, "[host] fps=%d frameMs=%.2f gameFps=%d drawnFps=%d %s\n", GetFPS(),
                                  GetFrameTime() * 1000.0f, gameFps, drawnFps, runs);
