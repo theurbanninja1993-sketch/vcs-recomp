@@ -4286,10 +4286,29 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         // The host rate in the perf log too, independent of the overlay: the game
         // rate is already there and the two together are how a pacing change is
         // checked without a visible window.
+        // How many host presents each picture is shown for. Even pacing at 30
+        // pictures/s means runs of exactly 2; a mix of 1 and 3 is judder, which
+        // reads as "60 fps but it feels like 30" even though both counters are
+        // right. Counted every frame (cheap) and printed with the perf log.
+        static uint64_t s_lastRunFrame = ~0ull;
+        static uint32_t s_runLength = 0;
+        static uint32_t s_runBins[5] = {}; // 1, 2, 3, 4, 5+ presents per picture
         if (const char *perfPath = std::getenv("PS2X_PERF_LOG"))
         {
             static double s_lastHostLog = 0.0;
             const double hostNow = GetTime();
+            {
+                const uint64_t frameId = m_gs.latchedPresentationFrameId();
+                if (frameId == s_lastRunFrame)
+                    ++s_runLength;
+                else
+                {
+                    if (s_lastRunFrame != ~0ull)
+                        ++s_runBins[std::min<uint32_t>(s_runLength, 5u) - 1u];
+                    s_lastRunFrame = frameId;
+                    s_runLength = 1;
+                }
+            }
             if (hostNow - s_lastHostLog >= 5.0)
             {
                 s_lastHostLog = hostNow;
@@ -4314,8 +4333,13 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
                     s_lastTickLog = tickNow;
                     s_lastDrawnLog = drawnNow;
                     s_lastTickTime = hostNow;
-                    std::fprintf(f, "[host] fps=%d frameMs=%.2f gameFps=%d drawnFps=%d\n", GetFPS(),
-                                 GetFrameTime() * 1000.0f, gameFps, drawnFps);
+                    char runs[64] = {};
+                    std::snprintf(runs, sizeof runs, "runs 1:%u 2:%u 3:%u 4:%u 5+:%u", s_runBins[0], s_runBins[1],
+                                  s_runBins[2], s_runBins[3], s_runBins[4]);
+                    for (uint32_t &bin : s_runBins)
+                        bin = 0;
+                    std::fprintf(f, "[host] fps=%d frameMs=%.2f gameFps=%d drawnFps=%d %s\n", GetFPS(),
+                                 GetFrameTime() * 1000.0f, gameFps, drawnFps, runs);
                     std::fclose(f);
                 }
             }

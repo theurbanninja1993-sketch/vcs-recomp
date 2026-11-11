@@ -37,6 +37,23 @@ namespace fs = std::filesystem;
 
 namespace
 {
+    // Write through a temporary name and rename. The texture-replacement index
+    // watches this folder and reloads a file as soon as its stamp changes; a
+    // direct ExportImage on Windows was caught mid-write ("Failed to open
+    // file" then "cannot decode PNG") and the prompt art was dropped for that
+    // refresh. A rename is atomic on both platforms, and the .tmp name does not
+    // parse as a replacement key.
+    void exportAtomically(Image &image, const fs::path &path)
+    {
+        const fs::path temp = path.string() + ".tmp";
+        if (!ExportImage(image, temp.string().c_str()))
+            return;
+        std::error_code ec;
+        fs::rename(temp, path, ec);
+        if (ec)
+            fs::remove(temp, ec); // a stray .tmp is harmless; a lost write is not
+    }
+
     using namespace ps2controls;
 
     // The prompts are runtime art, so their resolution is ours to choose. At the
@@ -658,7 +675,7 @@ bool ps2PromptArtRefreshIfNeeded()
         if (img.data == nullptr)
             continue;
         toGsAlpha(img);
-        ExportImage(img, (outDir / t.fileName).string().c_str());
+        exportAtomically(img, outDir / t.fileName);
         UnloadImage(img);
     }
 
@@ -687,7 +704,7 @@ bool ps2PromptArtRefreshIfNeeded()
                       {(float)cell.x, (float)cell.y, (float)cell.w, (float)cell.h}, WHITE);
             UnloadImage(cap);
         }
-        ExportImage(sheet, (outDir / sheetArt.fileName).string().c_str());
+        exportAtomically(sheet, outDir / sheetArt.fileName);
         UnloadImage(sheet);
     }
 
