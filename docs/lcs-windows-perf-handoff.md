@@ -213,8 +213,16 @@ are structural changes to `tools/vu1_recomp.cpp`:
     write back at block exit, exits and helper calls. Removes the memcpy shuffles
     around upper/lower same-register pairs (`upperVfShadowReg`) and lets the compiler
     keep values in registers.
-2c. Off the programs: `processVIF1Data` self ~8.5%, GIF submission
-    (`submitGifPacket`/`enqueueGsWork`, copy + lock) ~10% of the worker.
+2c. **Measured 2026-11-09/11 and mostly closed.** `PS2X_VU1_TIMERS`
+    (`f1f8d57`) splits the worker per batch. Desktop, apartment gameplay, 2x, per
+    240-batch window: wait 3.0 s, `processVIF1Data` 5.0 s of which **VU1 execution
+    3.8 s (76 %)** and the GS hand-off (`enqueueGsWork`) **0.3 ms - not 10 %**.
+    The rest of the phase (1.2 s) moves 1.9 GB of VIF traffic, i.e. ~1.6 GB/s, and
+    the traffic is 21.9 M commands at 93 B each: 28 % NOP, 24 % DIRECTHL, 16 %
+    FLUSH, 6 % UNPACK, 6 % STMASK, 6 % STROW. So the non-exec time is the GIF
+    payload copy at roughly memory speed, not parsing; the carry/concat path never
+    fires. There is no cheap win here - the worker is program-bound, where 2a
+    already lost, and 2b starts behind it.
 Every step: `vu1_replay` bit-exact on all five captures (both AVX and baseline,
 `PS2X_VU1_AVX=0/1`), A/B timing with `taskset -c 3`, then VCS ride + LCS run, then laptop.
 
