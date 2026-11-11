@@ -45,7 +45,10 @@ namespace
     // parse as a replacement key.
     void exportAtomically(Image &image, const fs::path &path)
     {
-        const fs::path temp = path.string() + ".tmp";
+        // ExportImage picks the encoder from the extension, so the temporary
+        // name must end in .png; the leading dot keeps it from parsing as a
+        // replacement key while it exists (parseFileName rejects it).
+        const fs::path temp = path.parent_path() / (".tmp-" + path.filename().string());
         if (!ExportImage(image, temp.string().c_str()))
             return;
         std::error_code ec;
