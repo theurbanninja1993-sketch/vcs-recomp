@@ -1267,6 +1267,7 @@ void main()
 
     Renderer::~Renderer()
     {
+        stopGeomWorker();
         stopReplacementWorker();
         if (m_gpu && m_vram)
         {
@@ -2054,12 +2055,12 @@ void main()
         const uint32_t ztst = static_cast<uint32_t>((ctx.test >> 17) & 3u);
         const bool useDepth = ztst != 1u || !ctx.zbuf.zmask;
         Target *depth = useDepth ? &depthTarget(ctx.zbuf, ctx.frame.fbw) : nullptr;
-        if (depth != nullptr && !ctx.zbuf.zmask)
+        if (depth != nullptr && !ctx.zbuf.zmask && !m_isGeomWorker)
         {
             // The next frame's depth clear (Z test ALWAYS) after a scene: keep
             // the finished scene's depth before the clear overwrites it.
             if (ztst == 1u && m_sceneDepth == depth && m_sceneDepthDraws >= 64u &&
-                g_gsFrameInterp.load(std::memory_order_relaxed))
+                g_gsFrameInterp.load(std::memory_order_relaxed) && !geomInterp())
                 snapshotSceneDepth();
             m_sceneDepth = depth;
             m_sceneDepthColor = &color;
@@ -2184,7 +2185,7 @@ void main()
             const uint32_t atst = (test >> 1) & 7u, aref = (test >> 4) & 0xFFu, afail = (test >> 12) & 3u;
             const bool alphaTested = (test & 1u) != 0u && atst >= 4u && atst <= 6u && aref >= 0x20u && afail == 0u;
             const bool forceZ = s_forceZ && ctx.zbuf.zmask && ztst >= 2u && (!state.prim.abe || alphaTested) &&
-                                g_gsFrameInterp.load(std::memory_order_relaxed);
+                                g_gsFrameInterp.load(std::memory_order_relaxed) && !geomInterp();
             setDepthMask((ctx.zbuf.zmask && !forceZ) ? GL_FALSE : GL_TRUE);
         }
         else
@@ -2649,7 +2650,7 @@ void main()
         gl.glDrawArrays(GL_TRIANGLES, m_firstVertex, static_cast<GLsizei>(m_vertices.size()));
         // The draw span stays open: the next draw adds to it, and any other
         // category (or the frame end) closes it.
-        if (m_maskEnabled && m_drawColor != nullptr)
+        if (m_maskEnabled && m_drawColor != nullptr && !m_isGeomWorker)
         {
             // An overlay marks itself; a copy of another target carries that
             // target's overlays with it, which is how the mask reaches the
@@ -2709,6 +2710,8 @@ void main()
         const GSPrimType type = state.prim.type;
         if (type == GS_PRIM_POINT || type == GS_PRIM_LINE || type == GS_PRIM_LINESTRIP)
             return; // TODO: points and lines (unused by VCS so far)
+        if (!m_isGeomWorker && geomInterp())
+            geomRecordPrim(state, vertices, vertexCount, stateChanged);
 
         if (stateChanged || !m_submitKeyValid || m_submitKeyClut != m_clutVersion || m_submitKeyScale != m_scale)
         {
@@ -2994,6 +2997,14 @@ void main()
         {
             m_cpu->LoadClut(tex0, texclut);
             return;
+        }
+        if (!m_isGeomWorker && geomInterp())
+        {
+            RecCmd c;
+            c.type = RecClut;
+            c.a = static_cast<uint32_t>(m_rec.cluts.size());
+            m_rec.cluts.emplace_back(tex0, texclut);
+            m_rec.cmds.push_back(c);
         }
         const bool fourBit = tex0.psm == PSM_T4 || tex0.psm == PSM_T4HL || tex0.psm == PSM_T4HH;
         const bool eightBit = tex0.psm == PSM_T8 || tex0.psm == PSM_T8H;
@@ -3314,6 +3325,14 @@ void main()
             m_cpu->BeginTransfer(command);
             return;
         }
+        if (!m_isGeomWorker && geomInterp() && (command.direction == 0u || command.direction == 2u))
+        {
+            RecCmd c;
+            c.type = RecTransfer;
+            c.a = static_cast<uint32_t>(m_rec.transfers.size());
+            m_rec.transfers.push_back(command);
+            m_rec.cmds.push_back(c);
+        }
         flushBatch();
         ++m_statTransfers;
         m_transfer = command;
@@ -3380,6 +3399,15 @@ void main()
         }
         if (!data || sizeBytes == 0u || m_transferState.direction != 0u)
             return;
+        if (!m_isGeomWorker && geomInterp())
+        {
+            RecCmd c;
+            c.type = RecUpload;
+            c.a = static_cast<uint32_t>(m_rec.data.size());
+            c.b = sizeBytes;
+            m_rec.data.insert(m_rec.data.end(), data, data + sizeBytes);
+            m_rec.cmds.push_back(c);
+        }
         // Whole pixels only (a partial trailing pixel is dropped, as on the CPU path).
         const uint32_t bits = bitsPerPixel(m_transfer.bitbltbuf.dpsm);
         const uint32_t remaining = m_transferState.totalPixels - m_transferState.copiedPixels;
@@ -4892,8 +4920,657 @@ namespace gsgpu
         return std::atan2(c.front[1], c.front[0]) * 57.29578f;
     }
 
+    // ------------------------------------------- interpolation by geometry
+    //
+    // After dreamcomp: the GS receives screen-space vertices, so the frame
+    // between two game frames is the newer frame's own GS stream replayed with
+    // each primitive's vertices blended halfway towards where the same
+    // primitive was in the older frame. The render thread records each frame's
+    // stream; when a frame ends it snapshots local memory on the GPU (a 4 MiB
+    // copy) and hands the pair to a worker - a second renderer on its own
+    // thread and GL context - which pairs the primitives, replays the frame
+    // from the snapshot and composes the display. The render thread's own cost
+    // stays a recording and a buffer copy (a replay costs about what drawing the
+    // frame did: LCS streams nearly every texture through a small cache, ~7,000
+    // transfers a frame, so the stream cannot be shortened).
+
+    bool Renderer::geomInterp() const
+    {
+        static const bool s_on = []()
+        {
+            // Opt-in while the replay is too slow to keep up (see above).
+            const char *env = std::getenv("PS2X_INTERP_GEOM");
+            return env != nullptr && std::atoi(env) != 0;
+        }();
+        return s_on && !m_isGeomWorker && g_gsFrameInterp.load(std::memory_order_relaxed);
+    }
+
+    namespace
+    {
+        uint64_t mix64(uint64_t h, uint64_t v)
+        {
+            h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+            return h;
+        }
+        uint64_t stateIdentity(const GSDrawState &s)
+        {
+            const GSContext &c = s.context;
+            uint64_t h = 0;
+            h = mix64(h, c.frame.fbp | (uint64_t(c.frame.psm) << 32));
+            h = mix64(h, c.zbuf.zbp | (uint64_t(c.zbuf.zmask) << 32));
+            // Not the texture's address: LCS streams textures through a cache
+            // and the same mesh's texture lands somewhere else each frame.
+            h = mix64(h, uint64_t(c.tex0.psm) | (uint64_t(c.tex0.tw) << 8) | (uint64_t(c.tex0.th) << 16));
+            h = mix64(h, uint64_t(s.prim.type) | (uint64_t(s.prim.tme) << 8) | (uint64_t(s.prim.abe) << 9) |
+                             (uint64_t(s.prim.fst) << 10) | (uint64_t(s.prim.fge) << 11));
+            h = mix64(h, c.test);
+            h = mix64(h, c.alpha);
+            return h;
+        }
+        // The identity of one primitive: its state and where its texture is
+        // sampled (or, untextured, its colours) - the same triangle of the same
+        // mesh has the same texture coordinates from frame to frame, wherever it
+        // is drawn.
+        uint64_t primIdentity(uint64_t stateHash, const GSDrawState &s, const GSVertex *v, uint8_t count)
+        {
+            uint64_t h = mix64(stateHash, count);
+            for (uint8_t i = 0; i < count; ++i)
+            {
+                if (s.prim.tme)
+                {
+                    if (s.prim.fst)
+                        h = mix64(h, v[i].u | (uint64_t(v[i].v) << 16));
+                    else
+                    {
+                        const float q = v[i].q != 0.0f ? v[i].q : 1.0f;
+                        const int64_t su = static_cast<int64_t>(std::lround(double(v[i].s / q) * 4096.0));
+                        const int64_t tv = static_cast<int64_t>(std::lround(double(v[i].t / q) * 4096.0));
+                        h = mix64(h, uint64_t(su) ^ (uint64_t(tv) << 32));
+                    }
+                }
+                else
+                    h = mix64(h, v[i].r | (uint32_t(v[i].g) << 8) | (uint32_t(v[i].b) << 16) | (uint32_t(v[i].a) << 24));
+            }
+            return h;
+        }
+        uint64_t s_recStateHash = 0;
+        uint64_t s_recBoundaries = 0, s_recPictures = 0;
+        uint32_t s_recDisplayFbp[2] = {~0u, ~0u};
+        bool s_recSawDisplay = false;
+        bool geomLog()
+        {
+            static const bool s_log = std::getenv("PS2X_INTERP_GEOM_LOG") != nullptr;
+            return s_log;
+        }
+    }
+
+    void Renderer::geomRecordPrim(const GSDrawState &state, const GSVertex *vertices, uint8_t count, bool stateChanged)
+    {
+        // A frame ends with its last draws into the displayed buffer (the copy
+        // of the scene and the HUD); the first draw anywhere else after those
+        // starts the next frame. (The depth clear is too late: LCS draws the
+        // distant city before it.)
+        const uint32_t fbp = state.context.frame.fbp;
+        const bool toDisplay = fbp == s_recDisplayFbp[0] || fbp == s_recDisplayFbp[1];
+        if (toDisplay)
+            s_recSawDisplay = true;
+        else if (s_recSawDisplay)
+        {
+            s_recSawDisplay = false;
+            if (m_recFramePrims >= 64u)
+                geomFrameEnded();
+        }
+        if (stateChanged || m_recStatePending || m_rec.states.empty())
+        {
+            m_rec.states.push_back(state);
+            s_recStateHash = stateIdentity(state);
+            m_recStatePending = false;
+        }
+        RecCmd c;
+        c.type = RecPrim;
+        c.count = std::min<uint8_t>(count, 3u);
+        c.state = static_cast<uint32_t>(m_rec.states.size() - 1u);
+        std::copy(vertices, vertices + c.count, c.v.begin());
+        c.key = primIdentity(s_recStateHash, state, vertices, c.count);
+        m_rec.cmds.push_back(c);
+        ++m_rec.prims;
+        ++m_recFramePrims;
+        if (m_rec.cmds.size() >= 2048u)
+            geomFlushChunk();
+    }
+
+    // Hands what has been recorded so far to the worker (a self-contained
+    // chunk: its own states, palettes, transfers and image data).
+    void Renderer::geomFlushChunk()
+    {
+        if (m_rec.cmds.empty())
+            return;
+        if (m_geomStream)
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_geomMutex);
+                m_geomStream->chunks.push_back(std::move(m_rec));
+            }
+            m_geomCv.notify_one();
+        }
+        m_rec = Recording{};
+        m_recStatePending = true;
+    }
+
+    void Renderer::geomFrameEnded()
+    {
+        ++s_recBoundaries;
+        geomFlushChunk();
+        m_recFramePrims = 0;
+        s_recSawDisplay = false;
+        ++m_geomEndedSeq;
+        if (m_geomStream)
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_geomMutex);
+                m_geomStream->done = true;
+            }
+            m_geomCv.notify_one();
+            m_geomStream.reset();
+        }
+        static const bool s_noWorker = std::getenv("PS2X_INTERP_GEOM_NOWORKER") != nullptr; // test aid
+        if (s_noWorker || !m_geomHaveRequest || !m_context.sharedWithHost() || m_geomWorkerFailed.load())
+            return;
+        if (!m_geomThread.joinable())
+            startGeomWorker();
+
+        // The next frame starts here: local memory as it is now is where its
+        // replay starts (GPU to GPU), and its commands follow as it draws.
+        GL &gl = m_context.gl;
+        flushBatch();
+        flushPendingUpload();
+        const int slot = m_geomSnapNext;
+        m_geomSnapNext = (m_geomSnapNext + 1) % kGeomSnaps;
+        if (m_geomSnap[slot] == 0)
+        {
+            gl.glCreateBuffers(1, &m_geomSnap[slot]);
+            gl.glNamedBufferStorage(m_geomSnap[slot], kLocalMemoryBytes, nullptr, 0);
+        }
+        gl.glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+        gl.glCopyNamedBufferSubData(m_vramBuffer, m_geomSnap[slot], 0, 0, kLocalMemoryBytes);
+        auto stream = std::make_shared<GeomStream>();
+        stream->fence = gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl.glFlush();
+        stream->snapshot = m_geomSnap[slot];
+        stream->request = m_geomRequest;
+        stream->seq = m_geomEndedSeq + 1u; // the frame that ends next
+        m_geomStream = stream;
+        {
+            std::lock_guard<std::mutex> lock(m_geomMutex);
+            m_geomStreams.push_back(std::move(stream));
+        }
+        m_geomCv.notify_one();
+    }
+
+    void Renderer::startGeomWorker()
+    {
+        m_geomStop = false;
+        m_geomThread = std::thread([this]()
+        {
+            ThreadNaming::SetCurrentThreadName("GsGeomInterp");
+            std::vector<uint8_t> vram(kLocalMemoryBytes, 0u);
+            std::unique_ptr<Renderer> worker = std::make_unique<Renderer>();
+            worker->m_isGeomWorker = true;
+            if (!worker->m_gpu || !worker->m_context.sharedWithHost())
+            {
+                std::cerr << "[interp:geom] no shared GL context for the worker; interpolation by geometry off" << std::endl;
+                m_geomWorkerFailed.store(true);
+                return;
+            }
+            worker->initialize(vram.data(), kLocalMemoryBytes);
+            std::cerr << "[interp:geom] worker ready" << std::endl;
+            for (;;)
+            {
+                std::shared_ptr<GeomStream> stream;
+                {
+                    std::unique_lock<std::mutex> lock(m_geomMutex);
+                    m_geomCv.wait(lock, [this]() { return m_geomStop || !m_geomStreams.empty(); });
+                    if (m_geomStop)
+                        break;
+                    // Behind: skip to the newest frame (its pair will be with a
+                    // frame it did not see, so it only seeds the next one).
+                    while (m_geomStreams.size() > 1u)
+                    {
+                        if (m_geomStreams.front()->fence != nullptr)
+                            worker->m_context.gl.glDeleteSync(reinterpret_cast<GLsync>(m_geomStreams.front()->fence));
+                        m_geomStreams.pop_front();
+                    }
+                    stream = std::move(m_geomStreams.front());
+                    m_geomStreams.pop_front();
+                }
+                worker->geomWorkerStream(*this, *stream);
+            }
+            worker.reset(); // its GL objects die with its context, on this thread
+        });
+    }
+
+    void Renderer::stopGeomWorker()
+    {
+        if (!m_geomThread.joinable())
+            return;
+        {
+            std::lock_guard<std::mutex> lock(m_geomMutex);
+            m_geomStop = true;
+        }
+        m_geomCv.notify_all();
+        m_geomThread.join();
+    }
+
+    void Renderer::geomOnPictureChange()
+    {
+        ++s_recPictures;
+        // The frame's draws into the display are done and the next has not
+        // started: it ends here.
+        if (s_recSawDisplay && m_recFramePrims >= 64u)
+            geomFrameEnded();
+        m_geomShownSeq = m_geomEndedSeq;
+        m_geomPairTime = interpNow();
+    }
+
+    // Worker side: replays one frame as its commands arrive, each paired
+    // primitive halfway between its position in the previous frame and its
+    // own, and publishes the composed display to `owner`.
+    void Renderer::geomWorkerStream(Renderer &owner, GeomStream &stream)
+    {
+        GL &gl = m_context.gl;
+        using GeomClock = std::chrono::steady_clock;
+        const auto tStart = GeomClock::now();
+        if (stream.fence != nullptr)
+        {
+            GLsync fence = reinterpret_cast<GLsync>(stream.fence);
+            gl.glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+            gl.glDeleteSync(fence);
+            stream.fence = nullptr;
+        }
+        const auto tFence = GeomClock::now();
+        // Start from local memory as the frame found it, every target stale.
+        flushBatch();
+        gl.glCopyNamedBufferSubData(stream.snapshot, m_vramBuffer, 0, 0, kLocalMemoryBytes);
+        gl.glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+        gl.glGetNamedBufferSubData(m_vramBuffer, 0, kLocalMemoryBytes, m_vram);
+        const auto tCopied = GeomClock::now();
+        double waitChunks = 0.0, tUpload = 0.0, tClut = 0.0;
+        std::fill(m_pageCpuStale.begin(), m_pageCpuStale.end(), uint8_t{0});
+        m_lastUploads.clear();
+        m_lastClutValid = false;
+        m_transferState = {};
+        m_transferState.direction = 3u;
+        m_cpuTransfer = false;
+        for (auto &target : m_targets)
+        {
+            target->dirtyY0 = ~0u;
+            target->dirtyY1 = 0;
+            if (target->usedRows != 0u)
+            {
+                target->staleY0 = 0u;
+                target->staleY1 = target->usedRows - 1u;
+            }
+        }
+        m_textureSourceTarget = nullptr;
+        m_drawColor = m_drawDepth = nullptr;
+        m_haveKey = false;
+        m_submitKeyValid = false;
+        invalidateGlState();
+
+        static const float s_maxJump = []()
+        {
+            const char *env = std::getenv("PS2X_INTERP_GEOM_JUMP");
+            return env ? static_cast<float>(std::atof(env)) : 96.0f;
+        }();
+        static const float s_t = []()
+        {
+            const char *env = std::getenv("PS2X_INTERP_GEOM_T");
+            return env ? std::clamp(static_cast<float>(std::atof(env)), 0.0f, 1.0f) : 0.5f;
+        }();
+        const float t = s_t, u = 1.0f - t;
+        // The previous frame, for pairing: only if it is the one right before.
+        const bool pairable = m_wPrevSeq + 1u == stream.seq && !m_wPrev.empty();
+        std::vector<uint8_t> used(pairable ? m_wPrev.size() : 0u, 0u);
+        std::vector<RecCmd> seen; // this frame's primitives, the next frame's pairing source
+        seen.reserve(m_wPrev.size() + 1024u);
+        uint32_t prims = 0, matched = 0;
+        GSVertex v[3];
+        for (;;)
+        {
+            Recording chunk;
+            const auto tw0 = GeomClock::now();
+            {
+                std::unique_lock<std::mutex> lock(owner.m_geomMutex);
+                owner.m_geomCv.wait(lock, [&]() { return owner.m_geomStop || stream.done || !stream.chunks.empty(); });
+                if (owner.m_geomStop)
+                    return;
+                if (stream.chunks.empty())
+                    break; // done
+                chunk = std::move(stream.chunks.front());
+                stream.chunks.pop_front();
+            }
+            waitChunks += std::chrono::duration<double, std::milli>(GeomClock::now() - tw0).count();
+            bool stateChanged = true;
+            uint32_t lastState = ~0u;
+            for (const RecCmd &c : chunk.cmds)
+            {
+                switch (c.type)
+                {
+                case RecPrim:
+                {
+                    if (c.state != lastState)
+                    {
+                        stateChanged = true;
+                        lastState = c.state;
+                    }
+                    ++prims;
+                    std::copy(c.v.begin(), c.v.begin() + c.count, v);
+                    if (pairable)
+                    {
+                        // The nearest free primitive with the same identity
+                        // (instances of one mesh share it).
+                        int32_t best = -1;
+                        float bestDist = 0.0f;
+                        uint32_t scanned = 0;
+                        for (int32_t k = m_wHead[c.key & m_wMask]; k >= 0 && scanned < 32u; k = m_wNext[static_cast<size_t>(k)])
+                        {
+                            const RecCmd &p = m_wPrev[static_cast<size_t>(k)];
+                            if (p.key != c.key || used[static_cast<size_t>(k)])
+                                continue;
+                            ++scanned;
+                            const float dx = p.v[0].x - c.v[0].x, dy = p.v[0].y - c.v[0].y;
+                            const float d = dx * dx + dy * dy;
+                            if (best < 0 || d < bestDist)
+                            {
+                                best = k;
+                                bestDist = d;
+                            }
+                        }
+                        if (best >= 0)
+                        {
+                            used[static_cast<size_t>(best)] = 1u;
+                            ++matched;
+                            const RecCmd &p = m_wPrev[static_cast<size_t>(best)];
+                            float jump = 0.0f;
+                            for (uint8_t k = 0; k < c.count; ++k)
+                                jump = std::max(jump, std::max(std::fabs(c.v[k].x - p.v[k].x), std::fabs(c.v[k].y - p.v[k].y)));
+                            if (jump <= s_maxJump)
+                            {
+                                for (uint8_t k = 0; k < c.count; ++k)
+                                {
+                                    v[k].x = p.v[k].x + (c.v[k].x - p.v[k].x) * t;
+                                    v[k].y = p.v[k].y + (c.v[k].y - p.v[k].y) * t;
+                                    v[k].z = p.v[k].z * double(u) + c.v[k].z * double(t);
+                                }
+                            }
+                        }
+                    }
+                    seen.push_back(c);
+                    submitPrimitive(chunk.states[c.state], v, c.count, stateChanged);
+                    stateChanged = false;
+                    break;
+                }
+                case RecClut:
+                {
+                    const auto t0 = GeomClock::now();
+                    loadClut(chunk.cluts[c.a].first, chunk.cluts[c.a].second);
+                    tClut += std::chrono::duration<double, std::milli>(GeomClock::now() - t0).count();
+                    stateChanged = true; // the batch key follows the palette
+                    break;
+                }
+                case RecTransfer:
+                {
+                    const auto t0 = GeomClock::now();
+                    beginTransfer(chunk.transfers[c.a]);
+                    tUpload += std::chrono::duration<double, std::milli>(GeomClock::now() - t0).count();
+                    break;
+                }
+                case RecUpload:
+                {
+                    const auto t0 = GeomClock::now();
+                    uploadImage(chunk.data.data() + c.a, c.b);
+                    tUpload += std::chrono::duration<double, std::milli>(GeomClock::now() - t0).count();
+                    break;
+                }
+                }
+            }
+        }
+        flushBatch();
+        const auto tReplayed = GeomClock::now();
+
+        // This frame becomes the pairing source for the next.
+        m_wPrev = std::move(seen);
+        m_wPrevSeq = stream.seq;
+        uint32_t cap = 1024u;
+        while (cap < m_wPrev.size() * 2u)
+            cap <<= 1;
+        m_wMask = cap - 1u;
+        m_wHead.assign(cap, -1);
+        m_wNext.assign(m_wPrev.size(), -1);
+        for (size_t i = 0; i < m_wPrev.size(); ++i)
+        {
+            const size_t h = m_wPrev[i].key & m_wMask;
+            m_wNext[i] = m_wHead[h];
+            m_wHead[h] = static_cast<int32_t>(i);
+        }
+
+        const float ratio = prims != 0u ? static_cast<float>(matched) / static_cast<float>(prims) : 0.0f;
+        static uint64_t s_frames = 0;
+        const bool log = geomLog() && (s_frames++ % 60u) == 0u;
+        if (!pairable || ratio < 0.5f)
+        {
+            if (log)
+                std::cerr << "[interp:geom] frame " << stream.seq << ": " << (pairable ? "only " : "no pair, ")
+                          << int(ratio * 100.0f) << "% paired, no in-between frame" << std::endl;
+            return; // a cut, a load, a menu, or a frame skipped
+        }
+        uint32_t width = 0, height = 0;
+        if (!geomCompose(stream.request, width, height) || width == 0u || height == 0u)
+            return;
+        ensureSynthRing(width, height);
+        m_synthIndex = (m_synthIndex + 1) % kSynthRing;
+        setScissorTest(false);
+        gl.glBlitNamedFramebuffer(m_geomFramebuffer, m_synthFramebuffer[m_synthIndex], 0, 0, static_cast<GLint>(width),
+                                  static_cast<GLint>(height), 0, 0, static_cast<GLint>(width), static_cast<GLint>(height),
+                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        // Done when the GPU gets there: the render thread checks the fence
+        // before handing it to the host.
+        if (m_synthFence[m_synthIndex] != nullptr)
+            gl.glDeleteSync(reinterpret_cast<GLsync>(m_synthFence[m_synthIndex]));
+        GLsync done = gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        m_synthFence[m_synthIndex] = done;
+        gl.glFlush();
+        if (log)
+            std::cerr << "[interp:geom] frame " << stream.seq << ": " << prims << " primitives, " << int(ratio * 100.0f)
+                      << "% paired; ms: fence " << std::chrono::duration<double, std::milli>(tFence - tStart).count()
+                      << " copy " << std::chrono::duration<double, std::milli>(tCopied - tFence).count()
+                      << " waiting for chunks " << waitChunks << " uploads " << tUpload << " cluts " << tClut
+                      << " total " << std::chrono::duration<double, std::milli>(tReplayed - tStart).count() << std::endl;
+        std::lock_guard<std::mutex> lock(owner.m_geomMutex);
+        owner.m_geomPubTexture = m_synthTexture[m_synthIndex];
+        owner.m_geomPubFence = done;
+        owner.m_geomPubWidth = width;
+        owner.m_geomPubHeight = height;
+        owner.m_geomPubSeq = stream.seq;
+    }
+
+    void Renderer::ensureSynthRing(uint32_t rw, uint32_t rh)
+    {
+        GL &gl = m_context.gl;
+        if (m_synthTexture[0] != 0 && m_synthWidth >= rw && m_synthHeight >= rh)
+            return;
+        for (int i = 0; i < kSynthRing; ++i)
+        {
+            if (m_synthTexture[i] != 0)
+            {
+                gl.glDeleteFramebuffers(1, &m_synthFramebuffer[i]);
+                gl.glDeleteTextures(1, &m_synthTexture[i]);
+                m_synthTexture[i] = m_synthFramebuffer[i] = 0;
+            }
+        }
+        m_synthWidth = std::max(m_synthWidth, rw);
+        m_synthHeight = std::max(m_synthHeight, rh);
+        for (int i = 0; i < kSynthRing; ++i)
+        {
+            gl.glCreateTextures(GL_TEXTURE_2D, 1, &m_synthTexture[i]);
+            gl.glTextureStorage2D(m_synthTexture[i], 1, GL_RGBA8, static_cast<GLsizei>(m_synthWidth),
+                                  static_cast<GLsizei>(m_synthHeight));
+            gl.glTextureParameteri(m_synthTexture[i], GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            gl.glTextureParameteri(m_synthTexture[i], GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            gl.glTextureParameteri(m_synthTexture[i], GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl.glTextureParameteri(m_synthTexture[i], GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            gl.glCreateFramebuffers(1, &m_synthFramebuffer[i]);
+            gl.glNamedFramebufferTexture(m_synthFramebuffer[i], GL_COLOR_ATTACHMENT0, m_synthTexture[i], 0);
+            gl.glNamedFramebufferDrawBuffer(m_synthFramebuffer[i], GL_COLOR_ATTACHMENT0);
+        }
+        m_synthIndex = 0;
+    }
+
+    // The display as `request` shows it, composed from this renderer's targets
+    // into m_geomTexture. False if the GPU cannot compose it.
+    bool Renderer::geomCompose(const GSPresentationRequest &request, uint32_t &width, uint32_t &height)
+    {
+        struct Circuit
+        {
+            Target *target = nullptr;
+            uint32_t x = 0, y = 0, width = 0, height = 0;
+        };
+        auto circuit = [&](uint64_t dispfb, uint64_t display, Circuit &out) -> bool
+        {
+            const uint32_t fbp = static_cast<uint32_t>(dispfb & 0x1FFu);
+            const uint32_t fbw = static_cast<uint32_t>((dispfb >> 9) & 0x3Fu);
+            const uint8_t psm = static_cast<uint8_t>((dispfb >> 15) & 0x1Fu);
+            out.x = static_cast<uint32_t>((dispfb >> 32) & 0x7FFu);
+            out.y = static_cast<uint32_t>((dispfb >> 43) & 0x7FFu);
+            const uint32_t dw = static_cast<uint32_t>((display >> 32) & 0x0FFFu);
+            const uint32_t dh = static_cast<uint32_t>((display >> 44) & 0x07FFu);
+            const uint32_t magh = static_cast<uint32_t>((display >> 23) & 0x0Fu);
+            out.width = (dw + 1u) / (magh + 1u);
+            out.height = dh + 1u;
+            if (out.width < 64u || out.height < 64u || out.width > 640u || out.height > 512u)
+                return false;
+            Target &target = findOrCreateTarget(false, fbp * 32u, std::max<uint32_t>(fbw, 1u), psm);
+            growTarget(target, out.y + out.height);
+            if (out.x + out.width > target.width || out.y + out.height > target.usedRows)
+                return false;
+            out.target = &target;
+            return true;
+        };
+        const bool crt1 = (request.pmode & 1u) != 0u, crt2 = (request.pmode & 2u) != 0u;
+        Circuit c1, c2;
+        if ((crt1 && !circuit(request.dispfb1, request.display1, c1)) ||
+            (crt2 && !circuit(request.dispfb2, request.display2, c2)) || (!crt1 && !crt2))
+            return false;
+        GL &gl = m_context.gl;
+        const uint32_t s = m_scale;
+        width = std::max(crt1 ? c1.width : 0u, crt2 ? c2.width : 0u) * s;
+        height = std::max(crt1 ? c1.height : 0u, crt2 ? c2.height : 0u) * s;
+        if (m_geomTexture == 0 || m_geomWidth < width || m_geomHeight < height)
+        {
+            if (m_geomTexture != 0)
+            {
+                gl.glDeleteFramebuffers(1, &m_geomFramebuffer);
+                gl.glDeleteTextures(1, &m_geomTexture);
+            }
+            m_geomWidth = std::max(m_geomWidth, width);
+            m_geomHeight = std::max(m_geomHeight, height);
+            gl.glCreateTextures(GL_TEXTURE_2D, 1, &m_geomTexture);
+            gl.glTextureStorage2D(m_geomTexture, 1, GL_RGBA8, static_cast<GLsizei>(m_geomWidth),
+                                  static_cast<GLsizei>(m_geomHeight));
+            gl.glCreateFramebuffers(1, &m_geomFramebuffer);
+            gl.glNamedFramebufferTexture(m_geomFramebuffer, GL_COLOR_ATTACHMENT0, m_geomTexture, 0);
+            gl.glNamedFramebufferDrawBuffer(m_geomFramebuffer, GL_COLOR_ATTACHMENT0);
+        }
+        if (crt1)
+            loadStaleRows(*c1.target, c1.y, c1.y + c1.height - 1u);
+        if (crt2)
+            loadStaleRows(*c2.target, c2.y, c2.y + c2.height - 1u);
+        const bool both = crt1 && crt2;
+        const Circuit &top = crt1 ? c1 : c2;
+        Program &p = m_compose;
+        useProgram(p.id);
+        setUniform4i(p, uniform(p, "u_rect1"), static_cast<GLint>(top.x * s), static_cast<GLint>(top.y * s),
+                     static_cast<GLint>(top.width * s), static_cast<GLint>(top.height * s));
+        if (both)
+            setUniform4i(p, uniform(p, "u_rect2"), static_cast<GLint>(c2.x * s), static_cast<GLint>(c2.y * s),
+                         static_cast<GLint>(c2.width * s), static_cast<GLint>(c2.height * s));
+        else
+            setUniform4i(p, uniform(p, "u_rect2"), 0, 0, 0, 0);
+        setUniform3f(p, uniform(p, "u_bg"), float(request.bgcolor & 0xFFu) / 255.0f,
+                     float((request.bgcolor >> 8) & 0xFFu) / 255.0f, float((request.bgcolor >> 16) & 0xFFu) / 255.0f);
+        const bool mmod = ((request.pmode >> 5) & 1u) != 0u, slbg = ((request.pmode >> 7) & 1u) != 0u;
+        const float alp = static_cast<float>((request.pmode >> 8) & 0xFFu) / 255.0f;
+        setUniform2f(p, uniform(p, "u_mode"), both ? (mmod ? alp : -1.0f) : 1.0f, both && slbg ? 1.0f : 0.0f);
+        gl.glBindTextureUnit(0, top.target->texture);
+        gl.glBindTextureUnit(1, both ? c2.target->texture : top.target->texture);
+        gl.glBindTextureUnit(2, top.target->texture);
+        setUniform1f(p, uniform(p, "u_overlayValid"), 0.0f);
+        setUniform1f(p, uniform(p, "u_overlayToAlpha"), 0.0f);
+        setUniform1f(p, uniform(p, "u_overlayDebug"), 0.0f);
+        bindFramebuffer(m_geomFramebuffer);
+        setViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+        setScissorTest(false);
+        setBlend(false);
+        setDepthTest(false);
+        setColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        bindVao(m_emptyVao);
+        gl.glDrawArrays(GL_TRIANGLES, 0, 3);
+        return true;
+    }
+
     GLuint Renderer::synthesizeHostFrame(float phase, uint32_t &outWidth, uint32_t &outHeight)
     {
+        if (geomInterp())
+        {
+            // Half a game frame behind, so the order is always right: the
+            // previous picture, then the in-between frame (once the worker has
+            // it), then the new picture. Even at twice the game's rate (120 for
+            // 60), uneven above it.
+            if (m_geomCurTexture == 0)
+                return 0;
+            GLuint mid = 0;
+            void *midFence = nullptr;
+            uint32_t mw = 0, mh = 0;
+            {
+                std::lock_guard<std::mutex> lock(m_geomMutex);
+                if (m_geomPubSeq == m_geomShownSeq && m_geomPubTexture != 0)
+                {
+                    mid = m_geomPubTexture;
+                    midFence = m_geomPubFence;
+                    mw = m_geomPubWidth;
+                    mh = m_geomPubHeight;
+                }
+            }
+            if (mid != 0 && (mw != m_geomCurWidth || mh != m_geomCurHeight))
+                mid = 0;
+            if (mid != 0 && midFence != nullptr)
+            {
+                const GLenum st = m_context.gl.glClientWaitSync(reinterpret_cast<GLsync>(midFence), 0, 0);
+                if (st != GL_ALREADY_SIGNALED && st != GL_CONDITION_SATISFIED)
+                    mid = 0; // not drawn yet
+            }
+            float t = phase;
+            if (phase < 0.0f)
+            {
+                const double elapsed = (m_synthDisplayTime > 0.0 ? m_synthDisplayTime : interpNow()) - m_geomPairTime;
+                t = static_cast<float>(elapsed / m_interpInterval);
+            }
+            outWidth = m_geomCurWidth;
+            outHeight = m_geomCurHeight;
+            const GLuint prev = m_geomPrevTexture != 0 ? m_geomPrevTexture : m_geomCurTexture;
+            if (t >= 0.75f)
+            {
+                g_gsInterpLastPhase.store(1.0f, std::memory_order_relaxed);
+                return m_geomCurTexture;
+            }
+            if (t >= 0.25f && mid != 0)
+            {
+                g_gsInterpLastPhase.store(0.5f, std::memory_order_relaxed);
+                return mid;
+            }
+            g_gsInterpLastPhase.store(0.0f, std::memory_order_relaxed);
+            return prev;
+        }
         if (m_synth.id == 0 || m_prevComposedTexture == 0 || !m_interpHavePrev || !m_interpPrevCamera.valid ||
             !m_interpCamera.valid || m_prevComposedWidth == 0 || m_prevComposedHeight == 0)
         {
@@ -5281,7 +5958,7 @@ namespace gsgpu
         // frame from these shared textures, so with interpolation on they are
         // required at any scale; only the old renderer-side synthesis
         // (PS2X_INTERP_OLD=1) still wants the readback.
-        static const bool s_oldInterp = std::getenv("PS2X_INTERP_OLD") != nullptr;
+        const bool s_oldInterp = std::getenv("PS2X_INTERP_OLD") != nullptr || geomInterp();
         const bool interpOn = g_gsFrameInterp.load(std::memory_order_relaxed);
         const bool autoShare = s_sharePresent < 0 && (interpOn ? !s_oldInterp : m_scale >= 2u);
         const bool sharePresent = m_context.sharedWithHost() && (s_sharePresent == 1 || autoShare);
@@ -5444,6 +6121,20 @@ namespace gsgpu
         }
         // Pair pictures with cameras (frame interpolation), by picture change.
         interpPair(both ? std::max(top.target->drawSeq, c2.target->drawSeq) : top.target->drawSeq);
+        {
+            // The displayed buffer, and the one before it when the game flips
+            // between two (a back buffer is drawn while the other is shown).
+            const uint32_t shown = static_cast<uint32_t>((crt1 ? request.dispfb1 : request.dispfb2) & 0x1FFu);
+            if (shown != s_recDisplayFbp[0])
+            {
+                s_recDisplayFbp[1] = s_recDisplayFbp[0];
+                s_recDisplayFbp[0] = shown;
+            }
+        }
+        m_geomRequest = request;
+        m_geomHaveRequest = true;
+        if (m_interpShifted && geomInterp())
+            geomOnPictureChange();
         // When this picture starts a new game frame, the last composed picture -
         // the previous game frame - becomes the interpolation source. It is held
         // across the repeats that follow (2-4 VBlanks per game frame), so it is
@@ -5520,6 +6211,48 @@ namespace gsgpu
         if (reproject)
             blurCompose(gl, width, height, displayFramebuffer);
         m_lastComposedTexture = sharePresent ? m_presentShared[m_presentSharedIndex] : m_presentTexture;
+        // Interpolation by geometry: the new picture goes to the host through
+        // the synthesis too, right after its midpoint - the presentation
+        // readback hands it over one present later, and in between the host
+        // would show the older picture after the newer midpoint.
+        if (m_interpShifted && geomInterp())
+        {
+            // The new picture goes to the host through the synthesis too, right
+            // after its in-between frame: the presentation readback hands it
+            // over one present later, and in between the host would show the
+            // older picture after the newer in-between frame.
+            if (m_geomCurTexture == 0 || m_geomCurWidth != width || m_geomCurHeight != height)
+            {
+                for (int i = 0; i < 2; ++i)
+                {
+                    if (m_geomCurTex[i] != 0)
+                    {
+                        gl.glDeleteFramebuffers(1, &m_geomCurFbo[i]);
+                        gl.glDeleteTextures(1, &m_geomCurTex[i]);
+                    }
+                    gl.glCreateTextures(GL_TEXTURE_2D, 1, &m_geomCurTex[i]);
+                    gl.glTextureStorage2D(m_geomCurTex[i], 1, GL_RGBA8, static_cast<GLsizei>(width),
+                                          static_cast<GLsizei>(height));
+                    gl.glTextureParameteri(m_geomCurTex[i], GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                    gl.glTextureParameteri(m_geomCurTex[i], GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                    gl.glCreateFramebuffers(1, &m_geomCurFbo[i]);
+                    gl.glNamedFramebufferTexture(m_geomCurFbo[i], GL_COLOR_ATTACHMENT0, m_geomCurTex[i], 0);
+                    gl.glNamedFramebufferDrawBuffer(m_geomCurFbo[i], GL_COLOR_ATTACHMENT0);
+                }
+                m_geomCurWidth = width;
+                m_geomCurHeight = height;
+                m_geomCurTexture = 0;
+            }
+            m_geomPrevTexture = m_geomCurTexture; // 0 after a resize
+            m_geomCurIndex ^= 1;
+            setScissorTest(false);
+            gl.glBlitNamedFramebuffer(displayFramebuffer, m_geomCurFbo[m_geomCurIndex], 0, 0, static_cast<GLint>(width),
+                                      static_cast<GLint>(height), 0, 0, static_cast<GLint>(width),
+                                      static_cast<GLint>(height), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            gl.glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+            gl.glFlush();
+            m_geomCurTexture = m_geomCurTex[m_geomCurIndex];
+        }
         m_lastComposedWidth = width;
         m_lastComposedHeight = height;
         g_gsComposedFrames.fetch_add(1u, std::memory_order_relaxed);

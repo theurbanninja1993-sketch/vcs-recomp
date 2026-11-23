@@ -210,6 +210,95 @@ namespace gsgpu
         void drawMaskCopy(GL &gl, Target &dst, Target &src);
         void applyDrawState(const DrawKey &key, const GSDrawState &state);
         void snapshotSceneDepth();
+
+        // ---- Frame interpolation by geometry (PS2X_INTERP_GEOM=1, opt-in for now;
+        // see the definitions). Recording on the render thread, replay on a
+        // worker renderer with its own thread and GL context.
+    public:
+        struct RecCmd
+        {
+            uint8_t type = 0; // RecPrim, RecClut, RecTransfer, RecUpload
+            uint8_t count = 0;
+            uint32_t state = 0;    // RecPrim: index into states
+            uint32_t a = 0, b = 0; // RecClut/RecTransfer: index; RecUpload: offset, size
+            uint64_t key = 0;      // RecPrim: identity for pairing
+            std::array<GSVertex, 3> v{};
+        };
+        enum : uint8_t { RecPrim = 0, RecClut = 1, RecTransfer = 2, RecUpload = 3 };
+        struct Recording
+        {
+            std::vector<RecCmd> cmds;
+            std::vector<GSDrawState> states;
+            std::vector<std::pair<GSTex0Reg, GSTexClutReg>> cluts;
+            std::vector<GSTransferCommand> transfers;
+            std::vector<uint8_t> data;
+            uint32_t prims = 0;
+            void clear()
+            {
+                cmds.clear();
+                states.clear();
+                cluts.clear();
+                transfers.clear();
+                data.clear();
+                prims = 0;
+            }
+        };
+    private:
+        // One frame on its way to the worker: where its replay starts, and its
+        // commands in chunks as the game draws it (under m_geomMutex).
+        struct GeomStream
+        {
+            GSPresentationRequest request{};
+            GLuint snapshot = 0;   // local memory as the frame began
+            void *fence = nullptr; // GLsync: the snapshot copy is done
+            uint64_t seq = 0;      // the frame's number (m_geomEndedSeq once it ends)
+            std::deque<Recording> chunks;
+            bool done = false;
+        };
+        bool geomInterp() const;
+        void geomRecordPrim(const GSDrawState &state, const GSVertex *vertices, uint8_t count, bool stateChanged);
+        void geomFlushChunk();
+        void geomFrameEnded();
+        void geomOnPictureChange();
+        void startGeomWorker();
+        void stopGeomWorker();
+        void geomWorkerStream(Renderer &owner, GeomStream &stream);
+        bool geomCompose(const GSPresentationRequest &request, uint32_t &width, uint32_t &height);
+        void ensureSynthRing(uint32_t rw, uint32_t rh);
+        bool m_isGeomWorker = false;
+        Recording m_rec;                    // the chunk being recorded
+        uint32_t m_recFramePrims = 0;       // primitives in the frame so far
+        bool m_recStatePending = true;      // the next primitive starts a new state
+        std::shared_ptr<GeomStream> m_geomStream;            // the frame being fed
+        std::deque<std::shared_ptr<GeomStream>> m_geomStreams; // to the worker (m_geomMutex)
+        GSPresentationRequest m_geomRequest{};
+        bool m_geomHaveRequest = false;
+        uint64_t m_geomEndedSeq = 0, m_geomShownSeq = 0;
+        double m_geomPairTime = 0.0;
+        static constexpr int kGeomSnaps = 8;
+        GLuint m_geomSnap[kGeomSnaps] = {};
+        int m_geomSnapNext = 0;
+        std::thread m_geomThread;
+        std::mutex m_geomMutex;
+        std::condition_variable m_geomCv;
+        bool m_geomStop = false;
+        std::atomic<bool> m_geomWorkerFailed{false};
+        GLuint m_geomPubTexture = 0; // the worker's newest in-between frame (worker's texture)
+        void *m_geomPubFence = nullptr; // GLsync: it is drawn
+        uint32_t m_geomPubWidth = 0, m_geomPubHeight = 0;
+        uint64_t m_geomPubSeq = 0;
+        GLuint m_geomCurTex[2] = {}, m_geomCurFbo[2] = {}; // the newest picture, for the host
+        GLuint m_geomCurTexture = 0, m_geomPrevTexture = 0;
+        uint32_t m_geomCurWidth = 0, m_geomCurHeight = 0;
+        int m_geomCurIndex = 0;
+        GLuint m_geomTexture = 0, m_geomFramebuffer = 0; // worker: the composed replay
+        std::vector<RecCmd> m_wPrev;           // worker: the previous frame's primitives
+        std::vector<int32_t> m_wHead, m_wNext; // worker: their identities, hashed
+        uint32_t m_wMask = 0;
+        uint64_t m_wPrevSeq = ~0ull;
+        void *m_synthFence[6] = {};            // worker: each ring texture's "drawn" fence (kSynthRing)
+        uint32_t m_geomWidth = 0, m_geomHeight = 0;
+        uint32_t m_geomMidWidth = 0, m_geomMidHeight = 0;
         GLint uniform(Program &program, const char *name);
 
         Target &colorTarget(const GSFrameReg &frame);

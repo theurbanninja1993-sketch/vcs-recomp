@@ -4109,7 +4109,14 @@ float synthPhase = -1.0f;
         // near 1, which is exactly the newest picture - so the two agree.
         // Host-side interpolation (ps2_host_interp.cpp) is the default;
         // PS2X_INTERP_OLD=1 keeps the renderer-side synthesis below for an A/B.
-        static const bool s_oldInterp = std::getenv("PS2X_INTERP_OLD") != nullptr;
+        // Interpolation by geometry (the renderer replays the game frame with
+        // blended vertices, PS2X_INTERP_GEOM=1, opt-in for now) comes through the
+        // same renderer-side synthesis; PS2X_INTERP_GEOM=0 is the host warp.
+        static const bool s_oldInterp = std::getenv("PS2X_INTERP_OLD") != nullptr || []()
+        {
+            const char *env = std::getenv("PS2X_INTERP_GEOM");
+            return env != nullptr && std::atoi(env) != 0;
+        }();
         if (interp && s_oldInterp)
         {
             // The phase is the renderer's (-1): it knows when the game frame it
