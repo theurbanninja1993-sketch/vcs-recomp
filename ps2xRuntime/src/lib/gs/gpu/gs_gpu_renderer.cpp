@@ -1525,6 +1525,68 @@ void main()
         return *m_targets.back();
     }
 
+    // Frame interpolation: keep the finished scene's depth (see the header).
+    void Renderer::snapshotSceneDepth()
+    {
+        GL &gl = m_context.gl;
+        m_sceneDepthSnapped = true;
+        {
+            static const bool s_log = std::getenv("PS2X_INTERP_DEPTH_LOG") != nullptr;
+            if (s_log)
+                std::cerr << "[interp:depth] snapshot after " << m_sceneDepthDraws << " depth draws, present " << m_presentIndex
+                          << " frame draw " << m_frameDrawIndex << " depth block " << m_sceneDepth->block << " color block "
+                          << (m_sceneDepthColor ? m_sceneDepthColor->block : 0u) << std::endl;
+        }
+        m_sceneDepthDraws = 0;
+        const uint32_t w = std::min(m_sceneDepth->width, 1024u) * m_scale;
+        const uint32_t h = std::min(m_sceneDepth->height, 1024u) * m_scale;
+        const uint32_t cw = m_sceneDepthColor ? std::min(m_sceneDepthColor->width, 1024u) * m_scale : 0u;
+        const uint32_t ch = m_sceneDepthColor ? std::min(m_sceneDepthColor->height, 1024u) * m_scale : 0u;
+        if (m_snapDepth[0] == 0 || m_sceneDepthSnapW != w || m_sceneDepthSnapH != h || m_sceneColorW != cw ||
+            m_sceneColorH != ch)
+        {
+            for (int i = 0; i < kSnapQueue; ++i)
+            {
+                if (m_snapDepth[i] != 0)
+                    gl.glDeleteTextures(1, &m_snapDepth[i]);
+                if (m_snapWorld[i] != 0)
+                    gl.glDeleteTextures(1, &m_snapWorld[i]);
+                gl.glCreateTextures(GL_TEXTURE_2D, 1, &m_snapDepth[i]);
+                gl.glTextureStorage2D(m_snapDepth[i], 1, GL_DEPTH_COMPONENT32F, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
+                m_snapWorld[i] = 0;
+                if (cw != 0 && ch != 0)
+                {
+                    gl.glCreateTextures(GL_TEXTURE_2D, 1, &m_snapWorld[i]);
+                    gl.glTextureStorage2D(m_snapWorld[i], 1, GL_RGBA8, static_cast<GLsizei>(cw), static_cast<GLsizei>(ch));
+                }
+            }
+            m_sceneDepthSnapW = w;
+            m_sceneDepthSnapH = h;
+            m_sceneColorW = cw;
+            m_sceneColorH = ch;
+            m_snapHead = 0;
+            m_snapCount = 0;
+        }
+        if (m_snapCount == kSnapQueue) // never shown: drop the oldest
+        {
+            m_snapHead = (m_snapHead + 1) % kSnapQueue;
+            --m_snapCount;
+        }
+        const int slot = (m_snapHead + m_snapCount) % kSnapQueue;
+        ++m_snapCount;
+        gl.glCopyImageSubData(m_sceneDepth->texture, GL_TEXTURE_2D, 0, 0, 0, 0, m_snapDepth[slot], GL_TEXTURE_2D, 0, 0, 0, 0,
+                              static_cast<GLsizei>(w), static_cast<GLsizei>(h), 1);
+        // The world without the HUD: LCS draws the world into this buffer,
+        // copies it to the display and draws the HUD only there, so the scene
+        // buffer at the frame's end is the clean world. Taken with the depth,
+        // so the two always belong together.
+        m_snapWorldValid[slot] = m_snapWorld[slot] != 0 && m_sceneDepthColor->texture != 0;
+        if (m_snapWorldValid[slot])
+            gl.glCopyImageSubData(m_sceneDepthColor->texture, GL_TEXTURE_2D, 0, 0, 0, 0, m_snapWorld[slot], GL_TEXTURE_2D, 0, 0,
+                                  0, 0, static_cast<GLsizei>(cw), static_cast<GLsizei>(ch), 1);
+        m_sceneDepthSnapValid = true;
+    }
+
     Renderer::Target &Renderer::colorTarget(const GSFrameReg &frame)
     {
         return findOrCreateTarget(false, frame.fbp * 32u, frame.fbw, frame.psm);
@@ -1992,6 +2054,18 @@ void main()
         const uint32_t ztst = static_cast<uint32_t>((ctx.test >> 17) & 3u);
         const bool useDepth = ztst != 1u || !ctx.zbuf.zmask;
         Target *depth = useDepth ? &depthTarget(ctx.zbuf, ctx.frame.fbw) : nullptr;
+        if (depth != nullptr && !ctx.zbuf.zmask)
+        {
+            // The next frame's depth clear (Z test ALWAYS) after a scene: keep
+            // the finished scene's depth before the clear overwrites it.
+            if (ztst == 1u && m_sceneDepth == depth && m_sceneDepthDraws >= 64u &&
+                g_gsFrameInterp.load(std::memory_order_relaxed))
+                snapshotSceneDepth();
+            m_sceneDepth = depth;
+            m_sceneDepthColor = &color;
+            m_sceneDepthSnapped = false;
+            ++m_sceneDepthDraws;
+        }
         // Rows this draw can touch: scissor clipped to the geometry.
         const int32_t drawY0 = std::max(key.scissor[1], m_batchY0);
         const int32_t drawY1 = std::min(key.scissor[3], m_batchY1);
@@ -2087,7 +2161,31 @@ void main()
             setDepthTest(true);
             static const GLenum funcs[4] = {GL_NEVER, GL_ALWAYS, GL_GEQUAL, GL_GREATER};
             setDepthFunc(funcs[ztst]);
-            setDepthMask(ctx.zbuf.zmask ? GL_FALSE : GL_TRUE);
+            // Frame interpolation needs every solid thing in the depth buffer,
+            // and LCS draws its peds depth-tested but without the depth write:
+            // the warp then moved them as the wall behind them. While
+            // interpolating, opaque depth-tested draws write depth (anything
+            // later that they now hide was behind them anyway; blended draws -
+            // shadows, decals, glass - are left alone). PS2X_INTERP_FORCE_ZWRITE=0
+            // turns it off.
+            static const bool s_forceZ = []()
+            {
+                const char *env = std::getenv("PS2X_INTERP_FORCE_ZWRITE");
+                return env == nullptr || std::atoi(env) != 0;
+            }();
+            // Alpha-tested draws (foliage: ATE on, ATST not ALWAYS) count as
+            // solid even when blended: the test discards the see-through texels,
+            // so only the leaves themselves write depth.
+            const uint64_t test = ctx.test;
+            // Only when failing texels are dropped (AFAIL KEEP) and the
+            // reference is meaningful: with a low AREF or AFAIL FB_ONLY the
+            // see-through texels still draw, and their depth would stamp the
+            // whole card - a halo of "solid" sky the warp drags around.
+            const uint32_t atst = (test >> 1) & 7u, aref = (test >> 4) & 0xFFu, afail = (test >> 12) & 3u;
+            const bool alphaTested = (test & 1u) != 0u && atst >= 4u && atst <= 6u && aref >= 0x20u && afail == 0u;
+            const bool forceZ = s_forceZ && ctx.zbuf.zmask && ztst >= 2u && (!state.prim.abe || alphaTested) &&
+                                g_gsFrameInterp.load(std::memory_order_relaxed);
+            setDepthMask((ctx.zbuf.zmask && !forceZ) ? GL_FALSE : GL_TRUE);
         }
         else
         {
@@ -2325,7 +2423,14 @@ void main()
         // stale and show a frozen ghost; skipping only the display blend would
         // keep the cost. See PS2X_GS_TRACE_FULLSCREEN for the draw stream.
         static const bool s_forceBlurOff = std::getenv("PS2X_MOTIONBLUR_OFF") != nullptr;
-        if (s_forceBlurOff || g_gsMotionBlurOff.load(std::memory_order_relaxed))
+        // Frame interpolation turns the game's blur off: the trail is blended
+        // over the display after the world is copied there, so the displayed
+        // picture stops matching the world the HUD split compares it with, and
+        // a smear of past pictures fights the interpolated motion anyway.
+        // PS2X_INTERP_KEEP_BLUR=1 keeps it.
+        static const bool s_keepBlur = std::getenv("PS2X_INTERP_KEEP_BLUR") != nullptr;
+        if (s_forceBlurOff || g_gsMotionBlurOff.load(std::memory_order_relaxed) ||
+            (!s_keepBlur && g_gsFrameInterp.load(std::memory_order_relaxed)))
         {
             static const uint32_t s_blurBase0 = []()
             {
@@ -5240,6 +5345,36 @@ namespace gsgpu
                                        m_presentSharedFilter != 0 ? m_presentSharedFilter : GL_LINEAR);
                 gl.glTextureParameteri(m_presentShared[i], GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
                 gl.glTextureParameteri(m_presentShared[i], GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                if (m_presentSharedDepth[i] != 0)
+                    gl.glDeleteTextures(1, &m_presentSharedDepth[i]);
+                if (m_presentSharedMask[i] != 0)
+                    gl.glDeleteTextures(1, &m_presentSharedMask[i]);
+                gl.glCreateTextures(GL_TEXTURE_2D, 1, &m_presentSharedMask[i]);
+                gl.glTextureStorage2D(m_presentSharedMask[i], 1, GL_R8, static_cast<GLsizei>(m_presentSharedWidth),
+                                      static_cast<GLsizei>(m_presentSharedHeight));
+                gl.glTextureParameteri(m_presentSharedMask[i], GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                gl.glTextureParameteri(m_presentSharedMask[i], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                gl.glTextureParameteri(m_presentSharedMask[i], GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                gl.glTextureParameteri(m_presentSharedMask[i], GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                for (GLuint *t : {&m_presentSharedFull[i]})
+                {
+                    if (*t != 0)
+                        gl.glDeleteTextures(1, t);
+                    gl.glCreateTextures(GL_TEXTURE_2D, 1, t);
+                    gl.glTextureStorage2D(*t, 1, GL_RGBA8, static_cast<GLsizei>(m_presentSharedWidth),
+                                          static_cast<GLsizei>(m_presentSharedHeight));
+                    gl.glTextureParameteri(*t, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                    gl.glTextureParameteri(*t, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                    gl.glTextureParameteri(*t, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    gl.glTextureParameteri(*t, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                }
+                gl.glCreateTextures(GL_TEXTURE_2D, 1, &m_presentSharedDepth[i]);
+                gl.glTextureStorage2D(m_presentSharedDepth[i], 1, GL_DEPTH_COMPONENT32F,
+                                      static_cast<GLsizei>(m_presentSharedWidth), static_cast<GLsizei>(m_presentSharedHeight));
+                gl.glTextureParameteri(m_presentSharedDepth[i], GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                gl.glTextureParameteri(m_presentSharedDepth[i], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                gl.glTextureParameteri(m_presentSharedDepth[i], GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                gl.glTextureParameteri(m_presentSharedDepth[i], GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
                 gl.glCreateFramebuffers(1, &m_presentSharedFramebuffer[i]);
                 gl.glNamedFramebufferTexture(m_presentSharedFramebuffer[i], GL_COLOR_ATTACHMENT0, m_presentShared[i], 0);
                 gl.glNamedFramebufferDrawBuffer(m_presentSharedFramebuffer[i], GL_COLOR_ATTACHMENT0);
@@ -5456,6 +5591,91 @@ namespace gsgpu
                 s_line.clear();
             }
         }
+        // Frame interpolation: the scene's depth beside the picture. The scene is
+        // the last depth-writing pass; it lines up with the display when it was
+        // drawn into the displayed buffer itself (the usual double buffering).
+        // Otherwise there is no depth for this picture.
+        GLuint presentDepth = 0, presentScene = 0, presentFull = 0;
+        if (sharePresent && interpWanted && m_sceneDepthSnapValid && m_presentSharedDepth[m_presentSharedIndex] != 0)
+        {
+            // LCS draws the scene into a back buffer (block 4480, depth 8960) and
+            // copies it 1:1 to the display (block 0), so the depth target need
+            // not belong to the displayed buffer. PS2X_INTERP_DEPTH_STRICT=1
+            // takes depth only from the displayed buffer's own pass.
+            static const bool s_strict = std::getenv("PS2X_INTERP_DEPTH_STRICT") != nullptr;
+            const bool lines = !s_strict || m_sceneDepthColor == top.target;
+            const uint32_t sx = top.x * s, sy = top.y * s;
+            // The snapshot is taken when the next frame's clear starts, which is
+            // before the finished picture reaches the display: measured (edge
+            // alignment of colour against depth, LCS at 30 fps), a snapshot
+            // belongs to the picture that appears at the next picture change.
+            // So the depth is taken when the picture changes and held through
+            // its repeats (a later snapshot is already the next scene's).
+            const GLuint slot = m_presentSharedDepth[m_presentSharedIndex];
+            const int idx = m_presentSharedIndex;
+            if (m_interpShifted || m_heldDepthSlot == 0)
+            {
+                // A new picture: the oldest queued snapshot is its own.
+                m_heldDepthSlot = 0;
+                m_heldSceneSlot = -1;
+                if (m_snapCount > 0)
+                {
+                    const int q = m_snapHead;
+                    m_snapHead = (m_snapHead + 1) % kSnapQueue;
+                    --m_snapCount;
+                    if (lines && sx + width <= m_sceneDepthSnapW && sy + height <= m_sceneDepthSnapH)
+                    {
+                        gl.glCopyImageSubData(m_snapDepth[q], GL_TEXTURE_2D, 0, static_cast<GLint>(sx), static_cast<GLint>(sy), 0,
+                                              slot, GL_TEXTURE_2D, 0, 0, 0, 0,
+                                              static_cast<GLsizei>(width), static_cast<GLsizei>(height), 1);
+                        m_heldDepthSlot = slot;
+                        if (m_snapWorldValid[q] && sx + width <= m_sceneColorW && sy + height <= m_sceneColorH)
+                        {
+                            gl.glCopyImageSubData(m_snapWorld[q], GL_TEXTURE_2D, 0, static_cast<GLint>(sx), static_cast<GLint>(sy), 0,
+                                                  m_presentSharedFull[idx], GL_TEXTURE_2D, 0, 0, 0, 0,
+                                                  static_cast<GLsizei>(width), static_cast<GLsizei>(height), 1);
+                            m_heldSceneSlot = idx;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                // A repeat of the same picture: carry its depth and world over.
+                if (m_heldDepthSlot != slot)
+                {
+                    gl.glCopyImageSubData(m_heldDepthSlot, GL_TEXTURE_2D, 0, 0, 0, 0, slot, GL_TEXTURE_2D, 0, 0, 0, 0,
+                                          static_cast<GLsizei>(width), static_cast<GLsizei>(height), 1);
+                    m_heldDepthSlot = slot;
+                }
+                if (m_heldSceneSlot >= 0 && m_heldSceneSlot != idx)
+                {
+                    gl.glCopyImageSubData(m_presentSharedFull[m_heldSceneSlot], GL_TEXTURE_2D, 0, 0, 0, 0, m_presentSharedFull[idx],
+                                          GL_TEXTURE_2D, 0, 0, 0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height), 1);
+                    m_heldSceneSlot = idx;
+                }
+            }
+            presentDepth = m_heldDepthSlot;
+            presentFull = m_heldSceneSlot >= 0 ? m_presentSharedFull[idx] : 0u;
+            static const bool s_log = std::getenv("PS2X_HOST_INTERP_LOG") != nullptr;
+            static uint64_t s_n = 0;
+            if (s_log && (++s_n % 120u) == 0u)
+                std::cerr << "[interp:depth] scene depth block " << (m_sceneDepth ? m_sceneDepth->block : 0u) << " color block "
+                          << (m_sceneDepthColor ? m_sceneDepthColor->block : 0u) << " display block " << top.target->block
+                          << " rect " << top.x << "," << top.y << " copied " << (presentDepth != 0) << std::endl;
+        }
+        // The overlay (HUD) mask this compose snapshotted, beside the picture:
+        // the HUD draws no depth, so without it the warp moves the HUD with
+        // whatever is behind it.
+        GLuint presentMask = 0;
+        if (sharePresent && interpWanted && m_interpMask[m_interpMaskCur] != 0 &&
+            m_presentSharedMask[m_presentSharedIndex] != 0)
+        {
+            gl.glCopyImageSubData(m_interpMask[m_interpMaskCur], GL_TEXTURE_2D, 0, 0, 0, 0,
+                                  m_presentSharedMask[m_presentSharedIndex], GL_TEXTURE_2D, 0, 0, 0, 0,
+                                  static_cast<GLsizei>(width), static_cast<GLsizei>(height), 1);
+            presentMask = m_presentSharedMask[m_presentSharedIndex];
+        }
         if (sharePresent)
         {
             // Make the write visible to the host's context (it draws this
@@ -5475,6 +5695,10 @@ namespace gsgpu
             frame.hasCamera = request.hasCamera;
             frame.camera = request.camera;
             frame.glTexture = m_presentShared[m_presentSharedIndex];
+            frame.glDepth = presentDepth;
+            frame.glMask = presentMask;
+            frame.glScene = presentScene;
+            frame.glFull = presentFull;
             frame.glWidth = m_presentSharedWidth;
             frame.glHeight = m_presentSharedHeight;
             frame.width = composedWidth;
@@ -5967,6 +6191,8 @@ namespace gsgpu
         // targets are destroyed. The interpolation samples it, so a stale
         // pointer there would be a read of freed memory.
         m_overlayTarget = nullptr;
+        m_sceneDepth = nullptr;
+        m_sceneDepthColor = nullptr;
         if (m_feedbackTexture != 0)
             gl.glDeleteTextures(1, &m_feedbackTexture);
         m_feedbackTexture = 0;

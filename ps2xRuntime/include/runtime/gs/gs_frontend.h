@@ -277,6 +277,9 @@ private:
     bool m_hasHostPresentationFrame = false;
     uint32_t m_hostPresentationGlTexture = 0; // non-zero: a GPU frame (no pixels)
     void *m_hostPresentationGlFence = nullptr;
+    uint32_t m_hostPresentationGlDepth = 0;
+    uint32_t m_hostPresentationGlMask = 0;
+    uint32_t m_hostPresentationGlScene = 0, m_hostPresentationGlFull = 0;
     uint64_t m_hostPresentationVsyncTick = 0;
     bool m_hostPresentationHasCamera = false;
     Ps2CameraState m_hostPresentationCamera{};

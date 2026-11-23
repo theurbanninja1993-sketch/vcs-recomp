@@ -209,6 +209,7 @@ namespace gsgpu
         // carries the overlays with it.
         void drawMaskCopy(GL &gl, Target &dst, Target &src);
         void applyDrawState(const DrawKey &key, const GSDrawState &state);
+        void snapshotSceneDepth();
         GLint uniform(Program &program, const char *name);
 
         Target &colorTarget(const GSFrameReg &frame);
@@ -524,6 +525,38 @@ namespace gsgpu
         GLuint m_presentShared[kPresentShared] = {};
         GLuint m_presentSharedFramebuffer[kPresentShared] = {};
         GLsync m_presentSharedFence[kPresentShared] = {};
+        // Frame interpolation: the scene's depth, copied beside each shared
+        // picture (GL_DEPTH_COMPONENT32F, raw GS Z / 2^32), and the depth target
+        // the frame's depth-writing draws used last.
+        GLuint m_presentSharedDepth[kPresentShared] = {};
+        GLuint m_presentSharedMask[kPresentShared] = {}; // the overlay mask, R8
+        Target *m_sceneDepth = nullptr;
+        Target *m_sceneDepthColor = nullptr;
+        // The scene's depth snapshotted when its colour is first read by a draw
+        // into another buffer (the copy to the display): by present time the
+        // game has started clearing it for the next frame.
+        GLuint m_sceneDepthSnap = 0, m_sceneDepthSnapFbo = 0;
+        uint32_t m_sceneDepthSnapW = 0, m_sceneDepthSnapH = 0;
+        bool m_sceneDepthSnapped = false, m_sceneDepthSnapValid = false;
+        // The HUD boundary: the scene's colour copied at the frame's first
+        // screen-space (overlay) draw into it - the world without the HUD - and,
+        // with the depth snapshot, that and the finished buffer (world + HUD)
+        // frozen as a pair. The HUD is where the two differ.
+        // Snapshots queue in game order and are handed out one per picture
+        // change: now and then the game finishes two frames before the first is
+        // shown, and taking the latest paired a picture with the next frame's
+        // depth and world (measured: 9 in 1,900 outdoors).
+        static constexpr int kSnapQueue = 4;
+        GLuint m_snapDepth[kSnapQueue] = {}, m_snapWorld[kSnapQueue] = {};
+        bool m_snapWorldValid[kSnapQueue] = {};
+        int m_snapHead = 0, m_snapCount = 0;
+        GLuint m_pairedFull = 0;
+        uint32_t m_sceneColorW = 0, m_sceneColorH = 0;
+        bool m_pairedValid = false;
+        GLuint m_presentSharedFull[kPresentShared] = {};
+        int m_heldSceneSlot = -1;
+        GLuint m_heldDepthSlot = 0; // the depth the shown picture was drawn with
+        uint32_t m_sceneDepthDraws = 0; // depth-writing draws since the last snapshot
         uint32_t m_presentSharedWidth = 0, m_presentSharedHeight = 0;
         GLint m_presentSharedFilter = 0; // GL_LINEAR / GL_NEAREST, follows the setting
         int m_presentSharedIndex = 0;

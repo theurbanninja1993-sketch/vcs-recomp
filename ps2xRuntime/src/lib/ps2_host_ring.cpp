@@ -216,7 +216,8 @@ void ps2HostRingFrame(int screenWidth, int screenHeight, uint32_t flags)
     if (!r.active)
     {
         r.bandW = std::min(1024, screenWidth);
-        r.bandH = std::min(256, screenHeight);
+        // PS2X_HOST_RING_FULL=1: the whole height (HUD included).
+        r.bandH = std::getenv("PS2X_HOST_RING_FULL") != nullptr ? screenHeight : std::min(256, screenHeight);
         r.x0 = (screenWidth - r.bandW) / 2;
         r.y0 = (screenHeight - r.bandH) / 2;
         r.luma.assign(static_cast<size_t>(r.frames) * r.bandW * r.bandH, 0);

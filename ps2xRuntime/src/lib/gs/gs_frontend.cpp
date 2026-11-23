@@ -871,6 +871,10 @@ void GS::latchHostPresentationFrame()
         m_hostPresentationFrame = std::move(frame.pixels);
         m_hostPresentationGlTexture = frame.glTexture;
         m_hostPresentationGlFence = frame.glFence;
+        m_hostPresentationGlDepth = frame.glDepth;
+        m_hostPresentationGlMask = frame.glMask;
+        m_hostPresentationGlScene = frame.glScene;
+        m_hostPresentationGlFull = frame.glFull;
         m_hostPresentationVsyncTick = frame.vsyncTick;
         m_hostPresentationHasCamera = frame.hasCamera;
         m_hostPresentationCamera = frame.camera;
@@ -903,6 +907,10 @@ bool GS::latchedHostPicture(HostPicture &out) const
     out.width = m_hostPresentationWidth;
     out.height = m_hostPresentationHeight;
     out.glFence = m_hostPresentationGlFence;
+    out.glDepth = m_hostPresentationGlDepth;
+    out.glMask = m_hostPresentationGlMask;
+    out.glScene = m_hostPresentationGlScene;
+    out.glFull = m_hostPresentationGlFull;
     out.vsyncTick = m_hostPresentationVsyncTick;
     out.frameId = m_hostPresentationFrameId.load(std::memory_order_relaxed);
     out.hasCamera = m_hostPresentationHasCamera;

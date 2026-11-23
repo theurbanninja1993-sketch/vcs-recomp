@@ -35,7 +35,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 #include <iostream>
+#include <string>
 #include <vector>
 
 #if defined(_WIN32)
@@ -55,6 +57,10 @@ namespace
     struct Picture
     {
         uint32_t texture = 0, glWidth = 0, glHeight = 0;
+        uint32_t depth = 0; // the scene's depth (GL_DEPTH_COMPONENT32F), 0: none
+        uint32_t mask = 0;  // overlay (HUD) mask, R8, 0: none
+        uint32_t scene = 0, full = 0; // world before the HUD / finished buffer (0: none)
+        uint32_t width = 0, height = 0; // the picture's area in the texture
         double tick = 0.0; // the VBlank it was requested at (its game time)
         Ps2CameraState camera{};
     };
@@ -65,8 +71,18 @@ namespace
         Shader shader{};
         int locNext = -1, locWarp[3] = {-1, -1, -1}, locBack[3] = {-1, -1, -1}, locT = -1, locUvScale = -1,
             locTexel = -1, locOneWay = -1;
+        Shader depthShader{};
+        int dNext = -1, dDepthA = -1, dDepthB = -1, dR = -1, dP = -1, dView = -1, dT = -1, dUvScale = -1, dTexel = -1,
+            dZ = -1, dAgree = -1, dMaskA = -1, dMaskB = -1, dHud = -1, dSplit = -1, dDebugHud = -1;
+        uint32_t zeroMask = 0;
         using WaitSync = void(PS2X_GLAPI *)(void *, unsigned int, uint64_t);
         WaitSync waitSync = nullptr;
+        using GetTexImage = void(PS2X_GLAPI *)(unsigned int, int, unsigned int, unsigned int, int, void *);
+        GetTexImage getTexImage = nullptr;
+        using ActiveTexture = void(PS2X_GLAPI *)(unsigned int);
+        using BindTexture = void(PS2X_GLAPI *)(unsigned int, unsigned int);
+        ActiveTexture activeTexture = nullptr;
+        BindTexture bindTexture = nullptr;
         uint64_t lastFrameId = ~0ull;
         std::vector<Picture> history; // oldest first, distinct cameras only
     };
@@ -142,12 +158,194 @@ void main()
 }
 )";
 
+    // The depth-aware warp. Each picture comes with the scene's depth (raw GS Z
+    // / 2^32; view distance = u_zA / (Z - u_zB), fitted on LCS by reprojection
+    // error between dumped pictures, PS2X_INTERP_DUMP). For every output pixel
+    // the point it shows is found in each picture by fixed-point iteration -
+    // guess a distance, project into the picture, read that picture's depth
+    // there, repeat - so every pixel moves by its own distance: no parallax
+    // error, nothing doubled. The two pictures are blended only where they
+    // agree; where they disagree (something the camera does not explain - a
+    // walking ped, a disocclusion) the picture nearer in time is shown alone.
+    const char *kDepthFragment = R"(#version 330
+in vec2 fragTexCoord;
+in vec4 fragColor;
+uniform sampler2D texture0; // picture A (older)
+uniform sampler2D texNext;  // picture B (newer)
+uniform sampler2D depthA;
+uniform sampler2D depthB;
+uniform sampler2D maskA;    // overlay (HUD) masks: nonzero where the HUD is
+uniform sampler2D maskB;
+uniform vec3 u_R[9];        // camera bases as rows (right, up, front): A, B, shown
+uniform vec3 u_P[3];        // camera positions relative to the shown camera
+uniform vec2 u_view[3];     // tan(half fov) x, y
+uniform float u_t;
+uniform vec2 u_uvScale;
+uniform vec2 u_texel;
+uniform vec2 u_z;           // distance = u_z.x / (Z - u_z.y)
+uniform float u_agree;      // max colour difference blended
+uniform float u_hudTest;    // 1: detect screen-fixed pixels (HUD)
+uniform float u_debugHud;   // PS2X_INTERP_DEBUG_HUD=1: tint the HUD-classified pixels
+uniform float u_split;      // 1: texture0/texNext are the worlds without HUD; maskB is B's finished buffer
+out vec4 finalColor;
+
+float dist(sampler2D d, vec2 uv)
+{
+    float z = texture(d, uv * u_uvScale).r * 4294967296.0;
+    return z > u_z.y + 1.0 ? u_z.x / (z - u_z.y) : 1.0e6;
+}
+vec3 rayOf(vec2 uv, vec2 view) { return vec3((uv.x - 0.5) * 2.0 * view.x, (0.5 - uv.y) * 2.0 * view.y, 1.0); }
+// world (relative to the shown camera) -> picture uv; z: distance along its axis
+vec3 project(vec3 X, int k)
+{
+    vec3 c = X - u_P[k];
+    vec3 v = vec3(dot(u_R[k * 3], c), dot(u_R[k * 3 + 1], c), dot(u_R[k * 3 + 2], c));
+    return vec3(v.x / v.z / (2.0 * u_view[k].x) + 0.5, 0.5 - v.y / v.z / (2.0 * u_view[k].y), v.z);
+}
+vec3 unproject(vec2 uv, float d, int k)
+{
+    vec3 r = rayOf(uv, u_view[k]) * d;
+    return u_P[k] + r.x * u_R[k * 3] + r.y * u_R[k * 3 + 1] + r.z * u_R[k * 3 + 2];
+}
+// Find where the output pixel's point lies in picture k, starting the search
+// at distance dT. w: 1 found, 0 not. dOut: the distance of the surface found.
+vec2 search(vec2 uvOut, sampler2D d, int k, float dT, out float w, out float dOut)
+{
+    vec3 rayT = rayOf(uvOut, u_view[2]);
+    vec3 rayW = rayT.x * u_R[6] + rayT.y * u_R[7] + rayT.z * u_R[8];
+    vec3 q = vec3(uvOut, 1.0);
+    for (int i = 0; i < 6; ++i)
+    {
+        q = project(rayW * dT, k);
+        vec2 uv = clamp(q.xy, vec2(0.0), vec2(1.0));
+        vec3 X = unproject(uv, dist(d, uv), k);
+        dT = max(dot(X, u_R[8]), 0.05);
+    }
+    // Consistency: the point found must project back onto this pixel.
+    vec2 uv = clamp(q.xy, vec2(0.0), vec2(1.0));
+    float du = dist(d, uv);
+    vec3 X = unproject(uv, du, k);
+    vec3 back = project(X, 2);
+    float err = length((back.xy - uvOut) / u_texel * u_uvScale);
+    bool inside = all(greaterThanEqual(q.xy, vec2(0.0))) && all(lessThanEqual(q.xy, vec2(1.0))) && q.z > 0.0;
+    w = inside ? err : 1.0e9; // the caller judges the reprojection error
+    dOut = du;
+    return uv;
+}
+// At an outline the depth under the output pixel may belong to the other
+// side of the edge, so search from both a near and a far start. If both are
+// consistent the nearer surface hides the farther one. If neither is, report
+// the farther landing so an uncovered gap fills with background, not with a
+// smear of the object's edge.
+vec2 locate(vec2 uvOut, sampler2D d, int k, out float w, out float dOut)
+{
+    float wN, dN, wF, dF;
+    vec2 uvN = search(uvOut, d, k, dist(d, uvOut), wN, dN);
+    vec2 uvF = search(uvOut, d, k, 1.0e6, wF, dF);
+    // wN/wF hold reprojection errors (px). The usual (near-start) answer wins
+    // whenever it is plausible; the far start only rescues pixels where it
+    // clearly fails and the far answer is exact - a solid surface is never
+    // replaced by what lies behind it.
+    w = 1.0; dOut = dN;
+    if (wN < 1.5) return uvN;
+    if (wN > 4.0 && wF < 0.75 && dF > dN * 1.5) { dOut = dF; return uvF; }
+    w = 0.0;
+    return uvN;
+}
+void main()
+{
+    vec2 uvD = fragTexCoord / u_uvScale;
+    // Static pixels (HUD, minimap, text): identical in both pictures.
+    float diff = 0.0;
+    for (int i = 0; i < 5; ++i)
+    {
+        vec2 o = i == 0 ? vec2(0.0) : (i == 1 ? vec2(u_texel.x, 0.0) : (i == 2 ? vec2(-u_texel.x, 0.0) :
+                 (i == 3 ? vec2(0.0, u_texel.y) : vec2(0.0, -u_texel.y))));
+        vec3 d = abs(texture(texNext, fragTexCoord + o).rgb - texture(texture0, fragTexCoord + o).rgb);
+        diff = max(diff, max(d.r, max(d.g, d.b)));
+    }
+    if (u_split > 0.0)
+    {
+        // The HUD boundary: the newest picture's HUD is exactly where its
+        // finished buffer differs from its world.
+        vec3 full = texture(maskB, fragTexCoord).rgb;
+        vec3 hd = abs(full - texture(texNext, fragTexCoord).rgb);
+        if (max(hd.r, max(hd.g, hd.b)) > 0.004)
+        {
+            finalColor = vec4(u_debugHud > 0.0 ? mix(full, vec3(1.0, 0.0, 1.0), 0.6) : full, 1.0);
+            return;
+        }
+    }
+    else if (diff < 0.006)
+    {
+        finalColor = vec4(texture(texNext, fragTexCoord).rgb, 1.0);
+        return;
+    }
+    float wA, wB, dA, dB;
+    vec2 uvA = locate(uvD, depthA, 0, wA, dA);
+    vec2 uvB = locate(uvD, depthB, 1, wB, dB);
+    vec3 a = texture(texture0, uvA * u_uvScale).rgb;
+    vec3 b = texture(texNext, uvB * u_uvScale).rgb;
+    // The HUD sits still on screen while the world moves under it, and it
+    // draws no depth. So test both readings over a neighbourhood: if the two
+    // pictures match better unwarped than warped, this is the HUD (or
+    // something else fixed to the screen) - show it unwarped.
+    if (u_hudTest > 0.0 && u_split <= 0.0)
+    {
+        float still = 0.0, moved = 0.0;
+        for (int j = -1; j <= 1; ++j)
+            for (int i = -1; i <= 1; ++i)
+            {
+                vec2 o = vec2(float(i), float(j)) * 2.0 * u_texel;
+                vec2 on = o / u_uvScale;
+                vec3 s0 = texture(texture0, fragTexCoord + o).rgb - texture(texNext, fragTexCoord + o).rgb;
+                vec3 s1 = texture(texture0, (uvA + on) * u_uvScale).rgb - texture(texNext, (uvB + on) * u_uvScale).rgb;
+                still += dot(abs(s0), vec3(1.0));
+                moved += dot(abs(s1), vec3(1.0));
+            }
+        if (still < moved * 0.5)
+        {
+            finalColor = vec4(texture(texNext, fragTexCoord).rgb, 1.0);
+            return;
+        }
+    }
+    vec3 colour;
+    if (wA > 0.0 && wB > 0.0)
+    {
+        // Agreement over a small neighbourhood, so the decision is solid
+        // across a moving object (peds draw no depth, so the camera cannot
+        // explain them) rather than flickering pixel by pixel.
+        float worst = 0.0;
+        for (int i = 0; i < 5; ++i)
+        {
+            vec2 o = (i == 0 ? vec2(0.0) : (i == 1 ? vec2(3.0, 0.0) : (i == 2 ? vec2(-3.0, 0.0) :
+                     (i == 3 ? vec2(0.0, 3.0) : vec2(0.0, -3.0))))) * u_texel / u_uvScale;
+            vec3 ca = texture(texture0, (uvA + o) * u_uvScale).rgb;
+            vec3 cb = texture(texNext, (uvB + o) * u_uvScale).rgb;
+            vec3 dd = abs(ca - cb);
+            worst = max(worst, max(dd.r, max(dd.g, dd.b)));
+        }
+        colour = worst < u_agree ? mix(a, b, u_t) : (u_t < 0.5 ? a : b);
+    }
+    else if (wA > 0.0)
+        colour = a;
+    else if (wB > 0.0)
+        colour = b;
+    else
+        colour = u_t < 0.5 ? a : b;
+    finalColor = vec4(colour, 1.0);
+}
+)";
+
     bool load(State &s)
     {
         if (s.loaded)
             return s.shader.id != 0;
         s.loaded = true;
         s.waitSync = reinterpret_cast<State::WaitSync>(glfwGetProcAddress("glWaitSync"));
+        s.getTexImage = reinterpret_cast<State::GetTexImage>(glfwGetProcAddress("glGetTextureImage"));
+        s.activeTexture = reinterpret_cast<State::ActiveTexture>(glfwGetProcAddress("glActiveTexture"));
+        s.bindTexture = reinterpret_cast<State::BindTexture>(glfwGetProcAddress("glBindTexture"));
         s.shader = LoadShaderFromMemory(nullptr, kFragment);
         if (s.shader.id == 0 || !IsShaderValid(s.shader))
         {
@@ -167,6 +365,36 @@ void main()
         s.locUvScale = GetShaderLocation(s.shader, "u_uvScale");
         s.locTexel = GetShaderLocation(s.shader, "u_texel");
         s.locOneWay = GetShaderLocation(s.shader, "u_oneWay");
+        s.depthShader = LoadShaderFromMemory(nullptr, kDepthFragment);
+        if (s.depthShader.id == 0 || !IsShaderValid(s.depthShader))
+        {
+            std::cerr << "[interp:host] depth warp shader failed to compile; camera-only warp" << std::endl;
+            s.depthShader.id = 0;
+        }
+        else
+        {
+            Shader &d = s.depthShader;
+            s.dNext = GetShaderLocation(d, "texNext");
+            s.dDepthA = GetShaderLocation(d, "depthA");
+            s.dDepthB = GetShaderLocation(d, "depthB");
+            s.dR = GetShaderLocation(d, "u_R");
+            s.dP = GetShaderLocation(d, "u_P");
+            s.dView = GetShaderLocation(d, "u_view");
+            s.dT = GetShaderLocation(d, "u_t");
+            s.dUvScale = GetShaderLocation(d, "u_uvScale");
+            s.dTexel = GetShaderLocation(d, "u_texel");
+            s.dZ = GetShaderLocation(d, "u_z");
+            s.dAgree = GetShaderLocation(d, "u_agree");
+            s.dHud = GetShaderLocation(d, "u_hudTest");
+            s.dSplit = GetShaderLocation(d, "u_split");
+            s.dDebugHud = GetShaderLocation(d, "u_debugHud");
+            s.dMaskA = GetShaderLocation(d, "maskA");
+            s.dMaskB = GetShaderLocation(d, "maskB");
+            // A 1x1 empty mask for pictures that came without one.
+            Image blank = GenImageColor(1, 1, Color{0, 0, 0, 0});
+            s.zeroMask = LoadTextureFromImage(blank).id;
+            UnloadImage(blank);
+        }
         std::cerr << "[interp:host] host-side frame interpolation ready" << std::endl;
         return true;
     }
@@ -184,7 +412,7 @@ void main()
     {
         const float dot = a.front[0] * b.front[0] + a.front[1] * b.front[1] + a.front[2] * b.front[2];
         const float dx = a.pos[0] - b.pos[0], dy = a.pos[1] - b.pos[1], dz = a.pos[2] - b.pos[2];
-        return dot < 0.9659f /* 15 degrees */ || dx * dx + dy * dy + dz * dz > 9.0f /* 3 units */;
+        return dot < 0.7071f /* 45 degrees: a fast mouse turn is not a cut */ || dx * dx + dy * dy + dz * dz > 9.0f /* 3 units */;
     }
 
     Texture2D asTexture(const Picture &p)
@@ -197,6 +425,62 @@ void main()
         t.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
         return t;
     }
+}
+
+static bool g_interpDumpKey = false;
+// PS2X_INTERP_DUMP=<dir>,<firstTick>,<count>: write pictures, their depth and
+// camera out (calibration of the depth mapping; tools/interp_depth_fit.py).
+static void dumpPicture(State &s, const Picture &p)
+{
+    static const char *s_env = std::getenv("PS2X_INTERP_DUMP");
+    if (s_env == nullptr || s.getTexImage == nullptr)
+        return;
+    static std::string s_dir;
+    static double s_first = 0.0;
+    static int s_left = -1;
+    if (s_left >= 0 && g_interpDumpKey)
+    {
+        g_interpDumpKey = false;
+        s_left = 8; // F6: the next 8 pictures, from now
+        s_first = 0.0;
+        std::cerr << "[interp:host] F6: dumping the next 8 pictures" << std::endl;
+    }
+    if (s_left < 0)
+    {
+        std::string e = s_env;
+        const size_t c1 = e.find(','), c2 = e.find(',', c1 + 1);
+        s_dir = e.substr(0, c1);
+        s_first = c1 != std::string::npos ? std::atof(e.c_str() + c1 + 1) : 0.0;
+        s_left = c2 != std::string::npos ? std::atoi(e.c_str() + c2 + 1) : 4;
+    }
+    if (s_left == 0 || p.tick < s_first)
+        return;
+    --s_left;
+    const size_t n = size_t(p.glWidth) * p.glHeight;
+    std::vector<uint8_t> rgba(n * 4u);
+    std::vector<float> z(n);
+    s.getTexImage(p.texture, 0, 0x1908 /*GL_RGBA*/, 0x1401 /*UNSIGNED_BYTE*/, int(rgba.size()), rgba.data());
+    if (p.depth != 0)
+        s.getTexImage(p.depth, 0, 0x1902 /*GL_DEPTH_COMPONENT*/, 0x1406 /*FLOAT*/, int(z.size() * 4u), z.data());
+    const std::string base = s_dir + "/pic_" + std::to_string(uint64_t(p.tick));
+    if (FILE *f = std::fopen((base + ".bin").c_str(), "wb"))
+    {
+        const uint32_t hdr[4] = {p.glWidth, p.glHeight, p.width, p.height};
+        std::fwrite(hdr, 4, 4, f);
+        std::fwrite(&p.camera, sizeof(p.camera), 1, f);
+        std::fwrite(rgba.data(), 1, rgba.size(), f);
+        std::fwrite(z.data(), 4, z.size(), f);
+        std::vector<uint8_t> m(n, 0u);
+        if (p.mask != 0)
+            s.getTexImage(p.mask, 0, 0x1903 /*GL_RED*/, 0x1401, int(m.size()), m.data());
+        std::fwrite(m.data(), 1, m.size(), f);
+        std::vector<uint8_t> full(n * 4u, 0u);
+        if (p.full != 0)
+            s.getTexImage(p.full, 0, 0x1908, 0x1401, int(full.size()), full.data());
+        std::fwrite(full.data(), 1, full.size(), f);
+        std::fclose(f);
+    }
+    std::cerr << "[interp:host] dumped " << base << std::endl;
 }
 
 // Take in the latched picture (once per host frame). False: no usable picture.
@@ -227,10 +511,13 @@ static void observe(State &s, const GS &gs)
     if (!pic.hasCamera || !pic.camera.valid)
     {
         s.history.clear();
-        s.history.push_back({pic.glTexture, pic.glWidth, pic.glHeight, static_cast<double>(pic.vsyncTick), pic.camera});
+        s.history.push_back({pic.glTexture, pic.glWidth, pic.glHeight, pic.glDepth, pic.glMask, pic.glScene, pic.glFull, pic.width, pic.height,
+                             static_cast<double>(pic.vsyncTick), pic.camera});
         return;
     }
-    Picture entry{pic.glTexture, pic.glWidth, pic.glHeight, static_cast<double>(pic.vsyncTick), pic.camera};
+    Picture entry{pic.glTexture, pic.glWidth, pic.glHeight, pic.glDepth, pic.glMask, pic.glScene, pic.glFull, pic.width, pic.height,
+                  static_cast<double>(pic.vsyncTick), pic.camera};
+    dumpPicture(s, entry);
     if (!s.history.empty() && s.history.back().camera.valid && sameCamera(s.history.back().camera, pic.camera))
     {
         // The same game frame shown again (a field flip, a repeat present):
@@ -241,6 +528,10 @@ static void observe(State &s, const GS &gs)
         last.texture = pic.glTexture;
         last.glWidth = pic.glWidth;
         last.glHeight = pic.glHeight;
+        last.depth = pic.glDepth;
+        last.mask = pic.glMask;
+        last.scene = pic.glScene;
+        last.full = pic.glFull;
         return;
     }
     if (!s.history.empty() && s.history.back().camera.valid && isCut(s.history.back().camera, pic.camera))
@@ -276,11 +567,130 @@ static void why(const char *reason, const State &s, double show = 0.0)
     std::cerr << " show=" << show << std::endl;
 }
 
+// Camera basis as rows (right, up, front), orthonormalised.
+static void cameraRows(const float f0[3], const float u0[3], float R[9])
+{
+    float f[3] = {f0[0], f0[1], f0[2]};
+    const float fl = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+    for (float &v : f)
+        v /= fl;
+    float r[3] = {f[1] * u0[2] - f[2] * u0[1], f[2] * u0[0] - f[0] * u0[2], f[0] * u0[1] - f[1] * u0[0]};
+    const float rl = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    for (float &v : r)
+        v /= rl;
+    const float u[3] = {r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]};
+    for (int i = 0; i < 3; ++i)
+    {
+        R[i] = r[i];
+        R[3 + i] = u[i];
+        R[6 + i] = f[i];
+    }
+}
+
+static float envFloat(const char *name, float fallback)
+{
+    const char *env = std::getenv(name);
+    return env ? static_cast<float>(std::atof(env)) : fallback;
+}
+
+static bool drawDepth(State &s, const Picture &pa, const Picture &pb, float t, Rectangle srcRect, Rectangle dstRect)
+{
+    // Fitted on LCS (indoor turn and walk, 5 picture pairs): distance =
+    // 3e5 / raw Z, and the view 0.85x the flat-warp calibration's.
+    static const float s_zA = envFloat("PS2X_INTERP_ZA", 3.0e5f);
+    static const float s_zB = envFloat("PS2X_INTERP_ZB", 0.0f);
+    static const float s_fov = envFloat("PS2X_INTERP_DEPTH_FOV", 0.85f);
+    static const float s_agree = envFloat("PS2X_INTERP_AGREE", 0.08f);
+    const Ps2CameraState &ca = pa.camera, &cb = pb.camera;
+    // The shown camera: positions and look vectors interpolated.
+    float ft[3], ut[3], pt[3];
+    for (int i = 0; i < 3; ++i)
+    {
+        ft[i] = ca.front[i] + (cb.front[i] - ca.front[i]) * t;
+        ut[i] = ca.up[i] + (cb.up[i] - ca.up[i]) * t;
+        pt[i] = ca.pos[i] + (cb.pos[i] - ca.pos[i]) * t;
+    }
+    float R[27], P[9], V[6];
+    cameraRows(ca.front, ca.up, R);
+    cameraRows(cb.front, cb.up, R + 9);
+    cameraRows(ft, ut, R + 18);
+    for (int i = 0; i < 3; ++i)
+    {
+        P[i] = ca.pos[i] - pt[i];
+        P[3 + i] = cb.pos[i] - pt[i];
+        P[6 + i] = 0.0f;
+    }
+    V[0] = ca.viewX * s_fov;
+    V[1] = ca.viewY * s_fov;
+    V[2] = cb.viewX * s_fov;
+    V[3] = cb.viewY * s_fov;
+    V[4] = (ca.viewX + (cb.viewX - ca.viewX) * t) * s_fov;
+    V[5] = (ca.viewY + (cb.viewY - ca.viewY) * t) * s_fov;
+    // With the HUD boundary, warp the worlds and put B's HUD back on top.
+    static const bool s_noSplit = std::getenv("PS2X_INTERP_NOSPLIT") != nullptr;
+    // LCS composes the world in its scene buffer, copies it to the display and
+    // draws the HUD there: the scene buffer at the frame's end (full) is the
+    // world, and the HUD is where the displayed picture differs from it.
+    const bool split = !s_noSplit && pa.full != 0 && pb.full != 0;
+    Texture2D ta = asTexture(pa), tb = asTexture(pb);
+    const uint32_t displayB = pb.texture;
+    if (split)
+    {
+        ta.id = pa.full;
+        tb.id = pb.full;
+    }
+    const float splitF = split ? 1.0f : 0.0f;
+    Texture2D da = ta, db = tb;
+    da.id = pa.depth;
+    db.id = pb.depth;
+    const float uvScale[2] = {srcRect.width / static_cast<float>(std::max(1, ta.width)),
+                              srcRect.height / static_cast<float>(std::max(1, ta.height))};
+    const float texel[2] = {1.0f / static_cast<float>(std::max(1, ta.width)),
+                            1.0f / static_cast<float>(std::max(1, ta.height))};
+    const float z[2] = {s_zA, s_zB};
+    Shader &sh = s.depthShader;
+    BeginShaderMode(sh);
+    SetShaderValueV(sh, s.dR, R, SHADER_UNIFORM_VEC3, 9);
+    SetShaderValueV(sh, s.dP, P, SHADER_UNIFORM_VEC3, 3);
+    SetShaderValueV(sh, s.dView, V, SHADER_UNIFORM_VEC2, 3);
+    SetShaderValue(sh, s.dT, &t, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(sh, s.dUvScale, uvScale, SHADER_UNIFORM_VEC2);
+    SetShaderValue(sh, s.dTexel, texel, SHADER_UNIFORM_VEC2);
+    SetShaderValue(sh, s.dZ, z, SHADER_UNIFORM_VEC2);
+    SetShaderValue(sh, s.dAgree, &s_agree, SHADER_UNIFORM_FLOAT);
+    static const float s_hud = envFloat("PS2X_INTERP_HUD_TEST", 1.0f);
+    SetShaderValue(sh, s.dHud, &s_hud, SHADER_UNIFORM_FLOAT);
+    SetShaderValueTexture(sh, s.dNext, tb);
+    SetShaderValueTexture(sh, s.dDepthA, da);
+    SetShaderValueTexture(sh, s.dDepthB, db);
+    Texture2D ma = ta, mb = tb;
+    ma.id = pa.mask != 0 ? pa.mask : s.zeroMask;
+    mb.id = split ? displayB : (pb.mask != 0 ? pb.mask : s.zeroMask);
+    SetShaderValue(sh, s.dSplit, &splitF, SHADER_UNIFORM_FLOAT);
+    static const float s_debugHud = envFloat("PS2X_INTERP_DEBUG_HUD", 0.0f);
+    SetShaderValue(sh, s.dDebugHud, &s_debugHud, SHADER_UNIFORM_FLOAT);
+    // raylib binds at most four extra textures per draw; the masks go on
+    // units 6 and 7 by hand (raylib does not use them).
+    const int unitA = 6, unitB = 7;
+    SetShaderValue(sh, s.dMaskA, &unitA, SHADER_UNIFORM_INT);
+    SetShaderValue(sh, s.dMaskB, &unitB, SHADER_UNIFORM_INT);
+    s.activeTexture(0x84C0u + 6u);
+    s.bindTexture(0x0DE1u, ma.id);
+    s.activeTexture(0x84C0u + 7u);
+    s.bindTexture(0x0DE1u, mb.id);
+    s.activeTexture(0x84C0u);
+    DrawTexturePro(ta, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+    EndShaderMode();
+    return true;
+}
+
 bool ps2HostInterpDraw(const GS &gs, Rectangle srcRect, Rectangle dstRect)
 {
     State &s = state();
     if (!load(s))
         return false;
+    if (IsKeyPressed(KEY_F6))
+        g_interpDumpKey = true;
     observe(s, gs);
     if (s.history.size() < 2u)
     {
@@ -362,6 +772,15 @@ bool ps2HostInterpDraw(const GS &gs, Rectangle srcRect, Rectangle dstRect)
         const char *env = std::getenv("PS2X_INTERP_FOV_SCALE");
         return env ? static_cast<float>(std::atof(env)) : 1.0f;
     }();
+    static const bool s_noDepth = std::getenv("PS2X_INTERP_NODEPTH") != nullptr;
+    {
+        static uint64_t s_n = 0;
+        if ((s_n++ % 600u) == 0u)
+            std::cerr << "[interp:host] path: depth " << (pa.depth != 0) << (pb.depth != 0) << " world " << (pa.full != 0)
+                      << (pb.full != 0) << " shader " << (s.depthShader.id != 0) << std::endl;
+    }
+    if (!s_noDepth && s.depthShader.id != 0 && s.activeTexture != nullptr && s.bindTexture != nullptr && pa.depth != 0 && pb.depth != 0)
+        return drawDepth(s, pa, pb, t, srcRect, dstRect);
     Ps2CameraState ca = pa.camera, cb = pb.camera;
     ca.viewX *= s_fovScale;
     ca.viewY *= s_fovScale;

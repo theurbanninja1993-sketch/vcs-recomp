@@ -324,6 +324,9 @@ extern bool (*g_gsCameraSampler)(Ps2CameraState &out);
 struct HostPicture
 {
     uint32_t glTexture = 0, glWidth = 0, glHeight = 0;
+    uint32_t glDepth = 0; // the scene's depth beside glTexture (0: none)
+    uint32_t glMask = 0;  // overlay (HUD) mask beside glTexture, R8 (0: none)
+    uint32_t glScene = 0, glFull = 0; // world before the HUD / finished buffer
     uint32_t width = 0, height = 0;
     void *glFence = nullptr;
     uint64_t vsyncTick = 0;
@@ -345,6 +348,10 @@ struct PresentationFrame
     // composed display over as a GL texture instead of CPU pixels, and the
     // host draws that directly (no readback, no upload).
     uint32_t glTexture = 0;
+    uint32_t glDepth = 0; // frame interpolation: the scene's depth, same size
+    uint32_t glMask = 0;  // and the overlay (HUD) mask, R8
+    uint32_t glScene = 0; // the world before the HUD (RGBA8), and
+    uint32_t glFull = 0;  // the same buffer finished (world + HUD)
     uint32_t glWidth = 0;
     uint32_t glHeight = 0;
     // Nothing newer than the frame the caller already has (an asynchronous
