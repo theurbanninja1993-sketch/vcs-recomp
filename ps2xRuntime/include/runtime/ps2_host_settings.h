@@ -160,6 +160,10 @@ struct PS2HostSettings
     std::vector<std::string> disabledMods; // mod folder names switched off
     bool showAtLaunch = false; // open the settings before the game starts, every launch (always on the first)
     bool showFps = false;      // draw the frame rate over the picture (Display options)
+    // LCS only, experimental: let the game draw a picture every VBlank instead
+    // of every other one (see lcsVBlankCounter60). Read when the game boots.
+    // Needs a fast PC: when frames run late the game slows down.
+    bool fps60 = false;
 
     std::string controllerName; // controller to use when several are connected ("" = the first)
     ps2controls::GamepadLayout gamepadLayout = ps2controls::GamepadLayout::Classic;

@@ -15,8 +15,8 @@
     "timeout": 3600
   },
   "start": {
-    "program": ["src/build/ps2xRuntime/ps2EntryRunner.exe", "src/build/ps2xRuntime/ps2EntryRunner"],
-    "args": ["{install}/src/build/disc/SLUS_214.23"]
+    "program": ["ps2x_build.exe", "ps2x_build"],
+    "args": ["--play", "--", "{install}/src/build/disc/SLUS_214.23"]
   },
   "config": [
     {
@@ -31,7 +31,8 @@
         "aspect": "0",
         "vsync": "1",
         "motion_blur": "0",
-        "show_fps": "0"
+        "show_fps": "0",
+        "fps60": "0"
       }
     }
   ],
@@ -39,7 +40,7 @@
     {
       "id": "resolution",
       "label": "Internal resolution",
-      "help": "What the game draws at, before it is fitted to your screen. 1x is the console's own 640x448 and the lightest; Auto follows the window.",
+      "help": "What the game draws at, before it is fitted to your screen. 1x is the console's own 640x448 and the lightest. 2x suits most PCs and laptops; 3x and 4x need a strong desktop GPU and can make the game stutter. Auto follows the window and steps down by itself if your PC cannot keep up.",
       "choices": [
         { "label": "1x (console)", "set": { "internal_scale": "1" } },
         { "label": "2x", "set": { "internal_scale": "2" } },
@@ -48,6 +49,16 @@
         { "label": "Auto", "set": { "internal_scale": "0" } }
       ],
       "defaults": { "internal_scale": "1" }
+    },
+    {
+      "id": "fps60",
+      "label": "60 FPS (experimental)",
+      "help": "The game normally draws 30 new pictures a second. On lets it draw 60, which is much smoother, but needs a fast PC: if your PC cannot keep up, the whole game slows down. Takes effect the next time the game starts.",
+      "choices": [
+        { "label": "Off", "set": { "fps60": "0" } },
+        { "label": "On", "set": { "fps60": "1" } }
+      ],
+      "defaults": { "fps60": "0" }
     },
     {
       "id": "window",

@@ -17,7 +17,6 @@ void ps2InterpEvent(char event); // gs_frontend.cpp
 #include "ps2_log.h"
 #include "runtime/ps2_camera.h"
 #include "runtime/ps2_platform.h"
-#include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_pad.h"
 #include "runtime/gs/gs_gpu_backend.h"
 #include <algorithm>
@@ -2644,6 +2643,31 @@ namespace
     PS2Runtime::RecompiledFunction g_lcsOrigMovieFinished = nullptr;
     int g_lcsLastMovieFinishedState = -1;
 
+    // ---- 60 fps (opt-in, PS2X_LCS_60FPS=1) ---------------------------------
+    //
+    // LCS paces its main loop on a VBlank counter ($gp+0x8E4) that only its
+    // interrupt handler at 0x002D92B0 advances, and only when that handler is
+    // entered for cause 2 (VBlank start): `bne a0, 2` at 0x002D92C4 skips the
+    // counter and the eight per-VBlank callbacks for any other cause. The game
+    // waits for two counts per frame, hence 30 pictures a second. This is the
+    // recompiled form of PCSX2's "60 FPS" patch for this disc (asasega,
+    // pcsx2_patches SLUS-21423_7EA439F5: 0x002D92C4 14820017 -> 00000000):
+    // every entry is treated as cause 2, so VBlank end counts too.
+    PS2Runtime::RecompiledFunction g_lcsOrigVBlankCounter = nullptr;
+
+    void lcsVBlankCounter60(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const bool s_trace = std::getenv("PS2X_LCS_60FPS_TRACE") != nullptr;
+        static uint32_t s_calls = 0, s_cause[4] = {};
+        const uint32_t cause = getRegU32(ctx, 4);
+        ++s_cause[std::min<uint32_t>(cause, 3u)];
+        if (s_trace && ++s_calls % 600u == 0u)
+            std::cerr << "[lcs:60fps] handler calls=" << s_calls << " cause0/1=" << s_cause[0] + s_cause[1]
+                      << " cause2=" << s_cause[2] << " cause3+=" << s_cause[3] << std::endl;
+        SET_GPR_U32(ctx, 4, 2u);
+        g_lcsOrigVBlankCounter(rdram, ctx, runtime);
+    }
+
     // PS2X_TRACE_CALLERS=0xADDR[,0xADDR...]: count and report the return
     // addresses of calls into those guest functions, per 600 guest fields. Used
     // to find the once-per-frame caller of an engine function: RwFrameUpdateObjects
@@ -3867,6 +3891,16 @@ namespace
         g_lcsLastMovieFinishedState = -1;
         if (g_lcsOrigMovieFinished)
             runtime.replaceFunction(0x002B6BF8u, &lcsMovieFinished);
+        // settings.ini fps60=1, or PS2X_LCS_60FPS=1/0 to force it either way.
+        const char *env60 = std::getenv("PS2X_LCS_60FPS");
+        if (env60 != nullptr ? std::atoi(env60) != 0 : ps2HostSettings().fps60)
+        {
+            const auto handler = runtime.lookupFunction(0x002D92B0u);
+            if (handler != &lcsVBlankCounter60)
+                g_lcsOrigVBlankCounter = handler;
+            if (g_lcsOrigVBlankCounter && runtime.replaceFunction(0x002D92B0u, &lcsVBlankCounter60))
+                std::cerr << "[lcs:60fps] VBlank counter advances on every VBlank interrupt" << std::endl;
+        }
     }
 }
 

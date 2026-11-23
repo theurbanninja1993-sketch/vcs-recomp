@@ -610,6 +610,23 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     if (s_lastDraw.id == 0)
         s_lastDraw = tex;
     outDraw = s_lastDraw;
+    // Present pacing counters, in host frames (one per call). See the hold in
+    // the shared-texture path below.
+    static uint64_t s_arrivedId = ~0ull, s_shownId = ~0ull;
+    static uint32_t s_sinceArrival = 0, s_shownFor = 0;
+    static double s_arrivalAvg = 0.0;
+    {
+        const uint64_t frameId = rt->gs().latchedPresentationFrameId();
+        ++s_sinceArrival;
+        ++s_shownFor;
+        if (frameId != s_arrivedId)
+        {
+            if (s_arrivedId != ~0ull && s_sinceArrival <= 8u)
+                s_arrivalAvg = s_arrivalAvg <= 0.0 ? s_sinceArrival : s_arrivalAvg * 0.9 + s_sinceArrival * 0.1;
+            s_arrivedId = frameId;
+            s_sinceArrival = 0;
+        }
+    }
     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
     static bool s_hasLatchedInitialFrame = false;
     static uint32_t s_lastDisplayFbp = std::numeric_limits<uint32_t>::max();
@@ -646,6 +663,38 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         const uint32_t glTexture = rt->gs().latchedHostPresentationGlTexture(glWidth, glHeight);
         if (glTexture != 0u && glWidth != 0u && glHeight != 0u)
         {
+            // Even picture holds. The game draws a picture every other VBlank,
+            // but the VBlank clock and the display's refresh are not locked, so
+            // a picture that lands a little early is shown for 1 refresh and its
+            // neighbour for 3: the "60 fps that feels like 30" judder. With
+            // VSync on, a host frame is one refresh, so a new picture that
+            // arrives one refresh before the current one has had its usual
+            // number waits that one refresh (never more, which also keeps the
+            // renderer's two present textures safe). The usual number comes from
+            // how often pictures *arrive*, not how long they were shown, so a
+            // game that goes from 30 to 60 pictures is followed at once.
+            // PS2X_PRESENT_PACING=0 turns it off for an A/B.
+            static const bool s_pacingOff = [] {
+                const char *env = std::getenv("PS2X_PRESENT_PACING");
+                return env != nullptr && std::atoi(env) == 0;
+            }();
+            const uint64_t frameId = rt->gs().latchedPresentationFrameId();
+            if (frameId != s_shownId)
+            {
+                const uint32_t minHold = static_cast<uint32_t>(std::max(1.0, std::floor(s_arrivalAvg + 0.1)));
+                const bool hold = !s_pacingOff && ps2HostSettings().vsync && s_hasUploadedFrame &&
+                                  s_shownId != ~0ull && s_shownFor + 1u == minHold;
+                if (hold)
+                {
+                    // Look again next host frame, not at the next VBlank.
+                    s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
+                    outWidth = s_lastWidth != 0u ? s_lastWidth : glWidth;
+                    outHeight = s_lastHeight != 0u ? s_lastHeight : glHeight;
+                    return;
+                }
+                s_shownId = frameId;
+                s_shownFor = 0;
+            }
             static Texture2D s_shared{};
             s_shared.id = glTexture;
             s_shared.width = static_cast<int>(glWidth);
@@ -3962,7 +4011,19 @@ void PS2Runtime::run()
             // intervals - frames shown for 5.6 / 11.1 ms in turn - which reads as
             // a bouncing frame rate and juddering motion. VSync off: the setting
             // caps the rate as before.
-            const int wanted = (rate > 60u && ps2HostSettings().vsync) ? 0 : static_cast<int>(rate);
+            //
+            // The same holds at 60: a software cap of 60 on a 120/144/165 Hz
+            // display with VSync on lands the swaps on uneven refreshes (two
+            // clocks beating against each other). With VSync on, the swap sets
+            // the pace and the picture hold in UploadFrame keeps the holds even;
+            // the cap stays only as a guard (twice the refresh) for a driver that
+            // forces VSync off, so the loop cannot spin a core the game needs.
+            int wanted = static_cast<int>(rate);
+            if (ps2HostSettings().vsync)
+            {
+                const int refresh = GetMonitorRefreshRate(GetCurrentMonitor());
+                wanted = refresh >= 50 ? refresh * 2 : 240;
+            }
             if (wanted != s_appliedRate)
             {
                 s_appliedRate = wanted;

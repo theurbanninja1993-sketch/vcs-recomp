@@ -8,6 +8,7 @@
 #include "runtime/gs/gs_gpu_backend.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -393,6 +394,8 @@ void ps2HostSettingsLoad()
             s.showAtLaunch = std::atoi(v) != 0;
         else if (key == "show_fps")
             s.showFps = std::atoi(v) != 0;
+        else if (key == "fps60")
+            s.fps60 = std::atoi(v) != 0;
         else if (key == "gamepad_layout")
         {
             s.gamepadLayout = static_cast<ps2controls::GamepadLayout>(clampMode(std::atoi(v)));
@@ -499,6 +502,62 @@ namespace
             return std::clamp(std::atoi(env), 1, 4);
         return ps2GpuNameIsMobile(ps2HostSettingsGpuInfo()) ? 2 : 4;
     }
+
+    // Auto's measured cap: lowered a step at a time while the game keeps
+    // missing VBlanks at 3x or 4x (see autoScaleFollowPerformance). A GPU name
+    // cannot tell an RTX 2070 at 4x from one that keeps up; the frames can.
+    int g_autoPerfCap = 4;
+}
+
+extern std::atomic<uint64_t> g_ps2VBlankCount, g_ps2VBlankLateCount; // EeScheduler.cpp
+
+namespace
+{
+    // Called each host frame while Auto is selected. Every 10 s it looks at
+    // the share of VBlanks that were late; two windows in a row over 10 %
+    // at 3x or above drop Auto one step. It never goes below 2x (below that
+    // the VU1 worker, not the GPU, limits: test 19) and never climbs back in
+    // the same session, so it cannot oscillate. The first minute (boot,
+    // movies, the first load) is not judged. PS2X_AUTO_SCALE_ADAPT=0 turns
+    // it off.
+    void autoScaleFollowPerformance(int currentScale)
+    {
+        static const bool s_off = [] {
+            const char *env = std::getenv("PS2X_AUTO_SCALE_ADAPT");
+            return env != nullptr && std::atoi(env) == 0;
+        }();
+        if (s_off || currentScale < 3 || std::getenv("PS2X_GS_SCALE") != nullptr)
+            return;
+        static double s_windowStart = -1.0;
+        static uint64_t s_count0 = 0, s_late0 = 0;
+        static int s_badWindows = 0;
+        const double now = GetTime();
+        const uint64_t count = g_ps2VBlankCount.load(std::memory_order_relaxed);
+        const uint64_t late = g_ps2VBlankLateCount.load(std::memory_order_relaxed);
+        if (s_windowStart < 0.0 || now < 60.0)
+        {
+            s_windowStart = now;
+            s_count0 = count;
+            s_late0 = late;
+            return;
+        }
+        if (now - s_windowStart < 10.0)
+            return;
+        const uint64_t vblanks = count - s_count0, missed = late - s_late0;
+        s_windowStart = now;
+        s_count0 = count;
+        s_late0 = late;
+        if (vblanks < 300) // paused or loading: no verdict
+            return;
+        const double share = static_cast<double>(missed) / static_cast<double>(vblanks);
+        s_badWindows = share > 0.10 ? s_badWindows + 1 : 0;
+        if (s_badWindows < 2)
+            return;
+        s_badWindows = 0;
+        g_autoPerfCap = std::max(2, currentScale - 1);
+        std::cerr << "[settings] internal resolution auto: " << currentScale << "x -> " << g_autoPerfCap
+                  << "x (" << static_cast<int>(share * 100.0 + 0.5) << "% of VBlanks late)" << std::endl;
+    }
 }
 
 // Auto: the smallest whole multiple of the PS2's 448 lines that roughly covers
@@ -510,7 +569,7 @@ int ps2HostSettingsEffectiveScale()
 {
     if (g_settings.internalScale >= 1)
         return g_settings.internalScale;
-    return std::clamp(std::min(autoScaleFromWindow(), autoScaleCap()), 1, 4);
+    return std::clamp(std::min({autoScaleFromWindow(), autoScaleCap(), g_autoPerfCap}), 1, 4);
 }
 
 void ps2HostSettingsGpuIdentified()
@@ -603,6 +662,7 @@ void ps2HostSettingsSave()
     out << "# PS2Recomp host settings (also editable in game: F2)\n"
         << "show_at_launch=" << (s.showAtLaunch ? 1 : 0) << "\n"
         << "show_fps=" << (s.showFps ? 1 : 0) << "\n"
+        << "fps60=" << (s.fps60 ? 1 : 0) << "\n"
         << "pnach_cheats=" << (s.pnachCheats ? 1 : 0) << "\n"
         << "button_prompts=" << static_cast<int>(s.buttonPrompts) << "\n";
     out << "mods_disabled=";
@@ -661,6 +721,7 @@ void ps2HostSettingsApplyWindow()
     if (s.internalScale == 0)
     {
         static int s_lastAuto = 0;
+        autoScaleFollowPerformance(ps2HostSettingsEffectiveScale());
         const int scale = ps2HostSettingsEffectiveScale();
         if (std::getenv("PS2X_AUTO_SCALE_TRACE") != nullptr)
             std::cerr << "[settings] auto scale: " << scale << "x (window wants " << autoScaleFromWindow()

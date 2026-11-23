@@ -15,8 +15,8 @@
     "timeout": 3600
   },
   "start": {
-    "program": ["src/build/ps2xRuntime/ps2EntryRunner.exe", "src/build/ps2xRuntime/ps2EntryRunner"],
-    "args": ["{install}/src/build/disc/SLUS_215.90"]
+    "program": ["ps2x_build.exe", "ps2x_build"],
+    "args": ["--play", "--", "{install}/src/build/disc/SLUS_215.90"]
   },
   "config": [
     {
@@ -39,7 +39,7 @@
     {
       "id": "resolution",
       "label": "Internal resolution",
-      "help": "What the game draws at, before it is fitted to your screen. 1x is the console's own 640x448 and the lightest; Auto follows the window.",
+      "help": "What the game draws at, before it is fitted to your screen. 1x is the console's own 640x448 and the lightest. 2x suits most PCs and laptops; 3x and 4x need a strong desktop GPU and can make the game stutter. Auto follows the window and steps down by itself if your PC cannot keep up.",
       "choices": [
         { "label": "1x (console)", "set": { "internal_scale": "1" } },
         { "label": "2x", "set": { "internal_scale": "2" } },

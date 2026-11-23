@@ -18,6 +18,11 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <atomic>
+
+// VBlanks delivered, and those more than 4 ms behind their deadline (the same
+// threshold as PS2X_SYNC_STATS). Read by ps2_host_settings.cpp.
+std::atomic<uint64_t> g_ps2VBlankCount{0}, g_ps2VBlankLateCount{0};
 
 namespace
 {
@@ -2308,6 +2313,11 @@ void EeScheduler::processDueDeadlines()
                 if (now - anchor > s_catchUpLimit)
                     anchor = now;
                 ps2PerfLogVBlank(std::chrono::duration<double, std::milli>(now - scheduled.hostDeadline).count(), m_eeCycle);
+                // Always counted (two relaxed adds): Auto internal resolution
+                // reads these to step down on a machine that cannot keep up.
+                g_ps2VBlankCount.fetch_add(1, std::memory_order_relaxed);
+                if (now - scheduled.hostDeadline > std::chrono::milliseconds(4))
+                    g_ps2VBlankLateCount.fetch_add(1, std::memory_order_relaxed);
                 static const bool s_stats = std::getenv("PS2X_SYNC_STATS") != nullptr;
                 if (s_stats)
                 {

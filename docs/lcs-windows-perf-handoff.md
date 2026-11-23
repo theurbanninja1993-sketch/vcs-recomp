@@ -4,6 +4,59 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+## 2026-11-22 (Claude): fixes for the RecompLauncher Windows reports (claim released)
+
+From the 10 player reports (5 x "stuck at 30 / 60 but feels like 30", incl.
+i9-14900K + RTX 3090; lag in dense areas; RTX 2070 at 4x). All built on Linux;
+**Windows untested** - see test requests at the end.
+
+1. **VU programs compiled for launcher players.** RecompLauncher has no Optimize
+   button, so programs first met in play stayed interpreted (~10x) forever (the
+   attached report log shows `[vu1:learn] ... run Optimize`). New
+   `ps2x_build --play [--source dir] -- <game args>` (ps2x-launcher repo):
+   compiles pending recordings (instant when none), then runs the game and
+   waits (CreateProcessW on Windows). `lcs.json`/`vcs.json` `start` now go
+   through it. Verified on Linux with a stub game (args with spaces/quotes,
+   cwd, exit code); cross-compiles for Windows.
+2. **Present pacing** (`ps2_runtime.cpp`). (a) With VSync on, the 60 fps
+   software cap is gone (guard cap 2x refresh only): on 120/144/165 Hz the cap
+   and the swap beat against each other. (b) Even picture holds in
+   `UploadFrame`: a picture that arrives one refresh early waits one refresh
+   (never more; the two shared present textures make that safe). The usual
+   hold comes from arrival spacing, so 30->60 pictures is followed at once.
+   `PS2X_PRESENT_PACING=0` for A/B.
+3. **Auto resolution follows performance** (`ps2_host_settings.cpp`,
+   `EeScheduler.cpp`): new always-on counters `g_ps2VBlankCount/LateCount`
+   (late = >4 ms). Auto at 3x/4x steps down one level after two 10 s windows
+   with >10 % late VBlanks (not in the first 60 s, floor 2x, never back up in a
+   session). `PS2X_AUTO_SCALE_ADAPT=0` disables. Manifest help now says 2x for
+   most PCs, 3x/4x need a strong desktop GPU.
+4. **60 FPS (experimental, default Off)** (`game_overrides.cpp`,
+   `settings.ini fps60=1`, launcher option "60 FPS (experimental)",
+   `PS2X_LCS_60FPS=1/0` forces). Cause: handler `0x002D92B0` advances the
+   main-loop VBlank counter (`$gp+0x8E4`) and the 8 per-VBlank callbacks only
+   for cause 2 (`bne a0,2` at `0x002D92C4`); the game waits 2 counts/frame.
+   Wrapper passes cause 2 for every entry = recompiled form of PCSX2's
+   "60 FPS" pnach for this disc (asasega, `SLUS-21423_7EA439F5`). (A first
+   attempt on the field-flip handler `0x001FC908` had no effect and was
+   removed.) Desktop A/B (RX 9070 XT, apartment, 4800 VBlanks):
+   `vifTicks` 1:8 2:136 (off) -> 1:148..212 2:44..76 (on), i.e. ~60-80 % of
+   VBlanks get a new frame. **Game speed correct**: HUD clock advances 20 game
+   minutes per 1200 VBlanks both ways (00:08->00:28 off, 00:10->00:30 on).
+   **Cost**: late VBlanks 0-1/600 (off) -> 170-225/600 (on), lostMs ~1.5 s per
+   10 s: the game slows in real time when the PC cannot keep up, hence opt-in.
+   `PS2X_LCS_60FPS_TRACE=1` prints handler cause counts.
+
+Test requests (owner/OpenCode, Windows laptop):
+- T-A: launcher install, play downtown, quit, start again: second start
+  should print "Compiling the VU programs recorded during play" and no
+  `[vu1:learn]` lines afterwards; compare `Vu1Worker` % in `PS2X_PERF_LOG`.
+- T-B: 144 Hz display, VSync on, `PS2X_PERF_LOG`: `runs`/`picTicks` holds even;
+  A/B with `PS2X_PRESENT_PACING=0`. Also a 60 Hz run for regressions.
+- T-C: Auto at 1080p on the RTX 3050 laptop: expect
+  `[settings] internal resolution auto: 3x -> 2x` after ~80 s downtown.
+- T-D: `fps60=1` on the laptop at 2x: feel, `late=` share, audio underruns.
+
 ## Current state (2026-11-04, test 22 read: no gain, reverted; 2x stands)
 
 - **Test 22 (owner's laptop, 2x, `lcs-test22`) -- no gain, reverted (`ce8f4d2`).**
