@@ -4107,7 +4107,10 @@ float synthPhase = -1.0f;
         // between the previous picture and the current one. The phase sweeps
         // 0 -> 1 across a picture interval, and at the picture itself it is
         // near 1, which is exactly the newest picture - so the two agree.
-        if (interp)
+        // Host-side interpolation (ps2_host_interp.cpp) is the default;
+        // PS2X_INTERP_OLD=1 keeps the renderer-side synthesis below for an A/B.
+        static const bool s_oldInterp = std::getenv("PS2X_INTERP_OLD") != nullptr;
+        if (interp && s_oldInterp)
         {
             // The phase is the renderer's (-1): it knows when the game frame it
             // interpolates from began and how long game frames take, on its own
@@ -4298,7 +4301,15 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
             (screenHeight - dstHeight) * 0.5f,
             dstWidth,
             dstHeight};
-        DrawTexturePro(presentDraw, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        bool drewHostInterp = false;
+        if (interp && !s_oldInterp && !drewSynth)
+        {
+            bool ps2HostInterpDraw(const GS &gs, Rectangle srcRect, Rectangle dstRect);
+            drewHostInterp = ps2HostInterpDraw(m_gs, srcRect, dstRect);
+            drewSynth = drewHostInterp;
+        }
+        if (!drewHostInterp)
+            DrawTexturePro(presentDraw, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
         if (g_ps2Crosshair.load(std::memory_order_relaxed))
         {
             // Free aim: a single dot, white over a dark outline, sized to the

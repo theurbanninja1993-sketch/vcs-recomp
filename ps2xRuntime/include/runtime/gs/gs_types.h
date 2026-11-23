@@ -320,6 +320,18 @@ std::vector<uint8_t> gsTakeFrameBuffer();
 // Set by the runtime: reads the game's current camera (game thread).
 extern bool (*g_gsCameraSampler)(Ps2CameraState &out);
 
+// What the host knows about the latched picture, for frame interpolation.
+struct HostPicture
+{
+    uint32_t glTexture = 0, glWidth = 0, glHeight = 0;
+    uint32_t width = 0, height = 0;
+    void *glFence = nullptr;
+    uint64_t vsyncTick = 0;
+    uint64_t frameId = 0;
+    bool hasCamera = false;
+    Ps2CameraState camera{};
+};
+
 struct PresentationFrame
 {
     std::vector<uint8_t> pixels;
@@ -338,6 +350,14 @@ struct PresentationFrame
     // Nothing newer than the frame the caller already has (an asynchronous
     // backend hands each finished frame over once): keep showing that one.
     bool unchanged = false;
+    // Host-side frame interpolation (ps2_host_interp.cpp): the fence the host
+    // context waits on before sampling glTexture (the renderer writes it from
+    // its own context, and a flush alone does not order the two), the VBlank
+    // the picture was requested at, and the camera it was drawn with.
+    void *glFence = nullptr;
+    uint64_t vsyncTick = 0;
+    bool hasCamera = false;
+    Ps2CameraState camera{};
 
     explicit operator bool() const
     {

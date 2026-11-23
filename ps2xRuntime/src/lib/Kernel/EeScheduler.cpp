@@ -23,6 +23,10 @@
 // VBlanks delivered, and those more than 4 ms behind their deadline (the same
 // threshold as PS2X_SYNC_STATS). Read by ps2_host_settings.cpp.
 std::atomic<uint64_t> g_ps2VBlankCount{0}, g_ps2VBlankLateCount{0};
+// When the latest VBlank was delivered (steady clock, ns) and its tick, so the
+// host can place "now" on the game's VBlank clock (frame interpolation).
+std::atomic<int64_t> g_ps2VBlankHostNs{0};
+std::atomic<uint64_t> g_ps2VBlankHostTick{0};
 
 namespace
 {
@@ -2316,6 +2320,9 @@ void EeScheduler::processDueDeadlines()
                 // Always counted (two relaxed adds): Auto internal resolution
                 // reads these to step down on a machine that cannot keep up.
                 g_ps2VBlankCount.fetch_add(1, std::memory_order_relaxed);
+                g_ps2VBlankHostTick.store(m_vsyncTick, std::memory_order_relaxed);
+                g_ps2VBlankHostNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count(),
+                                        std::memory_order_release);
                 if (now - scheduled.hostDeadline > std::chrono::milliseconds(4))
                     g_ps2VBlankLateCount.fetch_add(1, std::memory_order_relaxed);
                 static const bool s_stats = std::getenv("PS2X_SYNC_STATS") != nullptr;

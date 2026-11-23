@@ -2548,6 +2548,30 @@ disables the wall stop; `PS2X_CARLOOK_DEBUG=<file>` logs the whole path
       the game clock and draws the warp itself. Target on the ring metric: an
       even step per refresh, zero backward steps.
 
+      **2026-11-22 (Claude), later: host-side interpolation is the default.**
+      `ps2_host_interp.cpp`. The renderer publishes each picture in a ring of 8
+      shared textures with a fence each, its request VBlank and its stream
+      camera (LCS now pushes cameras too, after 0x287020); with interpolation
+      on, the shared path is used at any scale. The host keeps the last 8
+      distinct-camera pictures, places "now" on the VBlank clock
+      (`g_ps2VBlankHostNs/Tick`), shows the game an eased latency behind (the
+      longest recent gap + 1 VBlank) and draws a GLSL 330 warp (two-way blend,
+      HUD = pixels bit-identical in place, < 0.006). Fallbacks draw from the
+      history, never the latest latch. Ring metric, LCS, steady turn, 180 Hz:
+      native 30: steps 1.23 px, sd 0.23, 0 repeats, 0 backward (old: never ran
+      on LCS; with the gate bypassed it crept and snapped). 60 fps patch:
+      sd 1.35, 0 backward, 47 holds where the patched game stalled (old:
+      sd 5.72, 83 backward). What fixed what: the empty latch (async backend)
+      must not clear the history; the readback path had to give way to shared
+      textures; 4 ring slots let the renderer overwrite a pair mid-sweep; a
+      latency tied to the last gap lurched; the LCS FOV was 27% narrow
+      (0.7 -> 0.889, measured); the renderer's 2% static-pixel rule froze dark
+      rooms and was the "ghosting" blamed on the two-way blend.
+      **Open:** the player (fixed on screen while the camera orbits) doubles
+      slightly in the blend - camera-only warp at one depth; next is a
+      depth-aware warp or a player mask. VCS, Windows and the menu option are
+      untested/unexposed: test with `PS2X_FRAME_RATE=120/180`.
+
       **Attribution:** `aa6ede8` ("handoff: bring it up to date...") also
       contains Claude's first interpolation change (game frames, renderer-owned
       phase). OpenCode committed it from the shared working tree. It is

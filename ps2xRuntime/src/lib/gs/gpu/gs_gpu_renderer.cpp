@@ -4618,6 +4618,17 @@ void main()
         return true;
     }
 
+}
+
+// The same math for the host-side interpolation (ps2_host_interp.cpp).
+bool ps2InterpolateCameraHomography(const Ps2CameraState &prev, const Ps2CameraState &cur, float t, float depth,
+                                    float out[9], float back[9])
+{
+    return gsgpu::interpolateCameraHomography(prev, cur, t, depth, out, back);
+}
+
+namespace gsgpu
+{
     // PS2X_INTERP_ALIGN=1: at a new game frame, how well does the previous
     // picture warped fully (t=1) to the new camera match the new picture? With
     // the camera paired to the right picture, the warp should beat the unwarped
@@ -5161,8 +5172,13 @@ void main()
         // serialised contexts, internal scale 2 or more. On the NVIDIA laptop at 3x
         // the readback's copy out of GPU-written memory was ~30% of the render
         // thread (test 11), once the shared context worked there.
-        const bool autoShare = s_sharePresent < 0 && m_scale >= 2u &&
-                               !g_gsFrameInterp.load(std::memory_order_relaxed);
+        // Host-side interpolation (the default since 2026-11-22) draws every
+        // frame from these shared textures, so with interpolation on they are
+        // required at any scale; only the old renderer-side synthesis
+        // (PS2X_INTERP_OLD=1) still wants the readback.
+        static const bool s_oldInterp = std::getenv("PS2X_INTERP_OLD") != nullptr;
+        const bool interpOn = g_gsFrameInterp.load(std::memory_order_relaxed);
+        const bool autoShare = s_sharePresent < 0 && (interpOn ? !s_oldInterp : m_scale >= 2u);
         const bool sharePresent = m_context.sharedWithHost() && (s_sharePresent == 1 || autoShare);
         {
             // Say which path is in use when it changes: it depends on the scale and
@@ -5201,7 +5217,7 @@ void main()
         // hitched exactly there; the host samples the used sub-rect instead.
         if (sharePresent && (m_presentShared[0] == 0 || m_presentSharedWidth < width || m_presentSharedHeight < height))
         {
-            for (int i = 0; i < 2; ++i)
+            for (int i = 0; i < kPresentShared; ++i)
             {
                 if (m_presentShared[i] != 0)
                     gl.glDeleteTextures(1, &m_presentShared[i]);
@@ -5212,7 +5228,7 @@ void main()
             }
             m_presentSharedWidth = std::max(m_presentSharedWidth, width);
             m_presentSharedHeight = std::max(m_presentSharedHeight, height);
-            for (int i = 0; i < 2; ++i)
+            for (int i = 0; i < kPresentShared; ++i)
             {
                 gl.glCreateTextures(GL_TEXTURE_2D, 1, &m_presentShared[i]);
                 gl.glTextureStorage2D(m_presentShared[i], 1, GL_RGBA8, static_cast<GLsizei>(m_presentSharedWidth),
@@ -5307,7 +5323,7 @@ void main()
             GLuint sourceFramebuffer = 0;
             if (m_lastComposedTexture == m_presentTexture)
                 sourceFramebuffer = m_presentFramebuffer;
-            for (int i = 0; i < 2 && sourceFramebuffer == 0; ++i)
+            for (int i = 0; i < kPresentShared && sourceFramebuffer == 0; ++i)
                 if (m_lastComposedTexture == m_presentShared[i])
                     sourceFramebuffer = m_presentSharedFramebuffer[i];
             if (sourceFramebuffer != 0)
@@ -5446,7 +5462,18 @@ void main()
             // texture next frame; the context's own ordering keeps the GPU
             // work ahead of the sample).
             gl.glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+            // A fence for the host: a flush only submits, it does not order this
+            // context's writes before another context's reads. The host waits on
+            // it (glWaitSync) before sampling. The slot's previous fence is four
+            // pictures old and long since waited on.
+            if (m_presentSharedFence[m_presentSharedIndex] != nullptr)
+                gl.glDeleteSync(m_presentSharedFence[m_presentSharedIndex]);
+            m_presentSharedFence[m_presentSharedIndex] = gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
             gl.glFlush();
+            frame.glFence = m_presentSharedFence[m_presentSharedIndex];
+            frame.vsyncTick = request.vsyncTick;
+            frame.hasCamera = request.hasCamera;
+            frame.camera = request.camera;
             frame.glTexture = m_presentShared[m_presentSharedIndex];
             frame.glWidth = m_presentSharedWidth;
             frame.glHeight = m_presentSharedHeight;
@@ -5454,7 +5481,7 @@ void main()
             frame.height = composedHeight;
             frame.rowPixels = width;
             frame.displayFbp = frame.sourceFbp = (crt1 ? c1 : c2).target->block / 32u;
-            m_presentSharedIndex ^= 1;
+            m_presentSharedIndex = (m_presentSharedIndex + 1) % kPresentShared;
             return;
         }
 

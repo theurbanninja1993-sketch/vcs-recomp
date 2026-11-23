@@ -148,6 +148,8 @@ public:
     // Counts pictures the backend actually produced, not presents: a repeat
     // present (the game drawing slower than the host presents) does not move it.
     // Hosts use the difference to report what the player sees.
+    // The latched picture with what frame interpolation needs (false: none).
+    bool latchedHostPicture(HostPicture &out) const;
     uint64_t latchedPresentationFrameId() const { return m_hostPresentationFrameId.load(std::memory_order_relaxed); }
 
     // Frame interpolation: ask the renderer for a frame synthesized from the last
@@ -274,6 +276,10 @@ private:
     bool m_hostPresentationUsedPreferred = false;
     bool m_hasHostPresentationFrame = false;
     uint32_t m_hostPresentationGlTexture = 0; // non-zero: a GPU frame (no pixels)
+    void *m_hostPresentationGlFence = nullptr;
+    uint64_t m_hostPresentationVsyncTick = 0;
+    bool m_hostPresentationHasCamera = false;
+    Ps2CameraState m_hostPresentationCamera{};
     uint32_t m_hostPresentationGlWidth = 0;
     uint32_t m_hostPresentationGlHeight = 0;
     // Every GS input (packet, register, image upload) bumps the sequence; the

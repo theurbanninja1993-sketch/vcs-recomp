@@ -870,6 +870,10 @@ void GS::latchHostPresentationFrame()
         gsRecycleFrameBuffer(std::move(m_hostPresentationFrame));
         m_hostPresentationFrame = std::move(frame.pixels);
         m_hostPresentationGlTexture = frame.glTexture;
+        m_hostPresentationGlFence = frame.glFence;
+        m_hostPresentationVsyncTick = frame.vsyncTick;
+        m_hostPresentationHasCamera = frame.hasCamera;
+        m_hostPresentationCamera = frame.camera;
         m_hostPresentationGlWidth = frame.glWidth;
         m_hostPresentationGlHeight = frame.glHeight;
         m_hostPresentationWidth = width;
@@ -886,6 +890,24 @@ void GS::latchHostPresentationFrame()
         std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
         recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);
     }
+}
+
+bool GS::latchedHostPicture(HostPicture &out) const
+{
+    std::lock_guard<std::mutex> lock(m_presentationMutex);
+    if (!m_hasHostPresentationFrame || m_hostPresentationGlTexture == 0u)
+        return false;
+    out.glTexture = m_hostPresentationGlTexture;
+    out.glWidth = m_hostPresentationGlWidth;
+    out.glHeight = m_hostPresentationGlHeight;
+    out.width = m_hostPresentationWidth;
+    out.height = m_hostPresentationHeight;
+    out.glFence = m_hostPresentationGlFence;
+    out.vsyncTick = m_hostPresentationVsyncTick;
+    out.frameId = m_hostPresentationFrameId.load(std::memory_order_relaxed);
+    out.hasCamera = m_hostPresentationHasCamera;
+    out.camera = m_hostPresentationCamera;
+    return true;
 }
 
 uint32_t GS::latchedHostPresentationGlTexture(uint32_t &outWidth, uint32_t &outHeight) const

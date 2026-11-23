@@ -2088,8 +2088,13 @@ namespace
         std::memcpy(state.pos, rdram + kActiveCam + 0x000u, 12);
         std::memcpy(state.front, rdram + kActiveCam + 0x1C0u, 12);
         std::memcpy(state.up, rdram + kActiveCam + 0x1F0u, 12);
-        state.viewX = 0.7f; // 4:3 defaults; the CCam's own pair is not read yet
-        state.viewY = 0.525f;
+        // The view's half-angle tangents. Measured, not read: with the 4:3
+        // defaults (0.7 / 0.525) frame interpolation moved the picture 27% too
+        // far per step on a steady turn (PS2X_HOST_RING, native 30 fps: even
+        // 1.8 px steps against 1.42 px of real motion); scaled by 1.27 the
+        // steps match. The CCam's own FOV is not read yet.
+        state.viewX = 0.889f;
+        state.viewY = 0.667f;
         const auto len3 = [](const float v[3])
         { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
         const auto finite3 = [](const float v[3])
@@ -3585,6 +3590,14 @@ namespace
         if (aiming)
             lcsFreeAimOffsetCam(rdram, cam);
         g_lcsOrigAfterCamProcess(rdram, ctx, runtime);
+        // The camera this frame will be drawn with, stamped into the VIF1
+        // stream order (as vcsPushFrameCamera does) so the display copy pairs
+        // each picture with its own camera - frame interpolation needs it.
+        {
+            const Ps2CameraState state = lcsReadCamera(rdram);
+            if (state.valid)
+                ps2CameraStreamPush(state);
+        }
         if (aiming && g_lcsFreeAim.held)
             lcsFreeAimMeasure(rdram, ctx, runtime, cam);
         else if (!g_lcsFreeAim.held)

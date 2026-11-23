@@ -514,8 +514,16 @@ namespace gsgpu
         void takeReadback(ReadbackSlot &slot, PresentationFrame &frame);
         // Double-buffered composed display handed to the host as a texture when
         // the renderer shares the window's GL context (no readback, no upload).
-        GLuint m_presentShared[2] = {0u, 0u};
-        GLuint m_presentSharedFramebuffer[2] = {0u, 0u};
+        // Eight, not two: at 120-180 Hz the host can still be sampling a picture
+        // when a small ring wraps onto it, host interpolation keeps the previous
+        // picture in use as well, and the renderer composes a picture or two
+        // ahead of the latch (four slots measured too few: the older picture of
+        // the pair was overwritten mid-sweep). Each slot carries the fence the host
+        // waits on before sampling it.
+        static constexpr int kPresentShared = 8;
+        GLuint m_presentShared[kPresentShared] = {};
+        GLuint m_presentSharedFramebuffer[kPresentShared] = {};
+        GLsync m_presentSharedFence[kPresentShared] = {};
         uint32_t m_presentSharedWidth = 0, m_presentSharedHeight = 0;
         GLint m_presentSharedFilter = 0; // GL_LINEAR / GL_NEAREST, follows the setting
         int m_presentSharedIndex = 0;
