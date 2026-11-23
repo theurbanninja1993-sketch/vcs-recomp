@@ -2660,6 +2660,18 @@ namespace ps2_game_overrides
     // this file's anonymous namespace.
     bool isInCutscene(const uint8_t *rdram)
     {
+        // LCS has its own flag (0x003D70CC, the one its pad probe uses); VCS's
+        // address read in LCS memory was nonzero in gameplay, which silently
+        // kept frame interpolation off for the whole of LCS.
+        if (g_lcsCamera)
+        {
+            if (ps2_stubs::isMpegMovieActive(g_ps2PresentedFrameCounter.load(std::memory_order_relaxed)))
+                return true;
+            uint32_t running = 0;
+            if (rdram != nullptr)
+                std::memcpy(&running, rdram + 0x003D70CCu, 4);
+            return running != 0u;
+        }
         return vcsInCutscene(rdram);
     }
 }

@@ -78,6 +78,7 @@ void ps2IopRpcHistogram(char *out, size_t size)
 
 extern "C" unsigned char *rlReadScreenPixels(int width, int height);
 extern "C" void rlDrawRenderBatchActive(void);
+extern "C" void rlDrawRenderBatchActive(void);
 
 // raylib's rlgl texture readback. rlgl.h is not on this file's include path, and
 // the symbol is exported with C linkage, so declare it here.
@@ -4498,6 +4499,19 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
                         std::free(px);
                     }
                 }
+            }
+        }
+        // PS2X_HOST_RING: record what this frame put on screen (before the
+        // settings panel, which is not the game's picture).
+        {
+            void ps2HostRingFrame(int screenWidth, int screenHeight, uint32_t flags);
+            bool ps2HostRingActive();
+            if (ps2HostRingActive())
+            {
+                // raylib batches the draws and flushes them in EndDrawing: flush
+                // now so the back buffer holds this frame when it is read.
+                rlDrawRenderBatchActive();
+                ps2HostRingFrame(GetScreenWidth(), GetScreenHeight(), drewSynth ? 1u : 0u);
             }
         }
         if (m_debugUiInitialized && m_debugUiDrawCallback)

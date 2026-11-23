@@ -2516,6 +2516,38 @@ disables the wall stop; `PS2X_CARLOOK_DEBUG=<file>` logs the whole path
         afterwards (PNG writes during capture slow the host 6x, so
         `PS2X_HOST_CAPTURE` is not representative).
 
+      **2026-11-22 (Claude): the symptoms reproduced and measured.** New
+      instrument: `PS2X_HOST_RING=<frames>,<file>[,<startHostFrame>]` records a
+      band of every *presented* frame (back buffer before the swap, PBO readback
+      4 frames late, no host slowdown), and `tools/host_ring_analyze.py` measures
+      the picture shift between consecutive shown frames (phase correlation,
+      left 40% of the band, away from the centred player). Drive a steady turn
+      with `PS2X_MOUSE_FAKE=0.02,0,<fromPicture>`. LCS apartment, 180 Hz,
+      600 frames each:
+      - native 30, no interp: steps -8.5,0,-8.5,0 (even 2-frame holds);
+      - **old interp, 60 fps patch**: should be an even -3.0 per refresh; got
+        repeats, -11.8/-17.7 jumps and **83 of 599 steps backwards** (+11.8 px):
+        the jitter/"tearing" the owner saw;
+      - **old interp, native 30**: should be ~-1.4 per refresh; the warp creeps
+        0.1-0.4 px then snaps -2.2 at each picture: the smear/judder.
+      - On LCS the interpolation never ran before today: `isInCutscene()` read
+        VCS's flag address in LCS memory (nonzero in gameplay). Fixed: LCS uses
+        its own flag 0x003D70CC.
+      Engineering faults found in the chain (each enough for the symptoms):
+      (1) the synthesized and shared present textures cross from the render
+      thread's context to the host's with only `glFlush` - no fence, so the host
+      can sample a texture still being written (a tear line VSync cannot stop);
+      (2) only two shared present textures at 120-180 Hz; (3) the host draws the
+      *latest finished* synthesis, which was requested for an earlier refresh
+      and queues behind ~1000 GS batches per picture, so the shown phase lags by
+      a varying number of refreshes (judder, backward steps when it catches up);
+      (4) the phase runs on compose-finish time, not the game's VBlank clock.
+      Plan: interpolate on the host thread at draw time - the renderer
+      publishes each picture (ring of >=4 textures, a fence each, camera, the
+      VBlank it belongs to), the host picks the pair around its display time on
+      the game clock and draws the warp itself. Target on the ring metric: an
+      even step per refresh, zero backward steps.
+
       **Attribution:** `aa6ede8` ("handoff: bring it up to date...") also
       contains Claude's first interpolation change (game frames, renderer-owned
       phase). OpenCode committed it from the shared working tree. It is
