@@ -4018,8 +4018,16 @@ void PS2Runtime::run()
             // the pace and the picture hold in UploadFrame keeps the holds even;
             // the cap stays only as a guard (twice the refresh) for a driver that
             // forces VSync off, so the loop cannot spin a core the game needs.
+            // PS2X_PRESENT_PACING=0 restores the old behaviour here too (the 60
+            // cap with VSync on), so the whole pacing change can be A/B'd.
+            static const bool s_pacingOff = [] {
+                const char *env = std::getenv("PS2X_PRESENT_PACING");
+                return env != nullptr && std::atoi(env) == 0;
+            }();
             int wanted = static_cast<int>(rate);
-            if (ps2HostSettings().vsync)
+            if (ps2HostSettings().vsync && s_pacingOff)
+                wanted = rate > 60u ? 0 : static_cast<int>(rate);
+            else if (ps2HostSettings().vsync)
             {
                 const int refresh = GetMonitorRefreshRate(GetCurrentMonitor());
                 wanted = refresh >= 50 ? refresh * 2 : 240;

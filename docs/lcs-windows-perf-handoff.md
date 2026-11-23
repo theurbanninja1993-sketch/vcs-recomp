@@ -47,6 +47,26 @@ i9-14900K + RTX 3090; lag in dense areas; RTX 2070 at 4x). All built on Linux;
    10 s: the game slows in real time when the PC cannot keep up, hence opt-in.
    `PS2X_LCS_60FPS_TRACE=1` prints handler cause counts.
 
+**Correction (2026-11-22, later): interpreted VU programs are not the downtown
+lag.** Owner played downtown with `PS2X_VU_LAYOUT_LOG`: 27 uploads, all in the ELF,
+all already in `games/lcs/config/vu_layout.txt` (nothing to merge). Gameplay perf
+records show `vu1Interpreted=0` (~1.1-1.4 M compiled calls per record). What every
+session records is boot-time code: the same 7 VU1 entries (0x30, 0x1E0, 0x250,
+0x2C0, 0x3A8, 0x418, 0x478) and 1 VU0 entry (0x68), taken while VU memory is
+nearly empty (some not in the ELF). `--play` compiles them on the next start;
+harmless either way. Downtown lag remains VU1-worker saturation on compiled
+programs plus GPU at 3x (tests 18-22). Store-build confirmation still wanted:
+`vu1Interpreted=` in a Windows `PS2X_PERF_LOG`.
+
+**Note: `drawn` fps is misleading for LCS.** It counts latched display frames,
+and LCS's two-stage field flip changes the display every field, so it swings
+30-60 while new geometry arrives every 2 VBlanks (`vifTicks`). Use `vifTicks` for
+LCS cadence.
+
+**Open: jitter at 180 Hz (owner, 2026-11-22, `fps60=0`).** Either the new present
+pacing (no 60 cap with VSync, hold rule) or the game's interlace field offset.
+`PS2X_PRESENT_PACING=0` now reverts both pacing parts for an A/B.
+
 Test requests (owner/OpenCode, Windows laptop):
 - T-A: launcher install, play downtown, quit, start again: second start
   should print "Compiling the VU programs recorded during play" and no
