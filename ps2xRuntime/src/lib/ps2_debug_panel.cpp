@@ -1,3 +1,4 @@
+#include <atomic>
 #include "ps2_debug_panel.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -2854,6 +2855,17 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 changed |= ImGui::Checkbox("FPS overlay", &settings.showFps);
                 ImGui::SameLine();
                 ImGui::TextDisabled("frame rate and frame time over the picture");
+
+                extern std::atomic<bool> g_ps2Fps60Available; // game_overrides.cpp
+                if (g_ps2Fps60Available.load(std::memory_order_relaxed))
+                {
+                    changed |= ImGui::Checkbox("60 FPS (experimental)", &settings.fps60);
+                    ImGui::TextDisabled("The game draws 60 pictures a second instead of 30. Needs a fast PC:");
+                    ImGui::TextDisabled("if the game fps drops below 60, the whole game slows down.");
+                }
+                changed |= ImGui::Checkbox("Frame pacing (experimental)", &settings.presentPacing);
+                ImGui::TextDisabled("Evens out how long each picture stays on screen. Can cause jitter");
+                ImGui::TextDisabled("on high refresh rate displays (120 Hz and above).");
 
                 const bool gpu = ps2HostSettingsGpuRenderer();
                 // Which renderer is actually running, and what it got. On

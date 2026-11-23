@@ -396,6 +396,8 @@ void ps2HostSettingsLoad()
             s.showFps = std::atoi(v) != 0;
         else if (key == "fps60")
             s.fps60 = std::atoi(v) != 0;
+        else if (key == "present_pacing")
+            s.presentPacing = std::atoi(v) != 0;
         else if (key == "gamepad_layout")
         {
             s.gamepadLayout = static_cast<ps2controls::GamepadLayout>(clampMode(std::atoi(v)));
@@ -663,6 +665,7 @@ void ps2HostSettingsSave()
         << "show_at_launch=" << (s.showAtLaunch ? 1 : 0) << "\n"
         << "show_fps=" << (s.showFps ? 1 : 0) << "\n"
         << "fps60=" << (s.fps60 ? 1 : 0) << "\n"
+        << "present_pacing=" << (s.presentPacing ? 1 : 0) << "\n"
         << "pnach_cheats=" << (s.pnachCheats ? 1 : 0) << "\n"
         << "button_prompts=" << static_cast<int>(s.buttonPrompts) << "\n";
     out << "mods_disabled=";

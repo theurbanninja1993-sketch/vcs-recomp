@@ -673,11 +673,13 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             // renderer's two present textures safe). The usual number comes from
             // how often pictures *arrive*, not how long they were shown, so a
             // game that goes from 30 to 60 pictures is followed at once.
-            // PS2X_PRESENT_PACING=0 turns it off for an A/B.
-            static const bool s_pacingOff = [] {
-                const char *env = std::getenv("PS2X_PRESENT_PACING");
-                return env != nullptr && std::atoi(env) == 0;
-            }();
+            // Off by default: the "Frame pacing (experimental)" setting (see below).
+            // The "Frame pacing (experimental)" setting; PS2X_PRESENT_PACING=0/1
+            // forces it. On the owner's 180 Hz display it made the picture
+            // jitter and the old 60 cap did not, hence off by default.
+            static const char *s_pacingEnv = std::getenv("PS2X_PRESENT_PACING");
+            const bool s_pacingOff =
+                s_pacingEnv != nullptr ? std::atoi(s_pacingEnv) == 0 : !ps2HostSettings().presentPacing;
             const uint64_t frameId = rt->gs().latchedPresentationFrameId();
             if (frameId != s_shownId)
             {
@@ -4018,12 +4020,14 @@ void PS2Runtime::run()
             // the pace and the picture hold in UploadFrame keeps the holds even;
             // the cap stays only as a guard (twice the refresh) for a driver that
             // forces VSync off, so the loop cannot spin a core the game needs.
-            // PS2X_PRESENT_PACING=0 restores the old behaviour here too (the 60
+            // With the experimental pacing off this keeps the old behaviour (the 60
             // cap with VSync on), so the whole pacing change can be A/B'd.
-            static const bool s_pacingOff = [] {
-                const char *env = std::getenv("PS2X_PRESENT_PACING");
-                return env != nullptr && std::atoi(env) == 0;
-            }();
+            // The "Frame pacing (experimental)" setting; PS2X_PRESENT_PACING=0/1
+            // forces it. On the owner's 180 Hz display it made the picture
+            // jitter and the old 60 cap did not, hence off by default.
+            static const char *s_pacingEnv = std::getenv("PS2X_PRESENT_PACING");
+            const bool s_pacingOff =
+                s_pacingEnv != nullptr ? std::atoi(s_pacingEnv) == 0 : !ps2HostSettings().presentPacing;
             int wanted = static_cast<int>(rate);
             if (ps2HostSettings().vsync && s_pacingOff)
                 wanted = rate > 60u ? 0 : static_cast<int>(rate);

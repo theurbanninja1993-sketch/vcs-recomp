@@ -164,6 +164,9 @@ struct PS2HostSettings
     // of every other one (see lcsVBlankCounter60). Read when the game boots.
     // Needs a fast PC: when frames run late the game slows down.
     bool fps60 = false;
+    // Experimental present pacing (no 60 cap with VSync, even picture holds).
+    // Made the picture jitter on a 180 Hz display, hence off by default.
+    bool presentPacing = false;
 
     std::string controllerName; // controller to use when several are connected ("" = the first)
     ps2controls::GamepadLayout gamepadLayout = ps2controls::GamepadLayout::Classic;

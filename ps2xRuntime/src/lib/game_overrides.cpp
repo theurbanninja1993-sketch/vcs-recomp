@@ -39,6 +39,9 @@ void ps2InterpEvent(char event); // gs_frontend.cpp
 extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 extern std::atomic<bool> g_ps2Crosshair;
 
+// Set when the running game has the 60 FPS patch (the menu shows the option).
+std::atomic<bool> g_ps2Fps60Available{false};
+
 namespace ps2_game_overrides::detail
 {
     bool lcsPlayerInVehicle(const uint8_t *rdram)
@@ -2664,7 +2667,11 @@ namespace
         if (s_trace && ++s_calls % 600u == 0u)
             std::cerr << "[lcs:60fps] handler calls=" << s_calls << " cause0/1=" << s_cause[0] + s_cause[1]
                       << " cause2=" << s_cause[2] << " cause3+=" << s_cause[3] << std::endl;
-        SET_GPR_U32(ctx, 4, 2u);
+        // The setting is read on every call, so the menu toggle is live;
+        // PS2X_LCS_60FPS=0/1 forces it.
+        static const char *s_env = std::getenv("PS2X_LCS_60FPS");
+        if (s_env != nullptr ? std::atoi(s_env) != 0 : ps2HostSettings().fps60)
+            SET_GPR_U32(ctx, 4, 2u);
         g_lcsOrigVBlankCounter(rdram, ctx, runtime);
     }
 
@@ -3891,15 +3898,13 @@ namespace
         g_lcsLastMovieFinishedState = -1;
         if (g_lcsOrigMovieFinished)
             runtime.replaceFunction(0x002B6BF8u, &lcsMovieFinished);
-        // settings.ini fps60=1, or PS2X_LCS_60FPS=1/0 to force it either way.
-        const char *env60 = std::getenv("PS2X_LCS_60FPS");
-        if (env60 != nullptr ? std::atoi(env60) != 0 : ps2HostSettings().fps60)
+        // Always installed; the wrapper itself follows the "60 FPS" setting.
         {
             const auto handler = runtime.lookupFunction(0x002D92B0u);
             if (handler != &lcsVBlankCounter60)
                 g_lcsOrigVBlankCounter = handler;
             if (g_lcsOrigVBlankCounter && runtime.replaceFunction(0x002D92B0u, &lcsVBlankCounter60))
-                std::cerr << "[lcs:60fps] VBlank counter advances on every VBlank interrupt" << std::endl;
+                g_ps2Fps60Available.store(true, std::memory_order_relaxed);
         }
     }
 }
