@@ -2523,8 +2523,33 @@ namespace
         g_vcsOrigCamProcess(rdram, ctx, runtime);
     }
 
+    // ---- 60 fps (experimental, "60 FPS" setting / fps60=1) -------------------
+    // Same mechanism as LCS (see lcsVBlankCounter60): VCS's VBlank handler at
+    // 0x00370300 advances the main-loop counter (0x00488EA0) and the eight
+    // per-VBlank callbacks only for cause 2 (`bne a0,2` at 0x00370314), and the
+    // game waits two counts a frame. Every entry is passed as cause 2: the
+    // recompiled form of PCSX2's "60 FPS" patch for this disc (asasega,
+    // pcsx2_patches SLUS-21590_4F32A11F: 0x00370314 -> 00000000).
+    // PS2X_60FPS=0/1 forces it either way.
+    PS2Runtime::RecompiledFunction g_vcsOrigVBlankCounter = nullptr;
+
+    void vcsVBlankCounter60(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const char *s_env = std::getenv("PS2X_60FPS");
+        if (s_env != nullptr ? std::atoi(s_env) != 0 : ps2HostSettings().fps60)
+            SET_GPR_U32(ctx, 4, 2u);
+        g_vcsOrigVBlankCounter(rdram, ctx, runtime);
+    }
+
     void applyGtaVcsUs(PS2Runtime &runtime)
     {
+        {
+            const auto handler = runtime.lookupFunction(0x00370300u);
+            if (handler != &vcsVBlankCounter60)
+                g_vcsOrigVBlankCounter = handler;
+            if (g_vcsOrigVBlankCounter && runtime.replaceFunction(0x00370300u, &vcsVBlankCounter60))
+                g_ps2Fps60Available.store(true, std::memory_order_relaxed);
+        }
         if (std::getenv("PS2X_CAM_TRACE") && (g_vcsOrigCamProcess = runtime.lookupFunction(0x00294540u)))
             runtime.replaceFunction(0x00294540u, &vcsCamProcessTrace);
         if ((g_vcsOrigFollowPedCam = runtime.lookupFunction(0x0029DAB0u)))
@@ -2669,7 +2694,7 @@ namespace
                       << " cause2=" << s_cause[2] << " cause3+=" << s_cause[3] << std::endl;
         // The setting is read on every call, so the menu toggle is live;
         // PS2X_LCS_60FPS=0/1 forces it.
-        static const char *s_env = std::getenv("PS2X_LCS_60FPS");
+        static const char *s_env = std::getenv("PS2X_LCS_60FPS") ? std::getenv("PS2X_LCS_60FPS") : std::getenv("PS2X_60FPS");
         if (s_env != nullptr ? std::atoi(s_env) != 0 : ps2HostSettings().fps60)
             SET_GPR_U32(ctx, 4, 2u);
         g_lcsOrigVBlankCounter(rdram, ctx, runtime);

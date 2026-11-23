@@ -160,8 +160,8 @@ struct PS2HostSettings
     std::vector<std::string> disabledMods; // mod folder names switched off
     bool showAtLaunch = false; // open the settings before the game starts, every launch (always on the first)
     bool showFps = false;      // draw the frame rate over the picture (Display options)
-    // LCS only, experimental: let the game draw a picture every VBlank instead
-    // of every other one (see lcsVBlankCounter60). Read when the game boots.
+    // LCS and VCS, experimental: let the game draw a picture every VBlank instead
+    // of every other one (see lcsVBlankCounter60/vcsVBlankCounter60). Live.
     // Needs a fast PC: when frames run late the game slows down.
     bool fps60 = false;
     // Experimental present pacing (no 60 cap with VSync, even picture holds).

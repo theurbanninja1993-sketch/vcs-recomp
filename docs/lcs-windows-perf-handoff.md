@@ -67,6 +67,20 @@ LCS cadence.
 pacing (no 60 cap with VSync, hold rule) or the game's interlace field offset.
 `PS2X_PRESENT_PACING=0` now reverts both pacing parts for an A/B.
 
+**Update (2026-11-22, evening): menu options, pacing off by default, VCS 60 fps.**
+- Owner: the LCS 60 fps patch works (drawn = game fps, much smoother); the jitter
+  on their 180 Hz display was the new present pacing (gone with it off). Pacing is
+  now **off by default**, an F2 option "Frame pacing (experimental)"
+  (`present_pacing=1`) with a high-refresh jitter note; `PS2X_PRESENT_PACING` forces.
+- "60 FPS (experimental)" is an F2 option (live, no restart) shown when the game
+  has the patch. VCS gets it too: handler `0x00370300`, `bne a0,2` at `0x00370314`
+  (PCSX2 `SLUS-21590_4F32A11F`, asasega), counter `0x00488EA0`. VCS A/B (desktop,
+  learn route): `vifTicks` 2:148 -> 1:295 2:3, drawnFps 30 -> 58, late VBlanks
+  4-6/600 both ways after one load burst; game speed correct (HUD clock
+  14:39 -> 15:37 over 3600 VBlanks). `PS2X_60FPS=0/1` forces (LCS also accepts
+  `PS2X_LCS_60FPS`). Built with the documented registry procedure (real
+  `register_functions.cpp` in, built, stub restored with an old timestamp).
+
 Test requests (owner/OpenCode, Windows laptop):
 - T-A: launcher install, play downtown, quit, start again: second start
   should print "Compiling the VU programs recorded during play" and no
