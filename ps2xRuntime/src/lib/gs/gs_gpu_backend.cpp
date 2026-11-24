@@ -100,13 +100,32 @@ namespace
 
 GSGpuBackend::GSGpuBackend()
 {
+    {
+        const char *env = std::getenv("PS2X_INTERP_GEOM");
+        m_pairing = env != nullptr && std::atoi(env) == 1;
+    }
     m_thread = std::thread([this]()
                            { renderLoop(); });
+    if (m_pairing)
+    {
+        m_pairer = std::make_unique<gsgpu::GeomPairer>();
+        m_pairThread = std::thread([this]()
+                                   { pairLoop(); });
+    }
 }
 
 GSGpuBackend::~GSGpuBackend()
 {
     Flush();
+    if (m_pairThread.joinable())
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_pairMutex);
+            m_pairStop = true;
+        }
+        m_pairWork.notify_all();
+        m_pairThread.join();
+    }
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_stop = true;
@@ -148,6 +167,38 @@ GSGpuBackend::Command GSGpuBackend::makeLocked(CommandType type)
 
 void GSGpuBackend::flushPendingLocked()
 {
+    if (m_pairing)
+    {
+        // Through the pairing thread (it hands the batch on to the render
+        // queue). Spent payloads come back here as on the direct path.
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_freePayloads.empty())
+                m_freePayloads.swap(m_spentPayloads);
+            else if (!m_spentPayloads.empty())
+            {
+                for (auto &payload : m_spentPayloads)
+                    m_freePayloads.push_back(std::move(payload));
+                m_spentPayloads.clear();
+            }
+        }
+        bool wasEmpty = false;
+        {
+            std::unique_lock<std::mutex> lock(m_pairMutex);
+            m_pairSpace.wait(lock, [this]()
+                             { return m_pairIn.size() < kMaxQueuedCommands; });
+            wasEmpty = m_pairIn.empty();
+            if (wasEmpty)
+                m_pairIn.swap(m_pending);
+            else
+                for (Command &pending : m_pending)
+                    m_pairIn.push_back(std::move(pending));
+            m_pending.clear();
+        }
+        if (wasEmpty)
+            m_pairWork.notify_one();
+        return;
+    }
     bool wasEmpty = false;
     {
         std::unique_lock<std::mutex> lock(m_mutex);
@@ -172,6 +223,63 @@ void GSGpuBackend::flushPendingLocked()
     // The render thread only sleeps on an empty queue.
     if (wasEmpty)
         m_workAvailable.notify_one();
+}
+
+void GSGpuBackend::toRenderQueue(std::vector<Command> &batch)
+{
+    bool wasEmpty = false;
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_space.wait(lock, [this]()
+                     { return m_queue.size() < kMaxQueuedCommands; });
+        wasEmpty = m_queue.empty();
+        if (wasEmpty)
+            m_queue.swap(batch);
+        else
+            for (Command &command : batch)
+                m_queue.push_back(std::move(command));
+        batch.clear();
+    }
+    if (wasEmpty)
+        m_workAvailable.notify_one();
+}
+
+void GSGpuBackend::pairLoop()
+{
+    ThreadNaming::SetCurrentThreadName("GsGeomPair");
+    std::vector<Command> batch;
+    GSDrawState state{};
+    bool stateChanged = true;
+    for (;;)
+    {
+        {
+            std::unique_lock<std::mutex> lock(m_pairMutex);
+            m_pairWork.wait(lock, [this]()
+                            { return m_pairStop || !m_pairIn.empty(); });
+            if (m_pairIn.empty() && m_pairStop)
+                break;
+            batch.swap(m_pairIn);
+        }
+        m_pairSpace.notify_all();
+        const bool on = g_gsFrameInterp.load(std::memory_order_relaxed);
+        for (Command &command : batch)
+        {
+            if (command.type == CommandType::State)
+            {
+                state = command.payload->state;
+                stateChanged = true;
+            }
+            else if (command.type == CommandType::Submit && on)
+            {
+                // Always set: unpaired primitives get their own positions, so
+                // the shadow batch stays the same size as the real one.
+                m_pairer->pair(state, command.vertices.data(), command.vertexCount, stateChanged, command.blended.data());
+                command.hasBlend = true;
+                stateChanged = false;
+            }
+        }
+        toRenderQueue(batch);
+    }
 }
 
 void GSGpuBackend::runSync(const std::function<void()> &fn, const char *why) const
@@ -287,6 +395,7 @@ void GSGpuBackend::renderLoop()
         }
         batch.clear();
     }
+    m_hostRenderer.store(nullptr);
     m_renderer.reset(); // GL objects die with the context, on this thread
 }
 
@@ -299,7 +408,10 @@ void GSGpuBackend::execute(Command &command)
     // long before the window, so deferring it here means the first command -
     // the GS init, itself now ordered after the window - brings it up.
     if (!m_renderer)
+    {
         m_renderer = std::make_unique<gsgpu::Renderer>();
+        m_hostRenderer.store(m_renderer.get());
+    }
     switch (command.type)
     {
     case CommandType::State:
@@ -308,7 +420,8 @@ void GSGpuBackend::execute(Command &command)
         break;
     case CommandType::Submit:
         // By reference: a primitive used to copy the whole draw state.
-        m_renderer->submitPrimitive(m_currentState, command.vertices.data(), command.vertexCount, m_stateChanged);
+        m_renderer->submitPrimitive(m_currentState, command.vertices.data(), command.vertexCount, m_stateChanged,
+                                    command.hasBlend ? command.blended.data() : nullptr);
         m_stateChanged = false;
         break;
     case CommandType::LoadClut:
@@ -511,6 +624,12 @@ uint32_t GSGpuBackend::SynthesizeFrame(float phase, uint32_t &width, uint32_t &h
 
 void GSGpuBackend::RequestSynthesis(double displayTime)
 {
+    if (m_pairing && g_gsFrameInterp.load(std::memory_order_relaxed))
+    {
+        // Lockstep: the host chooses for itself (LatestSynthesis).
+        m_hostDisplayTime.store(displayTime, std::memory_order_relaxed);
+        return;
+    }
     if (m_synthInFlight.exchange(true))
         return; // the previous request is still queued: it will serve
     Command command = Command::make(CommandType::Call);
@@ -558,6 +677,16 @@ bool GSGpuBackend::LatestSynthesisPixels(std::vector<uint8_t> &pixels)
 
 bool GSGpuBackend::LatestSynthesis(uint32_t &texture, uint32_t &width, uint32_t &height, uint64_t &seq)
 {
+    if (m_pairing && g_gsFrameInterp.load(std::memory_order_relaxed))
+    {
+        static const bool s_hostOff = std::getenv("PS2X_INTERP_GEOM_HOSTOFF") != nullptr; // test aid
+        gsgpu::Renderer *renderer = m_hostRenderer.load();
+        if (renderer == nullptr || s_hostOff ||
+            !renderer->geomHostSelect(m_hostDisplayTime.load(std::memory_order_relaxed), texture, width, height))
+            return false;
+        seq = ++m_hostSelectSeq;
+        return true;
+    }
     std::lock_guard<std::mutex> lock(m_synthResultMutex);
     texture = m_synthResultTexture;
     width = m_synthResultWidth;

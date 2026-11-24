@@ -1659,6 +1659,15 @@ void main()
         gl.glDrawArrays(GL_TRIANGLES, 0, 3);
         gpuEnd();
         m_framebufferWriteSinceBarrier = true;
+        // The in-between frame's copy of the target loads the same rows.
+        static const bool s_noMirror = std::getenv("PS2X_INTERP_GEOM_NOMIRROR") != nullptr; // test aid
+        if (target.shadowTexture != 0 && !s_noMirror)
+        {
+            gl.glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+            gl.glCopyImageSubData(target.texture, GL_TEXTURE_2D, 0, 0, static_cast<GLint>(y0 * m_scale), 0,
+                                  target.shadowTexture, GL_TEXTURE_2D, 0, 0, static_cast<GLint>(y0 * m_scale), 0,
+                                  static_cast<GLsizei>(target.width * m_scale), static_cast<GLsizei>(rows * m_scale), 1);
+        }
     }
 
     // PS2X_GS_GPU_SKIP_MEMBARRIER: diagnostic only. Drops BOTH resolve barriers
@@ -2403,12 +2412,14 @@ void main()
         if (!m_gpu || m_vertices.empty())
         {
             m_vertices.clear();
+            m_shadowVertices.clear();
             m_haveKey = false;
             return;
         }
         if (((m_keyState.context.test >> 17) & 3u) == 0u) // ZTST NEVER: nothing drawn
         {
             m_vertices.clear();
+            m_shadowVertices.clear();
             m_haveKey = false;
             return;
         }
@@ -2461,6 +2472,7 @@ void main()
             if (tbp == s_blurBase0 || tbp == s_blurBase1 || trailFromFront)
             {
                 m_vertices.clear();
+                m_shadowVertices.clear();
                 m_haveKey = false;
                 ++m_statBlurSkipped;
                 return;
@@ -2648,6 +2660,12 @@ void main()
         }
         gpuMark(GpuWork::Draw);
         gl.glDrawArrays(GL_TRIANGLES, m_firstVertex, static_cast<GLsizei>(m_vertices.size()));
+        // The in-between frame's copy of this batch, while the GL state is
+        // still the draw's (the overlay mask passes below change the program,
+        // colour mask and blending).
+        static const bool s_noShadowDraw = std::getenv("PS2X_INTERP_GEOM_NOSHADOW") != nullptr; // test aid
+        if (!m_shadowVertices.empty() && !s_noShadowDraw)
+            drawShadowBatch();
         // The draw span stays open: the next draw adds to it, and any other
         // category (or the frame end) closes it.
         if (m_maskEnabled && m_drawColor != nullptr && !m_isGeomWorker)
@@ -2680,6 +2698,7 @@ void main()
             markDirty(m_drawDepth);
 
         m_vertices.clear();
+        m_shadowVertices.clear();
         m_haveKey = false;
     }
 
@@ -2694,7 +2713,7 @@ void main()
     }
 
     void Renderer::submitPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount,
-                                   bool stateChanged)
+                                   bool stateChanged, const GSVertex *blended)
     {
         const Ps2SamplerPhase samplerPhase{"submit"};
         if (!m_gpu)
@@ -2710,7 +2729,8 @@ void main()
         const GSPrimType type = state.prim.type;
         if (type == GS_PRIM_POINT || type == GS_PRIM_LINE || type == GS_PRIM_LINESTRIP)
             return; // TODO: points and lines (unused by VCS so far)
-        if (!m_isGeomWorker && geomInterp())
+        const bool lockstep = blended != nullptr && !m_isGeomWorker && geomMode() == 1;
+        if (!m_isGeomWorker && geomMode() == 2)
             geomRecordPrim(state, vertices, vertexCount, stateChanged);
 
         if (stateChanged || !m_submitKeyValid || m_submitKeyClut != m_clutVersion || m_submitKeyScale != m_scale)
@@ -2731,6 +2751,8 @@ void main()
             m_haveKey = true;
         }
         appendPrimitive(state, vertices, vertexCount);
+        if (lockstep)
+            appendPrimitiveTo(state, blended, vertexCount, m_shadowVertices);
     }
 
     Renderer::DrawKey Renderer::buildDrawKey(const GSDrawState &state) const
@@ -2838,6 +2860,12 @@ void main()
 
     void Renderer::appendPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount)
     {
+        appendPrimitiveTo(state, vertices, vertexCount, m_vertices);
+    }
+
+    void Renderer::appendPrimitiveTo(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount,
+                                     std::vector<Vertex> &out)
+    {
         const GSContext &ctx = state.context;
         const GSPrimType type = state.prim.type;
 
@@ -2907,12 +2935,12 @@ void main()
             c.s = b.s;
             d.y = b.y; // (x0, y1)
             d.t = b.t;
-            m_vertices.push_back(a);
-            m_vertices.push_back(c);
-            m_vertices.push_back(d);
-            m_vertices.push_back(c);
-            m_vertices.push_back(b);
-            m_vertices.push_back(d);
+            out.push_back(a);
+            out.push_back(c);
+            out.push_back(d);
+            out.push_back(c);
+            out.push_back(b);
+            out.push_back(d);
             return;
         }
 
@@ -2921,7 +2949,7 @@ void main()
         // Flat shading uses the last vertex's colour.
         const GSVertex &flat = vertices[2];
         for (int i = 0; i < 3; ++i)
-            m_vertices.push_back(makeVertex(vertices[i], state.prim.iip ? vertices[i] : flat));
+            out.push_back(makeVertex(vertices[i], state.prim.iip ? vertices[i] : flat));
     }
 
     // ------------------------------------------------------------- memory side
@@ -2998,7 +3026,7 @@ void main()
             m_cpu->LoadClut(tex0, texclut);
             return;
         }
-        if (!m_isGeomWorker && geomInterp())
+        if (!m_isGeomWorker && geomMode() == 2)
         {
             RecCmd c;
             c.type = RecClut;
@@ -3325,7 +3353,7 @@ void main()
             m_cpu->BeginTransfer(command);
             return;
         }
-        if (!m_isGeomWorker && geomInterp() && (command.direction == 0u || command.direction == 2u))
+        if (!m_isGeomWorker && geomMode() == 2 && (command.direction == 0u || command.direction == 2u))
         {
             RecCmd c;
             c.type = RecTransfer;
@@ -3399,7 +3427,7 @@ void main()
         }
         if (!data || sizeBytes == 0u || m_transferState.direction != 0u)
             return;
-        if (!m_isGeomWorker && geomInterp())
+        if (!m_isGeomWorker && geomMode() == 2)
         {
             RecCmd c;
             c.type = RecUpload;
@@ -4616,6 +4644,24 @@ void main()
         m_interpPairedNow = false;
         const bool pictureChanged = contentSeq != m_interpContentSeq;
         m_interpContentSeq = contentSeq;
+        // PS2X_PICTURE_RATE_LOG=1: new pictures per second, every 2 s.
+        static const bool s_rateLog = std::getenv("PS2X_PICTURE_RATE_LOG") != nullptr;
+        if (s_rateLog)
+        {
+            static double s_t0 = interpNow();
+            static uint32_t s_pictures = 0;
+            s_pictures += pictureChanged ? 1u : 0u;
+            const double now = interpNow();
+            if (now - s_t0 >= 2.0)
+            {
+                std::cerr << "[gs] pictures per second: " << s_pictures / (now - s_t0) << " (shadow vertices "
+                          << m_shadowVertices.size() << "/" << m_shadowVertices.capacity() << ", vertices "
+                          << m_vertices.size() << "/" << m_vertices.capacity() << ")"
+                          << std::endl;
+                s_t0 = now;
+                s_pictures = 0;
+            }
+        }
         if (pictureChanged)
         {
             m_interpPrevPrevCamera = m_interpPrevCamera;
@@ -4934,15 +4980,21 @@ namespace gsgpu
     // frame did: LCS streams nearly every texture through a small cache, ~7,000
     // transfers a frame, so the stream cannot be shortened).
 
+    int Renderer::geomMode() const
+    {
+        // 1: lockstep (each batch drawn twice, see drawShadowBatch); 2: the
+        // worker replay (too slow to keep up: 40-50 ms a frame on LCS). Opt-in.
+        static const int s_mode = []()
+        {
+            const char *env = std::getenv("PS2X_INTERP_GEOM");
+            return env != nullptr ? std::clamp(std::atoi(env), 0, 2) : 0;
+        }();
+        return (s_mode != 0 && !m_isGeomWorker && g_gsFrameInterp.load(std::memory_order_relaxed)) ? s_mode : 0;
+    }
+
     bool Renderer::geomInterp() const
     {
-        static const bool s_on = []()
-        {
-            // Opt-in while the replay is too slow to keep up (see above).
-            const char *env = std::getenv("PS2X_INTERP_GEOM");
-            return env != nullptr && std::atoi(env) != 0;
-        }();
-        return s_on && !m_isGeomWorker && g_gsFrameInterp.load(std::memory_order_relaxed);
+        return geomMode() != 0;
     }
 
     namespace
@@ -4994,6 +5046,12 @@ namespace gsgpu
             return h;
         }
         uint64_t s_recStateHash = 0;
+        constexpr float kLsCell = 256.0f;
+        int32_t lsCell(float v) { return static_cast<int32_t>(std::floor(v * (1.0f / kLsCell))); }
+        uint64_t lsCellHash(uint64_t key, int32_t cx, int32_t cy)
+        {
+            return mix64(mix64(key, static_cast<uint32_t>(cx)), static_cast<uint32_t>(cy));
+        }
         uint64_t s_recBoundaries = 0, s_recPictures = 0;
         uint32_t s_recDisplayFbp[2] = {~0u, ~0u};
         bool s_recSawDisplay = false;
@@ -5163,6 +5221,60 @@ namespace gsgpu
 
     void Renderer::geomOnPictureChange()
     {
+        static const bool s_pic2 = std::getenv("PS2X_INTERP_GEOM_PIC2") != nullptr; // test aid
+        if (geomMode() == 1 && !s_pic2)
+        {
+            m_geomShownSeq = ++m_geomEndedSeq;
+            {
+                // The interval between pictures, measured here (the camera-based
+                // one waits for camera changes, which a still view never has).
+                const double now = interpNow();
+                const double gap = now - m_geomPairTime;
+                if (gap > 0.004 && gap < 0.25)
+                    m_geomInterval = std::clamp(m_geomInterval * 0.8 + gap * 0.2, 1.0 / 120.0, 1.0 / 15.0);
+                m_geomPairTime = now;
+            }
+            // The in-between frame is the shadow targets' display, finished
+            // together with the real one - when the frame was drawn paired
+            // (in a menu or a load there are no frames to pair).
+            uint32_t width = 0, height = 0;
+            const auto tc0 = std::chrono::steady_clock::now();
+            static const bool s_noCompose = std::getenv("PS2X_INTERP_GEOM_NOCOMPOSE") != nullptr; // test aid
+            const bool drawn = m_lsShadowDraws != 0u && !s_noCompose;
+            m_lsShadowDraws = 0;
+            static const bool s_composeReal = std::getenv("PS2X_INTERP_GEOM_COMPOSE_REAL") != nullptr; // test aid
+            if (drawn && geomCompose(m_geomRequest, width, height, !s_composeReal) && width != 0u && height != 0u)
+            {
+                GL &gl = m_context.gl;
+                ensureSynthRing(width, height);
+                m_synthIndex = (m_synthIndex + 1) % kSynthRing;
+                setScissorTest(false);
+                gl.glBlitNamedFramebuffer(m_geomFramebuffer, m_synthFramebuffer[m_synthIndex], 0, 0,
+                                          static_cast<GLint>(width), static_cast<GLint>(height), 0, 0,
+                                          static_cast<GLint>(width), static_cast<GLint>(height), GL_COLOR_BUFFER_BIT,
+                                          GL_NEAREST);
+                gl.glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+                // The host shows it only once the GPU has drawn it: sampling it
+                // earlier made the host wait for everything queued before it
+                // (spikes of ~90 ms).
+                {
+                    std::lock_guard<std::mutex> lock(m_geomMutex);
+                    if (m_geomMidFence[1] != nullptr)
+                        gl.glDeleteSync(reinterpret_cast<GLsync>(m_geomMidFence[1]));
+                    m_geomMidFence[1] = m_geomMidFence[0];
+                    m_geomMidFence[0] = gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                }
+                gl.glFlush(); // the host draws it from its own context
+                std::lock_guard<std::mutex> lock(m_geomMutex);
+                static const bool s_noPublish = std::getenv("PS2X_INTERP_GEOM_NOPUBLISH") != nullptr; // test aid
+                m_geomPubTexture = s_noPublish ? 0u : m_synthTexture[m_synthIndex];
+                m_geomPubFence = nullptr;
+                m_geomPubWidth = width;
+                m_geomPubHeight = height;
+                m_geomPubSeq = m_geomShownSeq;
+            }
+            return;
+        }
         ++s_recPictures;
         // The frame's draws into the display are done and the next has not
         // started: it ends here.
@@ -5365,7 +5477,7 @@ namespace gsgpu
             return; // a cut, a load, a menu, or a frame skipped
         }
         uint32_t width = 0, height = 0;
-        if (!geomCompose(stream.request, width, height) || width == 0u || height == 0u)
+        if (!geomCompose(stream.request, width, height, false) || width == 0u || height == 0u)
             return;
         ensureSynthRing(width, height);
         m_synthIndex = (m_synthIndex + 1) % kSynthRing;
@@ -5392,6 +5504,291 @@ namespace gsgpu
         owner.m_geomPubWidth = width;
         owner.m_geomPubHeight = height;
         owner.m_geomPubSeq = stream.seq;
+    }
+
+    // ---- lockstep
+
+    std::atomic<uint32_t> g_gsGeomDisplayFbp[2] = {~0u, ~0u};
+
+    void GeomPairer::frameEnded()
+    {
+        m_framePrims = 0;
+        m_sawDisplay = false;
+        m_prev.swap(m_cur);
+        m_cur.clear();
+        m_pairable = !m_prev.empty();
+        uint32_t cap = 1024u;
+        while (cap < m_prev.size() * 2u)
+            cap <<= 1;
+        m_mask = cap - 1u;
+        m_head.assign(cap, -1);
+        m_next.assign(m_prev.size(), -1);
+        // By identity and screen cell: the same card is drawn thousands of times
+        // (leaves, tiles), and searching all of a card's twins made the lookup
+        // quadratic and its pick arbitrary. Inserted last to first, so each
+        // chain is in draw order: the next frame draws in nearly the same order.
+        for (size_t i = m_prev.size(); i-- > 0;)
+        {
+            const size_t h = lsCellHash(m_prev[i].key, lsCell(m_prev[i].x[0]), lsCell(m_prev[i].y[0])) & m_mask;
+            m_next[i] = m_head[h];
+            m_head[h] = static_cast<int32_t>(i);
+        }
+        m_haveD = false;
+        if (geomLog() && (++m_frames % 120u) == 0u)
+        {
+            std::cerr << "[interp:geom] lockstep, per 120 frames: primitives confident " << m_confident << " ambiguous "
+                      << m_ambiguous << " unpaired " << m_unpaired << "; pairing " << m_ms / 120.0 << " ms a frame" << std::endl;
+            m_confident = m_ambiguous = m_unpaired = 0;
+            m_ms = 0.0;
+        }
+    }
+
+    bool GeomPairer::pair(const GSDrawState &state, const GSVertex *vertices, uint8_t count, bool stateChanged,
+                          GSVertex *out)
+    {
+        // Timed only for PS2X_INTERP_GEOM_LOG (two clock reads per primitive).
+        struct Timer
+        {
+            double *ms;
+            std::chrono::steady_clock::time_point t0;
+            ~Timer()
+            {
+                if (ms != nullptr)
+                    *ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+        } timer{geomLog() ? &m_ms : nullptr, geomLog() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
+        const uint32_t fbp = state.context.frame.fbp;
+        if (fbp == g_gsGeomDisplayFbp[0].load(std::memory_order_relaxed) ||
+            fbp == g_gsGeomDisplayFbp[1].load(std::memory_order_relaxed))
+            m_sawDisplay = true;
+        else if (m_sawDisplay)
+        {
+            m_sawDisplay = false;
+            if (m_framePrims >= 64u)
+                frameEnded();
+        }
+        ++m_framePrims;
+        const uint8_t n = std::min<uint8_t>(count, 3u);
+        std::copy(vertices, vertices + n, out);
+        if (stateChanged || m_cur.empty())
+        {
+            m_stateHash = stateIdentity(state);
+            m_haveD = false; // a new mesh: its own motion
+        }
+        Prim cur;
+        cur.key = primIdentity(m_stateHash, state, vertices, n);
+        cur.count = n;
+        for (uint8_t k = 0; k < n; ++k)
+        {
+            cur.x[k] = vertices[k].x;
+            cur.y[k] = vertices[k].y;
+            cur.z[k] = vertices[k].z;
+        }
+        m_cur.push_back(cur);
+        if (!m_pairable || n == 0u)
+            return false;
+
+        static const float s_maxJump = []()
+        {
+            const char *env = std::getenv("PS2X_INTERP_GEOM_JUMP");
+            return env ? static_cast<float>(std::atof(env)) : 96.0f;
+        }();
+        static const float s_t = []()
+        {
+            const char *env = std::getenv("PS2X_INTERP_GEOM_T");
+            return env ? std::clamp(static_cast<float>(std::atof(env)), 0.0f, 1.0f) : 0.5f;
+        }();
+        const float t = s_t, u = 1.0f - t;
+        // The nearest free primitive with the same identity in the 2x2 cells
+        // nearest the point (anything within half a cell of it), and how near
+        // the runner-up is: pairing a leaf with its neighbour's card sends it
+        // across the tree for one frame. Paired entries are unlinked, so chains
+        // hold only free ones.
+        int32_t best = -1, bestPred = -1;
+        size_t bestBucket = 0;
+        float bestDist = 0.0f, secondDist = -1.0f;
+        const int32_t cx = lsCell(cur.x[0]), cy = lsCell(cur.y[0]);
+        const int32_t sx = (cur.x[0] - static_cast<float>(cx) * kLsCell) < kLsCell * 0.5f ? -1 : 1;
+        const int32_t sy = (cur.y[0] - static_cast<float>(cy) * kLsCell) < kLsCell * 0.5f ? -1 : 1;
+        for (int32_t oy = 0; oy <= 1; ++oy)
+            for (int32_t ox = 0; ox <= 1; ++ox)
+            {
+                const size_t bucket = lsCellHash(cur.key, cx + ox * sx, cy + oy * sy) & m_mask;
+                uint32_t found = 0, visited = 0;
+                int32_t pred = -1;
+                for (int32_t k = m_head[bucket]; k >= 0 && found < 8u && visited < 64u; pred = k, k = m_next[static_cast<size_t>(k)])
+                {
+                    ++visited;
+                    const Prim &p = m_prev[static_cast<size_t>(k)];
+                    if (p.key != cur.key)
+                        continue;
+                    ++found;
+                    const float dx = p.x[0] - cur.x[0], dy = p.y[0] - cur.y[0];
+                    const float d = dx * dx + dy * dy;
+                    if (best < 0 || d < bestDist)
+                    {
+                        secondDist = best < 0 ? -1.0f : bestDist;
+                        best = k;
+                        bestPred = pred;
+                        bestBucket = bucket;
+                        bestDist = d;
+                    }
+                    else if (secondDist < 0.0f || d < secondDist)
+                        secondDist = d;
+                }
+            }
+        const bool confident = best >= 0 && (secondDist < 0.0f || secondDist > bestDist * 4.0f + 16.0f);
+        if (confident)
+        {
+            const Prim &p = m_prev[static_cast<size_t>(best)];
+            float jump = 0.0f;
+            for (uint8_t k = 0; k < n; ++k)
+                jump = std::max(jump, std::max(std::fabs(cur.x[k] - p.x[k]), std::fabs(cur.y[k] - p.y[k])));
+            if (jump <= s_maxJump)
+            {
+                if (bestPred < 0)
+                    m_head[bestBucket] = m_next[static_cast<size_t>(best)];
+                else
+                    m_next[static_cast<size_t>(bestPred)] = m_next[static_cast<size_t>(best)];
+                for (uint8_t k = 0; k < n; ++k)
+                {
+                    out[k].x = p.x[k] + (cur.x[k] - p.x[k]) * t;
+                    out[k].y = p.y[k] + (cur.y[k] - p.y[k]) * t;
+                    out[k].z = p.z[k] * double(u) + cur.z[k] * double(t);
+                }
+                m_dx = cur.x[0] - p.x[0];
+                m_dy = cur.y[0] - p.y[0];
+                m_haveD = true;
+                ++m_confident;
+                return true;
+            }
+        }
+        // Unsure or unpaired: move with the rest of its mesh (the last
+        // confident pairing in the same draw state), or stay where it is.
+        if (best >= 0)
+            ++m_ambiguous;
+        else
+            ++m_unpaired;
+        if (m_haveD)
+            for (uint8_t k = 0; k < n; ++k)
+            {
+                out[k].x = cur.x[k] - m_dx * u;
+                out[k].y = cur.y[k] - m_dy * u;
+            }
+        return m_haveD;
+    }
+
+    GLuint Renderer::shadowTextureOf(Target &target)
+    {
+        if (target.shadowTexture != 0)
+            return target.shadowTexture;
+        GL &gl = m_context.gl;
+        gl.glCreateTextures(GL_TEXTURE_2D, 1, &target.shadowTexture);
+        gl.glTextureStorage2D(target.shadowTexture, 1, target.depth ? GL_DEPTH_COMPONENT32F : GL_RGBA8,
+                              static_cast<GLsizei>(target.width * m_scale), static_cast<GLsizei>(target.height * m_scale));
+        gl.glTextureParameteri(target.shadowTexture, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        gl.glTextureParameteri(target.shadowTexture, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        // Starts as the real target is now.
+        gl.glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+        gl.glCopyImageSubData(target.texture, GL_TEXTURE_2D, 0, 0, 0, 0, target.shadowTexture, GL_TEXTURE_2D, 0, 0, 0, 0,
+                              static_cast<GLsizei>(target.width * m_scale), static_cast<GLsizei>(target.height * m_scale), 1);
+        return target.shadowTexture;
+    }
+
+    GLuint Renderer::shadowFramebufferFor(Target &color, Target *depth)
+    {
+        const GLuint c = shadowTextureOf(color);
+        const GLuint d = depth ? shadowTextureOf(*depth) : 0u;
+        const uint64_t key = (static_cast<uint64_t>(c) << 32) | d;
+        auto it = m_shadowFramebuffers.find(key);
+        if (it != m_shadowFramebuffers.end())
+            return it->second;
+        GL &gl = m_context.gl;
+        GLuint fbo = 0;
+        gl.glCreateFramebuffers(1, &fbo);
+        gl.glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT0, c, 0);
+        if (d != 0u)
+            gl.glNamedFramebufferTexture(fbo, GL_DEPTH_ATTACHMENT, d, 0);
+        gl.glNamedFramebufferDrawBuffer(fbo, GL_COLOR_ATTACHMENT0);
+        const GLenum status = gl.glCheckNamedFramebufferStatus(fbo, GL_FRAMEBUFFER);
+        std::fprintf(stderr, "[interp:geom] shadow framebuffer %u: color %u (%ux%u block %u) depth %u (%ux%u) status 0x%x\n", fbo, c,
+                     color.width, color.height, color.block, d, depth ? depth->width : 0u, depth ? depth->height : 0u, status);
+        m_shadowFramebuffers.emplace(key, fbo);
+        return fbo;
+    }
+
+    GLuint Renderer::shadowFeedbackCopy(Target &target)
+    {
+        GL &gl = m_context.gl;
+        const uint32_t width = target.width * m_scale, height = target.height * m_scale;
+        if (m_shadowFeedback == 0 || m_shadowFeedbackWidth < width || m_shadowFeedbackHeight < height)
+        {
+            if (m_shadowFeedback != 0)
+                gl.glDeleteTextures(1, &m_shadowFeedback);
+            m_shadowFeedbackWidth = std::max(m_shadowFeedbackWidth, width);
+            m_shadowFeedbackHeight = std::max(m_shadowFeedbackHeight, height);
+            gl.glCreateTextures(GL_TEXTURE_2D, 1, &m_shadowFeedback);
+            gl.glTextureStorage2D(m_shadowFeedback, 1, GL_RGBA8, static_cast<GLsizei>(m_shadowFeedbackWidth),
+                                  static_cast<GLsizei>(m_shadowFeedbackHeight));
+        }
+        gl.glCopyImageSubData(shadowTextureOf(target), GL_TEXTURE_2D, 0, 0, 0, 0, m_shadowFeedback, GL_TEXTURE_2D, 0, 0,
+                              0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(target.usedRows * m_scale), 1);
+        return m_shadowFeedback;
+    }
+
+    // The batch just drawn, again: into the shadow targets, with the
+    // in-between frame's positions. Same program, state and textures, except
+    // that whatever the draw reads from a target it reads from that target's
+    // shadow.
+    void Renderer::drawShadowBatch()
+    {
+        if (m_drawColor == nullptr || m_shadowVertices.size() != m_vertices.size())
+            return;
+        GL &gl = m_context.gl;
+        bindFramebuffer(shadowFramebufferFor(*m_drawColor, m_drawDepth));
+        const GSContext &ctx = m_keyState.context;
+        const uint64_t test = ctx.test;
+        const bool date = ((test >> 14) & 1u) != 0u;
+        const uint32_t c = static_cast<uint32_t>((ctx.alpha >> 4) & 3u);
+        if (date || (m_keyState.prim.abe && c == 1u))
+        {
+            gl.glBindTextureUnit(1, shadowTextureOf(*m_drawColor));
+            gl.glTextureBarrier();
+        }
+        if (m_textureSourceTarget != nullptr)
+            gl.glBindTextureUnit(3, m_textureSourceTarget == m_drawColor ? shadowFeedbackCopy(*m_drawColor)
+                                                                         : shadowTextureOf(*m_textureSourceTarget));
+        const size_t bytes = m_shadowVertices.size() * sizeof(Vertex);
+        size_t ringOffset = SIZE_MAX;
+        GLint first = 0;
+        if (m_streamRing)
+        {
+            bool recreated = false;
+            ringOffset = ringAlloc(m_vertexRing, bytes, sizeof(Vertex), 64u << 20, recreated);
+            if (ringOffset != SIZE_MAX)
+            {
+                if (recreated)
+                    gl.glVertexArrayVertexBuffer(m_vao, 0, m_vertexRing.buffer, 0, sizeof(Vertex));
+                std::memcpy(m_vertexRing.base + ringOffset, m_shadowVertices.data(), bytes);
+                first = static_cast<GLint>(ringOffset / sizeof(Vertex));
+            }
+        }
+        if (ringOffset == SIZE_MAX)
+        {
+            // The plain buffer holds the real batch, which has been drawn.
+            if (bytes > m_vboCapacity)
+            {
+                if (m_vbo)
+                    gl.glDeleteBuffers(1, &m_vbo);
+                m_vboCapacity = std::max<size_t>(bytes * 2u, 1u << 20);
+                gl.glCreateBuffers(1, &m_vbo);
+                gl.glNamedBufferStorage(m_vbo, static_cast<GLsizeiptr>(m_vboCapacity), nullptr, GL_DYNAMIC_STORAGE_BIT);
+            }
+            gl.glNamedBufferSubData(m_vbo, 0, static_cast<GLsizeiptr>(bytes), m_shadowVertices.data());
+            gl.glVertexArrayVertexBuffer(m_vao, 0, m_vbo, 0, sizeof(Vertex));
+        }
+        gl.glDrawArrays(GL_TRIANGLES, first, static_cast<GLsizei>(m_shadowVertices.size()));
+        ++m_lsShadowDraws;
     }
 
     void Renderer::ensureSynthRing(uint32_t rw, uint32_t rh)
@@ -5428,7 +5825,7 @@ namespace gsgpu
 
     // The display as `request` shows it, composed from this renderer's targets
     // into m_geomTexture. False if the GPU cannot compose it.
-    bool Renderer::geomCompose(const GSPresentationRequest &request, uint32_t &width, uint32_t &height)
+    bool Renderer::geomCompose(const GSPresentationRequest &request, uint32_t &width, uint32_t &height, bool shadow)
     {
         struct Circuit
         {
@@ -5449,12 +5846,22 @@ namespace gsgpu
             out.height = dh + 1u;
             if (out.width < 64u || out.height < 64u || out.width > 640u || out.height > 512u)
                 return false;
-            Target &target = findOrCreateTarget(false, fbp * 32u, std::max<uint32_t>(fbw, 1u), psm);
-            growTarget(target, out.y + out.height);
-            if (out.x + out.width > target.width || out.y + out.height > target.usedRows)
-                return false;
-            out.target = &target;
-            return true;
+            // Found as the present finds it, never created or changed: the
+            // display's format (CT24) need not be the one the game draws with
+            // (CT32), and findOrCreateTarget would switch the real target's
+            // format - that corrupted the real picture.
+            for (auto &candidate : m_targets)
+            {
+                Target &target = *candidate;
+                if (target.depth || target.block != fbp * 32u || target.bw != std::max<uint32_t>(fbw, 1u) ||
+                    is16Bit(target.psm) != is16Bit(psm))
+                    continue;
+                if (out.x + out.width > target.width || out.y + out.height > target.usedRows)
+                    return false;
+                out.target = &target;
+                return true;
+            }
+            return false;
         };
         const bool crt1 = (request.pmode & 1u) != 0u, crt2 = (request.pmode & 2u) != 0u;
         Circuit c1, c2;
@@ -5501,9 +5908,11 @@ namespace gsgpu
         const bool mmod = ((request.pmode >> 5) & 1u) != 0u, slbg = ((request.pmode >> 7) & 1u) != 0u;
         const float alp = static_cast<float>((request.pmode >> 8) & 0xFFu) / 255.0f;
         setUniform2f(p, uniform(p, "u_mode"), both ? (mmod ? alp : -1.0f) : 1.0f, both && slbg ? 1.0f : 0.0f);
-        gl.glBindTextureUnit(0, top.target->texture);
-        gl.glBindTextureUnit(1, both ? c2.target->texture : top.target->texture);
-        gl.glBindTextureUnit(2, top.target->texture);
+        const GLuint t1 = shadow ? shadowTextureOf(*top.target) : top.target->texture;
+        const GLuint t2 = both ? (shadow ? shadowTextureOf(*c2.target) : c2.target->texture) : t1;
+        gl.glBindTextureUnit(0, t1);
+        gl.glBindTextureUnit(1, t2);
+        gl.glBindTextureUnit(2, t1);
         setUniform1f(p, uniform(p, "u_overlayValid"), 0.0f);
         setUniform1f(p, uniform(p, "u_overlayToAlpha"), 0.0f);
         setUniform1f(p, uniform(p, "u_overlayDebug"), 0.0f);
@@ -5515,6 +5924,52 @@ namespace gsgpu
         setColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         bindVao(m_emptyVao);
         gl.glDrawArrays(GL_TRIANGLES, 0, 3);
+        return true;
+    }
+
+    bool Renderer::geomHostSelect(double displayTime, uint32_t &texture, uint32_t &width, uint32_t &height)
+    {
+        GeomHostView v;
+        {
+            std::lock_guard<std::mutex> lock(m_geomMutex);
+            v = m_geomHost;
+            // Checked under the lock: the render thread deletes a fence only
+            // two pictures later, and only under it.
+            if (v.mid != 0 && v.midFence != nullptr)
+            {
+                const GLenum st = m_context.gl.glClientWaitSync(reinterpret_cast<GLsync>(v.midFence), 0, 0);
+                if (st != GL_ALREADY_SIGNALED && st != GL_CONDITION_SATISFIED)
+                    v.mid = 0; // not drawn yet: the previous picture a little longer
+            }
+        }
+        if (v.cur == 0)
+            return false;
+        // Half a game frame behind, so the order is always right: the
+        // previous picture, the in-between one, then the new one. Even at
+        // twice the game's rate (120 for 60), uneven above it.
+        const float t = static_cast<float>((displayTime - v.pairTime) / v.interval);
+        width = v.width;
+        height = v.height;
+        if (t >= 0.75f)
+            texture = v.cur;
+        else if (t >= 0.25f && v.mid != 0 && std::getenv("PS2X_INTERP_GEOM_NOMIDHOST") == nullptr)
+            texture = v.mid;
+        else
+            texture = v.prev;
+        g_gsInterpLastPhase.store(texture == v.cur ? 1.0f : (texture == v.mid ? 0.5f : 0.0f), std::memory_order_relaxed);
+        if (geomLog())
+        {
+            static uint64_t s_cur = 0, s_mid = 0, s_prev = 0, s_notReady = 0;
+            ++(texture == v.cur ? s_cur : (texture == v.mid ? s_mid : s_prev));
+            if (t >= 0.25f && t < 0.75f && v.mid == 0)
+                ++s_notReady;
+            if ((s_cur + s_mid + s_prev) % 600u == 0u)
+            {
+                std::cerr << "[interp:geom] host frames: newest " << s_cur << " in-between " << s_mid << " previous " << s_prev
+                          << " (in-between not ready " << s_notReady << ")" << std::endl;
+                s_cur = s_mid = s_prev = s_notReady = 0;
+            }
+        }
         return true;
     }
 
@@ -5553,10 +6008,17 @@ namespace gsgpu
             if (phase < 0.0f)
             {
                 const double elapsed = (m_synthDisplayTime > 0.0 ? m_synthDisplayTime : interpNow()) - m_geomPairTime;
-                t = static_cast<float>(elapsed / m_interpInterval);
+                static const bool s_int2 = std::getenv("PS2X_INTERP_GEOM_INT2") != nullptr; // test aid
+                t = static_cast<float>(elapsed / (geomMode() == 1 && !s_int2 ? m_geomInterval : m_interpInterval));
             }
+            static const bool s_phaseLog = std::getenv("PS2X_INTERP_GEOM_PHASE_LOG") != nullptr;
+            if (s_phaseLog)
+                std::cerr << "[interp:geom] t=" << t << " mid=" << (mid != 0) << " interval=" << m_geomInterval << std::endl;
             outWidth = m_geomCurWidth;
             outHeight = m_geomCurHeight;
+            static const bool s_onlyMid = std::getenv("PS2X_INTERP_GEOM_ONLY_MID") != nullptr; // test aid
+            if (s_onlyMid && mid != 0)
+                return mid;
             const GLuint prev = m_geomPrevTexture != 0 ? m_geomPrevTexture : m_geomCurTexture;
             if (t >= 0.75f)
             {
@@ -6129,12 +6591,15 @@ namespace gsgpu
             {
                 s_recDisplayFbp[1] = s_recDisplayFbp[0];
                 s_recDisplayFbp[0] = shown;
+                g_gsGeomDisplayFbp[1].store(s_recDisplayFbp[1], std::memory_order_relaxed);
+                g_gsGeomDisplayFbp[0].store(s_recDisplayFbp[0], std::memory_order_relaxed);
             }
         }
         m_geomRequest = request;
         m_geomHaveRequest = true;
-        if (m_interpShifted && geomInterp())
-            geomOnPictureChange();
+        // (geomOnPictureChange runs after this picture's compose has drawn: it
+        // composes the in-between frame with the same program and texture
+        // units, which here would replace the ones bound for the real picture.)
         // When this picture starts a new game frame, the last composed picture -
         // the previous game frame - becomes the interpolation source. It is held
         // across the repeats that follow (2-4 VBlanks per game frame), so it is
@@ -6216,6 +6681,8 @@ namespace gsgpu
         // readback hands it over one present later, and in between the host
         // would show the older picture after the newer midpoint.
         if (m_interpShifted && geomInterp())
+            geomOnPictureChange();
+        if (m_interpShifted && geomInterp())
         {
             // The new picture goes to the host through the synthesis too, right
             // after its in-between frame: the presentation readback hands it
@@ -6252,6 +6719,21 @@ namespace gsgpu
             gl.glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
             gl.glFlush();
             m_geomCurTexture = m_geomCurTex[m_geomCurIndex];
+            if (geomMode() == 1)
+            {
+                // What the host chooses from (geomHostSelect).
+                std::lock_guard<std::mutex> lock(m_geomMutex);
+                m_geomHost.cur = m_geomCurTexture;
+                m_geomHost.prev = m_geomPrevTexture != 0 ? m_geomPrevTexture : m_geomCurTexture;
+                m_geomHost.mid = (m_geomPubSeq == m_geomShownSeq && m_geomPubWidth == width && m_geomPubHeight == height)
+                                     ? m_geomPubTexture
+                                     : 0u;
+                m_geomHost.midFence = m_geomHost.mid != 0 ? m_geomMidFence[0] : nullptr;
+                m_geomHost.width = width;
+                m_geomHost.height = height;
+                m_geomHost.pairTime = m_geomPairTime;
+                m_geomHost.interval = m_geomInterval;
+            }
         }
         m_lastComposedWidth = width;
         m_lastComposedHeight = height;
@@ -6909,10 +7391,19 @@ namespace gsgpu
         for (auto &entry : m_framebuffers)
             gl.glDeleteFramebuffers(1, &entry.second);
         m_framebuffers.clear();
+        for (auto &entry : m_shadowFramebuffers)
+            gl.glDeleteFramebuffers(1, &entry.second);
+        m_shadowFramebuffers.clear();
+        if (m_shadowFeedback != 0)
+            gl.glDeleteTextures(1, &m_shadowFeedback);
+        m_shadowFeedback = 0;
+        m_shadowFeedbackWidth = m_shadowFeedbackHeight = 0;
         for (auto &target : m_targets)
         {
             gl.glDeleteFramebuffers(1, &target->loadFramebuffer);
             gl.glDeleteTextures(1, &target->texture);
+            if (target->shadowTexture != 0)
+                gl.glDeleteTextures(1, &target->shadowTexture);
             if (target->maskTexture != 0)
             {
                 gl.glDeleteFramebuffers(1, &target->maskFramebuffer);

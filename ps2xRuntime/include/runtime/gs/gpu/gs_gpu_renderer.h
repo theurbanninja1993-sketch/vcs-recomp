@@ -35,6 +35,43 @@ namespace gsgpu
     // was filled (reloaded before it is drawn). The CPU copy of local memory
     // (shared with an inner GSCpuBackend, which presents frames) is refreshed
     // from VRAM only when the CPU needs it.
+    // Lockstep interpolation by geometry, CPU side (no GL): pairs each
+    // primitive with the same one in the previous game frame and gives the
+    // in-between positions. Runs on its own thread in the backend, between the
+    // GS front end and the render thread (pairing ~110k primitives a frame cost
+    // the render thread 16 ms). Frames end at the first draw away from the
+    // displayed buffer after its own draws; the render thread publishes the
+    // displayed buffer in g_gsGeomDisplayFbp.
+    class GeomPairer
+    {
+    public:
+        // Writes the in-between positions into `out` (a copy of `vertices` with
+        // x, y, z moved). Returns whether the primitive was paired.
+        bool pair(const GSDrawState &state, const GSVertex *vertices, uint8_t count, bool stateChanged, GSVertex *out);
+
+    private:
+        struct Prim
+        {
+            uint64_t key = 0;
+            uint8_t count = 0;
+            float x[3] = {}, y[3] = {};
+            double z[3] = {};
+        };
+        void frameEnded();
+        std::vector<Prim> m_cur, m_prev;
+        std::vector<int32_t> m_head, m_next;
+        uint32_t m_mask = 0;
+        uint32_t m_framePrims = 0;
+        bool m_sawDisplay = false;
+        bool m_pairable = false;
+        uint64_t m_stateHash = 0;
+        float m_dx = 0.0f, m_dy = 0.0f; // the last confident pairing's motion in this mesh
+        bool m_haveD = false;
+        uint64_t m_confident = 0, m_ambiguous = 0, m_unpaired = 0, m_frames = 0;
+        double m_ms = 0.0;
+    };
+    extern std::atomic<uint32_t> g_gsGeomDisplayFbp[2];
+
     class Renderer
     {
     public:
@@ -47,7 +84,10 @@ namespace gsgpu
         void submit(const GSPrimitiveBatch &batch);
         // As submit, without the batch copy: `stateChanged` false says `state` is
         // the one the previous call had, so the batch key is not rebuilt.
-        void submitPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount, bool stateChanged);
+        // `blended`: lockstep interpolation's in-between positions of the same
+        // vertices (GeomPairer), drawn into the shadow targets; nullptr for none.
+        void submitPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount, bool stateChanged,
+                             const GSVertex *blended = nullptr);
         void appendPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount);
         void loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
         void beginTransfer(const GSTransferCommand &command);
@@ -82,6 +122,12 @@ namespace gsgpu
             valid = m_synthPixelsValid;
             return m_synthPixels;
         }
+        // Lockstep interpolation: the picture the host shows at displayTime
+        // (steady_clock seconds) - the previous one, the in-between one or the
+        // newest - chosen from what the render thread last published. Any
+        // thread; no render-thread round trip, so the host never waits on a
+        // busy render queue. False: nothing to show yet.
+        bool geomHostSelect(double displayTime, uint32_t &texture, uint32_t &width, uint32_t &height);
         bool clearFramebuffer(const GSContext &context, uint32_t rgba);
         uint32_t consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes);
 
@@ -123,6 +169,9 @@ namespace gsgpu
             uint32_t dirtyY0 = ~0u, dirtyY1 = 0;
             uint32_t staleY0 = ~0u, staleY1 = 0;
             uint64_t drawSeq = 0; // last draw into it, to order overlapping resolves
+            // Interpolation by geometry, lockstep: the same target as the
+            // in-between frame draws it (same format and size).
+            GLuint shadowTexture = 0;
 
             [[nodiscard]] bool gpuDirty() const { return dirtyY0 <= dirtyY1; }
             [[nodiscard]] bool stale() const { return staleY0 <= staleY1; }
@@ -263,9 +312,31 @@ namespace gsgpu
         void startGeomWorker();
         void stopGeomWorker();
         void geomWorkerStream(Renderer &owner, GeomStream &stream);
-        bool geomCompose(const GSPresentationRequest &request, uint32_t &width, uint32_t &height);
+        bool geomCompose(const GSPresentationRequest &request, uint32_t &width, uint32_t &height, bool shadow);
         void ensureSynthRing(uint32_t rw, uint32_t rh);
         bool m_isGeomWorker = false;
+        // Lockstep (PS2X_INTERP_GEOM=1): every batch is drawn a second time,
+        // into shadow copies of the targets, with each primitive halfway
+        // between where it was in the previous frame and where it is now.
+        int geomMode() const; // 0 off, 1 lockstep, 2 worker replay
+        GLuint shadowTextureOf(Target &target);
+        GLuint shadowFramebufferFor(Target &color, Target *depth);
+        GLuint shadowFeedbackCopy(Target &target);
+        void drawShadowBatch();
+        void appendPrimitiveTo(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount, std::vector<Vertex> &out);
+        uint64_t m_lsShadowDraws = 0; // shadow batches drawn since the last picture change
+        void *m_geomMidFence[2] = {}; // the two newest in-between pictures' fences (one may still be checked)
+        struct GeomHostView // under m_geomMutex
+        {
+            GLuint cur = 0, prev = 0, mid = 0;
+            void *midFence = nullptr; // GLsync: the in-between picture is drawn (render thread deletes it)
+            uint32_t width = 0, height = 0;
+            double pairTime = 0.0, interval = 1.0 / 60.0;
+        } m_geomHost;
+        std::vector<Vertex> m_shadowVertices;
+        std::unordered_map<uint64_t, GLuint> m_shadowFramebuffers;
+        GLuint m_shadowFeedback = 0;
+        uint32_t m_shadowFeedbackWidth = 0, m_shadowFeedbackHeight = 0;
         Recording m_rec;                    // the chunk being recorded
         uint32_t m_recFramePrims = 0;       // primitives in the frame so far
         bool m_recStatePending = true;      // the next primitive starts a new state
@@ -275,6 +346,7 @@ namespace gsgpu
         bool m_geomHaveRequest = false;
         uint64_t m_geomEndedSeq = 0, m_geomShownSeq = 0;
         double m_geomPairTime = 0.0;
+        double m_geomInterval = 1.0 / 60.0; // between pictures (lockstep)
         static constexpr int kGeomSnaps = 8;
         GLuint m_geomSnap[kGeomSnaps] = {};
         int m_geomSnapNext = 0;

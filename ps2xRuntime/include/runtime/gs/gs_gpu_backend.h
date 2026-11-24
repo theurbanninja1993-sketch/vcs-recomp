@@ -13,6 +13,7 @@
 namespace gsgpu
 {
     class Renderer;
+    class GeomPairer;
 }
 
 // GS raster backend that renders with the GPU (see docs/gpu-renderer.md).
@@ -131,7 +132,9 @@ private:
     {
         CommandType type = CommandType::Call;
         uint8_t vertexCount = 0;
+        bool hasBlend = false; // lockstep interpolation: `blended` holds the in-between positions
         std::array<GSVertex, 3> vertices{};
+        std::array<GSVertex, 3> blended{};
         std::unique_ptr<Payload> payload;
 
         static Command make(CommandType type)
@@ -167,6 +170,22 @@ private:
     void execute(Command &command);
 
     std::unique_ptr<gsgpu::Renderer> m_renderer; // render thread only
+
+    // Lockstep interpolation by geometry (PS2X_INTERP_GEOM=1): commands pass
+    // through a pairing thread on their way to the render thread, which gives
+    // each primitive its in-between position (gsgpu::GeomPairer).
+    bool m_pairing = false;
+    std::atomic<gsgpu::Renderer *> m_hostRenderer{nullptr}; // set once the render thread has made it
+    std::atomic<double> m_hostDisplayTime{0.0};
+    uint64_t m_hostSelectSeq = 0;
+    std::unique_ptr<gsgpu::GeomPairer> m_pairer; // pairing thread only
+    std::thread m_pairThread;
+    std::mutex m_pairMutex;
+    std::condition_variable m_pairWork, m_pairSpace;
+    std::vector<Command> m_pairIn;
+    bool m_pairStop = false;
+    void pairLoop();
+    void toRenderQueue(std::vector<Command> &batch); // m_mutex not held
 
     // Last frame the render thread presented (Present returns it without
     // waiting; PS2X_GS_GPU_SYNC_PRESENT=1 presents synchronously).
