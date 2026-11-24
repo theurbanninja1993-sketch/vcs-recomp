@@ -5510,6 +5510,21 @@ namespace gsgpu
 
     std::atomic<uint32_t> g_gsGeomDisplayFbp[2] = {~0u, ~0u};
 
+    namespace
+    {
+        // GS positions are 1/16 px fixed point underneath: exact matches.
+        inline uint32_t cornerKey(float x, float y)
+        {
+            const uint32_t ix = static_cast<uint32_t>(static_cast<int32_t>(x * 16.0f)) & 0xffffu;
+            const uint32_t iy = static_cast<uint32_t>(static_cast<int32_t>(y * 16.0f)) & 0xffffu;
+            return ((ix << 16) | iy) | 1u; // never 0
+        }
+        inline size_t cornerSlot(float x, float y)
+        {
+            return (cornerKey(x, y) * 2654435761u) >> 14; // 18 bits
+        }
+    }
+
     void GeomPairer::frameEnded()
     {
         m_framePrims = 0;
@@ -5536,6 +5551,7 @@ namespace gsgpu
         m_haveD = false;
         m_used.assign(m_prev.size(), 0u);
         m_lastMatch = -1;
+        m_corners.assign(1u << 18, Corner{});
         if (geomLog() && (++m_frames % 120u) == 0u)
         {
             std::cerr << "[interp:geom] lockstep, per 120 frames: primitives in draw order " << m_inOrder << " confident "
@@ -5620,6 +5636,10 @@ namespace gsgpu
                 out[k].x = p.x[k] + (cur.x[k] - p.x[k]) * t;
                 out[k].y = p.y[k] + (cur.y[k] - p.y[k]) * t;
                 out[k].z = p.z[k] * double(u) + cur.z[k] * double(t);
+                Corner &c = m_corners[cornerSlot(cur.x[k], cur.y[k])];
+                c.key = cornerKey(cur.x[k], cur.y[k]);
+                c.dx = out[k].x - cur.x[k];
+                c.dy = out[k].y - cur.y[k];
             }
             m_dx = cur.x[0] - p.x[0];
             m_dy = cur.y[0] - p.y[0];
@@ -5719,13 +5739,24 @@ namespace gsgpu
             ++m_ambiguous;
         else
             ++m_unpaired;
-        if (m_haveD)
-            for (uint8_t k = 0; k < n; ++k)
+        bool moved = false;
+        for (uint8_t k = 0; k < n; ++k)
+        {
+            const Corner &c = m_corners[cornerSlot(cur.x[k], cur.y[k])];
+            if (c.key == cornerKey(cur.x[k], cur.y[k]))
+            {
+                out[k].x = cur.x[k] + c.dx;
+                out[k].y = cur.y[k] + c.dy;
+                moved = true;
+            }
+            else if (m_haveD)
             {
                 out[k].x = cur.x[k] - m_dx * u;
                 out[k].y = cur.y[k] - m_dy * u;
+                moved = true;
             }
-        return m_haveD;
+        }
+        return moved;
     }
 
     GLuint Renderer::shadowTextureOf(Target &target)

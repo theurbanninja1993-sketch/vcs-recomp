@@ -26,6 +26,12 @@ pairing (within 3 px + 25%); a mesh's first primitive takes draw order only if
 it is not clearly farther than the nearest twin. Indoor stats unchanged (~98% in
 order); needs the owner's outdoor check.
 
+Second follow-up: sliding persisted, also with NOORDER, so not an ordering
+problem. Likely cause: near-camera ground is re-cut each frame, so those pieces
+have no previous-frame twin and got only a mesh-wide shift. Unpaired corners now
+take the motion of a paired corner at the exact same screen position
+(`m_corners`, 1/16 px key), else the mesh shift. Needs the owner's check.
+
 ## 2026-11-23 (Claude): frame interpolation by geometry (claim released, opt-in)
 
 Files: `gs_gpu_renderer.{h,cpp}`, `gs_gpu_backend.{h,cpp}`, `ps2_runtime.cpp`,
