@@ -5525,8 +5525,69 @@ namespace gsgpu
         }
     }
 
+    void GeomPairer::CamFit::add(const double v[4], const double target[4])
+    {
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+            {
+                n[r * 4 + c] += v[r] * v[c];
+                b[r * 4 + c] += v[r] * target[c];
+            }
+        ++count;
+    }
+
+    // Least squares for a (target_r = sum_c a[r*4+c] * v_c): Gaussian
+    // elimination on the normal equations, with a little ridge.
+    bool GeomPairer::CamFit::solve()
+    {
+        if (count < 12u)
+            return false;
+        if (ok && count < solvedAt * 2u)
+            return true; // recent enough
+        double m[4][8];
+        double trace = 0.0;
+        for (int r = 0; r < 4; ++r)
+            trace += n[r * 4 + r];
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+            {
+                m[r][c] = n[r * 4 + c] + (r == c ? trace * 1e-12 : 0.0);
+                m[r][4 + c] = b[r * 4 + c];
+            }
+        for (int col = 0; col < 4; ++col)
+        {
+            int piv = col;
+            for (int r = col + 1; r < 4; ++r)
+                if (std::fabs(m[r][col]) > std::fabs(m[piv][col]))
+                    piv = r;
+            if (std::fabs(m[piv][col]) < 1e-30)
+                return ok = false;
+            if (piv != col)
+                for (int c = 0; c < 8; ++c)
+                    std::swap(m[piv][c], m[col][c]);
+            for (int r = 0; r < 4; ++r)
+                if (r != col)
+                {
+                    const double f = m[r][col] / m[col][col];
+                    for (int c = col; c < 8; ++c)
+                        m[r][c] -= f * m[col][c];
+                }
+        }
+        // Rows of m are the inputs; columns 4..7 the targets.
+        for (int c = 0; c < 4; ++c)     // input component
+            for (int r = 0; r < 4; ++r) // target component
+                a[r * 4 + c] = m[c][4 + r] / m[c][c];
+        solvedAt = count;
+        return ok = true;
+    }
+
     void GeomPairer::frameEnded()
     {
+        m_haveFrameA = m_frameFit.solve();
+        if (m_haveFrameA)
+            std::copy(m_frameFit.a, m_frameFit.a + 16, m_frameA);
+        m_frameFit.reset();
+        m_meshFit.reset();
         m_framePrims = 0;
         m_sawDisplay = false;
         m_prev.swap(m_cur);
@@ -5555,9 +5616,9 @@ namespace gsgpu
         if (geomLog() && (++m_frames % 120u) == 0u)
         {
             std::cerr << "[interp:geom] lockstep, per 120 frames: primitives in draw order " << m_inOrder << " confident "
-                      << m_confident << " ambiguous " << m_ambiguous << " unpaired " << m_unpaired << "; pairing "
+                      << m_confident << " ambiguous " << m_ambiguous << " unpaired " << m_unpaired << " (corners placed by camera fit " << m_fitted << "); pairing "
                       << m_ms / 120.0 << " ms a frame" << std::endl;
-            m_inOrder = m_confident = m_ambiguous = m_unpaired = 0;
+            m_inOrder = m_confident = m_ambiguous = m_unpaired = m_fitted = 0;
             m_ms = 0.0;
         }
     }
@@ -5593,6 +5654,7 @@ namespace gsgpu
         {
             m_stateHash = stateIdentity(state);
             m_haveD = false; // a new mesh: its own motion
+            m_meshFit.reset();
         }
         Prim cur;
         cur.key = primIdentity(m_stateHash, state, vertices, n);
@@ -5621,6 +5683,7 @@ namespace gsgpu
         static const bool s_order = std::getenv("PS2X_INTERP_GEOM_NOORDER") == nullptr;
         static const bool s_noQ = std::getenv("PS2X_INTERP_GEOM_NOQ") != nullptr;
         static const bool s_screenLerp = std::getenv("PS2X_INTERP_GEOM_SCREENLERP") != nullptr;
+        static const bool s_noFit = std::getenv("PS2X_INTERP_GEOM_NOFIT") != nullptr;
         const float t = s_t, u = 1.0f - t;
         const auto jumpTo = [&](const Prim &p)
         {
@@ -5671,6 +5734,14 @@ namespace gsgpu
                 c.dx = out[k].x - cur.x[k];
                 c.dy = out[k].y - cur.y[k];
                 c.qr = perspective ? out[k].q / cur.q[k] : 1.0f;
+                if (perspective && p.q[k] > 0.0f && cur.q[k] > 0.0f)
+                {
+                    const double w1 = 1.0 / cur.q[k], w0 = 1.0 / p.q[k];
+                    const double v[4] = {cur.x[k] * w1, cur.y[k] * w1, w1, 1.0};
+                    const double tgt[4] = {p.x[k] * w0, p.y[k] * w0, w0, p.z[k] * w0};
+                    m_meshFit.add(v, tgt);
+                    m_frameFit.add(v, tgt);
+                }
                 c.dz = static_cast<float>(out[k].z - cur.z[k]);
             }
             m_qr = perspective ? out[0].q / cur.q[0] : 1.0f;
@@ -5687,6 +5758,50 @@ namespace gsgpu
         // Only when it moved like the last pairing in this mesh: if a row of
         // ground tiles appears or goes, the order shifts by one and every tile
         // after it would pair with its neighbour.
+        // With a camera fit, where each corner was last frame if it is still
+        // geometry: during a turn or a drive the motion differs across a mesh,
+        // so the previous pairing's motion is a poor guide.
+        const double *fitA = !perspective || s_noFit ? nullptr
+                             : m_meshFit.solve()    ? m_meshFit.a
+                             : m_haveFrameA         ? m_frameA
+                                                    : nullptr;
+        float predX[3] = {}, predY[3] = {};
+        bool havePred = fitA != nullptr;
+        for (uint8_t k = 0; havePred && k < n; ++k)
+        {
+            if (!(cur.q[k] > 0.0f))
+            {
+                havePred = false;
+                break;
+            }
+            const double w1 = 1.0 / cur.q[k];
+            const double v[4] = {cur.x[k] * w1, cur.y[k] * w1, w1, 1.0};
+            double h[3];
+            for (int r = 0; r < 3; ++r)
+                h[r] = fitA[r * 4] * v[0] + fitA[r * 4 + 1] * v[1] + fitA[r * 4 + 2] * v[2] + fitA[r * 4 + 3] * v[3];
+            if (!(h[2] > 0.0))
+            {
+                havePred = false;
+                break;
+            }
+            predX[k] = static_cast<float>(h[0] / h[2]);
+            predY[k] = static_cast<float>(h[1] / h[2]);
+            if (std::fabs(predX[k] - cur.x[k]) > s_maxJump || std::fabs(predY[k] - cur.y[k]) > s_maxJump)
+                havePred = false;
+        }
+        // How far a candidate is from the prediction, and how much off is
+        // still the same piece (moving objects and fit error).
+        const auto predError = [&](const Prim &p)
+        {
+            float e = 0.0f, motion = 0.0f;
+            for (uint8_t k = 0; k < n; ++k)
+            {
+                e = std::max(e, std::max(std::fabs(p.x[k] - predX[k]), std::fabs(p.y[k] - predY[k])));
+                motion = std::max(motion, std::max(std::fabs(cur.x[k] - predX[k]), std::fabs(cur.y[k] - predY[k])));
+            }
+            return std::pair<float, float>(e, 3.0f + 0.2f * motion);
+        };
+
         int32_t order = -1;
         float orderDist = 0.0f;
         if (s_order && m_lastMatch >= 0)
@@ -5701,6 +5816,33 @@ namespace gsgpu
                 {
                     const float dx = p.x[0] - cur.x[0], dy = p.y[0] - cur.y[0];
                     orderDist = dx * dx + dy * dy;
+                    if (havePred && geomLog())
+                    {
+                        // Diagnostics: prediction error against the draw-order
+                        // candidate, in px, and the motion it predicted.
+                        static uint64_t s_hist[6] = {}, s_n = 0;
+                        const auto [e, tol] = predError(p);
+                        const float edges[5] = {1.f, 3.f, 8.f, 20.f, 50.f};
+                        int b = 0;
+                        while (b < 5 && e > edges[b])
+                            ++b;
+                        ++s_hist[b];
+                        if ((++s_n % 2000000u) == 0u)
+                        {
+                            std::cerr << "[interp:geom] fit error px <1 " << s_hist[0] << " <3 " << s_hist[1] << " <8 "
+                                      << s_hist[2] << " <20 " << s_hist[3] << " <50 " << s_hist[4] << " more " << s_hist[5]
+                                      << " (example e " << e << " tol " << tol << " cur " << cur.x[0] << "," << cur.y[0]
+                                      << " cand " << p.x[0] << "," << p.y[0] << " pred " << predX[0] << "," << predY[0]
+                                      << " q " << cur.q[0] << ")" << std::endl;
+                            std::fill(s_hist, s_hist + 6, 0);
+                        }
+                    }
+                    if (havePred && predError(p).first <= predError(p).second)
+                    {
+                        blend(static_cast<int32_t>(k));
+                        ++m_inOrder;
+                        return true;
+                    }
                     if (m_haveD)
                     {
                         const float ex = cur.x[0] - p.x[0] - m_dx, ey = cur.y[0] - p.y[0] - m_dy;
@@ -5724,9 +5866,11 @@ namespace gsgpu
         // the 2x2 cells nearest the point, and how near the runner-up is.
         int32_t best = -1;
         float bestDist = 0.0f, secondDist = -1.0f;
-        const int32_t cx = lsCell(cur.x[0]), cy = lsCell(cur.y[0]);
-        const int32_t sx = (cur.x[0] - static_cast<float>(cx) * kLsCell) < kLsCell * 0.5f ? -1 : 1;
-        const int32_t sy = (cur.y[0] - static_cast<float>(cy) * kLsCell) < kLsCell * 0.5f ? -1 : 1;
+        // Searched around the predicted spot when there is one.
+        const float ox0 = havePred ? predX[0] : cur.x[0], oy0 = havePred ? predY[0] : cur.y[0];
+        const int32_t cx = lsCell(ox0), cy = lsCell(oy0);
+        const int32_t sx = (ox0 - static_cast<float>(cx) * kLsCell) < kLsCell * 0.5f ? -1 : 1;
+        const int32_t sy = (oy0 - static_cast<float>(cy) * kLsCell) < kLsCell * 0.5f ? -1 : 1;
         for (int32_t oy = 0; oy <= 1; ++oy)
             for (int32_t ox = 0; ox <= 1; ++ox)
             {
@@ -5739,7 +5883,7 @@ namespace gsgpu
                     if (p.key != cur.key || m_used[static_cast<size_t>(k)] != 0u)
                         continue;
                     ++found;
-                    const float dx = p.x[0] - cur.x[0], dy = p.y[0] - cur.y[0];
+                    const float dx = p.x[0] - ox0, dy = p.y[0] - oy0;
                     const float d = dx * dx + dy * dy;
                     if (best < 0 || d < bestDist)
                     {
@@ -5753,13 +5897,24 @@ namespace gsgpu
             }
         // A mesh's first primitive: draw order, unless it is clearly farther
         // than the nearest twin.
+        if (order >= 0 && havePred)
+        {
+            const Prim &o = m_prev[static_cast<size_t>(order)];
+            orderDist = (o.x[0] - ox0) * (o.x[0] - ox0) + (o.y[0] - oy0) * (o.y[0] - oy0);
+        }
         if (order >= 0 && (best < 0 || order == best || orderDist <= bestDist * 4.0f + 16.0f))
         {
             blend(order);
             ++m_inOrder;
             return true;
         }
-        const bool confident = best >= 0 && (secondDist < 0.0f || secondDist > bestDist * 4.0f + 16.0f);
+        bool confident = best >= 0 && (secondDist < 0.0f || secondDist > bestDist * 4.0f + 16.0f);
+        if (havePred && best >= 0 && !confident)
+        {
+            // Twins a tile apart: the one where the camera says it was.
+            const auto [e, tol] = predError(m_prev[static_cast<size_t>(best)]);
+            confident = e <= tol && secondDist > tol * tol;
+        }
         if (confident && jumpTo(m_prev[static_cast<size_t>(best)]) <= s_maxJump)
         {
             blend(best);
@@ -5774,7 +5929,8 @@ namespace gsgpu
             ++m_unpaired;
         bool moved = false;
         // PS2X_INTERP_GEOM_TINT: unpaired pieces show red in the in-between
-        // frame (green where their corners follow a paired neighbour).
+        // frame (green where their corners follow a paired neighbour, blue
+        // where the camera fit places them).
         static const bool s_tint = std::getenv("PS2X_INTERP_GEOM_TINT") != nullptr;
         for (uint8_t k = 0; k < n; ++k)
         {
@@ -5799,6 +5955,42 @@ namespace gsgpu
                     out[k].q = cur.q[k] * c.qr;
                     out[k].s = vertices[k].s * c.qr;
                     out[k].t = vertices[k].t * c.qr;
+                }
+                moved = true;
+            }
+            else if (const double *a = !perspective || s_noFit || cur.q[k] <= 0.0f ? nullptr
+                                       : m_meshFit.solve() ? m_meshFit.a
+                                       : m_haveFrameA     ? m_frameA
+                                                          : nullptr;
+                     a != nullptr && [&]()
+                     {
+                         // Where the camera's motion puts this corner last frame,
+                         // then the same world-space halfway as a pairing.
+                         const double w1 = 1.0 / cur.q[k];
+                         const double v[4] = {cur.x[k] * w1, cur.y[k] * w1, w1, 1.0};
+                         double prev[4];
+                         for (int r = 0; r < 4; ++r)
+                             prev[r] = a[r * 4] * v[0] + a[r * 4 + 1] * v[1] + a[r * 4 + 2] * v[2] + a[r * 4 + 3] * v[3];
+                         const double w0 = prev[2];
+                         if (!(w0 > 0.0) || std::fabs(prev[0] / w0 - cur.x[k]) > s_maxJump ||
+                             std::fabs(prev[1] / w0 - cur.y[k]) > s_maxJump)
+                             return false;
+                         const double w = w0 * u + w1 * t;
+                         out[k].x = static_cast<float>((prev[0] * u + cur.x[k] * w1 * t) / w);
+                         out[k].y = static_cast<float>((prev[1] * u + cur.y[k] * w1 * t) / w);
+                         out[k].z = (prev[3] * u + cur.z[k] * w1 * t) / w;
+                         const float q = static_cast<float>(1.0 / w);
+                         out[k].s = vertices[k].s / cur.q[k] * q;
+                         out[k].t = vertices[k].t / cur.q[k] * q;
+                         out[k].q = q;
+                         return true;
+                     }())
+            {
+                ++m_fitted;
+                if (s_tint)
+                {
+                    out[k].r = 0u; // blue: placed by the camera fit
+                    out[k].b = 255u;
                 }
                 moved = true;
             }

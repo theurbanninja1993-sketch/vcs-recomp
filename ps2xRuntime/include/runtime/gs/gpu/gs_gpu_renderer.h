@@ -80,8 +80,24 @@ namespace gsgpu
             float dz = 0.0f;
         };
         float m_qr = 1.0f; // the mesh's last pairing's q ratio
+        // Camera motion from paired perspective corners: for still geometry,
+        // the previous frame's (x*w, y*w, w, z*w) is a linear map of this
+        // frame's (x*w, y*w, w, 1). Fitted per mesh (and per frame as a
+        // fallback), it places corners that have no pairing.
+        struct CamFit
+        {
+            double n[16] = {}, b[16] = {}, a[16] = {};
+            uint32_t count = 0, solvedAt = 0;
+            bool ok = false;
+            void reset() { *this = CamFit{}; }
+            void add(const double v[4], const double target[4]);
+            bool solve();
+        };
+        CamFit m_meshFit, m_frameFit;
+        double m_frameA[16] = {};
+        bool m_haveFrameA = false;
         std::vector<Corner> m_corners;
-        uint64_t m_inOrder = 0;
+        uint64_t m_inOrder = 0, m_fitted = 0;
         uint64_t m_confident = 0, m_ambiguous = 0, m_unpaired = 0, m_frames = 0;
         double m_ms = 0.0;
     };

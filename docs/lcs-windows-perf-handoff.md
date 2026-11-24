@@ -52,6 +52,16 @@ smeared diagonally (a re-cut near-ground piece). Unpaired corners now also
 take the paired corner's q ratio and depth change (or the mesh's), so their
 perspective texture moves with them. Not yet checked by the owner.
 
+Sixth follow-up: owner's TINT captures show the road behind the car red (mesh-
+shift fallback) most of the time while driving. Added a per-mesh (and per-frame
+fallback) least-squares camera fit: for still geometry, previous (x*w, y*w, w,
+z*w) is linear in current (x*w, y*w, w, 1). Used to (a) place unpaired
+perspective corners (blue in TINT), (b) additionally accept draw-order
+candidates near the prediction, (c) centre the cell search and break twin ties.
+Fit error on draw-order pairs: mostly <8 px, tail to 50 px, so it never vetoes.
+Gentle-turn indoor run: in order 12.1M vs 11.0M, ambiguous 0.68M vs 1.6M per
+120 frames; picture rate unchanged. `PS2X_INTERP_GEOM_NOFIT=1` reverts.
+
 ## 2026-11-23 (Claude): frame interpolation by geometry (claim released, opt-in)
 
 Files: `gs_gpu_renderer.{h,cpp}`, `gs_gpu_backend.{h,cpp}`, `ps2_runtime.cpp`,
