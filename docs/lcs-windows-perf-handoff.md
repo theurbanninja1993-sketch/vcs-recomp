@@ -47,6 +47,11 @@ is off by a different amount per corner. `PS2X_INTERP_GEOM_SCREENLERP=1`
 reverts. Note: F8 host capture only writes with `PS2X_HOST_CAPTURE` set, and
 writes into the working directory.
 
+Fifth follow-up: owner captures while driving showed the road behind the car
+smeared diagonally (a re-cut near-ground piece). Unpaired corners now also
+take the paired corner's q ratio and depth change (or the mesh's), so their
+perspective texture moves with them. Not yet checked by the owner.
+
 ## 2026-11-23 (Claude): frame interpolation by geometry (claim released, opt-in)
 
 Files: `gs_gpu_renderer.{h,cpp}`, `gs_gpu_backend.{h,cpp}`, `ps2_runtime.cpp`,

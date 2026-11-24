@@ -5670,7 +5670,10 @@ namespace gsgpu
                 c.key = cornerKey(cur.x[k], cur.y[k]);
                 c.dx = out[k].x - cur.x[k];
                 c.dy = out[k].y - cur.y[k];
+                c.qr = perspective ? out[k].q / cur.q[k] : 1.0f;
+                c.dz = static_cast<float>(out[k].z - cur.z[k]);
             }
+            m_qr = perspective ? out[0].q / cur.q[0] : 1.0f;
             m_dx = cur.x[0] - p.x[0];
             m_dy = cur.y[0] - p.y[0];
             m_haveD = true;
@@ -5788,12 +5791,27 @@ namespace gsgpu
             {
                 out[k].x = cur.x[k] + c.dx;
                 out[k].y = cur.y[k] + c.dy;
+                out[k].z = cur.z[k] + double(c.dz);
+                if (perspective)
+                {
+                    // The texture's perspective moves with the corner too, or
+                    // it slides across a re-cut piece of near ground.
+                    out[k].q = cur.q[k] * c.qr;
+                    out[k].s = vertices[k].s * c.qr;
+                    out[k].t = vertices[k].t * c.qr;
+                }
                 moved = true;
             }
             else if (m_haveD)
             {
                 out[k].x = cur.x[k] - m_dx * u;
                 out[k].y = cur.y[k] - m_dy * u;
+                if (perspective)
+                {
+                    out[k].q = cur.q[k] * m_qr;
+                    out[k].s = vertices[k].s * m_qr;
+                    out[k].t = vertices[k].t * m_qr;
+                }
                 moved = true;
             }
         }

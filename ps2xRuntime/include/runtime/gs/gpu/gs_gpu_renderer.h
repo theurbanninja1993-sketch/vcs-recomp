@@ -76,7 +76,10 @@ namespace gsgpu
         {
             uint32_t key = 0; // 0 = empty
             float dx = 0.0f, dy = 0.0f;
+            float qr = 1.0f; // in-between q / this frame's q
+            float dz = 0.0f;
         };
+        float m_qr = 1.0f; // the mesh's last pairing's q ratio
         std::vector<Corner> m_corners;
         uint64_t m_inOrder = 0;
         uint64_t m_confident = 0, m_ambiguous = 0, m_unpaired = 0, m_frames = 0;
