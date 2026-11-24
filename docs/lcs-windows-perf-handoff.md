@@ -62,6 +62,13 @@ Fit error on draw-order pairs: mostly <8 px, tail to 50 px, so it never vetoes.
 Gentle-turn indoor run: in order 12.1M vs 11.0M, ambiguous 0.68M vs 1.6M per
 120 frames; picture rate unchanged. `PS2X_INTERP_GEOM_NOFIT=1` reverts.
 
+PARKED 2026-11-24 by the owner. Owner check: road behind the car is mostly blue
+(camera fit) now; a little wobble remains while moving. Next ideas if resumed:
+fit error tail (moving objects in the per-frame fit; robust/IRLS fit), clipped
+near-plane vertices, non-STQ primitives, Windows shared context, VCS, and
+removing leftover test env hooks. Default remains the host depth warp;
+lockstep stays opt-in (`PS2X_INTERP_GEOM=1`).
+
 ## 2026-11-23 (Claude): frame interpolation by geometry (claim released, opt-in)
 
 Files: `gs_gpu_renderer.{h,cpp}`, `gs_gpu_backend.{h,cpp}`, `ps2_runtime.cpp`,
