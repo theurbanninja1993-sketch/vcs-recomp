@@ -4,6 +4,29 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+## 2026-11-24 (Claude): GPS route prototype (CLAIM: `ps2xRuntime/src/lib/game_overrides.cpp`, LCS section only)
+
+Owner asked for a Definitive-Edition-style GPS. Research notes in the LCS
+workspace: `docs/gps-research.md`. Prototype: a hook on the LCS radar/map draw
+(`0x117C08`). Status: route shows on the radar (screenshot-verified, new-game
+start in Portland, `PS2X_GPS_TARGET=rel:-250,100`): 27 nodes, 457 units.
+- End nodes: the game's nearest-node lookup (`0x149A28`, type 0 = cars).
+- Route: host A* over the game's node graph, read only. The game's own search
+  (`0x147950`) returns 0 when called again right after the game's call (it
+  keeps distances in the nodes and resets them elsewhere), even with an
+  identical CPU state.
+- Drawing: route points converted with the game's radar transforms
+  (`0x118E88` world->radar, `0x118A50` radar->screen, HUD space 480x272) and
+  drawn by the host overlay (`ps2GpsOverlay`, `ps2_runtime.cpp`), clipped to
+  the radar circle. 2D drawn through the game's `0x3219C0` from the hook never
+  appeared.
+- Test harness fix: `PS2X_PAD_SCRIPT` built in zsh as `$f:cross` was mangled
+  by zsh's `:c` modifier (use `${f}`); `PS2X_PAD_SCRIPT_TRACE` now prints the
+  step count once.
+Open: waypoint placement on the pause map, route on the pause map, recompute
+when off route, VCS. Claim still held on `game_overrides.cpp` (LCS GPS) and
+`ps2_runtime.cpp` (overlay block). Local only; not pushed.
+
 ## 2026-11-24 (Claude): lockstep pairing by draw order (claim released)
 
 Files: `gs_gpu_renderer.{h,cpp}` (`GeomPairer` only). The owner saw textures and

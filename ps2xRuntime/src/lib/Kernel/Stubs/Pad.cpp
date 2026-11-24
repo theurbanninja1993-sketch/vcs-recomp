@@ -341,6 +341,12 @@ namespace ps2_stubs
                 }
                 return steps;
             }();
+            static bool s_announced = false;
+            if (!s_announced && std::getenv("PS2X_PAD_SCRIPT_TRACE"))
+            {
+                s_announced = true;
+                { const char *e = std::getenv("PS2X_PAD_SCRIPT"); std::cerr << "[pad:script] " << s_steps.size() << " steps, first call, env=" << (e ? std::string(e).substr(0, 60) : std::string("(unset)")) << std::endl; }
+            }
             if (s_steps.empty())
                 return 0u;
             static const bool useVsync = []()
@@ -1013,3 +1019,4 @@ namespace ps2_stubs
         g_padOverrideState = PadInputState{};
     }
 }
+
