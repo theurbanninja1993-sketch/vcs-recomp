@@ -40,6 +40,13 @@ primitives now blend q and rescale S/T (`PS2X_INTERP_GEOM_NOQ=1` reverts).
 Outdoor start for tests without the owner's save: empty mc0, cross every 120
 vsyncs and start every 240 until ~13400 reaches Toni by the car (~vsync 14000).
 
+Fourth follow-up: a lighter wobble remained while moving/turning. STQ corners
+are now blended in homogeneous space (x*w, y*w, z*w and w, then divided),
+which is the projection of the halfway world position; a screen-space blend
+is off by a different amount per corner. `PS2X_INTERP_GEOM_SCREENLERP=1`
+reverts. Note: F8 host capture only writes with `PS2X_HOST_CAPTURE` set, and
+writes into the working directory.
+
 ## 2026-11-23 (Claude): frame interpolation by geometry (claim released, opt-in)
 
 Files: `gs_gpu_renderer.{h,cpp}`, `gs_gpu_backend.{h,cpp}`, `ps2_runtime.cpp`,

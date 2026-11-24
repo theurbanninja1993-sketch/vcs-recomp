@@ -5620,6 +5620,7 @@ namespace gsgpu
         }();
         static const bool s_order = std::getenv("PS2X_INTERP_GEOM_NOORDER") == nullptr;
         static const bool s_noQ = std::getenv("PS2X_INTERP_GEOM_NOQ") != nullptr;
+        static const bool s_screenLerp = std::getenv("PS2X_INTERP_GEOM_SCREENLERP") != nullptr;
         const float t = s_t, u = 1.0f - t;
         const auto jumpTo = [&](const Prim &p)
         {
@@ -5645,7 +5646,22 @@ namespace gsgpu
                 // the texture across big near-camera triangles.
                 if (perspective)
                 {
-                    const float q = p.q[k] * u + cur.q[k] * t;
+                    // Halfway in the world, not on screen: screen position is
+                    // x = c + f*X/w, so x*w and w are linear in the camera's
+                    // motion; blending those and dividing gives the projected
+                    // halfway point. A straight screen-space blend is off by a
+                    // different amount at each corner of a near triangle,
+                    // which wobbles the texture while moving.
+                    const float w0 = 1.0f / p.q[k], w1 = 1.0f / cur.q[k];
+                    const bool homogeneous = !s_screenLerp && w0 > 0.0f && w1 > 0.0f;
+                    if (homogeneous)
+                    {
+                        const float w = w0 * u + w1 * t;
+                        out[k].x = (p.x[k] * w0 * u + cur.x[k] * w1 * t) / w;
+                        out[k].y = (p.y[k] * w0 * u + cur.y[k] * w1 * t) / w;
+                        out[k].z = (p.z[k] * double(w0 * u) + cur.z[k] * double(w1 * t)) / double(w);
+                    }
+                    const float q = homogeneous ? 1.0f / (w0 * u + w1 * t) : p.q[k] * u + cur.q[k] * t;
                     out[k].s = vertices[k].s / cur.q[k] * q;
                     out[k].t = vertices[k].t / cur.q[k] * q;
                     out[k].q = q;
