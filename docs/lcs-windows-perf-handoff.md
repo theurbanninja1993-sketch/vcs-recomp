@@ -32,6 +32,14 @@ have no previous-frame twin and got only a mesh-wide shift. Unpaired corners now
 take the motion of a paired corner at the exact same screen position
 (`m_corners`, 1/16 px key), else the mesh shift. Needs the owner's check.
 
+Third follow-up (owner: PS1-like texture wobble behind the car and at Toni's
+feet). A tinted capture (`PS2X_INTERP_GEOM_TINT=1`: unpaired pieces red/green)
+outdoors showed almost no unpaired pixels, so the wobble is on paired
+triangles: x/y/z were blended but q (1/w) kept this frame's value. STQ
+primitives now blend q and rescale S/T (`PS2X_INTERP_GEOM_NOQ=1` reverts).
+Outdoor start for tests without the owner's save: empty mc0, cross every 120
+vsyncs and start every 240 until ~13400 reaches Toni by the car (~vsync 14000).
+
 ## 2026-11-23 (Claude): frame interpolation by geometry (claim released, opt-in)
 
 Files: `gs_gpu_renderer.{h,cpp}`, `gs_gpu_backend.{h,cpp}`, `ps2_runtime.cpp`,

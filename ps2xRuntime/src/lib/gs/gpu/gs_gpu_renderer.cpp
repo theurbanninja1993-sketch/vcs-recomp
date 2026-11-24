@@ -5602,6 +5602,7 @@ namespace gsgpu
             cur.x[k] = vertices[k].x;
             cur.y[k] = vertices[k].y;
             cur.z[k] = vertices[k].z;
+            cur.q[k] = vertices[k].q != 0.0f ? vertices[k].q : 1.0f;
         }
         m_cur.push_back(cur);
         if (!m_pairable || n == 0u)
@@ -5618,6 +5619,7 @@ namespace gsgpu
             return env ? std::clamp(static_cast<float>(std::atof(env)), 0.0f, 1.0f) : 0.5f;
         }();
         static const bool s_order = std::getenv("PS2X_INTERP_GEOM_NOORDER") == nullptr;
+        static const bool s_noQ = std::getenv("PS2X_INTERP_GEOM_NOQ") != nullptr;
         const float t = s_t, u = 1.0f - t;
         const auto jumpTo = [&](const Prim &p)
         {
@@ -5626,6 +5628,7 @@ namespace gsgpu
                 jump = std::max(jump, std::max(std::fabs(cur.x[k] - p.x[k]), std::fabs(cur.y[k] - p.y[k])));
             return jump;
         };
+        const bool perspective = state.prim.tme && !state.prim.fst && !s_noQ;
         const auto blend = [&](int32_t index)
         {
             const Prim &p = m_prev[static_cast<size_t>(index)];
@@ -5636,6 +5639,17 @@ namespace gsgpu
                 out[k].x = p.x[k] + (cur.x[k] - p.x[k]) * t;
                 out[k].y = p.y[k] + (cur.y[k] - p.y[k]) * t;
                 out[k].z = p.z[k] * double(u) + cur.z[k] * double(t);
+                // Perspective texturing (STQ): q is 1/w, so the halfway
+                // position needs the halfway q, with S and T rescaled to keep
+                // the same texel at the corner. Keeping this frame's q bends
+                // the texture across big near-camera triangles.
+                if (perspective)
+                {
+                    const float q = p.q[k] * u + cur.q[k] * t;
+                    out[k].s = vertices[k].s / cur.q[k] * q;
+                    out[k].t = vertices[k].t / cur.q[k] * q;
+                    out[k].q = q;
+                }
                 Corner &c = m_corners[cornerSlot(cur.x[k], cur.y[k])];
                 c.key = cornerKey(cur.x[k], cur.y[k]);
                 c.dx = out[k].x - cur.x[k];
@@ -5740,8 +5754,19 @@ namespace gsgpu
         else
             ++m_unpaired;
         bool moved = false;
+        // PS2X_INTERP_GEOM_TINT: unpaired pieces show red in the in-between
+        // frame (green where their corners follow a paired neighbour).
+        static const bool s_tint = std::getenv("PS2X_INTERP_GEOM_TINT") != nullptr;
         for (uint8_t k = 0; k < n; ++k)
         {
+            if (s_tint)
+            {
+                const Corner &c = m_corners[cornerSlot(cur.x[k], cur.y[k])];
+                const bool shared = c.key == cornerKey(cur.x[k], cur.y[k]);
+                out[k].r = shared ? 0u : 255u;
+                out[k].g = shared ? 255u : 0u;
+                out[k].b = 0u;
+            }
             const Corner &c = m_corners[cornerSlot(cur.x[k], cur.y[k])];
             if (c.key == cornerKey(cur.x[k], cur.y[k]))
             {

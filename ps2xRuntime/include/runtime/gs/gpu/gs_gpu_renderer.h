@@ -54,7 +54,7 @@ namespace gsgpu
         {
             uint64_t key = 0;
             uint8_t count = 0;
-            float x[3] = {}, y[3] = {};
+            float x[3] = {}, y[3] = {}, q[3] = {};
             double z[3] = {};
         };
         void frameEnded();
