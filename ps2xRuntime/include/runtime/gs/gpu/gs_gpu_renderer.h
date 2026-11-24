@@ -67,6 +67,9 @@ namespace gsgpu
         uint64_t m_stateHash = 0;
         float m_dx = 0.0f, m_dy = 0.0f; // the last confident pairing's motion in this mesh
         bool m_haveD = false;
+        std::vector<uint8_t> m_used; // m_prev entries already paired this frame
+        int32_t m_lastMatch = -1;    // m_prev index of the last pairing, for draw order
+        uint64_t m_inOrder = 0;
         uint64_t m_confident = 0, m_ambiguous = 0, m_unpaired = 0, m_frames = 0;
         double m_ms = 0.0;
     };

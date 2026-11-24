@@ -5534,11 +5534,14 @@ namespace gsgpu
             m_head[h] = static_cast<int32_t>(i);
         }
         m_haveD = false;
+        m_used.assign(m_prev.size(), 0u);
+        m_lastMatch = -1;
         if (geomLog() && (++m_frames % 120u) == 0u)
         {
-            std::cerr << "[interp:geom] lockstep, per 120 frames: primitives confident " << m_confident << " ambiguous "
-                      << m_ambiguous << " unpaired " << m_unpaired << "; pairing " << m_ms / 120.0 << " ms a frame" << std::endl;
-            m_confident = m_ambiguous = m_unpaired = 0;
+            std::cerr << "[interp:geom] lockstep, per 120 frames: primitives in draw order " << m_inOrder << " confident "
+                      << m_confident << " ambiguous " << m_ambiguous << " unpaired " << m_unpaired << "; pairing "
+                      << m_ms / 120.0 << " ms a frame" << std::endl;
+            m_inOrder = m_confident = m_ambiguous = m_unpaired = 0;
             m_ms = 0.0;
         }
     }
@@ -5598,14 +5601,58 @@ namespace gsgpu
             const char *env = std::getenv("PS2X_INTERP_GEOM_T");
             return env ? std::clamp(static_cast<float>(std::atof(env)), 0.0f, 1.0f) : 0.5f;
         }();
+        static const bool s_order = std::getenv("PS2X_INTERP_GEOM_NOORDER") == nullptr;
         const float t = s_t, u = 1.0f - t;
-        // The nearest free primitive with the same identity in the 2x2 cells
-        // nearest the point (anything within half a cell of it), and how near
-        // the runner-up is: pairing a leaf with its neighbour's card sends it
-        // across the tree for one frame. Paired entries are unlinked, so chains
-        // hold only free ones.
-        int32_t best = -1, bestPred = -1;
-        size_t bestBucket = 0;
+        const auto jumpTo = [&](const Prim &p)
+        {
+            float jump = 0.0f;
+            for (uint8_t k = 0; k < n; ++k)
+                jump = std::max(jump, std::max(std::fabs(cur.x[k] - p.x[k]), std::fabs(cur.y[k] - p.y[k])));
+            return jump;
+        };
+        const auto blend = [&](int32_t index)
+        {
+            const Prim &p = m_prev[static_cast<size_t>(index)];
+            m_used[static_cast<size_t>(index)] = 1u;
+            m_lastMatch = index;
+            for (uint8_t k = 0; k < n; ++k)
+            {
+                out[k].x = p.x[k] + (cur.x[k] - p.x[k]) * t;
+                out[k].y = p.y[k] + (cur.y[k] - p.y[k]) * t;
+                out[k].z = p.z[k] * double(u) + cur.z[k] * double(t);
+            }
+            m_dx = cur.x[0] - p.x[0];
+            m_dy = cur.y[0] - p.y[0];
+            m_haveD = true;
+        };
+
+        // The game draws a scene in nearly the same order every frame, so the
+        // primitive just after the last pairing is almost always this one's
+        // counterpart. That tells a tree's identical leaf cards apart where
+        // position can't: the nearest twin is often a neighbour's card, and
+        // pairing with it makes the card pop.
+        if (s_order && m_lastMatch >= 0)
+        {
+            const size_t end = std::min(m_prev.size(), static_cast<size_t>(m_lastMatch) + 5u);
+            for (size_t k = static_cast<size_t>(m_lastMatch) + 1u; k < end; ++k)
+            {
+                const Prim &p = m_prev[k];
+                if (m_used[k] != 0u || p.key != cur.key || p.count != n)
+                    continue;
+                if (jumpTo(p) <= s_maxJump)
+                {
+                    blend(static_cast<int32_t>(k));
+                    ++m_inOrder;
+                    return true;
+                }
+                break;
+            }
+        }
+
+        // Out of order (an object appeared, vanished or was sorted
+        // differently): the nearest free primitive with the same identity in
+        // the 2x2 cells nearest the point, and how near the runner-up is.
+        int32_t best = -1;
         float bestDist = 0.0f, secondDist = -1.0f;
         const int32_t cx = lsCell(cur.x[0]), cy = lsCell(cur.y[0]);
         const int32_t sx = (cur.x[0] - static_cast<float>(cx) * kLsCell) < kLsCell * 0.5f ? -1 : 1;
@@ -5615,12 +5662,11 @@ namespace gsgpu
             {
                 const size_t bucket = lsCellHash(cur.key, cx + ox * sx, cy + oy * sy) & m_mask;
                 uint32_t found = 0, visited = 0;
-                int32_t pred = -1;
-                for (int32_t k = m_head[bucket]; k >= 0 && found < 8u && visited < 64u; pred = k, k = m_next[static_cast<size_t>(k)])
+                for (int32_t k = m_head[bucket]; k >= 0 && found < 8u && visited < 64u; k = m_next[static_cast<size_t>(k)])
                 {
                     ++visited;
                     const Prim &p = m_prev[static_cast<size_t>(k)];
-                    if (p.key != cur.key)
+                    if (p.key != cur.key || m_used[static_cast<size_t>(k)] != 0u)
                         continue;
                     ++found;
                     const float dx = p.x[0] - cur.x[0], dy = p.y[0] - cur.y[0];
@@ -5629,8 +5675,6 @@ namespace gsgpu
                     {
                         secondDist = best < 0 ? -1.0f : bestDist;
                         best = k;
-                        bestPred = pred;
-                        bestBucket = bucket;
                         bestDist = d;
                     }
                     else if (secondDist < 0.0f || d < secondDist)
@@ -5638,33 +5682,14 @@ namespace gsgpu
                 }
             }
         const bool confident = best >= 0 && (secondDist < 0.0f || secondDist > bestDist * 4.0f + 16.0f);
-        if (confident)
+        if (confident && jumpTo(m_prev[static_cast<size_t>(best)]) <= s_maxJump)
         {
-            const Prim &p = m_prev[static_cast<size_t>(best)];
-            float jump = 0.0f;
-            for (uint8_t k = 0; k < n; ++k)
-                jump = std::max(jump, std::max(std::fabs(cur.x[k] - p.x[k]), std::fabs(cur.y[k] - p.y[k])));
-            if (jump <= s_maxJump)
-            {
-                if (bestPred < 0)
-                    m_head[bestBucket] = m_next[static_cast<size_t>(best)];
-                else
-                    m_next[static_cast<size_t>(bestPred)] = m_next[static_cast<size_t>(best)];
-                for (uint8_t k = 0; k < n; ++k)
-                {
-                    out[k].x = p.x[k] + (cur.x[k] - p.x[k]) * t;
-                    out[k].y = p.y[k] + (cur.y[k] - p.y[k]) * t;
-                    out[k].z = p.z[k] * double(u) + cur.z[k] * double(t);
-                }
-                m_dx = cur.x[0] - p.x[0];
-                m_dy = cur.y[0] - p.y[0];
-                m_haveD = true;
-                ++m_confident;
-                return true;
-            }
+            blend(best);
+            ++m_confident;
+            return true;
         }
         // Unsure or unpaired: move with the rest of its mesh (the last
-        // confident pairing in the same draw state), or stay where it is.
+        // pairing in the same draw state), or stay where it is.
         if (best >= 0)
             ++m_ambiguous;
         else

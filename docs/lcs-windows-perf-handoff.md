@@ -4,6 +4,21 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+## 2026-11-24 (Claude): lockstep pairing by draw order (claim released)
+
+Files: `gs_gpu_renderer.{h,cpp}` (`GeomPairer` only). The owner saw textures and
+geometry occasionally pop from one spot to another. Cause: about 30% of
+primitives had a same-identity twin nearby (leaf cards, tiles), so the nearest-
+position pick was ambiguous or wrong. `GeomPairer::pair` now tries the next few
+previous-frame primitives after the last pairing first (the game draws in nearly
+the same order each frame), then falls back to the cell search; paired entries
+are flagged in `m_used`. Indoor run: 98.9% paired in draw order, ambiguous 0.07%
+(was ~30%), pairing cost roughly halved, host p99 5.7 ms at 120 Hz.
+`PS2X_INTERP_GEOM_NOORDER=1` restores the old behaviour for comparison. Tried
+and dropped: searching around the mesh-motion prediction and rejecting
+"stray" pairings (made ambiguity worse). Needs an owner check outdoors and while
+driving.
+
 ## 2026-11-23 (Claude): frame interpolation by geometry (claim released, opt-in)
 
 Files: `gs_gpu_renderer.{h,cpp}`, `gs_gpu_backend.{h,cpp}`, `ps2_runtime.cpp`,
