@@ -19,6 +19,13 @@ and dropped: searching around the mesh-motion prediction and rejecting
 "stray" pairings (made ambiguity worse). Needs an owner check outdoors and while
 driving.
 
+Follow-up: the owner saw ground textures slide while running/driving (a tile row
+appearing shifts the order, so every later tile paired with its neighbour). A
+draw-order pairing is now accepted only if its motion matches the mesh's last
+pairing (within 3 px + 25%); a mesh's first primitive takes draw order only if
+it is not clearly farther than the nearest twin. Indoor stats unchanged (~98% in
+order); needs the owner's outdoor check.
+
 ## 2026-11-23 (Claude): frame interpolation by geometry (claim released, opt-in)
 
 Files: `gs_gpu_renderer.{h,cpp}`, `gs_gpu_backend.{h,cpp}`, `ps2_runtime.cpp`,

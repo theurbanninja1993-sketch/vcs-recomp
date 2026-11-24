@@ -5631,6 +5631,11 @@ namespace gsgpu
         // counterpart. That tells a tree's identical leaf cards apart where
         // position can't: the nearest twin is often a neighbour's card, and
         // pairing with it makes the card pop.
+        // Only when it moved like the last pairing in this mesh: if a row of
+        // ground tiles appears or goes, the order shifts by one and every tile
+        // after it would pair with its neighbour.
+        int32_t order = -1;
+        float orderDist = 0.0f;
         if (s_order && m_lastMatch >= 0)
         {
             const size_t end = std::min(m_prev.size(), static_cast<size_t>(m_lastMatch) + 5u);
@@ -5641,9 +5646,21 @@ namespace gsgpu
                     continue;
                 if (jumpTo(p) <= s_maxJump)
                 {
-                    blend(static_cast<int32_t>(k));
-                    ++m_inOrder;
-                    return true;
+                    const float dx = p.x[0] - cur.x[0], dy = p.y[0] - cur.y[0];
+                    orderDist = dx * dx + dy * dy;
+                    if (m_haveD)
+                    {
+                        const float ex = cur.x[0] - p.x[0] - m_dx, ey = cur.y[0] - p.y[0] - m_dy;
+                        const float tol = 3.0f + 0.25f * std::max(std::fabs(m_dx), std::fabs(m_dy));
+                        if (std::fabs(ex) <= tol && std::fabs(ey) <= tol)
+                        {
+                            blend(static_cast<int32_t>(k));
+                            ++m_inOrder;
+                            return true;
+                        }
+                    }
+                    else
+                        order = static_cast<int32_t>(k); // checked against the nearest below
                 }
                 break;
             }
@@ -5681,6 +5698,14 @@ namespace gsgpu
                         secondDist = d;
                 }
             }
+        // A mesh's first primitive: draw order, unless it is clearly farther
+        // than the nearest twin.
+        if (order >= 0 && (best < 0 || order == best || orderDist <= bestDist * 4.0f + 16.0f))
+        {
+            blend(order);
+            ++m_inOrder;
+            return true;
+        }
         const bool confident = best >= 0 && (secondDist < 0.0f || secondDist > bestDist * 4.0f + 16.0f);
         if (confident && jumpTo(m_prev[static_cast<size_t>(best)]) <= s_maxJump)
         {
