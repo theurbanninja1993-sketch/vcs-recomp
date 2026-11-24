@@ -4,6 +4,26 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+## 2026-11-23 (Claude): frame interpolation by geometry (claim released, opt-in)
+
+Files: `gs_gpu_renderer.{h,cpp}`, `gs_gpu_backend.{h,cpp}`, `ps2_runtime.cpp`,
+`ps2_host_interp.cpp`. Commits `8848c01` (depth-reprojection experiment, kept for
+reference), `2f4772b` (worker replay), `8e03ca0` (lockstep). Not pushed.
+
+- `PS2X_INTERP_GEOM=1` (with `PS2X_FRAME_RATE>60`): after dreamcomp, each GS batch is
+  drawn twice - real, and with every primitive halfway to its position in the previous
+  frame into shadow copies of the targets. Pairing (`gsgpu::GeomPairer`) runs on a
+  thread between the GS front end and the render thread. Host shows previous /
+  in-between / newest picture (half a game frame of extra latency; exact at 120 Hz).
+- Measured on Linux indoors: game rate unchanged (48-53/s), host p99 6.2 ms, ~half of
+  host frames in-between. Not yet measured: outdoors (foliage pairing), Windows (needs
+  the shared GL context), VCS, driving.
+- `PS2X_INTERP_GEOM=2`: the worker replay (correct but 40-50 ms a frame, too slow).
+- Default interpolation path unchanged (host depth warp).
+- Pitfalls found: the overlay-mask passes change GL state right after each draw; the
+  compose's texture units are bound before `interpPair`; sampling a shared texture
+  before its fence stalls the host.
+
 ## 2026-11-22 (Claude): fixes for the RecompLauncher Windows reports (claim released)
 
 From the 10 player reports (5 x "stuck at 30 / 60 but feels like 30", incl.
