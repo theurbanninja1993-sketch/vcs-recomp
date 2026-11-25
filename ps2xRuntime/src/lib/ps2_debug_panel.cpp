@@ -2784,7 +2784,7 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
         const float footerH = ImGui::GetFrameHeightWithSpacing() * 2.0f + style.ItemSpacing.y * 2.0f + 4.0f;
         ImGui::PushItemWidth(columnW * 0.5f);
         // L1 / R1 switch tabs.
-        constexpr int kSettingsTabs = 4;
+        constexpr int kSettingsTabs = 5;
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false))
             m_settingsTabRequest = (m_settingsTab + kSettingsTabs - 1) % kSettingsTabs;
         else if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false))
@@ -3194,12 +3194,6 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 }
                 ImGui::TextDisabled("Mouse wheel cycles weapons. Left Alt releases the mouse.");
 
-                ImGui::SeparatorText("Aiming");
-                changed |= ImGui::Checkbox("Free aim", &settings.freeAim);
-                ImGui::TextDisabled("On foot with a gun, the aim button aims where the camera looks (crosshair)\n"
-                                    "instead of locking on. Keyboard/mouse and the Modern/Custom gamepad layouts;\n"
-                                    "the Classic layout keeps the PS2 lock-on. The sniper rifle keeps its scope.");
-
                 ImGui::SeparatorText("Mouse");
                 changed |= ImGui::SliderFloat("Sensitivity", &settings.mouseSensitivity, 0.05f, 5.0f, "%.2f",
                                               ImGuiSliderFlags_Logarithmic);
@@ -3214,9 +3208,27 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 m_captureAction = -1;
             }
 
-            if (ImGui::BeginTabItem("Mods", nullptr, tabFlags(2)))
+            if (ImGui::BeginTabItem("Gameplay Enhancements", nullptr, tabFlags(2)))
             {
                 m_settingsTab = 2;
+                ImGui::BeginChild("gameplay-scroll", ImVec2(0.0f, -footerH));
+                ImGui::SeparatorText("Aiming");
+                changed |= ImGui::Checkbox("Free aim", &settings.freeAim);
+                ImGui::TextDisabled("On foot with a gun, the aim button aims where the camera looks (crosshair)\n"
+                                    "instead of locking on. Keyboard/mouse and the Modern/Custom gamepad layouts;\n"
+                                    "the Classic layout keeps the PS2 lock-on. The sniper rifle keeps its scope.");
+
+                ImGui::SeparatorText("Navigation");
+                changed |= ImGui::Checkbox("GPS route", &settings.gpsRoute);
+                ImGui::TextDisabled("In a vehicle, the radar shows the road route to the mission marker.\n"
+                                    "Liberty City Stories for now.");
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("Mods", nullptr, tabFlags(3)))
+            {
+                m_settingsTab = 3;
                 ImGui::BeginChild("mods-scroll", ImVec2(0.0f, -footerH));
                 ImGui::TextWrapped("Put each mod in its own folder inside the mods folder. PCSX2 texture packs "
                                    "for SLUS-21590 work as they are.");
@@ -3308,9 +3320,9 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Achievements", nullptr, tabFlags(3)))
+            if (ImGui::BeginTabItem("Achievements", nullptr, tabFlags(4)))
             {
-                m_settingsTab = 3;
+                m_settingsTab = 4;
                 ImGui::BeginChild("achievements-scroll", ImVec2(0.0f, -footerH));
                 drawAchievementsTab(runtime);
                 ImGui::EndChild();

@@ -137,6 +137,9 @@ struct PS2HostSettings
     // aim trigger on the Modern/Custom pad layouts) aims where the camera
     // looks, with a crosshair, instead of locking on (the PS2's R1).
     bool freeAim = true;
+    // GPS (LCS for now): in a vehicle, a route to the mission marker on the
+    // radar, drawn in the game's colour (Gameplay Enhancements tab).
+    bool gpsRoute = true;
 
     bool musicStation = true;          // play the music folder as a radio station (VCS: the unused 10th station slot)
     float musicStationVolume = 0.8f;

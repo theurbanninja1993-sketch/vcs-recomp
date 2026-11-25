@@ -4,7 +4,7 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-## 2026-11-24 (Claude): GPS route prototype (CLAIM: `ps2xRuntime/src/lib/game_overrides.cpp`, LCS section only)
+## 2026-11-24 (Claude): GPS route prototype (CLAIM: `ps2xRuntime/src/lib/game_overrides.cpp`, LCS section only; 2026-11-25 also `ps2_debug_panel.cpp` settings tabs, `ps2_host_settings.{h,cpp}` gps key)
 
 Owner asked for a Definitive-Edition-style GPS. Research notes in the LCS
 workspace: `docs/gps-research.md`. Prototype: a hook on the LCS radar/map draw

@@ -3114,6 +3114,15 @@ namespace
                 g.envTarget = std::sscanf(s.c_str(), "%f,%f,%f", &g.envPos[0], &g.envPos[1], &g.envPos[2]) >= 2;
             }
         }
+        if (!g.envTarget && !ps2HostSettings().gpsRoute)
+        {
+            if (!g.route.empty())
+            {
+                g.route.clear();
+                lcsPublishGps(GpsOverlay{});
+            }
+            return;
+        }
         // Only the HUD radar: not the pause map (0x634760 set while it draws).
         if (rdram[0x00634760u] != 0u)
             return;
@@ -4561,8 +4570,8 @@ namespace
             if (g_lcsOrigVBlankCounter && runtime.replaceFunction(0x002D92B0u, &lcsVBlankCounter60))
                 g_ps2Fps60Available.store(true, std::memory_order_relaxed);
         }
-        // GPS (experimental): PS2X_GPS=1, or PS2X_GPS_TARGET for testing.
-        if (std::getenv("PS2X_GPS") || std::getenv("PS2X_GPS_TARGET"))
+        // GPS: the "GPS route" setting (Gameplay Enhancements) is read each
+        // frame in the hook; PS2X_GPS_TARGET forces a target for testing.
         {
             // After the radar draw (0x117C08, from the HUD at 0x23F438 and the
             // pause map); PS2X_GPS_HOOK=0x... picks another function.
