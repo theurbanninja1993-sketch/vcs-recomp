@@ -2725,6 +2725,7 @@ namespace
         float routedTo[3] = {};                  // target of the current route
         std::vector<std::array<float, 4>> route; // road node positions, lanes of the link into it
         uint32_t frames = 0, lastSearch = 0;
+        uint32_t blank = 0;   // frames in a row without a vehicle or a marker
         bool onRoute = false; // the player is on the current route (by its first segments)
         // The marker's entrance once seen from close by: kept for that
         // marker so the end does not flip as collision streams.
@@ -3157,14 +3158,20 @@ namespace
         // The radar pass may run before or after this one, so the line is
         // taken here once it is there, not cleared up front.
         // A frame without a radar pass keeps the previous line (the radar is
-        // not drawn every HUD frame); it goes stale after a quarter second.
+        // not drawn every HUD frame) for up to 8 frames, then is dropped
+        // (counted in game frames, so a stall while streaming does not
+        // blank it).
+        static uint32_t s_missed = 0;
         std::lock_guard<std::mutex> lock(g_gpsOverlayMutex);
         GpsQueued &next = g_gpsQueue[(g_gpsQueueHead + 1u) % g_gpsQueue.size()];
         if (g_gpsPendingSet)
         {
             next.overlay = std::move(g_gpsPending);
             g_gpsPendingSet = false;
+            s_missed = 0;
         }
+        else if (++s_missed > 8u)
+            next.overlay = GpsOverlay{};
         else
             next.overlay = g_gpsQueue[g_gpsQueueHead % g_gpsQueue.size()].overlay;
         next.hidden = hidden;
@@ -3207,11 +3214,21 @@ namespace
         // Driving only (0x107278 = the player's vehicle or 0).
         const uint32_t vehicle = lcsCallGuest(rdram, ctx, runtime, 0x00107278u, sp, {});
         const uint32_t playerPos = lcsCallGuest(rdram, ctx, runtime, 0x00107408u, sp, {});
-        if (vehicle == 0u || playerPos == 0u || playerPos >= PS2_RAM_SIZE - 16u)
+        // A frame or two without a vehicle or a marker (both can read empty
+        // for a moment) keeps the line: it is dropped after 6 in a row.
+        const auto blank = [&]()
         {
-            g.haveTarget = false;
+            if (std::getenv("PS2X_GPS_LOG") && g.blank == 0u)
+                std::cerr << "[gps] blank frame: vehicle 0x" << std::hex << vehicle << std::dec << " target "
+                          << g.haveTarget << std::endl;
+            if (++g.blank < 6u)
+                return; // the HUD hook holds the previous line
             g.route.clear();
             lcsPublishGps(GpsOverlay{});
+        };
+        if (vehicle == 0u || playerPos == 0u || playerPos >= PS2_RAM_SIZE - 16u)
+        {
+            blank();
             *ctx = saved;
             return;
         }
@@ -3260,13 +3277,20 @@ namespace
             }
         }
         // Arrived (or nothing to go to): no route.
-        if (!g.haveTarget || std::hypot(g.target[0] - player[0], g.target[1] - player[1]) < 25.0f)
+        if (!g.haveTarget)
+        {
+            blank();
+            *ctx = saved;
+            return;
+        }
+        if (std::hypot(g.target[0] - player[0], g.target[1] - player[1]) < 25.0f)
         {
             g.route.clear();
             lcsPublishGps(GpsOverlay{});
             *ctx = saved;
             return;
         }
+        g.blank = 0;
         // Search again twice a second, and at once for a new or moved target.
         // Where the player is on the route: the projection onto the nearest
         // of its first segments. Nodes already passed are dropped, so a new
@@ -4725,7 +4749,7 @@ bool ps2GpsOverlay(std::vector<std::array<float, 3>> &points, float circle[3], u
 {
     std::lock_guard<std::mutex> lock(g_gpsOverlayMutex);
     if (g_gpsOverlayHidden || g_gpsOverlay.points.size() < 2u ||
-        std::chrono::steady_clock::now() - g_gpsOverlay.stamp > std::chrono::milliseconds(250))
+        std::chrono::steady_clock::now() - g_gpsOverlay.stamp > std::chrono::seconds(2))
         return false;
     points = g_gpsOverlay.points;
     std::copy(g_gpsOverlay.circle, g_gpsOverlay.circle + 3, circle);
