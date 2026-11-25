@@ -3153,14 +3153,18 @@ namespace
         std::memcpy(&item, rdram + 0x003D9C58u, 2);
         std::memcpy(&counter, rdram + 0x003D9B6Cu, 4);
         const bool hidden = item == 8 && (counter & 8u) == 0u;
-        g_gpsPendingSet = false;
         g_lcsOrigHudDraw(rdram, ctx, runtime);
+        // The radar pass may run before or after this one, so the line is
+        // taken here once it is there, not cleared up front.
         // A frame without a radar pass keeps the previous line (the radar is
         // not drawn every HUD frame); it goes stale after a quarter second.
         std::lock_guard<std::mutex> lock(g_gpsOverlayMutex);
         GpsQueued &next = g_gpsQueue[(g_gpsQueueHead + 1u) % g_gpsQueue.size()];
         if (g_gpsPendingSet)
+        {
             next.overlay = std::move(g_gpsPending);
+            g_gpsPendingSet = false;
+        }
         else
             next.overlay = g_gpsQueue[g_gpsQueueHead % g_gpsQueue.size()].overlay;
         next.hidden = hidden;
