@@ -3443,6 +3443,26 @@ namespace
             prev = cur;
         }
         static const bool s_log = std::getenv("PS2X_GPS_LOG") != nullptr;
+        if (s_log)
+        {
+            // Sudden changes in the drawn line: its start jumping or its
+            // length changing by half from one frame to the next.
+            static std::array<float, 3> s_first{};
+            static size_t s_count = 0;
+            if (!o.points.empty() && s_count >= 2u &&
+                (std::hypot(o.points[0][0] - s_first[0], o.points[0][1] - s_first[1]) > 4.0f ||
+                 o.points.size() * 2u < s_count || o.points.size() > s_count * 2u))
+                std::cerr << "[gps] line jump: points " << s_count << " -> " << o.points.size() << ", start ("
+                          << s_first[0] << "," << s_first[1] << ") -> (" << o.points[0][0] << "," << o.points[0][1]
+                          << "), route " << g.route.size() << " onRoute " << g.onRoute << " (queue " << g_gpsQueueHead
+                          << ")" << std::endl;
+            if (!o.points.empty())
+                s_first = o.points[0];
+            s_count = o.points.size();
+        }
+        if (s_log && o.points.size() < 2u)
+            std::cerr << "[gps] empty line: route " << g.route.size() << " line " << line.size() << " radar "
+                      << radar.size() << " (queue " << g_gpsQueueHead << ")" << std::endl;
         if (s_log && (g.frames % 60u) == 0u)
             std::cerr << "[gps] frame " << g.frames << " vehicle 0x" << std::hex << vehicle << std::dec << " blip "
                       << g.blip << " route " << g.route.size() << " line " << line.size() << " points "
@@ -4748,8 +4768,17 @@ PS2_REGISTER_GAME_OVERRIDE("GTA Liberty City Stories (SLUS_214.23)", "SLUS_214.2
 bool ps2GpsOverlay(std::vector<std::array<float, 3>> &points, float circle[3], uint8_t color[4])
 {
     std::lock_guard<std::mutex> lock(g_gpsOverlayMutex);
-    if (g_gpsOverlayHidden || g_gpsOverlay.points.size() < 2u ||
-        std::chrono::steady_clock::now() - g_gpsOverlay.stamp > std::chrono::seconds(2))
+    const bool stale = std::chrono::steady_clock::now() - g_gpsOverlay.stamp > std::chrono::seconds(2);
+    if (std::getenv("PS2X_GPS_LOG"))
+    {
+        static int s_last = -1;
+        const int state = g_gpsOverlayHidden ? 1 : g_gpsOverlay.points.size() < 2u ? 2 : stale ? 3 : 0;
+        if (state != s_last)
+            std::cerr << "[gps] host overlay " << (state == 0 ? "shown" : state == 1 ? "flash-hidden" : state == 2 ? "empty" : "stale")
+                      << " (queue " << g_gpsQueueHead << ")" << std::endl;
+        s_last = state;
+    }
+    if (g_gpsOverlayHidden || g_gpsOverlay.points.size() < 2u || stale)
         return false;
     points = g_gpsOverlay.points;
     std::copy(g_gpsOverlay.circle, g_gpsOverlay.circle + 3, circle);
