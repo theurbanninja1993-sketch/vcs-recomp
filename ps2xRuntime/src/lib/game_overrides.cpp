@@ -3098,25 +3098,30 @@ namespace
         g_gpsOverlay = std::move(o);
     }
 
-    // The HUD draw (CHud::Draw, 0x23F438) calls the radar draw; while the
-    // game flashes the radar (the first mission's tutorial) it skips it on
-    // alternate blinks. A HUD frame without a radar draw hides the line, so
-    // it blinks with the radar.
+    // The radar flash (the first mission's tutorial): CHud::Draw (0x23F438,
+    // at 0x241E24) skips the radar while the flashed item (int16 0x3D9C58)
+    // is 8 (the radar) and bit 3 of the frame counter (0x3D9B6C) is clear.
+    // The line follows the same rule, from the HUD draw hook.
     PS2Runtime::RecompiledFunction g_lcsOrigHudDraw = nullptr;
-    bool g_lcsRadarDrawnThisHud = false;
-    void lcsPublishGps(GpsOverlay &&o);
+    std::atomic<bool> g_lcsGpsFlashHidden{false};
     void lcsHudDrawGps(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        g_lcsRadarDrawnThisHud = false;
+        // The picture on screen is a few frames older than the game state, so
+        // the blink is delayed 3 game frames (measured: 2/24 captured frames
+        // out of step vs 7/24 undelayed). PS2X_GPS_FLASH_LEAD overrides.
+        static const int s_lead = std::getenv("PS2X_GPS_FLASH_LEAD") ? std::atoi(std::getenv("PS2X_GPS_FLASH_LEAD")) : -3;
+        int16_t item = 0;
+        uint32_t counter = 0;
+        std::memcpy(&item, rdram + 0x003D9C58u, 2);
+        std::memcpy(&counter, rdram + 0x003D9B6Cu, 4);
+        g_lcsGpsFlashHidden.store(item == 8 && ((counter + static_cast<uint32_t>(s_lead)) & 8u) == 0u,
+                                  std::memory_order_relaxed);
         g_lcsOrigHudDraw(rdram, ctx, runtime);
-        if (!g_lcsRadarDrawnThisHud)
-            lcsPublishGps(GpsOverlay{});
     }
 
     void lcsRadarDrawGps(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         g_lcsOrigRadarDraw(rdram, ctx, runtime);
-        g_lcsRadarDrawnThisHud = true;
         LcsGps &g = g_lcsGps;
         if (!g.parsed)
         {
@@ -4615,7 +4620,7 @@ PS2_REGISTER_GAME_OVERRIDE("GTA Liberty City Stories (SLUS_214.23)", "SLUS_214.2
 bool ps2GpsOverlay(std::vector<std::array<float, 3>> &points, float circle[3], uint8_t color[4])
 {
     std::lock_guard<std::mutex> lock(g_gpsOverlayMutex);
-    if (g_gpsOverlay.points.size() < 2u ||
+    if (g_lcsGpsFlashHidden.load(std::memory_order_relaxed) || g_gpsOverlay.points.size() < 2u ||
         std::chrono::steady_clock::now() - g_gpsOverlay.stamp > std::chrono::milliseconds(250))
         return false;
     points = g_gpsOverlay.points;
