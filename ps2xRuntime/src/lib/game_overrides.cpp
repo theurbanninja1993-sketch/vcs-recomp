@@ -2548,8 +2548,11 @@ namespace
         g_vcsOrigVBlankCounter(rdram, ctx, runtime);
     }
 
+    void gpsInstallHooks(PS2Runtime &runtime, bool vcs); // GPS route (defined with the LCS overrides)
+
     void applyGtaVcsUs(PS2Runtime &runtime)
     {
+        gpsInstallHooks(runtime, true);
         {
             const auto handler = runtime.lookupFunction(0x00370300u);
             if (handler != &vcsVBlankCounter60)
@@ -2733,6 +2736,53 @@ namespace
         int32_t endNode = -1;
     } g_lcsGps;
 
+    // The GPS runs on LCS and VCS (same engine, different builds). Per game:
+    // the road graph's layout (CPathFind). LCS: object at *(0x3D0314),
+    // nodes 0x14 bytes (int16 x/y/z /8 at +4, first link int16 +0xC, link
+    // count +0x10 & 0xF), links u16 at *(paths+8), car nodes *(paths+0x18),
+    // lanes via u16 per link at *(paths+0x10) into 12-byte car links at
+    // *(paths+4), lanes byte +8. VCS (SLUS_215.90): object at *(0x487490)
+    // (0x268880, its FindNodeClosestToCoors, is passed it), nodes 10 bytes
+    // (int16 x/y /8 at +0/+2, int8 z at +4 (whole units, below zero
+    // offset by -100), first link int16 +6, link count +8 & 0xF), links u16
+    // at *(paths+0x7BA0), car nodes *(paths+0x10) (all nodes +0xC), lanes
+    // via u16 per link at *(paths+8) into 4-byte car links at *(paths+4),
+    // lanes byte +2. Notes: docs/gps-research.md (LCS workspace).
+    struct GpsLayout
+    {
+        bool vcs;
+        uint32_t pathsPtr, nodeSize, linksOff, carCountOff, linkToCarOff, carLinkSize, lanesByte;
+    };
+    constexpr GpsLayout kGpsLcs{false, 0x003D0314u, 0x14u, 0x8u, 0x18u, 0x10u, 12u, 8u};
+    constexpr GpsLayout kGpsVcs{true, 0x00487490u, 10u, 0x7BA0u, 0x10u, 0x8u, 4u, 2u};
+    const GpsLayout *g_gps = &kGpsLcs;
+
+    void gpsNodePos(const uint8_t *rdram, uint32_t nodes, int32_t n, float out[3])
+    {
+        const uint8_t *e = rdram + nodes + static_cast<uint32_t>(n) * g_gps->nodeSize;
+        int16_t p[3] = {};
+        if (g_gps->vcs)
+        {
+            std::memcpy(p, e, 4);
+            const int8_t z = static_cast<int8_t>(e[4]);
+            out[2] = z >= 0 ? static_cast<float>(z) : static_cast<float>(z) - 100.0f;
+        }
+        else
+        {
+            std::memcpy(p, e + 4, 6);
+            out[2] = p[2] * 0.125f;
+        }
+        out[0] = p[0] * 0.125f;
+        out[1] = p[1] * 0.125f;
+    }
+    // First link index and link count of node n.
+    void gpsNodeLinks(const uint8_t *rdram, uint32_t nodes, int32_t n, int16_t &first, int &count)
+    {
+        const uint8_t *e = rdram + nodes + static_cast<uint32_t>(n) * g_gps->nodeSize;
+        std::memcpy(&first, e + (g_gps->vcs ? 6 : 0xC), 2);
+        count = e[g_gps->vcs ? 8 : 0x10] & 0xF;
+    }
+
     // The mission marker: radar blips are 75 entries of 0x50 bytes at
     // 0x3F6360 (0x117C08's loop): +0x4 type (1 car, 2 ped, 3 object, 4/5
     // coordinate, 6 pickup), +0x8 entity handle, +0xC position (coordinate
@@ -2746,6 +2796,59 @@ namespace
     bool lcsBlipPosition(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp, int32_t i,
                          uint32_t playerVehicle, float out[3])
     {
+        if (g_gps->vcs)
+        {
+            // VCS: the blips are in the radar object (*(0x48F548), as the
+            // HUD passes it to the radar draw 0x113418), 75 entries of 0x30
+            // bytes at +0x280: +0x0 colour, +0x4 type (as LCS), +0x8 handle,
+            // +0x10 position, +0x20 a 64-bit flags word (bit 0 hidden, bit
+            // 2 in use, bits 5-7 display: 2/3 on the radar), +0x29 sprite
+            // (0 = plain marker). Entities (0x111C30): cars 0x4717D0 with
+            // pool *(0x487A98), peds 0x471788 with *(0x487A94) (their
+            // vehicle at +0x480 when 0x219D50 says they are in one: read
+            // here as a vehicle pointer there), objects 0x471818 with
+            // *(0x487AA4); position at entity+0x30.
+            uint32_t radar = 0;
+            std::memcpy(&radar, rdram + 0x0048F548u, 4);
+            if (radar == 0u || radar >= PS2_RAM_SIZE - 0x1000u)
+                return false;
+            const uint8_t *v = rdram + radar + 0x280u + static_cast<uint32_t>(i) * 0x30u;
+            uint64_t flags = 0;
+            std::memcpy(&flags, v + 0x20, 8);
+            const uint32_t display = static_cast<uint32_t>(flags >> 5) & 7u;
+            if ((flags & 4u) == 0u || (flags & 1u) != 0u || (display != 2u && display != 3u) || v[0x29] != 0u)
+                return false;
+            uint32_t type = 0, handle = 0;
+            std::memcpy(&type, v + 4, 4);
+            std::memcpy(&handle, v + 8, 4);
+            if (type == 4u || type == 5u)
+            {
+                std::memcpy(out, v + 0x10, 12);
+                return std::isfinite(out[0]) && std::isfinite(out[1]);
+            }
+            if (type < 1u || type > 3u)
+                return false;
+            static const uint32_t kPool[4] = {0, 0x00487A98u, 0x00487A94u, 0x00487AA4u};
+            static const uint32_t kGetAt[4] = {0, 0x004717D0u, 0x00471788u, 0x00471818u};
+            uint32_t pool = 0;
+            std::memcpy(&pool, rdram + kPool[type], 4);
+            if (pool == 0u || pool >= PS2_RAM_SIZE)
+                return false;
+            uint32_t ent = lcsCallGuest(rdram, ctx, runtime, kGetAt[type], sp, {pool, handle}, 0.0f);
+            if (ent == 0u || ent >= PS2_RAM_SIZE - 0x1000u)
+                return false;
+            if (type == 2u && lcsCallGuest(rdram, ctx, runtime, 0x00219D50u, sp, {ent}, 0.0f) != 0u)
+            {
+                uint32_t veh = 0;
+                std::memcpy(&veh, rdram + ent + 0x480u, 4);
+                if (veh != 0u && veh < PS2_RAM_SIZE - 0x40u)
+                    ent = veh;
+            }
+            if (ent == playerVehicle)
+                return false;
+            std::memcpy(out, rdram + ent + 0x30u, 12);
+            return std::isfinite(out[0]) && std::isfinite(out[1]);
+        }
         const uint8_t *e = rdram + 0x003F6360u + static_cast<uint32_t>(i) * 0x50u;
         int16_t display = 0, sprite = 0;
         std::memcpy(&display, e + 0x3E, 2);
@@ -2825,7 +2928,7 @@ namespace
         static const bool s_log = std::getenv("PS2X_GPS_LOG") != nullptr;
         LcsGps &g = g_lcsGps;
         uint32_t paths = 0;
-        std::memcpy(&paths, rdram + 0x003D0314u, 4);
+        std::memcpy(&paths, rdram + g_gps->pathsPtr, 4);
         if (paths == 0u || paths >= PS2_RAM_SIZE)
             return;
         float start[4] = {startPos[0], startPos[1], startPos[2], 0.0f};
@@ -2834,12 +2937,17 @@ namespace
         const float target[4] = {g.target[0], g.target[1], g.target[2], 0.0f};
         std::memcpy(rdram + pStart, start, 16);
         std::memcpy(rdram + pTarget, target, 16);
-        // The end nodes: the game's nearest car node (0x149A28: paths, &pos,
-        // type 0 = cars, four filter flags, $f12 = search radius).
-        const int32_t startNode = static_cast<int32_t>(
-            lcsCallGuest(rdram, ctx, runtime, 0x00149A28u, sp, {paths, pStart, 0u, 0u, 0u, 0u, 0u}, 200.0f));
-        int32_t targetNode = static_cast<int32_t>(
-            lcsCallGuest(rdram, ctx, runtime, 0x00149A28u, sp, {paths, pTarget, 0u, 0u, 0u, 0u, 0u}, 400.0f));
+        // The end nodes: the game's nearest car node (LCS 0x149A28: paths,
+        // &pos, type 0 = cars, four filter flags, $f12 = search radius). VCS:
+        // the nearest car node is found here (below), as the end node is.
+        int32_t startNode = 0, targetNode = 0;
+        if (!g_gps->vcs)
+        {
+            startNode = static_cast<int32_t>(
+                lcsCallGuest(rdram, ctx, runtime, 0x00149A28u, sp, {paths, pStart, 0u, 0u, 0u, 0u, 0u}, 200.0f));
+            targetNode = static_cast<int32_t>(
+                lcsCallGuest(rdram, ctx, runtime, 0x00149A28u, sp, {paths, pTarget, 0u, 0u, 0u, 0u, 0u}, 400.0f));
+        }
         if (startNode < 0 || targetNode < 0)
         {
             if (s_log)
@@ -2854,20 +2962,41 @@ namespace
         // u16 node index (low 14 bits) at paths+8.
         uint32_t nodes = 0, links = 0;
         std::memcpy(&nodes, rdram + paths, 4);
-        std::memcpy(&links, rdram + paths + 8u, 4);
+        std::memcpy(&links, rdram + paths + g_gps->linksOff, 4);
         constexpr int32_t kMaxNodes = 0x4000;
         if (startNode >= kMaxNodes || targetNode >= kMaxNodes)
             return; // not a node index (seen once: a stale lookup result)
-        if (nodes == 0u || links == 0u || nodes + kMaxNodes * 0x14u > PS2_RAM_SIZE || links >= PS2_RAM_SIZE)
+        if (nodes == 0u || links == 0u || nodes + kMaxNodes * g_gps->nodeSize > PS2_RAM_SIZE || links >= PS2_RAM_SIZE)
             return;
-        const auto pos = [&](int32_t n, float out[3])
+        const auto pos = [&](int32_t n, float out[3]) { gpsNodePos(rdram, nodes, n, out); };
+        if (g_gps->vcs)
         {
-            int16_t p[3];
-            std::memcpy(p, rdram + nodes + static_cast<uint32_t>(n) * 0x14u + 4u, 6);
-            out[0] = p[0] * 0.125f;
-            out[1] = p[1] * 0.125f;
-            out[2] = p[2] * 0.125f;
-        };
+            // Nearest car node to the player (a height difference over 8
+            // units costs extra, as for the end node).
+            uint32_t numCar = 0;
+            std::memcpy(&numCar, rdram + paths + g_gps->carCountOff, 4);
+            numCar = std::min<uint32_t>(numCar, kMaxNodes);
+            float best = 1e30f;
+            startNode = -1;
+            for (uint32_t n = 0; n < numCar; ++n)
+            {
+                float q[3];
+                pos(static_cast<int32_t>(n), q);
+                const float d = std::hypot(q[0] - start[0], q[1] - start[1]) +
+                                3.0f * std::max(0.0f, std::fabs(q[2] - start[2]) - 8.0f);
+                if (d < best)
+                {
+                    best = d;
+                    startNode = static_cast<int32_t>(n);
+                }
+            }
+            if (startNode < 0 || best > 200.0f)
+            {
+                if (s_log)
+                    std::cerr << "[gps] no road node near the player" << std::endl;
+                return;
+            }
+        }
         // The end node: the nearest car node that can see the marker (the
         // game's CWorld::ProcessLineOfSight 0x174538, buildings only), else
         // the nearest. Nearest alone picks streets behind the marker's
@@ -2877,7 +3006,7 @@ namespace
         // at paths+0x18; a height difference over 8 units costs extra.
         {
             uint32_t numCar = 0;
-            std::memcpy(&numCar, rdram + paths + 0x18u, 4);
+            std::memcpy(&numCar, rdram + paths + g_gps->carCountOff, 4);
             numCar = std::min<uint32_t>(numCar, kMaxNodes);
             std::vector<std::pair<float, int32_t>> near;
             for (uint32_t n = 0; n < numCar; ++n)
@@ -2917,8 +3046,28 @@ namespace
                 const uint32_t one = 1u;
                 std::memcpy(rdram + sp + 0x08u, &one, 4); // ignoreSeeThrough
                 std::memcpy(rdram + sp + 0x10u, &one, 4); // ignoreSomeObjects
-                const bool blocked = (lcsCallGuest(rdram, ctx, runtime, 0x00174538u, sp,
-                                                   {pA, pB, pCol, pEnt, 1u, 0u, 0u, 0u}) & 0xFFu) != 0u;
+                // CWorld::ProcessLineOfSight, buildings only: LCS 0x174538;
+                // VCS 0x1908C0, the original under the free-aim hook.
+                bool blocked = false;
+                if (!g_gps->vcs)
+                    blocked = (lcsCallGuest(rdram, ctx, runtime, 0x00174538u, sp, {pA, pB, pCol, pEnt, 1u, 0u, 0u, 0u}) &
+                               0xFFu) != 0u;
+                else if (g_vcsOrigLineOfSight)
+                {
+                    const R5900Context saved = *ctx;
+                    SET_GPR_U32(ctx, 29, sp);
+                    SET_GPR_U32(ctx, 4, pA);
+                    SET_GPR_U32(ctx, 5, pB);
+                    SET_GPR_U32(ctx, 6, pCol);
+                    SET_GPR_U32(ctx, 7, pEnt);
+                    SET_GPR_U32(ctx, 8, 1u);
+                    SET_GPR_U32(ctx, 9, 0u);
+                    SET_GPR_U32(ctx, 10, 0u);
+                    SET_GPR_U32(ctx, 11, 0u);
+                    g_vcsOrigLineOfSight(rdram, ctx, runtime);
+                    blocked = (getRegU32(ctx, 2) & 0xFFu) != 0u;
+                    *ctx = saved;
+                }
                 float hit[3];
                 std::memcpy(hit, rdram + pCol, 12);
                 // A hit right at the marker (a door or wall it stands on) is clear.
@@ -2957,10 +3106,9 @@ namespace
             if (f - heuristic(n) > cost[n] + 0.01f)
                 continue; // stale entry
             ++expanded;
-            const uint8_t *node = rdram + nodes + static_cast<uint32_t>(n) * 0x14u;
             int16_t first = 0;
-            std::memcpy(&first, node + 0xC, 2);
-            const int numLinks = node[0x10] & 0xF;
+            int numLinks = 0;
+            gpsNodeLinks(rdram, nodes, n, first, numLinks);
             float p[3];
             pos(n, p);
             for (int l = 0; l < numLinks; ++l)
@@ -2998,13 +3146,13 @@ namespace
         // (low 3 bits one way, next 3 the other; 0 for alleys and tracks).
         uint32_t carLinks = 0, linkToCar = 0;
         std::memcpy(&carLinks, rdram + paths + 4u, 4);
-        std::memcpy(&linkToCar, rdram + paths + 0x10u, 4);
+        std::memcpy(&linkToCar, rdram + paths + g_gps->linkToCarOff, 4);
         const auto lanes = [&](int32_t a, int32_t b) -> float
         {
-            const uint8_t *node = rdram + nodes + static_cast<uint32_t>(a) * 0x14u;
             int16_t first = 0;
-            std::memcpy(&first, node + 0xC, 2);
-            for (int l = 0; first >= 0 && l < (node[0x10] & 0xF); ++l)
+            int count = 0;
+            gpsNodeLinks(rdram, nodes, a, first, count);
+            for (int l = 0; first >= 0 && l < count; ++l)
             {
                 uint16_t raw = 0, cl = 0;
                 std::memcpy(&raw, rdram + links + static_cast<uint32_t>(first + l) * 2u, 2);
@@ -3013,7 +3161,7 @@ namespace
                 if (carLinks == 0u || linkToCar == 0u || carLinks >= PS2_RAM_SIZE || linkToCar >= PS2_RAM_SIZE)
                     return 1.0f;
                 std::memcpy(&cl, rdram + linkToCar + static_cast<uint32_t>(first + l) * 2u, 2);
-                const uint8_t b8 = rdram[(carLinks + cl * 12u + 8u) & (PS2_RAM_SIZE - 1u)];
+                const uint8_t b8 = rdram[(carLinks + cl * g_gps->carLinkSize + g_gps->lanesByte) & (PS2_RAM_SIZE - 1u)];
                 return static_cast<float>((b8 & 7) + ((b8 >> 3) & 7));
             }
             return 1.0f;
@@ -3153,7 +3301,7 @@ namespace
         uint32_t counter = 0;
         std::memcpy(&item, rdram + 0x003D9C58u, 2);
         std::memcpy(&counter, rdram + 0x003D9B6Cu, 4);
-        const bool hidden = item == 8 && (counter & 8u) == 0u;
+        const bool hidden = !g_gps->vcs && item == 8 && (counter & 8u) == 0u; // LCS only (VCS: not mapped yet)
         g_lcsOrigHudDraw(rdram, ctx, runtime);
         // The radar pass may run before or after this one, so the line is
         // taken here once it is there, not cleared up front.
@@ -3182,6 +3330,10 @@ namespace
 
     void lcsRadarDrawGps(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // VCS: the radar draw (0x113418) is a method; $a0 is the radar
+        // object, and the HUD's call returns to 0x26BD74 (the pause map's
+        // elsewhere).
+        const uint32_t radarObj = getRegU32(ctx, 4), returnTo = getRegU32(ctx, 31);
         g_lcsOrigRadarDraw(rdram, ctx, runtime);
         LcsGps &g = g_lcsGps;
         if (!g.parsed)
@@ -3206,14 +3358,26 @@ namespace
             return;
         }
         // Only the HUD radar: not the pause map (0x634760 set while it draws).
-        if (rdram[0x00634760u] != 0u)
+        if (g_gps->vcs ? (returnTo != 0x0026BD74u || radarObj == 0u || radarObj >= PS2_RAM_SIZE - 0x2000u)
+                       : rdram[0x00634760u] != 0u)
             return;
         const R5900Context saved = *ctx;
         const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
         ++g.frames;
-        // Driving only (0x107278 = the player's vehicle or 0).
-        const uint32_t vehicle = lcsCallGuest(rdram, ctx, runtime, 0x00107278u, sp, {});
-        const uint32_t playerPos = lcsCallGuest(rdram, ctx, runtime, 0x00107408u, sp, {});
+        // Driving only (LCS 0x107278 = the player's vehicle or 0; VCS the
+        // same from findPlayerVehicle). The player's position: LCS 0x107408;
+        // VCS the vehicle's (entity+0x30).
+        uint32_t vehicle = 0, playerPos = 0;
+        if (g_gps->vcs)
+        {
+            vehicle = findPlayerVehicle(rdram);
+            playerPos = vehicle != 0u ? vehicle + 0x30u : 0u;
+        }
+        else
+        {
+            vehicle = lcsCallGuest(rdram, ctx, runtime, 0x00107278u, sp, {});
+            playerPos = lcsCallGuest(rdram, ctx, runtime, 0x00107408u, sp, {});
+        }
         // A frame or two without a vehicle or a marker (both can read empty
         // for a moment) keeps the line: it is dropped after 6 in a row.
         const auto blank = [&]()
@@ -3355,7 +3519,10 @@ namespace
         {
             const float w[2] = {wx, wy};
             std::memcpy(rdram + pIn, w, 8);
-            lcsCallGuest(rdram, ctx, runtime, 0x00118E88u, sp, {pRadar, pIn});
+            if (g_gps->vcs) // 0x114C98(radar, out, in), $f12 = 1 (the radar's own scale)
+                lcsCallGuest(rdram, ctx, runtime, 0x00114C98u, sp, {radarObj, pRadar, pIn}, 1.0f);
+            else
+                lcsCallGuest(rdram, ctx, runtime, 0x00118E88u, sp, {pRadar, pIn});
             std::array<float, 2> r;
             std::memcpy(r.data(), rdram + pRadar, 8);
             return r;
@@ -3393,7 +3560,10 @@ namespace
         {
             const float r[2] = {x, y};
             std::memcpy(rdram + pRadar, r, 8);
-            lcsCallGuest(rdram, ctx, runtime, 0x00118A50u, sp, {pScreen, pRadar, 0u});
+            if (g_gps->vcs) // 0x114758(radar, out, in)
+                lcsCallGuest(rdram, ctx, runtime, 0x00114758u, sp, {radarObj, pScreen, pRadar});
+            else
+                lcsCallGuest(rdram, ctx, runtime, 0x00118A50u, sp, {pScreen, pRadar, 0u});
             std::array<float, 3> s{};
             std::memcpy(s.data(), rdram + pScreen, 8);
             return s;
@@ -3429,7 +3599,7 @@ namespace
         // Road width on the radar: lanes x 5 world units, in HUD units
         // (vertical radar scale; the host scales by its vertical factor).
         float range = 0.0f;
-        std::memcpy(&range, rdram + 0x003D9C70u, 4);
+        std::memcpy(&range, rdram + (g_gps->vcs ? radarObj + 0x1AC8u : 0x003D9C70u), 4); // VCS: in the radar object
         const auto c0 = toScreen(0.0f, 0.0f), c1 = toScreen(0.0f, 1.0f);
         const float hudPerWorld = range > 1.0f ? std::hypot(c1[0] - c0[0], c1[1] - c0[1]) / range : 0.0f;
         const auto withWidth = [&](std::array<float, 3> s, float ln)
@@ -3439,6 +3609,12 @@ namespace
         };
         static const float kRimIn = 0.11f, kRimOut = 0.9f;
         GpsOverlay o;
+        if (g_gps->vcs) // VCS pink, from the VCS logo
+        {
+            o.color[0] = 230;
+            o.color[1] = 90;
+            o.color[2] = 158;
+        }
         bool open = false; // the last point emitted continues into the next piece
         std::array<float, 2> prev{};
         std::vector<std::array<float, 2>> radar;
@@ -4797,24 +4973,28 @@ namespace
             if (g_lcsOrigVBlankCounter && runtime.replaceFunction(0x002D92B0u, &lcsVBlankCounter60))
                 g_ps2Fps60Available.store(true, std::memory_order_relaxed);
         }
-        // GPS: the "GPS route" setting (Gameplay Enhancements) is read each
-        // frame in the hook; PS2X_GPS_TARGET forces a target for testing.
-        {
-            // After the radar draw (0x117C08, from the HUD at 0x23F438 and the
-            // pause map); PS2X_GPS_HOOK=0x... picks another function.
-            static const uint32_t s_hook =
-                std::getenv("PS2X_GPS_HOOK") ? std::strtoul(std::getenv("PS2X_GPS_HOOK"), nullptr, 16) : 0x00117C08u;
-            const auto draw = runtime.lookupFunction(s_hook);
-            if (draw != &lcsRadarDrawGps)
-                g_lcsOrigRadarDraw = draw;
-            const bool ok = g_lcsOrigRadarDraw && runtime.replaceFunction(s_hook, &lcsRadarDrawGps);
-            std::cerr << "[gps] radar hook " << (ok ? "installed" : "NOT installed") << std::endl;
-            const auto hud = runtime.lookupFunction(0x0023F438u);
-            if (hud != &lcsHudDrawGps)
-                g_lcsOrigHudDraw = hud;
-            if (g_lcsOrigHudDraw)
-                runtime.replaceFunction(0x0023F438u, &lcsHudDrawGps);
-        }
+        gpsInstallHooks(runtime, false);
+    }
+
+    // GPS: the "GPS route" setting (Gameplay Enhancements) is read each
+    // frame in the hook; PS2X_GPS_TARGET forces a target for testing. Hooks
+    // after the radar draw (LCS 0x117C08, from the HUD at 0x23F438 and the
+    // pause map; VCS 0x113418, from the HUD function 0x26BA60 and the pause
+    // map) and on the HUD draw that calls it (the line's frame queue).
+    void gpsInstallHooks(PS2Runtime &runtime, bool vcs)
+    {
+        g_gps = vcs ? &kGpsVcs : &kGpsLcs;
+        const uint32_t radarDraw = vcs ? 0x00113418u : 0x00117C08u, hudDraw = vcs ? 0x0026BA60u : 0x0023F438u;
+        const auto draw = runtime.lookupFunction(radarDraw);
+        if (draw != &lcsRadarDrawGps)
+            g_lcsOrigRadarDraw = draw;
+        const bool ok = g_lcsOrigRadarDraw && runtime.replaceFunction(radarDraw, &lcsRadarDrawGps);
+        std::cerr << "[gps] radar hook " << (ok ? "installed" : "NOT installed") << (vcs ? " (VCS)" : " (LCS)") << std::endl;
+        const auto hud = runtime.lookupFunction(hudDraw);
+        if (hud != &lcsHudDrawGps)
+            g_lcsOrigHudDraw = hud;
+        if (g_lcsOrigHudDraw)
+            runtime.replaceFunction(hudDraw, &lcsHudDrawGps);
     }
 }
 
