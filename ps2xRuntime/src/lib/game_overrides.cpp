@@ -2713,7 +2713,8 @@ namespace
         std::chrono::steady_clock::time_point stamp{};
     };
     std::mutex g_gpsOverlayMutex;
-    GpsOverlay g_gpsOverlay;
+    GpsOverlay g_gpsOverlay;        // what the host draws now (delayed, see lcsHudDrawGps)
+    bool g_gpsOverlayHidden = false; // ... and whether the radar is flashed off then
     struct LcsGps
     {
         bool parsed = false, envTarget = false, relative = false;
@@ -2724,6 +2725,7 @@ namespace
         float routedTo[3] = {};                  // target of the current route
         std::vector<std::array<float, 4>> route; // road node positions, lanes of the link into it
         uint32_t frames = 0, lastSearch = 0;
+        bool onRoute = false; // the player is on the current route (by its first segments)
         // The marker's entrance once seen from close by: kept for that
         // marker so the end does not flip as collision streams.
         float endFor[3] = {1e9f, 1e9f, 1e9f};
@@ -2985,6 +2987,7 @@ namespace
                 std::cerr << "[gps] no route " << startNode << " -> " << targetNode << std::endl;
             return; // keep the previous route
         }
+        const std::vector<std::array<float, 4>> old = std::move(g.route);
         g.route.clear();
         std::vector<int32_t> chain;
         for (int32_t n = targetNode; n >= 0 && chain.size() < 4000u; n = from[n])
@@ -3025,6 +3028,26 @@ namespace
         // Finish at the marker itself when it is just off the road.
         if (std::hypot(g.target[0] - goal[0], g.target[1] - goal[1]) < 80.0f)
             g.route.push_back({g.target[0], g.target[1], g.target[2], 0.0f});
+        // Only the part ahead changes: when the new route meets the old one
+        // within its next nodes, the old route is kept up to that node, so
+        // the line by the player does not jump (the start node of a search
+        // can differ by a lane or a block as the car moves).
+        if (g.onRoute && old.size() >= 2u && g.route.size() >= 2u)
+        {
+            const auto same = [](const std::array<float, 4> &a, const std::array<float, 4> &b)
+            { return std::fabs(a[0] - b[0]) < 0.5f && std::fabs(a[1] - b[1]) < 0.5f; };
+            bool spliced = false;
+            for (size_t i = 1; i < old.size() && i < 24u && !spliced; ++i)
+                for (size_t j = 0; j < g.route.size() && j < 24u; ++j)
+                    if (same(old[i], g.route[j]))
+                    {
+                        std::vector<std::array<float, 4>> merged(old.begin(), old.begin() + static_cast<long>(i));
+                        merged.insert(merged.end(), g.route.begin() + static_cast<long>(j), g.route.end());
+                        g.route = std::move(merged);
+                        spliced = true;
+                        break;
+                    }
+        }
         std::copy(g.target, g.target + 3, g.routedTo);
         if (const char *dump = std::getenv("PS2X_GPS_DUMP"))
         {
@@ -3091,11 +3114,31 @@ namespace
         return n;
     }
 
+    // The radar hook leaves this frame's line here; the HUD hook queues it.
+    GpsOverlay g_gpsPending;
+    bool g_gpsPendingSet = false;
     void lcsPublishGps(GpsOverlay &&o)
     {
-        std::lock_guard<std::mutex> lock(g_gpsOverlayMutex);
         o.stamp = std::chrono::steady_clock::now();
-        g_gpsOverlay = std::move(o);
+        g_gpsPending = std::move(o);
+        g_gpsPendingSet = true;
+    }
+
+    // The picture on screen is a few game frames older than the game state
+    // (the GS work is presented later), so the host draws the line computed
+    // that many HUD frames ago: it then turns with the radar instead of
+    // ahead of it, and blinks with it. PS2X_GPS_DELAY overrides (frames).
+    struct GpsQueued
+    {
+        GpsOverlay overlay;
+        bool hidden = false;
+    };
+    std::array<GpsQueued, 8> g_gpsQueue;
+    uint32_t g_gpsQueueHead = 0; // frames pushed
+    int lcsGpsDelay()
+    {
+        static const int s_delay = std::clamp(std::getenv("PS2X_GPS_DELAY") ? std::atoi(std::getenv("PS2X_GPS_DELAY")) : 3, 0, 7);
+        return s_delay;
     }
 
     // The radar flash (the first mission's tutorial): CHud::Draw (0x23F438,
@@ -3103,20 +3146,27 @@ namespace
     // is 8 (the radar) and bit 3 of the frame counter (0x3D9B6C) is clear.
     // The line follows the same rule, from the HUD draw hook.
     PS2Runtime::RecompiledFunction g_lcsOrigHudDraw = nullptr;
-    std::atomic<bool> g_lcsGpsFlashHidden{false};
     void lcsHudDrawGps(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        // The picture on screen is a few frames older than the game state, so
-        // the blink is delayed 3 game frames (measured: 2/24 captured frames
-        // out of step vs 7/24 undelayed). PS2X_GPS_FLASH_LEAD overrides.
-        static const int s_lead = std::getenv("PS2X_GPS_FLASH_LEAD") ? std::atoi(std::getenv("PS2X_GPS_FLASH_LEAD")) : -3;
         int16_t item = 0;
         uint32_t counter = 0;
         std::memcpy(&item, rdram + 0x003D9C58u, 2);
         std::memcpy(&counter, rdram + 0x003D9B6Cu, 4);
-        g_lcsGpsFlashHidden.store(item == 8 && ((counter + static_cast<uint32_t>(s_lead)) & 8u) == 0u,
-                                  std::memory_order_relaxed);
+        const bool hidden = item == 8 && (counter & 8u) == 0u;
+        g_gpsPendingSet = false;
         g_lcsOrigHudDraw(rdram, ctx, runtime);
+        // A frame without a radar pass keeps the previous line (the radar is
+        // not drawn every HUD frame); it goes stale after a quarter second.
+        std::lock_guard<std::mutex> lock(g_gpsOverlayMutex);
+        GpsQueued &next = g_gpsQueue[(g_gpsQueueHead + 1u) % g_gpsQueue.size()];
+        if (g_gpsPendingSet)
+            next.overlay = std::move(g_gpsPending);
+        else
+            next.overlay = g_gpsQueue[g_gpsQueueHead % g_gpsQueue.size()].overlay;
+        next.hidden = hidden;
+        ++g_gpsQueueHead;
+        g_gpsOverlay = g_gpsQueue[(g_gpsQueueHead - static_cast<uint32_t>(lcsGpsDelay())) % g_gpsQueue.size()].overlay;
+        g_gpsOverlayHidden = g_gpsQueue[(g_gpsQueueHead - static_cast<uint32_t>(lcsGpsDelay())) % g_gpsQueue.size()].hidden;
     }
 
     void lcsRadarDrawGps(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -3214,23 +3264,15 @@ namespace
             return;
         }
         // Search again twice a second, and at once for a new or moved target.
-        const bool moved = std::hypot(g.target[0] - g.routedTo[0], g.target[1] - g.routedTo[1]) > 30.0f;
-        if (g.route.empty() || moved || g.frames - g.lastSearch >= 15u)
+        // Where the player is on the route: the projection onto the nearest
+        // of its first segments. Nodes already passed are dropped, so a new
+        // search can keep the route up to where it joins (lcsGpsSearch).
+        const auto project = [&](size_t &bestSeg, float bestP[2]) -> float
         {
-            g.lastSearch = g.frames;
-            if (moved)
-                g.route.clear();
-            lcsGpsSearch(rdram, ctx, runtime, sp, player);
-        }
-
-        // The line starts where the player is on the route: the projection
-        // onto the nearest of its first segments (not at the player, which
-        // the radar arrow covers), so it does not jump between searches.
-        std::vector<std::array<float, 3>> line; // x, y, lanes
-        if (g.route.size() >= 2u)
-        {
-            size_t bestSeg = 0;
-            float bestD = 1e30f, bestP[2] = {g.route[0][0], g.route[0][1]};
+            bestSeg = 0;
+            float bestD = 1e30f;
+            bestP[0] = g.route[0][0];
+            bestP[1] = g.route[0][1];
             for (size_t k = 0; k + 1 < g.route.size() && k < 8u; ++k)
             {
                 const auto &a = g.route[k], &b = g.route[k + 1];
@@ -3247,6 +3289,30 @@ namespace
                     bestP[1] = py;
                 }
             }
+            return bestD;
+        };
+        size_t bestSeg = 0;
+        float bestP[2] = {};
+        g.onRoute = false;
+        if (g.route.size() >= 2u)
+        {
+            g.onRoute = project(bestSeg, bestP) < 20.0f;
+            if (g.onRoute && bestSeg > 0u)
+                g.route.erase(g.route.begin(), g.route.begin() + static_cast<long>(bestSeg));
+        }
+        if (g.route.empty() || g.frames - g.lastSearch >= 15u ||
+            std::hypot(g.target[0] - g.routedTo[0], g.target[1] - g.routedTo[1]) > 30.0f)
+        {
+            g.lastSearch = g.frames;
+            lcsGpsSearch(rdram, ctx, runtime, sp, player);
+        }
+
+        // The line starts at the player's projection (not at the player,
+        // which the radar arrow covers), so it does not jump between searches.
+        std::vector<std::array<float, 3>> line; // x, y, lanes
+        if (g.route.size() >= 2u)
+        {
+            project(bestSeg, bestP);
             line.push_back({bestP[0], bestP[1], g.route[bestSeg + 1][3]});
             for (size_t k = bestSeg + 1; k < g.route.size(); ++k)
                 line.push_back({g.route[k][0], g.route[k][1], g.route[k][3]});
@@ -4620,7 +4686,7 @@ PS2_REGISTER_GAME_OVERRIDE("GTA Liberty City Stories (SLUS_214.23)", "SLUS_214.2
 bool ps2GpsOverlay(std::vector<std::array<float, 3>> &points, float circle[3], uint8_t color[4])
 {
     std::lock_guard<std::mutex> lock(g_gpsOverlayMutex);
-    if (g_lcsGpsFlashHidden.load(std::memory_order_relaxed) || g_gpsOverlay.points.size() < 2u ||
+    if (g_gpsOverlayHidden || g_gpsOverlay.points.size() < 2u ||
         std::chrono::steady_clock::now() - g_gpsOverlay.stamp > std::chrono::milliseconds(250))
         return false;
     points = g_gpsOverlay.points;
