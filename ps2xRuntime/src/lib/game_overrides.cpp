@@ -3351,15 +3351,45 @@ namespace
         // in radar space, where the radar is the unit circle whatever the
         // screen's aspect: inside the rim, and clear of the player's arrow.
         const uint32_t pIn = sp + 0x40u, pRadar = sp + 0x50u, pScreen = sp + 0x60u;
-        const auto toRadar = [&](const std::array<float, 3> &w)
+        const auto guestToRadar = [&](float wx, float wy)
         {
-            std::memcpy(rdram + pIn, w.data(), 8);
+            const float w[2] = {wx, wy};
+            std::memcpy(rdram + pIn, w, 8);
             lcsCallGuest(rdram, ctx, runtime, 0x00118E88u, sp, {pRadar, pIn});
             std::array<float, 2> r;
             std::memcpy(r.data(), rdram + pRadar, 8);
             return r;
         };
-        const auto toScreen = [&](float x, float y)
+        // World -> radar is affine too: sampled at the player and 100 units
+        // along each axis, checked (the player near the centre, both axes the
+        // same length) and applied here, as radar -> screen below.
+        static float s_w2r[6] = {};
+        static bool s_w2rOk = false;
+        {
+            const auto o0 = guestToRadar(player[0], player[1]), ox = guestToRadar(player[0] + 100.0f, player[1]),
+                       oy = guestToRadar(player[0], player[1] + 100.0f);
+            float a[6] = {0.0f, (ox[0] - o0[0]) / 100.0f, (oy[0] - o0[0]) / 100.0f,
+                          0.0f, (ox[1] - o0[1]) / 100.0f, (oy[1] - o0[1]) / 100.0f};
+            a[0] = o0[0] - a[1] * player[0] - a[2] * player[1];
+            a[3] = o0[1] - a[4] * player[0] - a[5] * player[1];
+            const float lx = std::hypot(a[1], a[4]), ly = std::hypot(a[2], a[5]);
+            bool good = std::hypot(o0[0], o0[1]) < 0.5f && lx > 1e-5f && std::fabs(lx - ly) < lx * 0.05f;
+            for (float v : a)
+                good = good && std::isfinite(v);
+            if (good)
+            {
+                std::copy(a, a + 6, s_w2r);
+                s_w2rOk = true;
+            }
+        }
+        if (!s_w2rOk)
+        {
+            *ctx = saved;
+            return;
+        }
+        const auto toRadar = [&](const std::array<float, 3> &w)
+        { return std::array<float, 2>{s_w2r[0] + s_w2r[1] * w[0] + s_w2r[2] * w[1], s_w2r[3] + s_w2r[4] * w[0] + s_w2r[5] * w[1]}; };
+        const auto guestToScreen = [&](float x, float y)
         {
             const float r[2] = {x, y};
             std::memcpy(rdram + pRadar, r, 8);
@@ -3368,6 +3398,34 @@ namespace
             std::memcpy(s.data(), rdram + pScreen, 8);
             return s;
         };
+        // Radar -> screen is affine. The guest call now and then leaves its
+        // output unwritten (a one-frame line from the screen corner, seen as
+        // a blink), so it is sampled at three points, checked (the radar's
+        // centre on screen, both axes of similar non-zero size) and applied
+        // here; a bad sample keeps the last good transform.
+        static float s_aff[6] = {}; // sx = a0 + a1 x + a2 y, sy = a3 + a4 x + a5 y
+        static bool s_affOk = false;
+        {
+            const auto o0 = guestToScreen(0.0f, 0.0f), ox = guestToScreen(1.0f, 0.0f), oy = guestToScreen(0.0f, 1.0f);
+            const float a[6] = {o0[0], ox[0] - o0[0], oy[0] - o0[0], o0[1], ox[1] - o0[1], oy[1] - o0[1]};
+            const float lx = std::hypot(a[1], a[4]), ly = std::hypot(a[2], a[5]);
+            bool good = o0[0] > 1.0f && o0[0] < 479.0f && o0[1] > 1.0f && o0[1] < 271.0f && lx > 2.0f && ly > 2.0f &&
+                        lx < 200.0f && ly < 200.0f && lx < ly * 3.0f && ly < lx * 3.0f;
+            for (float v : a)
+                good = good && std::isfinite(v);
+            if (good)
+            {
+                std::copy(a, a + 6, s_aff);
+                s_affOk = true;
+            }
+        }
+        if (!s_affOk)
+        {
+            *ctx = saved;
+            return;
+        }
+        const auto toScreen = [&](float x, float y)
+        { return std::array<float, 3>{s_aff[0] + s_aff[1] * x + s_aff[2] * y, s_aff[3] + s_aff[4] * x + s_aff[5] * y, 0.0f}; };
         // Road width on the radar: lanes x 5 world units, in HUD units
         // (vertical radar scale; the host scales by its vertical factor).
         float range = 0.0f;
