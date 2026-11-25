@@ -3359,9 +3359,43 @@ namespace
         GpsOverlay o;
         bool open = false; // the last point emitted continues into the next piece
         std::array<float, 2> prev{};
-        for (size_t k = 0; k < line.size() && o.points.size() < 4000u; ++k)
+        std::vector<std::array<float, 2>> radar;
+        radar.reserve(line.size());
+        for (const auto &w : line)
+            radar.push_back(toRadar(w));
+        // Stop short of the mission marker as of the player's arrow: cut the
+        // line where it first enters a circle around the target's blip.
         {
-            const std::array<float, 2> cur = toRadar(line[k]);
+            static const float kMarkerR = 0.1f;
+            const std::array<float, 3> tw{g.target[0], g.target[1], 0.0f};
+            const std::array<float, 2> tr = toRadar(tw);
+            for (size_t k = radar.size(); k-- > 1;)
+            {
+                const float ax = radar[k - 1][0] - tr[0], ay = radar[k - 1][1] - tr[1];
+                const float bx = radar[k][0] - tr[0], by = radar[k][1] - tr[1];
+                if (std::hypot(bx, by) >= kMarkerR)
+                    break; // this end is already clear of the marker
+                if (std::hypot(ax, ay) < kMarkerR)
+                {
+                    radar.pop_back(); // the whole segment is inside
+                    line.pop_back();
+                    continue;
+                }
+                // a outside, b inside: move b to where the segment meets the circle.
+                const float dx = bx - ax, dy = by - ay, A = dx * dx + dy * dy, B = 2.0f * (ax * dx + ay * dy),
+                            C = ax * ax + ay * ay - kMarkerR * kMarkerR;
+                const float disc = std::max(0.0f, B * B - 4.0f * A * C);
+                const float t = A > 1e-12f ? (-B - std::sqrt(disc)) / (2.0f * A) : 0.0f;
+                radar[k][0] = radar[k - 1][0] + dx * t;
+                radar[k][1] = radar[k - 1][1] + dy * t;
+                break;
+            }
+            if (radar.size() < 2u)
+                radar.clear();
+        }
+        for (size_t k = 0; k < radar.size() && o.points.size() < 4000u; ++k)
+        {
+            const std::array<float, 2> cur = radar[k];
             if (k > 0)
             {
                 float pieces[2][2];
