@@ -3098,9 +3098,25 @@ namespace
         g_gpsOverlay = std::move(o);
     }
 
+    // The HUD draw (CHud::Draw, 0x23F438) calls the radar draw; while the
+    // game flashes the radar (the first mission's tutorial) it skips it on
+    // alternate blinks. A HUD frame without a radar draw hides the line, so
+    // it blinks with the radar.
+    PS2Runtime::RecompiledFunction g_lcsOrigHudDraw = nullptr;
+    bool g_lcsRadarDrawnThisHud = false;
+    void lcsPublishGps(GpsOverlay &&o);
+    void lcsHudDrawGps(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_lcsRadarDrawnThisHud = false;
+        g_lcsOrigHudDraw(rdram, ctx, runtime);
+        if (!g_lcsRadarDrawnThisHud)
+            lcsPublishGps(GpsOverlay{});
+    }
+
     void lcsRadarDrawGps(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         g_lcsOrigRadarDraw(rdram, ctx, runtime);
+        g_lcsRadarDrawnThisHud = true;
         LcsGps &g = g_lcsGps;
         if (!g.parsed)
         {
@@ -4582,6 +4598,11 @@ namespace
                 g_lcsOrigRadarDraw = draw;
             const bool ok = g_lcsOrigRadarDraw && runtime.replaceFunction(s_hook, &lcsRadarDrawGps);
             std::cerr << "[gps] radar hook " << (ok ? "installed" : "NOT installed") << std::endl;
+            const auto hud = runtime.lookupFunction(0x0023F438u);
+            if (hud != &lcsHudDrawGps)
+                g_lcsOrigHudDraw = hud;
+            if (g_lcsOrigHudDraw)
+                runtime.replaceFunction(0x0023F438u, &lcsHudDrawGps);
         }
     }
 }
