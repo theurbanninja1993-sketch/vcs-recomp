@@ -2715,17 +2715,74 @@ namespace
     GpsOverlay g_gpsOverlay;
     struct LcsGps
     {
-        bool parsed = false, haveTarget = false, relative = false;
-        float target[3] = {};
-        std::vector<std::array<float, 3>> route; // world positions, player first
-        uint32_t frames = 0;
+        bool parsed = false, envTarget = false, relative = false;
+        float envPos[3] = {};                    // PS2X_GPS_TARGET (testing)
+        bool haveTarget = false;
+        float target[3] = {};                    // what the route leads to
+        int32_t blip = -1;                       // the radar blip followed
+        float routedTo[3] = {};                  // target of the current route
+        std::vector<std::array<float, 3>> route; // road node positions
+        uint32_t frames = 0, lastSearch = 0;
     } g_lcsGps;
+
+    // The mission marker: radar blips are 75 entries of 0x50 bytes at
+    // 0x3F6360 (0x117C08's loop): +0x4 type (1 car, 2 ped, 3 object, 4/5
+    // coordinate, 6 pickup), +0x8 entity handle, +0xC position (coordinate
+    // blips), +0x33 in use, +0x3E display (2/3 = on the radar), +0x40 sprite
+    // (0 = plain marker), +0x42 hidden. Entities come from the pools as
+    // 0x1162C0 does (handle -> 0x111FF8 cars, 0x112068 peds (their vehicle
+    // when in one), 0x112030 objects; pool pointers at $gp-0x1404/-0x1408/
+    // -0x13F8), position at entity+0x30.
+    uint32_t lcsCallGuest(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr, uint32_t sp,
+                          std::initializer_list<uint32_t> args, float f12 = 0.0f);
+    bool lcsBlipPosition(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp, int32_t i,
+                         uint32_t playerVehicle, float out[3])
+    {
+        const uint8_t *e = rdram + 0x003F6360u + static_cast<uint32_t>(i) * 0x50u;
+        int16_t display = 0, sprite = 0;
+        std::memcpy(&display, e + 0x3E, 2);
+        std::memcpy(&sprite, e + 0x40, 2);
+        if (e[0x33] == 0u || e[0x42] != 0u || (display != 2 && display != 3) || sprite != 0)
+            return false;
+        uint32_t type = 0, handle = 0;
+        std::memcpy(&type, e + 4, 4);
+        std::memcpy(&handle, e + 8, 4);
+        if (type == 4u || type == 5u)
+        {
+            std::memcpy(out, e + 0xC, 12);
+            return std::isfinite(out[0]) && std::isfinite(out[1]);
+        }
+        if (type < 1u || type > 3u)
+            return false;
+        const uint32_t gp = getRegU32(ctx, 28);
+        static const uint32_t kPoolOff[4] = {0, 0x1404u, 0x1408u, 0x13F8u};
+        static const uint32_t kGetAt[4] = {0, 0x00111FF8u, 0x00112068u, 0x00112030u};
+        uint32_t pool = 0;
+        std::memcpy(&pool, rdram + ((gp - kPoolOff[type]) & (PS2_RAM_SIZE - 1u)), 4);
+        if (pool == 0u || pool >= PS2_RAM_SIZE)
+            return false;
+        uint32_t ent = lcsCallGuest(rdram, ctx, runtime, kGetAt[type], sp, {pool, handle}, 0.0f);
+        if (ent == 0u || ent >= PS2_RAM_SIZE - 0x540u)
+            return false;
+        if (type == 2u)
+        {
+            uint32_t inVeh = 0, veh = 0;
+            std::memcpy(&inVeh, rdram + ent + 0x538u, 4);
+            std::memcpy(&veh, rdram + ent + 0x534u, 4);
+            if (inVeh != 0u && veh != 0u && veh < PS2_RAM_SIZE - 0x40u)
+                ent = veh;
+        }
+        if (ent == playerVehicle)
+            return false; // e.g. "get in the car": nothing to drive to
+        std::memcpy(out, rdram + ent + 0x30u, 12);
+        return std::isfinite(out[0]) && std::isfinite(out[1]);
+    }
 
     // Calls a game function: integer arguments in $a0-$a3,$t0-$t3, stack
     // arguments at the new $sp, one float in $f12. The caller owns the
     // scratch memory (above `sp`); returns $v0. The context is restored.
     uint32_t lcsCallGuest(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr, uint32_t sp,
-                          std::initializer_list<uint32_t> args, float f12 = 0.0f)
+                          std::initializer_list<uint32_t> args, float f12)
     {
         static std::map<uint32_t, PS2Runtime::RecompiledFunction> s_fn;
         auto &fn = s_fn[addr];
@@ -2753,24 +2810,17 @@ namespace
         return ret;
     }
 
-    void lcsGpsSearch(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp)
+    // Searches a route from `startPos` to g.target into g.route; keeps the
+    // previous route when the search fails (no flicker on a bad frame).
+    void lcsGpsSearch(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp, const float startPos[3])
     {
         static const bool s_log = std::getenv("PS2X_GPS_LOG") != nullptr;
         LcsGps &g = g_lcsGps;
-        const uint32_t playerPos = lcsCallGuest(rdram, ctx, runtime, 0x00107408u, sp, {});
         uint32_t paths = 0;
         std::memcpy(&paths, rdram + 0x003D0314u, 4);
-        if (playerPos == 0u || playerPos >= PS2_RAM_SIZE - 16u || paths == 0u || paths >= PS2_RAM_SIZE)
+        if (paths == 0u || paths >= PS2_RAM_SIZE)
             return;
-        float start[4] = {};
-        std::memcpy(start, rdram + playerPos, 12);
-        if (g.relative)
-        {
-            g.target[0] += start[0];
-            g.target[1] += start[1];
-            g.target[2] = start[2];
-            g.relative = false;
-        }
+        float start[4] = {startPos[0], startPos[1], startPos[2], 0.0f};
         // Scratch for the nearest-node lookups (above sp).
         const uint32_t pStart = sp + 0x40u, pTarget = sp + 0x50u;
         const float target[4] = {g.target[0], g.target[1], g.target[2], 0.0f};
@@ -2782,7 +2832,6 @@ namespace
             lcsCallGuest(rdram, ctx, runtime, 0x00149A28u, sp, {paths, pStart, 0u, 0u, 0u, 0u, 0u}, 200.0f));
         const int32_t targetNode = static_cast<int32_t>(
             lcsCallGuest(rdram, ctx, runtime, 0x00149A28u, sp, {paths, pTarget, 0u, 0u, 0u, 0u, 0u}, 400.0f));
-        g.route.clear();
         if (startNode < 0 || targetNode < 0)
         {
             if (s_log)
@@ -2799,6 +2848,8 @@ namespace
         std::memcpy(&nodes, rdram + paths, 4);
         std::memcpy(&links, rdram + paths + 8u, 4);
         constexpr int32_t kMaxNodes = 0x4000;
+        if (startNode >= kMaxNodes || targetNode >= kMaxNodes)
+            return; // not a node index (seen once: a stale lookup result)
         if (nodes == 0u || links == 0u || nodes + kMaxNodes * 0x14u > PS2_RAM_SIZE || links >= PS2_RAM_SIZE)
             return;
         const auto pos = [&](int32_t n, float out[3])
@@ -2858,32 +2909,90 @@ namespace
                 }
             }
         }
-        g.route.push_back({start[0], start[1], start[2]});
-        if (from[targetNode] >= 0 || targetNode == startNode)
+        if (from[targetNode] < 0 && targetNode != startNode)
         {
-            std::vector<int32_t> chain;
-            for (int32_t n = targetNode; n >= 0 && chain.size() < 4000u; n = from[n])
-                chain.push_back(n);
-            for (auto it = chain.rbegin(); it != chain.rend(); ++it)
-            {
-                float p[3];
-                pos(*it, p);
-                g.route.push_back({p[0], p[1], p[2]});
-            }
+            if (s_log)
+                std::cerr << "[gps] no route " << startNode << " -> " << targetNode << std::endl;
+            return; // keep the previous route
         }
+        g.route.clear();
+        std::vector<int32_t> chain;
+        for (int32_t n = targetNode; n >= 0 && chain.size() < 4000u; n = from[n])
+            chain.push_back(n);
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+        {
+            float p[3];
+            pos(*it, p);
+            g.route.push_back({p[0], p[1], p[2]});
+        }
+        // Finish at the marker itself when it is just off the road.
+        if (std::hypot(g.target[0] - goal[0], g.target[1] - goal[1]) < 80.0f)
+            g.route.push_back({g.target[0], g.target[1], g.target[2]});
+        std::copy(g.target, g.target + 3, g.routedTo);
         if (s_log)
             std::cerr << "[gps] nodes " << startNode << " -> " << targetNode << ", from " << start[0] << "," << start[1]
                       << " to " << g.target[0] << "," << g.target[1] << ": " << g.route.size() - 1u << " route nodes, "
                       << expanded << " expanded, length " << cost[targetNode] << std::endl;
     }
 
+    // Clips the radar-space segment a->b to the ring rIn <= |p| <= rOut;
+    // up to two pieces as [t0, t1] parameter intervals.
+    int lcsClipRing(const float a[2], const float b[2], float rIn, float rOut, float pieces[2][2])
+    {
+        const float dx = b[0] - a[0], dy = b[1] - a[1];
+        const float A = dx * dx + dy * dy, B = 2.0f * (a[0] * dx + a[1] * dy), C0 = a[0] * a[0] + a[1] * a[1];
+        // Interval where |a + t d| <= r, intersected with [0, 1].
+        const auto inside = [&](float r, float &t0, float &t1)
+        {
+            if (A < 1e-12f)
+            {
+                t0 = 0.0f;
+                t1 = C0 <= r * r ? 1.0f : -1.0f;
+                return t1 >= t0;
+            }
+            const float disc = B * B - 4.0f * A * (C0 - r * r);
+            if (disc <= 0.0f)
+                return false;
+            const float s = std::sqrt(disc);
+            t0 = std::max(0.0f, (-B - s) / (2.0f * A));
+            t1 = std::min(1.0f, (-B + s) / (2.0f * A));
+            return t1 > t0;
+        };
+        float o0, o1;
+        if (!inside(rOut, o0, o1))
+            return 0;
+        float i0, i1;
+        if (!inside(rIn, i0, i1) || i1 <= o0 || i0 >= o1)
+        {
+            pieces[0][0] = o0;
+            pieces[0][1] = o1;
+            return 1;
+        }
+        int n = 0;
+        if (i0 > o0)
+        {
+            pieces[n][0] = o0;
+            pieces[n++][1] = i0;
+        }
+        if (i1 < o1)
+        {
+            pieces[n][0] = i1;
+            pieces[n++][1] = o1;
+        }
+        return n;
+    }
+
+    void lcsPublishGps(GpsOverlay &&o)
+    {
+        std::lock_guard<std::mutex> lock(g_gpsOverlayMutex);
+        o.stamp = std::chrono::steady_clock::now();
+        g_gpsOverlay = std::move(o);
+    }
+
     void lcsRadarDrawGps(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         g_lcsOrigRadarDraw(rdram, ctx, runtime);
         LcsGps &g = g_lcsGps;
-        static uint32_t s_calls = 0;
-        if (std::getenv("PS2X_GPS_LOG") && (s_calls++ % 300u) == 0u)
-            std::cerr << "[gps] radar draw calls " << s_calls << std::endl;
         if (!g.parsed)
         {
             g.parsed = true;
@@ -2893,69 +3002,174 @@ namespace
                 g.relative = s.rfind("rel:", 0) == 0;
                 if (g.relative)
                     s = s.substr(4);
-                g.haveTarget = std::sscanf(s.c_str(), "%f,%f,%f", &g.target[0], &g.target[1], &g.target[2]) >= 2;
+                g.envTarget = std::sscanf(s.c_str(), "%f,%f,%f", &g.envPos[0], &g.envPos[1], &g.envPos[2]) >= 2;
             }
         }
-        if (!g.haveTarget)
+        // Only the HUD radar: not the pause map (0x634760 set while it draws).
+        if (rdram[0x00634760u] != 0u)
             return;
         const R5900Context saved = *ctx;
         const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
-        if ((g.frames++ % 30u) == 0u)
-            lcsGpsSearch(rdram, ctx, runtime, sp);
-        // Points along the route in the game's HUD space (480x272): world ->
-        // radar space (0x118E88) -> screen (0x118A50), the radar's own
-        // transforms, so the line turns and zooms with it. The host overlay
-        // draws them (ps2GpsOverlay), clipped to the radar circle; 2D drawn
-        // from this hook through the game's own rectangle draw never showed.
-        const uint32_t pIn = sp + 0x40u, pRadar = sp + 0x50u, pScreen = sp + 0x60u;
-        const auto toScreen = [&](const float radar[2], float out[2])
+        ++g.frames;
+        // Driving only (0x107278 = the player's vehicle or 0).
+        const uint32_t vehicle = lcsCallGuest(rdram, ctx, runtime, 0x00107278u, sp, {});
+        const uint32_t playerPos = lcsCallGuest(rdram, ctx, runtime, 0x00107408u, sp, {});
+        if (vehicle == 0u || playerPos == 0u || playerPos >= PS2_RAM_SIZE - 16u)
         {
-            std::memcpy(rdram + pRadar, radar, 8);
-            lcsCallGuest(rdram, ctx, runtime, 0x00118A50u, sp, {pScreen, pRadar, 0u});
-            std::memcpy(out, rdram + pScreen, 8);
-        };
-        GpsOverlay o;
-        const float centreR[2] = {0.0f, 0.0f}, edgeR[2] = {1.0f, 0.0f};
-        float centre[2], edge[2];
-        toScreen(centreR, centre);
-        toScreen(edgeR, edge);
-        o.circle[0] = centre[0];
-        o.circle[1] = centre[1];
-        o.circle[2] = std::hypot(edge[0] - centre[0], edge[1] - centre[1]);
-        float range = 0.0f;
-        std::memcpy(&range, rdram + 0x003D9C70u, 4);
-        const float spacing = std::max(1.0f, range * 0.02f);
-        for (size_t k = 1; k < g.route.size() && o.points.size() < 2000u; ++k)
+            g.haveTarget = false;
+            g.route.clear();
+            lcsPublishGps(GpsOverlay{});
+            *ctx = saved;
+            return;
+        }
+        float player[3];
+        std::memcpy(player, rdram + playerPos, 12);
+
+        // The target: PS2X_GPS_TARGET when given (testing), else the mission
+        // marker: the blip followed so far while it lasts, else the nearest.
+        g.haveTarget = false;
+        if (g.envTarget)
         {
-            const auto &a = g.route[k - 1], &b = g.route[k];
-            const float dx = b[0] - a[0], dy = b[1] - a[1];
-            const int steps = std::max(1, static_cast<int>(std::hypot(dx, dy) / spacing));
-            for (int s = 0; s <= steps; ++s)
+            if (g.relative)
             {
-                if (s == steps && k + 1 < g.route.size())
-                    break; // the next segment starts here
-                const float t = static_cast<float>(s) / static_cast<float>(steps);
-                const float world[2] = {a[0] + dx * t, a[1] + dy * t};
-                std::memcpy(rdram + pIn, world, 8);
-                lcsCallGuest(rdram, ctx, runtime, 0x00118E88u, sp, {pRadar, pIn});
-                float radar[2], scr[2];
-                std::memcpy(radar, rdram + pRadar, 8);
-                // Well outside the radar: one break point, not hundreds.
-                if (radar[0] * radar[0] + radar[1] * radar[1] > 1.44f)
-                {
-                    if (!o.points.empty() && std::isfinite(o.points.back()[0]))
-                        o.points.push_back({NAN, NAN});
-                    continue;
-                }
-                toScreen(radar, scr);
-                o.points.push_back({scr[0], scr[1]});
+                g.envPos[0] += player[0];
+                g.envPos[1] += player[1];
+                g.envPos[2] = player[2];
+                g.relative = false;
+            }
+            std::copy(g.envPos, g.envPos + 3, g.target);
+            g.haveTarget = true;
+        }
+        else
+        {
+            float p[3];
+            if (g.blip >= 0 && lcsBlipPosition(rdram, ctx, runtime, sp, g.blip, vehicle, p))
+            {
+                std::copy(p, p + 3, g.target);
+                g.haveTarget = true;
+            }
+            else
+            {
+                g.blip = -1;
+                float best = 1e30f;
+                for (int32_t i = 0; i < 75; ++i)
+                    if (lcsBlipPosition(rdram, ctx, runtime, sp, i, vehicle, p))
+                    {
+                        const float d = std::hypot(p[0] - player[0], p[1] - player[1]);
+                        if (d < best)
+                        {
+                            best = d;
+                            g.blip = i;
+                            std::copy(p, p + 3, g.target);
+                            g.haveTarget = true;
+                        }
+                    }
             }
         }
+        // Arrived (or nothing to go to): no route.
+        if (!g.haveTarget || std::hypot(g.target[0] - player[0], g.target[1] - player[1]) < 25.0f)
         {
-            std::lock_guard<std::mutex> lock(g_gpsOverlayMutex);
-            o.stamp = std::chrono::steady_clock::now();
-            g_gpsOverlay = std::move(o);
+            g.route.clear();
+            lcsPublishGps(GpsOverlay{});
+            *ctx = saved;
+            return;
         }
+        // Search again twice a second, and at once for a new or moved target.
+        const bool moved = std::hypot(g.target[0] - g.routedTo[0], g.target[1] - g.routedTo[1]) > 30.0f;
+        if (g.route.empty() || moved || g.frames - g.lastSearch >= 15u)
+        {
+            g.lastSearch = g.frames;
+            if (moved)
+                g.route.clear();
+            lcsGpsSearch(rdram, ctx, runtime, sp, player);
+        }
+
+        // The line starts where the player is on the route: the projection
+        // onto the nearest of its first segments (not at the player, which
+        // the radar arrow covers), so it does not jump between searches.
+        std::vector<std::array<float, 2>> line;
+        if (g.route.size() >= 2u)
+        {
+            size_t bestSeg = 0;
+            float bestD = 1e30f, bestP[2] = {g.route[0][0], g.route[0][1]};
+            for (size_t k = 0; k + 1 < g.route.size() && k < 8u; ++k)
+            {
+                const auto &a = g.route[k], &b = g.route[k + 1];
+                const float dx = b[0] - a[0], dy = b[1] - a[1], len2 = dx * dx + dy * dy;
+                float t = len2 > 1e-6f ? ((player[0] - a[0]) * dx + (player[1] - a[1]) * dy) / len2 : 0.0f;
+                t = std::clamp(t, 0.0f, 1.0f);
+                const float px = a[0] + dx * t, py = a[1] + dy * t;
+                const float d = std::hypot(player[0] - px, player[1] - py);
+                if (d < bestD)
+                {
+                    bestD = d;
+                    bestSeg = k;
+                    bestP[0] = px;
+                    bestP[1] = py;
+                }
+            }
+            line.push_back({bestP[0], bestP[1]});
+            for (size_t k = bestSeg + 1; k < g.route.size(); ++k)
+                line.push_back({g.route[k][0], g.route[k][1]});
+        }
+
+        // World -> radar space (0x118E88, the radar's own transform). It is
+        // affine, as is radar -> screen (0x118A50), so segments are clipped
+        // in radar space, where the radar is the unit circle whatever the
+        // screen's aspect: inside the rim, and clear of the player's arrow.
+        const uint32_t pIn = sp + 0x40u, pRadar = sp + 0x50u, pScreen = sp + 0x60u;
+        const auto toRadar = [&](const std::array<float, 2> &w)
+        {
+            std::memcpy(rdram + pIn, w.data(), 8);
+            lcsCallGuest(rdram, ctx, runtime, 0x00118E88u, sp, {pRadar, pIn});
+            std::array<float, 2> r;
+            std::memcpy(r.data(), rdram + pRadar, 8);
+            return r;
+        };
+        const auto toScreen = [&](float x, float y)
+        {
+            const float r[2] = {x, y};
+            std::memcpy(rdram + pRadar, r, 8);
+            lcsCallGuest(rdram, ctx, runtime, 0x00118A50u, sp, {pScreen, pRadar, 0u});
+            std::array<float, 2> s;
+            std::memcpy(s.data(), rdram + pScreen, 8);
+            return s;
+        };
+        static const float kRimIn = 0.11f, kRimOut = 0.9f;
+        GpsOverlay o;
+        bool open = false; // the last point emitted continues into the next piece
+        std::array<float, 2> prev{};
+        for (size_t k = 0; k < line.size() && o.points.size() < 4000u; ++k)
+        {
+            const std::array<float, 2> cur = toRadar(line[k]);
+            if (k > 0)
+            {
+                float pieces[2][2];
+                const int n = lcsClipRing(prev.data(), cur.data(), kRimIn, kRimOut, pieces);
+                for (int p = 0; p < n; ++p)
+                {
+                    const float t0 = pieces[p][0], t1 = pieces[p][1];
+                    const float dx = cur[0] - prev[0], dy = cur[1] - prev[1];
+                    if (!(open && t0 <= 0.0f))
+                    {
+                        if (!o.points.empty())
+                            o.points.push_back({NAN, NAN});
+                        o.points.push_back(toScreen(prev[0] + dx * t0, prev[1] + dy * t0));
+                    }
+                    o.points.push_back(toScreen(prev[0] + dx * t1, prev[1] + dy * t1));
+                    open = t1 >= 1.0f;
+                }
+                if (n == 0)
+                    open = false;
+            }
+            prev = cur;
+        }
+        static const bool s_log = std::getenv("PS2X_GPS_LOG") != nullptr;
+        if (s_log && (g.frames % 60u) == 0u)
+            std::cerr << "[gps] frame " << g.frames << " vehicle 0x" << std::hex << vehicle << std::dec << " blip "
+                      << g.blip << " route " << g.route.size() << " line " << line.size() << " points "
+                      << o.points.size() << std::endl;
+        lcsPublishGps(std::move(o));
         *ctx = saved;
     }
 
@@ -4227,8 +4441,8 @@ namespace
             if (g_lcsOrigVBlankCounter && runtime.replaceFunction(0x002D92B0u, &lcsVBlankCounter60))
                 g_ps2Fps60Available.store(true, std::memory_order_relaxed);
         }
-        // GPS prototype: only when a target is given.
-        if (std::getenv("PS2X_GPS_TARGET"))
+        // GPS (experimental): PS2X_GPS=1, or PS2X_GPS_TARGET for testing.
+        if (std::getenv("PS2X_GPS") || std::getenv("PS2X_GPS_TARGET"))
         {
             // After the radar draw (0x117C08, from the HUD at 0x23F438 and the
             // pause map); PS2X_GPS_HOOK=0x... picks another function.

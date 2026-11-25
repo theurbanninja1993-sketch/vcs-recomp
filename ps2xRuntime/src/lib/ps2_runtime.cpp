@@ -4334,19 +4334,20 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
             float circle[3];
             if (ps2GpsOverlay(s_gps, circle))
             {
+                // Already clipped to the radar (in the game's radar space).
                 const float sx = dstRect.width / 480.0f, sy = dstRect.height / 272.0f;
-                const auto inside = [&](const std::array<float, 2> &p)
-                {
-                    const float dx = p[0] - circle[0], dy = p[1] - circle[1];
-                    const float r = circle[2] * 0.93f; // inside the rim
-                    return std::isfinite(dx) && std::isfinite(dy) && dx * dx + dy * dy <= r * r;
-                };
+                const auto ok = [](const std::array<float, 2> &p) { return std::isfinite(p[0]) && std::isfinite(p[1]); };
                 const auto at = [&](const std::array<float, 2> &p)
                 { return Vector2{dstRect.x + p[0] * sx, dstRect.y + p[1] * sy}; };
                 const float thick = std::max(2.0f, dstRect.height / 180.0f);
+                const Color col{200, 60, 220, 255};
                 for (size_t i = 1; i < s_gps.size(); ++i)
-                    if (inside(s_gps[i - 1]) && inside(s_gps[i]))
-                        DrawLineEx(at(s_gps[i - 1]), at(s_gps[i]), thick, Color{200, 60, 220, 235});
+                    if (ok(s_gps[i - 1]) && ok(s_gps[i]))
+                    {
+                        DrawLineEx(at(s_gps[i - 1]), at(s_gps[i]), thick, col);
+                        if (i + 1 < s_gps.size() && ok(s_gps[i + 1]))
+                            DrawCircleV(at(s_gps[i]), thick * 0.5f, col); // round joint
+                    }
             }
         }
         if (hostSettings.showFps)

@@ -25,6 +25,7 @@ start in Portland, `PS2X_GPS_TARGET=rel:-250,100`): 27 nodes, 457 units.
   step count once.
 Open: waypoint placement on the pause map, route on the pause map, recompute
 when off route, VCS. Claim still held on `game_overrides.cpp` (LCS GPS) and
+Update (later 2026-11-24): routes to the mission marker (radar blip table `0x3F6360`), car only (`0x107278`), clipped in radar space (rim and player arrow), keeps the last route on a failed search. Enabled with `PS2X_GPS=1` (`PS2X_GPS_TARGET` still overrides for testing). Claim still held.
 `ps2_runtime.cpp` (overlay block). Local only; not pushed.
 
 ## 2026-11-24 (Claude): lockstep pairing by draw order (claim released)
