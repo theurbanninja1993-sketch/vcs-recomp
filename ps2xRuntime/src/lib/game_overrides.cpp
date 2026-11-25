@@ -2709,7 +2709,7 @@ namespace
     {
         std::vector<std::array<float, 3>> points; // x, y, line width (HUD units)
         float circle[3] = {};
-        uint8_t color[4] = {220, 30, 30, 255}; // per game: LCS red (VCS: pink)
+        uint8_t color[4] = {219, 36, 38, 255}; // per game: LCS red, from the LCS logo (VCS: pink)
         std::chrono::steady_clock::time_point stamp{};
     };
     std::mutex g_gpsOverlayMutex;
