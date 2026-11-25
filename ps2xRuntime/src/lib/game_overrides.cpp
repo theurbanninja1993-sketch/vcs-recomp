@@ -2724,6 +2724,10 @@ namespace
         float routedTo[3] = {};                  // target of the current route
         std::vector<std::array<float, 4>> route; // road node positions, lanes of the link into it
         uint32_t frames = 0, lastSearch = 0;
+        // The marker's entrance once seen from close by: kept for that
+        // marker so the end does not flip as collision streams.
+        float endFor[3] = {1e9f, 1e9f, 1e9f};
+        int32_t endNode = -1;
     } g_lcsGps;
 
     // The mission marker: radar blips are 75 entries of 0x50 bytes at
@@ -2884,6 +2888,18 @@ namespace
             std::sort(near.begin(), near.end());
             if (!near.empty())
                 targetNode = near[0].second;
+            const bool sameMarker = std::hypot(g.endFor[0] - target[0], g.endFor[1] - target[1]) < 5.0f;
+            if (!sameMarker)
+                g.endNode = -1;
+            // Collision around the marker is only loaded when close.
+            const bool close = std::hypot(start[0] - target[0], start[1] - target[1]) < 150.0f;
+            if (sameMarker && g.endNode >= 0)
+            {
+                targetNode = g.endNode;
+                near.clear(); // locked: no more tests
+            }
+            else if (!close)
+                near.clear(); // too far to test: nearest for now
             const uint32_t pA = sp + 0x100u, pB = sp + 0x110u, pCol = sp + 0x120u, pEnt = sp + 0x180u;
             for (size_t c = 0; c < near.size() && c < 12u && near[c].first < 120.0f; ++c)
             {
@@ -2906,6 +2922,10 @@ namespace
                 if (!blocked || std::hypot(hit[0] - b[0], hit[1] - b[1]) < 4.0f)
                 {
                     targetNode = near[c].second;
+                    g.endNode = targetNode;
+                    std::copy(target, target + 3, g.endFor);
+                    if (s_log)
+                        std::cerr << "[gps] marker entrance locked: node " << targetNode << std::endl;
                     break;
                 }
             }
