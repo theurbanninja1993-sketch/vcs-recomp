@@ -2707,8 +2707,9 @@ namespace
     // break), the radar circle (centre x, y, radius), when it was published.
     struct GpsOverlay
     {
-        std::vector<std::array<float, 2>> points;
+        std::vector<std::array<float, 3>> points; // x, y, line width (HUD units)
         float circle[3] = {};
+        uint8_t color[4] = {220, 30, 30, 255}; // per game: LCS red (VCS: pink)
         std::chrono::steady_clock::time_point stamp{};
     };
     std::mutex g_gpsOverlayMutex;
@@ -2721,7 +2722,7 @@ namespace
         float target[3] = {};                    // what the route leads to
         int32_t blip = -1;                       // the radar blip followed
         float routedTo[3] = {};                  // target of the current route
-        std::vector<std::array<float, 3>> route; // road node positions
+        std::vector<std::array<float, 4>> route; // road node positions, lanes of the link into it
         uint32_t frames = 0, lastSearch = 0;
     } g_lcsGps;
 
@@ -2830,7 +2831,7 @@ namespace
         // type 0 = cars, four filter flags, $f12 = search radius).
         const int32_t startNode = static_cast<int32_t>(
             lcsCallGuest(rdram, ctx, runtime, 0x00149A28u, sp, {paths, pStart, 0u, 0u, 0u, 0u, 0u}, 200.0f));
-        const int32_t targetNode = static_cast<int32_t>(
+        int32_t targetNode = static_cast<int32_t>(
             lcsCallGuest(rdram, ctx, runtime, 0x00149A28u, sp, {paths, pTarget, 0u, 0u, 0u, 0u, 0u}, 400.0f));
         if (startNode < 0 || targetNode < 0)
         {
@@ -2860,6 +2861,29 @@ namespace
             out[1] = p[1] * 0.125f;
             out[2] = p[2] * 0.125f;
         };
+        // The end node: the car node nearest the marker on the map (a level
+        // change (over 8 units) costs extra). The game's own lookup can pick a node on the
+        // street behind the marker's building (the first safehouse, in an
+        // alley: 1798 on the west street instead of 1750 at the alley mouth).
+        // Car nodes are the first u16 count at paths+0x18.
+        {
+            uint32_t numCar = 0;
+            std::memcpy(&numCar, rdram + paths + 0x18u, 4);
+            numCar = std::min<uint32_t>(numCar, kMaxNodes);
+            float best = 1e30f;
+            for (uint32_t n = 0; n < numCar; ++n)
+            {
+                float q[3];
+                pos(static_cast<int32_t>(n), q);
+                const float d = std::hypot(q[0] - target[0], q[1] - target[1]) +
+                                3.0f * std::max(0.0f, std::fabs(q[2] - target[2]) - 8.0f); // slopes are fine
+                if (d < best)
+                {
+                    best = d;
+                    targetNode = static_cast<int32_t>(n);
+                }
+            }
+        }
         float goal[3];
         pos(targetNode, goal);
         const auto heuristic = [&](int32_t n)
@@ -2919,16 +2943,55 @@ namespace
         std::vector<int32_t> chain;
         for (int32_t n = targetNode; n >= 0 && chain.size() < 4000u; n = from[n])
             chain.push_back(n);
-        for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+        // Lanes of the link a -> b: per-link car path link index (u16 at
+        // *(paths+0x10)) into 12-byte records at *(paths+4), lanes byte +8
+        // (low 3 bits one way, next 3 the other; 0 for alleys and tracks).
+        uint32_t carLinks = 0, linkToCar = 0;
+        std::memcpy(&carLinks, rdram + paths + 4u, 4);
+        std::memcpy(&linkToCar, rdram + paths + 0x10u, 4);
+        const auto lanes = [&](int32_t a, int32_t b) -> float
+        {
+            const uint8_t *node = rdram + nodes + static_cast<uint32_t>(a) * 0x14u;
+            int16_t first = 0;
+            std::memcpy(&first, node + 0xC, 2);
+            for (int l = 0; first >= 0 && l < (node[0x10] & 0xF); ++l)
+            {
+                uint16_t raw = 0, cl = 0;
+                std::memcpy(&raw, rdram + links + static_cast<uint32_t>(first + l) * 2u, 2);
+                if ((raw & 0x3FFF) != b)
+                    continue;
+                if (carLinks == 0u || linkToCar == 0u || carLinks >= PS2_RAM_SIZE || linkToCar >= PS2_RAM_SIZE)
+                    return 1.0f;
+                std::memcpy(&cl, rdram + linkToCar + static_cast<uint32_t>(first + l) * 2u, 2);
+                const uint8_t b8 = rdram[(carLinks + cl * 12u + 8u) & (PS2_RAM_SIZE - 1u)];
+                return static_cast<float>((b8 & 7) + ((b8 >> 3) & 7));
+            }
+            return 1.0f;
+        };
+        std::reverse(chain.begin(), chain.end());
+        for (size_t k = 0; k < chain.size(); ++k)
         {
             float p[3];
-            pos(*it, p);
-            g.route.push_back({p[0], p[1], p[2]});
+            pos(chain[k], p);
+            const float ln = k > 0 ? lanes(chain[k - 1], chain[k]) : (chain.size() > 1 ? lanes(chain[0], chain[1]) : 1.0f);
+            g.route.push_back({p[0], p[1], p[2], ln});
         }
         // Finish at the marker itself when it is just off the road.
         if (std::hypot(g.target[0] - goal[0], g.target[1] - goal[1]) < 80.0f)
-            g.route.push_back({g.target[0], g.target[1], g.target[2]});
+            g.route.push_back({g.target[0], g.target[1], g.target[2], 0.0f});
         std::copy(g.target, g.target + 3, g.routedTo);
+        if (const char *dump = std::getenv("PS2X_GPS_DUMP"))
+        {
+            static bool s_dumped = false;
+            if (!s_dumped)
+                if (FILE *f = std::fopen(dump, "wb"))
+                {
+                    s_dumped = true;
+                    std::fwrite(rdram, 1, PS2_RAM_SIZE, f);
+                    std::fclose(f);
+                    std::cerr << "[gps] dumped RAM, paths 0x" << std::hex << paths << std::dec << std::endl;
+                }
+        }
         if (s_log)
             std::cerr << "[gps] nodes " << startNode << " -> " << targetNode << ", from " << start[0] << "," << start[1]
                       << " to " << g.target[0] << "," << g.target[1] << ": " << g.route.size() - 1u << " route nodes, "
@@ -3087,7 +3150,7 @@ namespace
         // The line starts where the player is on the route: the projection
         // onto the nearest of its first segments (not at the player, which
         // the radar arrow covers), so it does not jump between searches.
-        std::vector<std::array<float, 2>> line;
+        std::vector<std::array<float, 3>> line; // x, y, lanes
         if (g.route.size() >= 2u)
         {
             size_t bestSeg = 0;
@@ -3108,9 +3171,9 @@ namespace
                     bestP[1] = py;
                 }
             }
-            line.push_back({bestP[0], bestP[1]});
+            line.push_back({bestP[0], bestP[1], g.route[bestSeg + 1][3]});
             for (size_t k = bestSeg + 1; k < g.route.size(); ++k)
-                line.push_back({g.route[k][0], g.route[k][1]});
+                line.push_back({g.route[k][0], g.route[k][1], g.route[k][3]});
         }
 
         // World -> radar space (0x118E88, the radar's own transform). It is
@@ -3118,7 +3181,7 @@ namespace
         // in radar space, where the radar is the unit circle whatever the
         // screen's aspect: inside the rim, and clear of the player's arrow.
         const uint32_t pIn = sp + 0x40u, pRadar = sp + 0x50u, pScreen = sp + 0x60u;
-        const auto toRadar = [&](const std::array<float, 2> &w)
+        const auto toRadar = [&](const std::array<float, 3> &w)
         {
             std::memcpy(rdram + pIn, w.data(), 8);
             lcsCallGuest(rdram, ctx, runtime, 0x00118E88u, sp, {pRadar, pIn});
@@ -3131,8 +3194,19 @@ namespace
             const float r[2] = {x, y};
             std::memcpy(rdram + pRadar, r, 8);
             lcsCallGuest(rdram, ctx, runtime, 0x00118A50u, sp, {pScreen, pRadar, 0u});
-            std::array<float, 2> s;
+            std::array<float, 3> s{};
             std::memcpy(s.data(), rdram + pScreen, 8);
+            return s;
+        };
+        // Road width on the radar: lanes x 5 world units, in HUD units
+        // (vertical radar scale; the host scales by its vertical factor).
+        float range = 0.0f;
+        std::memcpy(&range, rdram + 0x003D9C70u, 4);
+        const auto c0 = toScreen(0.0f, 0.0f), c1 = toScreen(0.0f, 1.0f);
+        const float hudPerWorld = range > 1.0f ? std::hypot(c1[0] - c0[0], c1[1] - c0[1]) / range : 0.0f;
+        const auto withWidth = [&](std::array<float, 3> s, float ln)
+        {
+            s[2] = ln * 5.0f * hudPerWorld;
             return s;
         };
         static const float kRimIn = 0.11f, kRimOut = 0.9f;
@@ -3153,10 +3227,10 @@ namespace
                     if (!(open && t0 <= 0.0f))
                     {
                         if (!o.points.empty())
-                            o.points.push_back({NAN, NAN});
-                        o.points.push_back(toScreen(prev[0] + dx * t0, prev[1] + dy * t0));
+                            o.points.push_back({NAN, NAN, 0.0f});
+                        o.points.push_back(withWidth(toScreen(prev[0] + dx * t0, prev[1] + dy * t0), line[k][2]));
                     }
-                    o.points.push_back(toScreen(prev[0] + dx * t1, prev[1] + dy * t1));
+                    o.points.push_back(withWidth(toScreen(prev[0] + dx * t1, prev[1] + dy * t1), line[k][2]));
                     open = t1 >= 1.0f;
                 }
                 if (n == 0)
@@ -4462,7 +4536,7 @@ PS2_REGISTER_GAME_OVERRIDE("GTA Liberty City Stories (SLUS_214.23)", "SLUS_214.2
 // The GPS route for the host overlay (ps2_runtime.cpp): points in the game's
 // HUD space (480x272; NaN = break) and the radar circle; false when the game
 // has not drawn its radar in the last quarter second.
-bool ps2GpsOverlay(std::vector<std::array<float, 2>> &points, float circle[3])
+bool ps2GpsOverlay(std::vector<std::array<float, 3>> &points, float circle[3], uint8_t color[4])
 {
     std::lock_guard<std::mutex> lock(g_gpsOverlayMutex);
     if (g_gpsOverlay.points.size() < 2u ||
@@ -4470,5 +4544,6 @@ bool ps2GpsOverlay(std::vector<std::array<float, 2>> &points, float circle[3])
         return false;
     points = g_gpsOverlay.points;
     std::copy(g_gpsOverlay.circle, g_gpsOverlay.circle + 3, circle);
+    std::copy(g_gpsOverlay.color, g_gpsOverlay.color + 4, color);
     return true;
 }

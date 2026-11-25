@@ -4329,24 +4329,31 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         {
             // GPS route (LCS, PS2X_GPS_TARGET): points in the game's HUD space
             // (480x272), clipped to the radar circle, over the picture.
-            bool ps2GpsOverlay(std::vector<std::array<float, 2>> & points, float circle[3]);
-            static std::vector<std::array<float, 2>> s_gps;
+            bool ps2GpsOverlay(std::vector<std::array<float, 3>> & points, float circle[3], uint8_t color[4]);
+            static std::vector<std::array<float, 3>> s_gps;
             float circle[3];
-            if (ps2GpsOverlay(s_gps, circle))
+            uint8_t rgba[4];
+            if (ps2GpsOverlay(s_gps, circle, rgba))
             {
                 // Already clipped to the radar (in the game's radar space).
                 const float sx = dstRect.width / 480.0f, sy = dstRect.height / 272.0f;
-                const auto ok = [](const std::array<float, 2> &p) { return std::isfinite(p[0]) && std::isfinite(p[1]); };
-                const auto at = [&](const std::array<float, 2> &p)
+                const auto ok = [](const std::array<float, 3> &p) { return std::isfinite(p[0]) && std::isfinite(p[1]); };
+                const auto at = [&](const std::array<float, 3> &p)
                 { return Vector2{dstRect.x + p[0] * sx, dstRect.y + p[1] * sy}; };
-                const float thick = std::max(2.0f, dstRect.height / 180.0f);
-                const Color col{200, 60, 220, 255};
+                // At least the old thin line; as wide as the road (its lanes,
+                // p[2] in HUD units) where that is wider.
+                const float minThick = std::max(2.0f, dstRect.height / 180.0f);
+                const Color col{rgba[0], rgba[1], rgba[2], rgba[3]};
                 for (size_t i = 1; i < s_gps.size(); ++i)
                     if (ok(s_gps[i - 1]) && ok(s_gps[i]))
                     {
+                        const float thick = std::max(minThick, s_gps[i][2] * sy);
                         DrawLineEx(at(s_gps[i - 1]), at(s_gps[i]), thick, col);
                         if (i + 1 < s_gps.size() && ok(s_gps[i + 1]))
-                            DrawCircleV(at(s_gps[i]), thick * 0.5f, col); // round joint
+                        {
+                            const float next = std::max(minThick, s_gps[i + 1][2] * sy);
+                            DrawCircleV(at(s_gps[i]), std::min(thick, next) * 0.5f, col); // round joint
+                        }
                     }
             }
         }
