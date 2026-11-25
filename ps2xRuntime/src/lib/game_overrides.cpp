@@ -2861,26 +2861,52 @@ namespace
             out[1] = p[1] * 0.125f;
             out[2] = p[2] * 0.125f;
         };
-        // The end node: the car node nearest the marker on the map (a level
-        // change (over 8 units) costs extra). The game's own lookup can pick a node on the
-        // street behind the marker's building (the first safehouse, in an
-        // alley: 1798 on the west street instead of 1750 at the alley mouth).
-        // Car nodes are the first u16 count at paths+0x18.
+        // The end node: the nearest car node that can see the marker (the
+        // game's CWorld::ProcessLineOfSight 0x174538, buildings only), else
+        // the nearest. Nearest alone picks streets behind the marker's
+        // building (the first safehouse alley). Collision is streamed, so
+        // far away the test passes everywhere; the search repeats and the
+        // end corrects itself on approach. Car nodes: the first u32 count
+        // at paths+0x18; a height difference over 8 units costs extra.
         {
             uint32_t numCar = 0;
             std::memcpy(&numCar, rdram + paths + 0x18u, 4);
             numCar = std::min<uint32_t>(numCar, kMaxNodes);
-            float best = 1e30f;
+            std::vector<std::pair<float, int32_t>> near;
             for (uint32_t n = 0; n < numCar; ++n)
             {
                 float q[3];
                 pos(static_cast<int32_t>(n), q);
                 const float d = std::hypot(q[0] - target[0], q[1] - target[1]) +
-                                3.0f * std::max(0.0f, std::fabs(q[2] - target[2]) - 8.0f); // slopes are fine
-                if (d < best)
+                                3.0f * std::max(0.0f, std::fabs(q[2] - target[2]) - 8.0f);
+                near.push_back({d, static_cast<int32_t>(n)});
+            }
+            std::sort(near.begin(), near.end());
+            if (!near.empty())
+                targetNode = near[0].second;
+            const uint32_t pA = sp + 0x100u, pB = sp + 0x110u, pCol = sp + 0x120u, pEnt = sp + 0x180u;
+            for (size_t c = 0; c < near.size() && c < 12u && near[c].first < 120.0f; ++c)
+            {
+                float a[4], b[4] = {target[0], target[1], target[2] + 1.5f, 0.0f};
+                pos(near[c].second, a);
+                a[2] += 1.5f;
+                a[3] = 0.0f;
+                std::memcpy(rdram + pA, a, 16);
+                std::memcpy(rdram + pB, b, 16);
+                std::memset(rdram + pCol, 0, 0x60u);
+                std::memset(rdram + sp, 0, 0x20u);
+                const uint32_t one = 1u;
+                std::memcpy(rdram + sp + 0x08u, &one, 4); // ignoreSeeThrough
+                std::memcpy(rdram + sp + 0x10u, &one, 4); // ignoreSomeObjects
+                const bool blocked = (lcsCallGuest(rdram, ctx, runtime, 0x00174538u, sp,
+                                                   {pA, pB, pCol, pEnt, 1u, 0u, 0u, 0u}) & 0xFFu) != 0u;
+                float hit[3];
+                std::memcpy(hit, rdram + pCol, 12);
+                // A hit right at the marker (a door or wall it stands on) is clear.
+                if (!blocked || std::hypot(hit[0] - b[0], hit[1] - b[1]) < 4.0f)
                 {
-                    best = d;
-                    targetNode = static_cast<int32_t>(n);
+                    targetNode = near[c].second;
+                    break;
                 }
             }
         }
