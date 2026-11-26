@@ -3766,6 +3766,18 @@ namespace
         }
         float player[3];
         std::memcpy(player, rdram + playerPos, 12);
+        // PS2X_GPS_RECORD=1 (making hand-drawn paths): the player's position
+        // each time he has moved 6 units, for the path tables.
+        if (static const bool s_record = std::getenv("PS2X_GPS_RECORD") != nullptr; s_record)
+        {
+            static float s_last[2] = {1e9f, 1e9f};
+            if (std::hypot(player[0] - s_last[0], player[1] - s_last[1]) >= 6.0f)
+            {
+                s_last[0] = player[0];
+                s_last[1] = player[1];
+                std::cerr << "[gps] rec " << player[0] << "," << player[1] << "," << player[2] << std::endl;
+            }
+        }
         // PS2X_GPS_PROBE=1 (research): once, 60 frames in, the ground around
         // the player on a 4-unit grid (41x41): height and surface bytes.
         if (static const bool s_probe = std::getenv("PS2X_GPS_PROBE") != nullptr; s_probe && g.frames == 600u)
