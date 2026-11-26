@@ -3303,18 +3303,29 @@ namespace
     void gpsQueuePush(bool hidden);
     void lcsHudDrawGps(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // VCS: the HUD's radar section (0x321500, $a0 = the HUD object)
+        // skips the radar by the same rule (at 0x321580): int16 at HUD+0x2438
+        // is 8 and bit 3 of the frame counter 0x4CD124 is clear.
         int16_t item = 0;
         uint32_t counter = 0;
-        std::memcpy(&item, rdram + 0x003D9C58u, 2);
-        std::memcpy(&counter, rdram + 0x003D9B6Cu, 4);
+        if (g_gps->vcs)
+        {
+            const uint32_t hud = getRegU32(ctx, 4);
+            if (hud != 0u && hud < PS2_RAM_SIZE - 0x2440u)
+                std::memcpy(&item, rdram + hud + 0x2438u, 2);
+            std::memcpy(&counter, rdram + 0x004CD124u, 4);
+        }
+        else
+        {
+            std::memcpy(&item, rdram + 0x003D9C58u, 2);
+            std::memcpy(&counter, rdram + 0x003D9B6Cu, 4);
+        }
         const bool hidden = item == 8 && (counter & 8u) == 0u;
         g_lcsOrigHudDraw(rdram, ctx, runtime);
         gpsQueuePush(hidden);
     }
 
-    // Queues this frame's line (LCS: after the HUD draw; VCS: after the
-    // radar draw, as the HUD function there is not the radar's per-frame
-    // caller). The radar pass may run before or after the HUD's, so the
+    // Queues this frame's line, after the HUD draw. The radar pass may run before or after the HUD's, so the
     // line is taken once it is there, not cleared up front. A frame without
     // a radar pass keeps the previous line (the radar is not drawn every HUD
     // frame) for up to 8 frames, then it is dropped (counted in game frames,
@@ -3353,14 +3364,6 @@ namespace
                           << std::dec << std::endl;
         }
         g_lcsOrigRadarDraw(rdram, ctx, runtime);
-        struct VcsQueue // VCS: queue the frame's line on the way out
-        {
-            ~VcsQueue()
-            {
-                if (g_gps->vcs)
-                    gpsQueuePush(false);
-            }
-        } vcsQueue;
         LcsGps &g = g_lcsGps;
         if (!g.parsed)
         {
@@ -5042,19 +5045,17 @@ namespace
     // GPS: the "GPS route" setting (Gameplay Enhancements) is read each
     // frame in the hook; PS2X_GPS_TARGET forces a target for testing. Hooks
     // after the radar draw (LCS 0x117C08, from the HUD at 0x23F438 and the
-    // pause map; VCS 0x113418, from the HUD function 0x26BA60 and the pause
+    // pause map; VCS 0x113418, from the HUD radar section 0x321500 and the pause
     // map) and on the HUD draw that calls it (the line's frame queue).
     void gpsInstallHooks(PS2Runtime &runtime, bool vcs)
     {
         g_gps = vcs ? &kGpsVcs : &kGpsLcs;
-        const uint32_t radarDraw = vcs ? 0x00113418u : 0x00117C08u, hudDraw = 0x0023F438u;
+        const uint32_t radarDraw = vcs ? 0x00113418u : 0x00117C08u, hudDraw = vcs ? 0x00321500u : 0x0023F438u;
         const auto draw = runtime.lookupFunction(radarDraw);
         if (draw != &lcsRadarDrawGps)
             g_lcsOrigRadarDraw = draw;
         const bool ok = g_lcsOrigRadarDraw && runtime.replaceFunction(radarDraw, &lcsRadarDrawGps);
         std::cerr << "[gps] radar hook " << (ok ? "installed" : "NOT installed") << (vcs ? " (VCS)" : " (LCS)") << std::endl;
-        if (vcs)
-            return; // the radar hook queues the line itself
         const auto hud = runtime.lookupFunction(hudDraw);
         if (hud != &lcsHudDrawGps)
             g_lcsOrigHudDraw = hud;
