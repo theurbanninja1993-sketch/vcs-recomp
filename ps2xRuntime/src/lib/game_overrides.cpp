@@ -3490,15 +3490,19 @@ namespace
                                   g.tailNode == targetNode;
             if (!sameTail)
             {
+                // Always by the grid search: a clear line of sight alone let
+                // the line cross lawns and see-through fences to the marker.
                 g.tail.clear();
-                const float a[3] = {goal[0], goal[1], goal[2] + 1.5f}, b[3] = {g.target[0], g.target[1], g.target[2] + 1.5f};
-                float hit[3];
-                if (gpsBlocked(rdram, ctx, runtime, sp, a, b, hit) && std::hypot(hit[0] - b[0], hit[1] - b[1]) >= 4.0f)
+                int reached = -1;
+                auto path = gpsGridPath(rdram, ctx, runtime, sp, goal, {{g.target[0], g.target[1], g.target[2]}}, reached);
+                for (size_t k = 1; k + 1 < path.size(); ++k) // without the ends
+                    g.tail.push_back(path[k]);
+                if (std::getenv("PS2X_GPS_LOG"))
                 {
-                    int reached = -1;
-                    auto path = gpsGridPath(rdram, ctx, runtime, sp, goal, {{g.target[0], g.target[1], g.target[2]}}, reached);
-                    for (size_t k = 1; k + 1 < path.size(); ++k) // without the ends
-                        g.tail.push_back(path[k]);
+                    std::cerr << "[gps] tail from node " << targetNode << ":";
+                    for (const auto &q : path)
+                        std::cerr << " (" << q[0] << "," << q[1] << ")";
+                    std::cerr << std::endl;
                 }
                 std::copy(g.target, g.target + 3, g.tailFor);
                 g.tailNode = targetNode;
