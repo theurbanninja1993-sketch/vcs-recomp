@@ -281,6 +281,13 @@ public:
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
     void accountCycles(uint32_t cycles) noexcept;
     [[nodiscard]] bool isExecutingGuest() const noexcept;
+    // A host hook calling a guest function to completion (a game query such
+    // as a line-of-sight test): no checkpoints until it returns, which would
+    // otherwise make the function return early with its work undone (a
+    // pending event keeps every checkpoint due until the scheduler runs).
+    // Executor thread only; nests.
+    void beginHostCall() noexcept { ++m_hostCallDepth; }
+    void endHostCall() noexcept { --m_hostCallDepth; }
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
     // EE executor and therefore need no host synchronization.
@@ -443,6 +450,7 @@ private:
     std::atomic<bool> m_guestExecuting{false};
     std::atomic<bool> m_stopRequested{false};
     std::atomic<bool> m_checkpointPending{false};
+    uint32_t m_hostCallDepth = 0u;
     uint32_t m_debugPublishCountdown = 0u;
 
     mutable std::mutex m_eventMutex;

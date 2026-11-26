@@ -4,7 +4,7 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-## 2026-11-24 (Claude): GPS route prototype (CLAIM: `ps2xRuntime/src/lib/game_overrides.cpp`, LCS section only; 2026-11-25 also `ps2_debug_panel.cpp` settings tabs, `ps2_host_settings.{h,cpp}` gps key; 2026-11-25 extended to the VCS GPS port: the GPS code in `game_overrides.cpp` plus a VCS radar/HUD hook in `applyGtaVcsUs`)
+## 2026-11-24 (Claude): GPS route prototype (CLAIM: `ps2xRuntime/src/lib/game_overrides.cpp`, LCS section only; 2026-11-25 also `ps2_debug_panel.cpp` settings tabs, `ps2_host_settings.{h,cpp}` gps key; 2026-11-25 extended to the VCS GPS port: the GPS code in `game_overrides.cpp` plus a VCS radar/HUD hook in `applyGtaVcsUs`; 2026-11-26 also `ps2xRuntime/include/runtime/ee_scheduler.h`, `src/lib/Kernel/EeScheduler.cpp`, `include/ps2_runtime.h` for a host-call guard: guest functions called from host hooks must not stop at scheduler checkpoints)
 
 Owner asked for a Definitive-Edition-style GPS. Research notes in the LCS
 workspace: `docs/gps-research.md`. Prototype: a hook on the LCS radar/map draw

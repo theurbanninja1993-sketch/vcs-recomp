@@ -1,4 +1,5 @@
 #include "runtime/ps2_music_station.h"
+#include "runtime/ee_scheduler.h" // beginHostCall (GPS guest queries)
 #include "runtime/ps2_camera.h"
 void ps2CameraStreamPush(const Ps2CameraState &camera); // gs_frontend.cpp
 void ps2InterpEvent(char event); // gs_frontend.cpp
@@ -2730,6 +2731,12 @@ namespace
         uint32_t frames = 0, lastSearch = 0;
         uint32_t blank = 0;   // frames in a row without a vehicle or a marker
         float arrivedFor[3] = {1e9f, 1e9f, 1e9f}; // the marker last arrived at
+        // Off-road parts (gpsGridPath): from the last road node to the marker
+        // (tail), and from the player to the first road node (approach).
+        std::vector<std::array<float, 3>> tail, approach;
+        float tailFor[3] = {1e9f, 1e9f, 1e9f}, approachFrom[3] = {1e9f, 1e9f, 1e9f};
+        int32_t tailNode = -1;
+        int32_t startOverride = -1; // the road node the approach reaches (the route starts there)
         bool onRoute = false; // the player is on the current route (by its first segments)
         // The marker's entrance once seen from close by: kept for that
         // marker so the end does not flip as collision streams.
@@ -2906,6 +2913,8 @@ namespace
         if (!fn)
             return 0u;
         const R5900Context saved = *ctx;
+        // Run to completion: no scheduler checkpoint may cut it short.
+        runtime->eeScheduler().beginHostCall();
         static const int kRegs[8] = {4, 5, 6, 7, 8, 9, 10, 11};
         int i = 0;
         for (uint32_t a : args)
@@ -2917,9 +2926,294 @@ namespace
         SET_GPR_U32(ctx, 29, sp);
         ctx->f[12] = f12;
         fn(rdram, ctx, runtime);
+        runtime->eeScheduler().endHostCall();
         const uint32_t ret = getRegU32(ctx, 2);
         *ctx = saved;
         return ret;
+    }
+
+    // CWorld::ProcessLineOfSight, buildings only (LCS 0x174538; VCS 0x1908C0,
+    // the original under the free-aim hook): whether a..b is blocked, and
+    // where (hit). Scratch above sp: 0x100..0x1A0.
+    bool gpsBlocked(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp, const float a[3],
+                    const float b[3], float hit[3])
+    {
+        const uint32_t pA = sp + 0x100u, pB = sp + 0x110u, pCol = sp + 0x120u, pEnt = sp + 0x180u;
+        const float a4[4] = {a[0], a[1], a[2], 0.0f}, b4[4] = {b[0], b[1], b[2], 0.0f};
+        std::memcpy(rdram + pA, a4, 16);
+        std::memcpy(rdram + pB, b4, 16);
+        std::memset(rdram + pCol, 0, 0x60u);
+        std::memset(rdram + sp, 0, 0x20u);
+        const uint32_t one = 1u;
+        std::memcpy(rdram + sp + 0x08u, &one, 4); // ignoreSeeThrough
+        std::memcpy(rdram + sp + 0x10u, &one, 4); // ignoreSomeObjects
+        bool blocked = false;
+        if (!g_gps->vcs)
+            blocked =
+                (lcsCallGuest(rdram, ctx, runtime, 0x00174538u, sp, {pA, pB, pCol, pEnt, 1u, 0u, 0u, 0u}) & 0xFFu) != 0u;
+        else if (static const bool s_freeAimLos = std::getenv("PS2X_GPS_LOS_FREEAIM") != nullptr; s_freeAimLos)
+        {
+            blocked = vcsLineOfSightBlocked(rdram, ctx, runtime, a, b, 0u, hit); // research: the free-aim helper
+            if (blocked)
+                std::memcpy(rdram + pCol, hit, 12);
+        }
+        else if (g_vcsOrigLineOfSight)
+        {
+            const R5900Context saved = *ctx;
+            SET_GPR_U32(ctx, 29, sp);
+            SET_GPR_U32(ctx, 4, pA);
+            SET_GPR_U32(ctx, 5, pB);
+            SET_GPR_U32(ctx, 6, pCol);
+            SET_GPR_U32(ctx, 7, pEnt);
+            SET_GPR_U32(ctx, 8, 1u);
+            SET_GPR_U32(ctx, 9, 0u);
+            SET_GPR_U32(ctx, 10, 0u);
+            SET_GPR_U32(ctx, 11, 1u); // VCS: objects too
+            runtime->eeScheduler().beginHostCall();
+            g_vcsOrigLineOfSight(rdram, ctx, runtime);
+            runtime->eeScheduler().endHostCall();
+            blocked = (getRegU32(ctx, 2) & 0xFFu) != 0u;
+            *ctx = saved;
+        }
+        std::memcpy(hit, rdram + pCol, 12);
+        return blocked;
+    }
+
+    // The ground under (x, y): a ray straight down from 40 units above
+    // zGuess. Height of the hit and the collision point's bytes at +0x20..
+    // +0x23 (surface/piece of each side). False when nothing is hit.
+    bool gpsGround(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp, float x, float y, float zGuess,
+                   float &z, uint8_t surf[4])
+    {
+        if (g_gps->vcs)
+        {
+            // VCS CWorld::ProcessVerticalLine (0x1921A0, as the ground finder
+            // 0x1967F8 calls it): (&point, $f12 = end z, &colPoint,
+            // &entity, buildings, vehicles, peds, objects, dummies; three
+            // zero words on the stack). ProcessLineOfSight does not see the
+            // ground or the buildings here (probed in the first mission's
+            // base: no hits at all).
+            const uint32_t pP = sp + 0x100u, pCol = sp + 0x120u, pEnt = sp + 0x180u;
+            const float p4[4] = {x, y, zGuess + 40.0f, 0.0f};
+            std::memcpy(rdram + pP, p4, 16);
+            std::memset(rdram + pCol, 0, 0x60u);
+            std::memset(rdram + sp, 0, 0x20u);
+            const bool got = (lcsCallGuest(rdram, ctx, runtime, 0x001921A0u, sp, {pP, pCol, pEnt, 1u, 0u, 0u, 1u, 0u},
+                                           zGuess - 40.0f) &
+                              0xFFu) != 0u;
+            if (!got)
+                return false;
+            std::memcpy(&z, rdram + pCol + 8u, 4);
+            std::memcpy(surf, rdram + pCol + 0x30u, 4); // after point (+0) and normal (+0x20)
+            return std::isfinite(z);
+        }
+        const float a[3] = {x, y, zGuess + 40.0f}, b[3] = {x + 0.3f, y + 0.3f, zGuess - 40.0f}; // not exactly vertical
+        float hit[3];
+        if (!gpsBlocked(rdram, ctx, runtime, sp, a, b, hit))
+            return false;
+        z = hit[2];
+        std::memcpy(surf, rdram + sp + 0x120u + 0x20u, 4);
+        return true;
+    }
+
+    // Off the road (a mission starting or ending in a car park, a yard, a
+    // base): the game's road nodes do not go there, and its pedestrian nodes
+    // do not join the roads (VCS: no link between the two sets). So a path
+    // from `from` over a grid of 8-unit cells to the cheapest of `goals`
+    // (its index in `reached`). VCS: each cell's ground from the game's
+    // vertical line test (gpsGround): a roof blocks it, grass costs 8 times
+    // pavement (the first mission's base: lanes, not the lawns). LCS: steps
+    // in line of sight 1.5 units above the ground. Then shortened where a
+    // straight run stays in sight on pavement. One goal: the box around both
+    // ends (A*); several (the road nodes around the player): 240 units around
+    // `from` (Dijkstra). Empty when there is none or the budget runs out.
+    std::vector<std::array<float, 3>> gpsGridPath(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp,
+                                                  const float from[3], const std::vector<std::array<float, 3>> &goals,
+                                                  int &reached)
+    {
+        static const bool s_log = std::getenv("PS2X_GPS_LOG") != nullptr;
+        constexpr float kCell = 8.0f, kMargin = 40.0f, kEye = 1.5f, kAround = 240.0f;
+        reached = -1;
+        std::vector<std::array<float, 3>> path;
+        if (goals.empty())
+            return path;
+        const bool single = goals.size() == 1u;
+        float minX = from[0] - kAround, minY = from[1] - kAround, maxX = from[0] + kAround, maxY = from[1] + kAround;
+        if (single)
+        {
+            minX = std::min(from[0], goals[0][0]) - kMargin;
+            minY = std::min(from[1], goals[0][1]) - kMargin;
+            maxX = std::max(from[0], goals[0][0]) + kMargin;
+            maxY = std::max(from[1], goals[0][1]) + kMargin;
+        }
+        const int w = std::min(64, static_cast<int>((maxX - minX) / kCell) + 1);
+        const int h = std::min(64, static_cast<int>((maxY - minY) / kCell) + 1);
+        const auto inside = [&](const float p[3])
+        { return p[0] >= minX && p[1] >= minY && p[0] <= minX + (w - 1) * kCell && p[1] <= minY + (h - 1) * kCell; };
+        const auto cellOf = [&](const float p[3])
+        {
+            const int cx = std::clamp(static_cast<int>((p[0] - minX) / kCell + 0.5f), 0, w - 1);
+            const int cy = std::clamp(static_cast<int>((p[1] - minY) / kCell + 0.5f), 0, h - 1);
+            return cy * w + cx;
+        };
+        const int n = w * h;
+        const int startCell = cellOf(from);
+        std::vector<int> goalAt(static_cast<size_t>(n), -1); // cell -> goal index
+        for (size_t k = 0; k < goals.size(); ++k)
+            if (single || inside(goals[k].data()))
+            {
+                int &slot = goalAt[static_cast<size_t>(cellOf(goals[k].data()))];
+                if (slot < 0)
+                    slot = static_cast<int>(k);
+            }
+        // Heights: the higher end for the roof test (node heights are coarse:
+        // whole units; the road by the base read 6 with the ground at 13).
+        const float top = single ? std::max(from[2], goals[0][2]) : from[2];
+        const auto point = [&](int c, float out[3])
+        {
+            if (c == startCell)
+                std::copy(from, from + 3, out);
+            else if (goalAt[static_cast<size_t>(c)] >= 0)
+                std::copy(goals[static_cast<size_t>(goalAt[static_cast<size_t>(c)])].begin(),
+                          goals[static_cast<size_t>(goalAt[static_cast<size_t>(c)])].end(), out);
+            else
+            {
+                out[0] = minX + static_cast<float>(c % w) * kCell;
+                out[1] = minY + static_cast<float>(c / w) * kCell;
+                out[2] = top;
+            }
+        };
+        int checks = 0;
+        // Each cell's ground, once: 0 unknown, 1 open (paved), 2 grass (VCS
+        // surface 2), 3 blocked (a roof: the hit over 4 units above `top`, or
+        // nothing hit). LCS: open.
+        std::vector<uint8_t> ground(static_cast<size_t>(n), 0);
+        const auto cellKind = [&](int c) -> uint8_t
+        {
+            uint8_t &k = ground[static_cast<size_t>(c)];
+            if (k != 0u)
+                return k;
+            if (c == startCell || goalAt[static_cast<size_t>(c)] >= 0 || !g_gps->vcs)
+                return k = 1;
+            float p[3], z = 0.0f;
+            uint8_t sf[4] = {};
+            point(c, p);
+            ++checks;
+            if (!gpsGround(rdram, ctx, runtime, sp, p[0], p[1], top, z, sf) || z > top + 4.0f)
+                return k = 3;
+            return k = sf[2] == 2u ? 2 : 1;
+        };
+        const auto clear = [&](int a, int b)
+        {
+            float pa[3], pb[3], hit[3];
+            point(a, pa);
+            point(b, pb);
+            pa[2] += kEye;
+            pb[2] += kEye;
+            ++checks;
+            return !gpsBlocked(rdram, ctx, runtime, sp, pa, pb, hit);
+        };
+        // A straight run a..b for the shortening: over no blocked cell nor
+        // grass (sampled every half cell), and in sight.
+        const auto straight = [&](int a, int b)
+        {
+            float pa[3], pb[3];
+            point(a, pa);
+            point(b, pb);
+            const int steps = std::max(1, static_cast<int>(std::hypot(pb[0] - pa[0], pb[1] - pa[1]) / (kCell * 0.5f)));
+            for (int k = 1; k < steps; ++k)
+            {
+                const float t = static_cast<float>(k) / static_cast<float>(steps);
+                const float q[3] = {pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t, 0.0f};
+                if (cellKind(cellOf(q)) != 1u)
+                    return false;
+            }
+            return clear(a, b);
+        };
+        std::vector<float> cost(static_cast<size_t>(n), 1e30f);
+        std::vector<int> parent(static_cast<size_t>(n), -1);
+        std::vector<uint8_t> closed(static_cast<size_t>(n), 0);
+        const auto heuristic = [&](int c)
+        {
+            if (!single)
+                return 0.0f;
+            float p[3];
+            point(c, p);
+            return std::hypot(p[0] - goals[0][0], p[1] - goals[0][1]);
+        };
+        using Entry = std::pair<float, int>;
+        std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> open;
+        cost[static_cast<size_t>(startCell)] = 0.0f;
+        open.push({heuristic(startCell), startCell});
+        int goalCell = -1;
+        while (!open.empty() && checks < 6000)
+        {
+            const int c = open.top().second;
+            open.pop();
+            if (closed[static_cast<size_t>(c)])
+                continue;
+            closed[static_cast<size_t>(c)] = 1;
+            if (goalAt[static_cast<size_t>(c)] >= 0)
+            {
+                goalCell = c;
+                break;
+            }
+            const int cx = c % w, cy = c / w;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    const int nx = cx + dx, ny = cy + dy;
+                    if ((dx == 0 && dy == 0) || nx < 0 || ny < 0 || nx >= w || ny >= h)
+                        continue;
+                    const int m = ny * w + nx;
+                    if (closed[static_cast<size_t>(m)])
+                        continue;
+                    const uint8_t kind = cellKind(m);
+                    if (kind == 3u)
+                        continue;
+                    float p[3], q[3];
+                    point(c, p);
+                    point(m, q);
+                    const float cm = cost[static_cast<size_t>(c)] +
+                                     std::hypot(q[0] - p[0], q[1] - p[1]) * (kind == 2u ? 8.0f : 1.0f);
+                    // VCS: the ground test has found the buildings already.
+                    if (cm >= cost[static_cast<size_t>(m)] || (!g_gps->vcs && !clear(c, m)))
+                        continue;
+                    cost[static_cast<size_t>(m)] = cm;
+                    parent[static_cast<size_t>(m)] = c;
+                    open.push({cm + heuristic(m), m});
+                }
+        }
+        if (goalCell < 0)
+        {
+            if (s_log)
+                std::cerr << "[gps] grid path: none (" << checks << " checks, " << w << "x" << h << ", " << goals.size()
+                          << " goals)" << std::endl;
+            return path;
+        }
+        reached = goalAt[static_cast<size_t>(goalCell)];
+        std::vector<int> cells;
+        for (int c = goalCell; c >= 0; c = parent[static_cast<size_t>(c)])
+            cells.push_back(c);
+        std::reverse(cells.begin(), cells.end());
+        // Shorten: from each kept cell, jump to the farthest straight run.
+        for (size_t i = 0; i < cells.size();)
+        {
+            float p[3];
+            point(cells[i], p);
+            path.push_back({p[0], p[1], p[2]});
+            if (i + 1u >= cells.size())
+                break;
+            size_t j = cells.size() - 1u;
+            while (j > i + 1u && !straight(cells[i], cells[j]))
+                --j;
+            i = j;
+        }
+        if (s_log)
+            std::cerr << "[gps] grid path: " << path.size() << " points, " << checks << " checks, " << w << "x" << h
+                      << ", goal " << reached << " of " << goals.size() << ", cost " << cost[static_cast<size_t>(goalCell)]
+                      << std::endl;
+        return path;
     }
 
     // Searches a route from `startPos` to g.target into g.route; keeps the
@@ -2991,6 +3285,11 @@ namespace
                     startNode = static_cast<int32_t>(n);
                 }
             }
+            if (g.startOverride >= 0 && g.startOverride < static_cast<int32_t>(numCar))
+            {
+                startNode = g.startOverride;
+                best = 0.0f;
+            }
             if (startNode < 0 || best > 200.0f)
             {
                 if (s_log)
@@ -2998,6 +3297,9 @@ namespace
                 return;
             }
         }
+        // Off the road, the route starts where the approach meets it.
+        if (g.startOverride >= 0 && g.startOverride < kMaxNodes)
+            startNode = g.startOverride;
         // The end node: the nearest car node that can see the marker (the
         // game's CWorld::ProcessLineOfSight 0x174538, buildings only), else
         // the nearest. Nearest alone picks streets behind the marker's
@@ -3179,9 +3481,32 @@ namespace
             const float ln = k > 0 ? lanes(chain[k - 1], chain[k]) : (chain.size() > 1 ? lanes(chain[0], chain[1]) : 1.0f);
             g.route.push_back({p[0], p[1], p[2], ln});
         }
-        // Finish at the marker itself when it is just off the road.
-        if (std::hypot(g.target[0] - goal[0], g.target[1] - goal[1]) < 80.0f)
+        // Finish at the marker itself when it is off the road but near: in a
+        // straight line when that is clear, else by the grid path (kept per
+        // marker and end node: it costs line-of-sight checks).
+        if (std::hypot(g.target[0] - goal[0], g.target[1] - goal[1]) < 120.0f)
+        {
+            const bool sameTail = std::hypot(g.tailFor[0] - g.target[0], g.tailFor[1] - g.target[1]) < 5.0f &&
+                                  g.tailNode == targetNode;
+            if (!sameTail)
+            {
+                g.tail.clear();
+                const float a[3] = {goal[0], goal[1], goal[2] + 1.5f}, b[3] = {g.target[0], g.target[1], g.target[2] + 1.5f};
+                float hit[3];
+                if (gpsBlocked(rdram, ctx, runtime, sp, a, b, hit) && std::hypot(hit[0] - b[0], hit[1] - b[1]) >= 4.0f)
+                {
+                    int reached = -1;
+                    auto path = gpsGridPath(rdram, ctx, runtime, sp, goal, {{g.target[0], g.target[1], g.target[2]}}, reached);
+                    for (size_t k = 1; k + 1 < path.size(); ++k) // without the ends
+                        g.tail.push_back(path[k]);
+                }
+                std::copy(g.target, g.target + 3, g.tailFor);
+                g.tailNode = targetNode;
+            }
+            for (const auto &q : g.tail)
+                g.route.push_back({q[0], q[1], q[2], 0.0f});
             g.route.push_back({g.target[0], g.target[1], g.target[2], 0.0f});
+        }
         // Only the part ahead changes: when the new route meets the old one
         // within its next nodes, the old route is kept up to that node, so
         // the line by the player does not jump (the start node of a search
@@ -3437,6 +3762,34 @@ namespace
         }
         float player[3];
         std::memcpy(player, rdram + playerPos, 12);
+        // PS2X_GPS_PROBE=1 (research): once, 60 frames in, the ground around
+        // the player on a 4-unit grid (41x41): height and surface bytes.
+        if (static const bool s_probe = std::getenv("PS2X_GPS_PROBE") != nullptr; s_probe && g.frames == 600u)
+        {
+            for (int j = 20; j >= -20; --j)
+            {
+                std::cerr << "[gps] probe y" << j * 4 << " (player " << player[0] << "," << player[1] << "," << player[2] << "):";
+                for (int i = -20; i <= 20; ++i)
+                {
+                    float z = 0.0f;
+                    uint8_t sf[4] = {};
+                    const bool got = gpsGround(rdram, ctx, runtime, sp, player[0] + i * 4.0f, player[1] + j * 4.0f, player[2], z, sf);
+                    if (got && i == 0 && (j == 0 || j == 10))
+                    {
+                        std::cerr << "[gps] probe colpoint " << j << ":";
+                        for (uint32_t k = 0; k < 0x60u; ++k)
+                            std::cerr << " " << std::hex << int(rdram[sp + 0x120u + k]) << std::dec;
+                        std::cerr << std::endl;
+                    }
+                    if (got)
+                        std::cerr << " " << static_cast<int>(z) << "/" << int(sf[0]) << "." << int(sf[1]) << "."
+                                  << int(sf[2]) << "." << int(sf[3]);
+                    else
+                        std::cerr << " -";
+                }
+                std::cerr << std::endl;
+            }
+        }
 
         // The target: PS2X_GPS_TARGET when given (testing), else the mission
         // marker: the blip followed so far while it lasts, else the nearest.
@@ -3494,8 +3847,8 @@ namespace
         if (!arrived && toTarget < 80.0f && !g.route.empty())
         {
             size_t last = g.route.size() - 1u;
-            if (g.route[last][3] == 0.0f && last > 0u)
-                --last; // the marker itself, appended after the last node
+            while (g.route[last][3] == 0.0f && last > 0u)
+                --last; // the marker itself and the path to it, after the last node
             const float nodeToTarget = std::hypot(g.target[0] - g.route[last][0], g.target[1] - g.route[last][1]);
             arrived = toTarget < nodeToTarget + 5.0f;
         }
@@ -3560,8 +3913,126 @@ namespace
 
         // The line starts at the player's projection (not at the player,
         // which the radar arrow covers), so it does not jump between searches.
+        // Off the road (over 15 units from the route: a car park, a yard, a
+        // base), the line instead runs from the player along the grid path to
+        // whichever road node within 240 units is cheapest to reach (the
+        // nearest one can be behind a wall: the first mission's base), and the
+        // road route starts there (g.startOverride, searched again at once).
+        // The grid path is searched again when the player has moved 20 units.
         std::vector<std::array<float, 3>> line; // x, y, lanes
-        if (g.route.size() >= 2u)
+        bool approached = false;
+        // (Also with no route yet: the nearest node can be on a piece of road
+        // not joined to the target's, so the first search fails.)
+        if (g.route.size() < 2u || project(bestSeg, bestP) > 15.0f)
+        {
+            if (std::hypot(player[0] - g.approachFrom[0], player[1] - g.approachFrom[1]) > 20.0f)
+            {
+                std::copy(player, player + 3, g.approachFrom);
+                g.approach.clear();
+                uint32_t paths = 0, nodes = 0, numCar = 0;
+                std::memcpy(&paths, rdram + g_gps->pathsPtr, 4);
+                if (paths != 0u && paths < PS2_RAM_SIZE - 0x8000u)
+                {
+                    std::memcpy(&nodes, rdram + paths, 4);
+                    std::memcpy(&numCar, rdram + paths + g_gps->carCountOff, 4);
+                }
+                std::vector<std::array<float, 3>> goals;
+                std::vector<int32_t> goalNode;
+                // Only nodes the road route can continue from: those joined
+                // to the car node nearest the target (the road graph has
+                // separate pieces, e.g. a 10-node one north of the base).
+                std::vector<uint8_t> joined;
+                uint32_t links = 0;
+                if (paths != 0u && paths < PS2_RAM_SIZE - 0x8000u)
+                    std::memcpy(&links, rdram + paths + g_gps->linksOff, 4);
+                numCar = std::min<uint32_t>(numCar, 0x4000u);
+                if (nodes != 0u && nodes + 0x4000u * g_gps->nodeSize <= PS2_RAM_SIZE && links != 0u &&
+                    links < PS2_RAM_SIZE)
+                {
+                    int32_t near = -1;
+                    float best = 1e30f;
+                    for (uint32_t k = 0; k < numCar; ++k)
+                    {
+                        float q[3];
+                        gpsNodePos(rdram, nodes, static_cast<int32_t>(k), q);
+                        const float dd = std::hypot(q[0] - g.target[0], q[1] - g.target[1]);
+                        if (dd < best)
+                        {
+                            best = dd;
+                            near = static_cast<int32_t>(k);
+                        }
+                    }
+                    joined.assign(numCar, 0);
+                    std::vector<int32_t> stack;
+                    if (near >= 0)
+                    {
+                        joined[static_cast<size_t>(near)] = 1;
+                        stack.push_back(near);
+                    }
+                    while (!stack.empty())
+                    {
+                        const int32_t c = stack.back();
+                        stack.pop_back();
+                        int16_t first = 0;
+                        int count = 0;
+                        gpsNodeLinks(rdram, nodes, c, first, count);
+                        for (int l = 0; first >= 0 && l < count; ++l)
+                        {
+                            uint16_t raw = 0;
+                            std::memcpy(&raw, rdram + ((links + static_cast<uint32_t>(first + l) * 2u) & (PS2_RAM_SIZE - 2u)), 2);
+                            const uint32_t m = raw & 0x3FFFu;
+                            if (m < numCar && !joined[m])
+                            {
+                                joined[m] = 1;
+                                stack.push_back(static_cast<int32_t>(m));
+                            }
+                        }
+                    }
+                }
+                if (!joined.empty())
+                    for (uint32_t k = 0; k < numCar; ++k)
+                    {
+                        float q[3];
+                        gpsNodePos(rdram, nodes, static_cast<int32_t>(k), q);
+                        if (joined[k] && std::fabs(q[0] - player[0]) < 236.0f && std::fabs(q[1] - player[1]) < 236.0f)
+                        {
+                            goals.push_back({q[0], q[1], q[2]});
+                            goalNode.push_back(static_cast<int32_t>(k));
+                        }
+                    }
+                int reached = -1;
+                g.approach = gpsGridPath(rdram, ctx, runtime, sp, player, goals, reached);
+                const int32_t node = reached >= 0 ? goalNode[static_cast<size_t>(reached)] : -1;
+                if (std::getenv("PS2X_GPS_LOG"))
+                {
+                    std::cerr << "[gps] approach to node " << node << ":";
+                    for (const auto &q : g.approach)
+                        std::cerr << " (" << q[0] << "," << q[1] << ")";
+                    std::cerr << std::endl;
+                }
+                if (node != g.startOverride)
+                {
+                    g.startOverride = node;
+                    g.lastSearch = g.frames - 1000u; // the road route from there, next frame
+                }
+            }
+            if (g.approach.size() >= 2u && g.route.size() >= 2u)
+            {
+                approached = true;
+                line.push_back({player[0], player[1], 1.0f}); // from the player, as he moves
+                for (size_t k = 1; k + 1 < g.approach.size(); ++k)
+                    line.push_back({g.approach[k][0], g.approach[k][1], 1.0f});
+                for (size_t k = 0; k < g.route.size(); ++k)
+                    line.push_back({g.route[k][0], g.route[k][1], g.route[k][3]});
+            }
+        }
+        else
+        {
+            g.approach.clear();
+            g.startOverride = -1;
+            g.approachFrom[0] = 1e9f; // search afresh when off the road again
+        }
+        if (g.route.size() >= 2u && !approached)
         {
             project(bestSeg, bestP);
             line.push_back({bestP[0], bestP[1], g.route[bestSeg + 1][3]});
