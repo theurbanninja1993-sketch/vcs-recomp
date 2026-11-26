@@ -2729,6 +2729,7 @@ namespace
         std::vector<std::array<float, 4>> route; // road node positions, lanes of the link into it
         uint32_t frames = 0, lastSearch = 0;
         uint32_t blank = 0;   // frames in a row without a vehicle or a marker
+        float arrivedFor[3] = {1e9f, 1e9f, 1e9f}; // the marker last arrived at
         bool onRoute = false; // the player is on the current route (by its first segments)
         // The marker's entrance once seen from close by: kept for that
         // marker so the end does not flip as collision streams.
@@ -3013,8 +3014,12 @@ namespace
             {
                 float q[3];
                 pos(static_cast<int32_t>(n), q);
+                // VCS: a tunnel under a marker is only a few units lower
+                // (the first mission's, at the airport), so height counts
+                // from 3 units, and more.
+                const float dz = std::fabs(q[2] - target[2]);
                 const float d = std::hypot(q[0] - target[0], q[1] - target[1]) +
-                                3.0f * std::max(0.0f, std::fabs(q[2] - target[2]) - 8.0f);
+                                (g_gps->vcs ? 10.0f * std::max(0.0f, dz - 3.0f) : 3.0f * std::max(0.0f, dz - 8.0f));
                 near.push_back({d, static_cast<int32_t>(n)});
             }
             std::sort(near.begin(), near.end());
@@ -3478,7 +3483,27 @@ namespace
             *ctx = saved;
             return;
         }
-        if (std::hypot(g.target[0] - player[0], g.target[1] - player[1]) < 25.0f)
+        // Arrived: close to the marker, or near it and already closer to it
+        // than the route's last road node is (a marker off the road: no line
+        // leading back to the road).
+        const float toTarget = std::hypot(g.target[0] - player[0], g.target[1] - player[1]);
+        bool arrived = toTarget < 25.0f;
+        if (!arrived && toTarget < 80.0f && !g.route.empty())
+        {
+            size_t last = g.route.size() - 1u;
+            if (g.route[last][3] == 0.0f && last > 0u)
+                --last; // the marker itself, appended after the last node
+            const float nodeToTarget = std::hypot(g.target[0] - g.route[last][0], g.target[1] - g.route[last][1]);
+            arrived = toTarget < nodeToTarget + 5.0f;
+        }
+        // Once arrived, it holds for that marker until the player is 100
+        // units away (the cleared route would otherwise come straight back).
+        const bool sameArrival = std::hypot(g.arrivedFor[0] - g.target[0], g.arrivedFor[1] - g.target[1]) < 5.0f;
+        if (arrived)
+            std::copy(g.target, g.target + 3, g.arrivedFor);
+        else if (sameArrival && toTarget < 100.0f)
+            arrived = true;
+        if (arrived)
         {
             g.route.clear();
             lcsPublishGps(GpsOverlay{});
