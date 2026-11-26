@@ -4166,15 +4166,22 @@ namespace
         if (g_gps->vcs)
         {
             vehicle = findPlayerVehicle(rdram);
+            // The ped/vehicle back-pointers can outlive the ride (the first
+            // mission's end leaves the player in the water with them still
+            // set: the line followed the abandoned bike), so the game's own
+            // in-vehicle test (0x219D50, as the radar uses for ped blips)
+            // decides.
+            const uint32_t ped = vcsPlayerPed(rdram);
+            if (vehicle != 0u && (ped == 0u || lcsCallGuest(rdram, ctx, runtime, 0x00219D50u, sp, {ped}) == 0u))
+                vehicle = 0u;
             playerPos = vehicle != 0u ? vehicle + 0x30u : 0u;
             // PS2X_GPS_ONFOOT=1 (testing): on foot too, from the player ped.
             static const bool s_onFoot = std::getenv("PS2X_GPS_ONFOOT") != nullptr;
-            if (s_onFoot && vehicle == 0u)
-                if (const uint32_t ped = vcsPlayerPed(rdram); ped != 0u)
-                {
-                    vehicle = ped;
-                    playerPos = ped + 0x30u;
-                }
+            if (s_onFoot && vehicle == 0u && ped != 0u)
+            {
+                vehicle = ped;
+                playerPos = ped + 0x30u;
+            }
         }
         else
         {
@@ -4621,10 +4628,11 @@ namespace
         { return std::array<float, 3>{s_aff[0] + s_aff[1] * x + s_aff[2] * y, s_aff[3] + s_aff[4] * x + s_aff[5] * y, 0.0f}; };
         // Road width on the radar: lanes x 5 world units, in HUD units
         // (vertical radar scale; the host scales by its vertical factor).
-        float range = 0.0f;
-        std::memcpy(&range, rdram + (g_gps->vcs ? radarObj + 0x1AC8u : 0x003D9C70u), 4); // VCS: in the radar object
-        const auto c0 = toScreen(0.0f, 0.0f), c1 = toScreen(0.0f, 1.0f);
-        const float hudPerWorld = range > 1.0f ? std::hypot(c1[0] - c0[0], c1[1] - c0[1]) / range : 0.0f;
+        // From the two transforms in use (world -> radar, radar -> screen),
+        // so it does not depend on where each game keeps the radar's range
+        // (VCS's read wrong: every road at the minimum width).
+        const float radarPerWorld = std::hypot(s_w2r[2], s_w2r[5]);
+        const float hudPerWorld = radarPerWorld * std::hypot(s_aff[2], s_aff[5]);
         const auto withWidth = [&](std::array<float, 3> s, float ln)
         {
             s[2] = ln * 5.0f * hudPerWorld;
