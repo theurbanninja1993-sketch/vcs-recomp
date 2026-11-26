@@ -3216,6 +3216,422 @@ namespace
         return path;
     }
 
+    // Hand-drawn lanes where the game's roads do not lead the right way.
+    // VCS Fort Baxter (the first mission starts there): the game's own road
+    // nodes in the base link straight across the lawns, and the base is left
+    // by its west gate lane and entered by the east one (one way each). The
+    // lanes were recorded by driving them (PS2X_GPS_RECORD).
+    namespace gps_baxter
+    {
+        // Generated from the owner's recorded drive (PS2X_GPS_RECORD), 2026-11-26.
+        constexpr float kBaxterNodes[][3] = {
+            {-1629.8f, -138.8f, 14.1f},
+            {-1635.5f, -140.6f, 14.3f},
+            {-1641.6f, -140.9f, 14.1f},
+            {-1647.7f, -140.5f, 14.1f},
+            {-1653.9f, -140.1f, 14.1f},
+            {-1660.1f, -139.7f, 14.1f},
+            {-1662.8f, -134.3f, 14.1f},
+            {-1663.0f, -128.2f, 14.1f},
+            {-1664.4f, -122.2f, 14.1f},
+            {-1670.3f, -120.5f, 14.1f},
+            {-1676.5f, -119.8f, 14.1f},
+            {-1682.7f, -119.2f, 14.1f},
+            {-1689.0f, -118.9f, 14.1f},
+            {-1695.2f, -119.4f, 14.1f},
+            {-1701.2f, -120.2f, 14.1f},
+            {-1707.2f, -120.9f, 14.1f},
+            {-1713.2f, -122.2f, 14.1f},
+            {-1715.0f, -128.0f, 14.1f},
+            {-1715.3f, -134.1f, 14.1f},
+            {-1715.5f, -140.2f, 14.1f},
+            {-1715.7f, -146.5f, 14.1f},
+            {-1715.8f, -152.5f, 14.1f},
+            {-1715.8f, -158.7f, 14.1f},
+            {-1715.9f, -164.9f, 14.1f},
+            {-1716.0f, -171.0f, 14.1f},
+            {-1716.0f, -177.0f, 14.1f},
+            {-1712.9f, -182.2f, 14.1f},
+            {-1707.0f, -183.9f, 14.1f},
+            {-1700.8f, -184.3f, 14.1f},
+            {-1694.8f, -184.5f, 14.1f},
+            {-1688.8f, -184.7f, 14.1f},
+            {-1682.7f, -184.8f, 14.1f},
+            {-1676.6f, -184.6f, 14.1f},
+            {-1672.1f, -180.5f, 14.1f},
+            {-1670.3f, -174.6f, 14.1f},
+            {-1670.7f, -168.6f, 14.1f},
+            {-1670.9f, -162.4f, 14.1f},
+            {-1670.5f, -156.2f, 14.1f},
+            {-1670.2f, -149.8f, 14.1f},
+            {-1670.0f, -143.6f, 14.1f},
+            {-1669.7f, -137.3f, 14.1f},
+            {-1670.1f, -131.2f, 14.1f},
+            {-1674.2f, -126.7f, 14.1f},
+            {-1680.3f, -125.2f, 14.1f},
+            {-1686.4f, -125.1f, 14.1f},
+            {-1692.5f, -126.2f, 14.1f},
+            {-1698.7f, -126.7f, 14.1f},
+            {-1704.9f, -127.3f, 14.1f},
+            {-1720.3f, -180.5f, 14.1f},
+            {-1720.3f, -186.5f, 14.1f},
+            {-1720.2f, -192.6f, 14.1f},
+            {-1720.7f, -199.0f, 14.1f},
+            {-1721.4f, -205.1f, 14.1f},
+            {-1725.0f, -209.9f, 14.1f},
+            {-1727.0f, -215.7f, 14.1f},
+            {-1727.8f, -221.9f, 14.1f},
+            {-1728.2f, -228.0f, 14.1f},
+            {-1728.3f, -234.1f, 14.1f},
+            {-1728.4f, -240.3f, 14.1f},
+            {-1728.4f, -246.6f, 14.2f},
+            {-1728.1f, -252.7f, 14.2f},
+            {-1727.8f, -258.7f, 14.3f},
+            {-1727.5f, -265.1f, 14.3f},
+            {-1727.4f, -271.2f, 14.1f},
+            {-1727.4f, -277.3f, 14.1f},
+            {-1727.4f, -283.5f, 14.1f},
+            {-1727.4f, -289.5f, 14.2f},
+            {-1727.4f, -295.6f, 14.2f},
+            {-1727.3f, -301.7f, 14.1f},
+            {-1723.2f, -306.3f, 14.2f},
+            {-1717.9f, -309.2f, 14.2f},
+            {-1715.2f, -303.7f, 14.2f},
+            {-1715.5f, -297.6f, 14.1f},
+            {-1715.0f, -291.3f, 14.2f},
+            {-1715.2f, -285.3f, 14.1f},
+            {-1715.0f, -279.1f, 14.1f},
+            {-1714.8f, -273.1f, 14.1f},
+            {-1714.5f, -267.0f, 14.2f},
+            {-1718.9f, -262.6f, 14.3f},
+            {-1720.4f, -215.9f, 14.1f},
+            {-1709.5f, -190.8f, 14.1f},
+            {-1703.2f, -190.7f, 14.1f},
+            {-1696.8f, -190.1f, 14.1f},
+            {-1690.5f, -189.5f, 14.1f},
+            {-1672.2f, -188.1f, 14.1f},
+            {-1670.7f, -194.1f, 14.1f},
+            {-1671.5f, -200.1f, 14.1f},
+            {-1672.1f, -206.2f, 14.1f},
+            {-1671.8f, -212.3f, 14.1f},
+            {-1671.5f, -218.4f, 14.1f},
+            {-1671.2f, -224.5f, 14.1f},
+            {-1671.1f, -230.6f, 14.1f},
+            {-1671.0f, -236.7f, 14.1f},
+            {-1670.9f, -242.8f, 14.1f},
+            {-1670.8f, -249.0f, 14.1f},
+            {-1670.8f, -255.1f, 14.1f},
+            {-1665.9f, -258.8f, 14.2f},
+            {-1659.7f, -258.9f, 14.2f},
+            {-1653.7f, -258.5f, 14.1f},
+            {-1647.5f, -258.3f, 14.1f},
+            {-1641.2f, -258.1f, 14.1f},
+            {-1635.0f, -258.0f, 14.1f},
+            {-1628.7f, -258.0f, 14.1f},
+            {-1622.7f, -258.0f, 14.1f},
+            {-1616.4f, -258.0f, 14.1f},
+            {-1610.4f, -258.0f, 14.1f},
+            {-1604.1f, -258.0f, 14.1f},
+            {-1598.0f, -257.1f, 14.1f},
+            {-1595.1f, -251.7f, 14.2f},
+            {-1595.1f, -245.5f, 14.2f},
+            {-1594.8f, -239.1f, 14.2f},
+            {-1594.6f, -232.9f, 14.2f},
+            {-1594.3f, -226.8f, 14.2f},
+            {-1594.0f, -220.7f, 14.2f},
+            {-1593.7f, -214.3f, 14.2f},
+            {-1593.5f, -208.1f, 14.2f},
+            {-1593.2f, -202.1f, 14.2f},
+            {-1593.1f, -196.0f, 14.2f},
+            {-1593.2f, -190.0f, 14.2f},
+            {-1593.3f, -183.9f, 14.1f},
+            {-1593.2f, -177.9f, 14.1f},
+            {-1593.3f, -171.8f, 14.1f},
+            {-1593.4f, -165.7f, 14.1f},
+            {-1593.4f, -159.5f, 14.1f},
+            {-1593.5f, -153.4f, 14.1f},
+            {-1593.5f, -147.4f, 14.1f},
+            {-1593.7f, -141.2f, 14.2f},
+            {-1599.4f, -139.2f, 14.2f},
+            {-1605.5f, -139.4f, 14.1f},
+            {-1611.5f, -139.7f, 14.1f},
+            {-1617.7f, -139.5f, 14.1f},
+            {-1623.7f, -139.3f, 14.1f},
+            {-1677.7f, -255.3f, 14.1f},
+            {-1683.5f, -256.6f, 14.2f},
+            {-1689.7f, -256.8f, 14.2f},
+            {-1695.8f, -256.6f, 14.2f},
+            {-1701.9f, -256.6f, 14.2f},
+            {-1708.0f, -256.8f, 14.2f},
+            {-1714.3f, -257.2f, 14.2f},
+            {-1720.3f, -257.7f, 14.2f},
+        };
+        // a, b, one-way (a -> b only)
+        constexpr int16_t kBaxterLinks[][3] = {
+            {0, 1, 0},
+            {1, 2, 0},
+            {2, 3, 0},
+            {3, 4, 0},
+            {4, 5, 0},
+            {5, 6, 0},
+            {6, 7, 0},
+            {7, 8, 0},
+            {8, 9, 0},
+            {9, 10, 0},
+            {10, 11, 0},
+            {11, 12, 0},
+            {12, 13, 0},
+            {13, 14, 0},
+            {14, 15, 0},
+            {15, 16, 0},
+            {16, 17, 0},
+            {17, 18, 0},
+            {18, 19, 0},
+            {19, 20, 0},
+            {20, 21, 0},
+            {21, 22, 0},
+            {22, 23, 0},
+            {23, 24, 0},
+            {24, 25, 0},
+            {25, 26, 0},
+            {26, 27, 0},
+            {27, 28, 0},
+            {28, 29, 0},
+            {29, 30, 0},
+            {30, 31, 0},
+            {31, 32, 0},
+            {32, 33, 0},
+            {33, 34, 0},
+            {34, 35, 0},
+            {35, 36, 0},
+            {36, 37, 0},
+            {37, 38, 0},
+            {38, 39, 0},
+            {39, 40, 0},
+            {40, 41, 0},
+            {41, 42, 0},
+            {42, 43, 0},
+            {43, 44, 0},
+            {44, 45, 0},
+            {45, 46, 0},
+            {46, 47, 0},
+            {17, 47, 0},
+            {24, 48, 0},
+            {48, 49, 0},
+            {49, 50, 0},
+            {50, 51, 0},
+            {51, 52, 0},
+            {52, 53, 0},
+            {53, 54, 0},
+            {54, 55, 0},
+            {55, 56, 0},
+            {56, 57, 0},
+            {57, 58, 0},
+            {58, 59, 0},
+            {59, 60, 0},
+            {60, 61, 0},
+            {61, 62, 0},
+            {62, 63, 1},
+            {63, 64, 1},
+            {64, 65, 1},
+            {65, 66, 1},
+            {66, 67, 1},
+            {67, 68, 1},
+            {68, 69, 1},
+            {70, 71, 1},
+            {71, 72, 1},
+            {72, 73, 1},
+            {73, 74, 1},
+            {74, 75, 1},
+            {75, 76, 1},
+            {76, 77, 1},
+            {77, 78, 1},
+            {61, 78, 0},
+            {55, 79, 0},
+            {52, 79, 0},
+            {50, 80, 0},
+            {80, 81, 0},
+            {81, 82, 0},
+            {82, 83, 0},
+            {31, 83, 0},
+            {32, 84, 0},
+            {84, 85, 0},
+            {85, 86, 0},
+            {86, 87, 0},
+            {87, 88, 0},
+            {88, 89, 0},
+            {89, 90, 0},
+            {90, 91, 0},
+            {91, 92, 0},
+            {92, 93, 0},
+            {93, 94, 0},
+            {94, 95, 0},
+            {95, 96, 0},
+            {96, 97, 0},
+            {97, 98, 0},
+            {98, 99, 0},
+            {99, 100, 0},
+            {100, 101, 0},
+            {101, 102, 0},
+            {102, 103, 0},
+            {103, 104, 0},
+            {104, 105, 0},
+            {105, 106, 0},
+            {106, 107, 0},
+            {107, 108, 0},
+            {108, 109, 0},
+            {109, 110, 0},
+            {110, 111, 0},
+            {111, 112, 0},
+            {112, 113, 0},
+            {113, 114, 0},
+            {114, 115, 0},
+            {115, 116, 0},
+            {116, 117, 0},
+            {117, 118, 0},
+            {118, 119, 0},
+            {119, 120, 0},
+            {120, 121, 0},
+            {121, 122, 0},
+            {122, 123, 0},
+            {123, 124, 0},
+            {124, 125, 0},
+            {125, 126, 0},
+            {126, 127, 0},
+            {127, 128, 0},
+            {128, 129, 0},
+            {129, 130, 0},
+            {130, 131, 0},
+            {0, 131, 0},
+            {5, 39, 0},
+            {33, 84, 0},
+            {94, 132, 0},
+            {132, 133, 0},
+            {133, 134, 0},
+            {134, 135, 0},
+            {135, 136, 0},
+            {136, 137, 0},
+            {137, 138, 0},
+            {138, 139, 0},
+            {61, 139, 0},
+        };
+        constexpr int kBaxterExit = 69, kBaxterEntrance = 70;
+
+        constexpr float kMinX = -1740.0f, kMaxX = -1580.0f, kMinY = -312.0f, kMaxY = -105.0f;
+    }
+    bool gpsInBaxter(const float p[3])
+    {
+        return g_gps->vcs && p[0] > gps_baxter::kMinX && p[0] < gps_baxter::kMaxX && p[1] > gps_baxter::kMinY &&
+               p[1] < gps_baxter::kMaxY;
+    }
+    // The lane path from the lane point nearest `from` to lane point `to`
+    // (Dijkstra over the hand-drawn lanes, one-way links respected).
+    std::vector<std::array<float, 3>> gpsBaxterPath(const float from[3], int to)
+    {
+        using namespace gps_baxter;
+        constexpr int n = static_cast<int>(sizeof(kBaxterNodes) / sizeof(kBaxterNodes[0]));
+        int start = 0;
+        float best = 1e30f;
+        for (int k = 0; k < n; ++k)
+        {
+            const float d = std::hypot(kBaxterNodes[k][0] - from[0], kBaxterNodes[k][1] - from[1]);
+            if (d < best)
+            {
+                best = d;
+                start = k;
+            }
+        }
+        std::vector<float> cost(n, 1e30f);
+        std::vector<int> parent(n, -1);
+        using Entry = std::pair<float, int>;
+        std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> open;
+        cost[static_cast<size_t>(start)] = 0.0f;
+        open.push({0.0f, start});
+        while (!open.empty())
+        {
+            const auto [c, a] = open.top();
+            open.pop();
+            if (a == to)
+                break;
+            if (c > cost[static_cast<size_t>(a)])
+                continue;
+            for (const auto &l : kBaxterLinks)
+            {
+                int b = -1;
+                if (l[0] == a)
+                    b = l[1];
+                else if (l[1] == a && l[2] == 0)
+                    b = l[0];
+                if (b < 0)
+                    continue;
+                const float cb = c + std::hypot(kBaxterNodes[b][0] - kBaxterNodes[a][0], kBaxterNodes[b][1] - kBaxterNodes[a][1]);
+                if (cb < cost[static_cast<size_t>(b)])
+                {
+                    cost[static_cast<size_t>(b)] = cb;
+                    parent[static_cast<size_t>(b)] = a;
+                    open.push({cb, b});
+                }
+            }
+        }
+        std::vector<std::array<float, 3>> path;
+        if (parent[static_cast<size_t>(to)] < 0 && to != start)
+            return path;
+        for (int k = to; k >= 0; k = parent[static_cast<size_t>(k)])
+            path.push_back({kBaxterNodes[k][0], kBaxterNodes[k][1], kBaxterNodes[k][2]});
+        std::reverse(path.begin(), path.end());
+        return path;
+    }
+    int gpsBaxterNearest(const float p[3])
+    {
+        using namespace gps_baxter;
+        int best = 0;
+        float bestD = 1e30f;
+        for (int k = 0; k < static_cast<int>(sizeof(kBaxterNodes) / sizeof(kBaxterNodes[0])); ++k)
+        {
+            const float d = std::hypot(kBaxterNodes[k][0] - p[0], kBaxterNodes[k][1] - p[1]);
+            if (d < bestD)
+            {
+                bestD = d;
+                best = k;
+            }
+        }
+        return best;
+    }
+    // From lane point `from` to the lane point nearest `to`: the reverse
+    // problem (into the base), by searching from each candidate end.
+    std::vector<std::array<float, 3>> gpsBaxterPathTo(int from, const float to[3])
+    {
+        using namespace gps_baxter;
+        const float at[3] = {kBaxterNodes[from][0], kBaxterNodes[from][1], kBaxterNodes[from][2]};
+        return gpsBaxterPath(at, gpsBaxterNearest(to));
+    }
+    // The car node nearest a point (for joining the lanes to the roads).
+    int32_t gpsNearestCarNode(const uint8_t *rdram, const float p[3])
+    {
+        uint32_t paths = 0, nodes = 0, numCar = 0;
+        std::memcpy(&paths, rdram + g_gps->pathsPtr, 4);
+        if (paths == 0u || paths >= PS2_RAM_SIZE - 0x8000u)
+            return -1;
+        std::memcpy(&nodes, rdram + paths, 4);
+        std::memcpy(&numCar, rdram + paths + g_gps->carCountOff, 4);
+        if (nodes == 0u || nodes + 0x4000u * g_gps->nodeSize > PS2_RAM_SIZE)
+            return -1;
+        int32_t best = -1;
+        float bestD = 1e30f;
+        for (uint32_t k = 0; k < std::min<uint32_t>(numCar, 0x4000u); ++k)
+        {
+            float q[3];
+            gpsNodePos(rdram, nodes, static_cast<int32_t>(k), q);
+            const float d = std::hypot(q[0] - p[0], q[1] - p[1]);
+            if (d < bestD)
+            {
+                bestD = d;
+                best = static_cast<int32_t>(k);
+            }
+        }
+        return best;
+    }
+
     // Searches a route from `startPos` to g.target into g.route; keeps the
     // previous route when the search fails (no flicker on a bad frame).
     void lcsGpsSearch(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp, const float startPos[3])
@@ -3389,6 +3805,16 @@ namespace
                 }
             }
         }
+        // Into Fort Baxter (VCS): the road route ends by the entrance gate;
+        // the hand-drawn lanes lead on to the marker (below).
+        const bool intoBaxter = gpsInBaxter(g.target) && !gpsInBaxter(start);
+        if (intoBaxter)
+        {
+            const auto &e = gps_baxter::kBaxterNodes[gps_baxter::kBaxterEntrance];
+            const float at[3] = {e[0], e[1], e[2]};
+            if (const int32_t n = gpsNearestCarNode(rdram, at); n >= 0 && n < kMaxNodes)
+                targetNode = n;
+        }
         float goal[3];
         pos(targetNode, goal);
         const auto heuristic = [&](int32_t n)
@@ -3484,7 +3910,13 @@ namespace
         // Finish at the marker itself when it is off the road but near: in a
         // straight line when that is clear, else by the grid path (kept per
         // marker and end node: it costs line-of-sight checks).
-        if (std::hypot(g.target[0] - goal[0], g.target[1] - goal[1]) < 120.0f)
+        if (intoBaxter)
+        {
+            for (const auto &q : gpsBaxterPathTo(gps_baxter::kBaxterEntrance, g.target))
+                g.route.push_back({q[0], q[1], q[2], 0.0f});
+            g.route.push_back({g.target[0], g.target[1], g.target[2], 0.0f});
+        }
+        else if (std::hypot(g.target[0] - goal[0], g.target[1] - goal[1]) < 120.0f)
         {
             const bool sameTail = std::hypot(g.tailFor[0] - g.target[0], g.tailFor[1] - g.target[1]) < 5.0f &&
                                   g.tailNode == targetNode;
@@ -3920,8 +4352,22 @@ namespace
             if (g.onRoute && bestSeg > 0u)
                 g.route.erase(g.route.begin(), g.route.begin() + static_cast<long>(bestSeg));
         }
-        if (g.route.empty() || g.frames - g.lastSearch >= 15u ||
-            std::hypot(g.target[0] - g.routedTo[0], g.target[1] - g.routedTo[1]) > 30.0f)
+        const bool inBaxter = gpsInBaxter(player), targetInBaxter = gpsInBaxter(g.target);
+        if (inBaxter && targetInBaxter)
+        {
+            // Both in Fort Baxter: the hand-drawn lanes only.
+            if (g.frames - g.lastSearch >= 15u || g.route.size() < 2u)
+            {
+                g.lastSearch = g.frames;
+                g.route.clear();
+                for (const auto &q : gpsBaxterPath(player, gpsBaxterNearest(g.target)))
+                    g.route.push_back({q[0], q[1], q[2], 1.0f});
+                g.route.push_back({g.target[0], g.target[1], g.target[2], 0.0f});
+                std::copy(g.target, g.target + 3, g.routedTo);
+            }
+        }
+        else if (g.route.empty() || g.frames - g.lastSearch >= 15u ||
+                 std::hypot(g.target[0] - g.routedTo[0], g.target[1] - g.routedTo[1]) > 30.0f)
         {
             g.lastSearch = g.frames;
             lcsGpsSearch(rdram, ctx, runtime, sp, player);
@@ -3939,7 +4385,35 @@ namespace
         bool approached = false;
         // (Also with no route yet: the nearest node can be on a piece of road
         // not joined to the target's, so the first search fails.)
-        if (g.route.size() < 2u || project(bestSeg, bestP) > 15.0f)
+        if (inBaxter && !targetInBaxter)
+        {
+            // Out of Fort Baxter (VCS): the hand-drawn lanes to the exit gate,
+            // then the roads from the road node by it.
+            if (std::hypot(player[0] - g.approachFrom[0], player[1] - g.approachFrom[1]) > 6.0f)
+            {
+                std::copy(player, player + 3, g.approachFrom);
+                g.approach = gpsBaxterPath(player, gps_baxter::kBaxterExit);
+                g.approach.insert(g.approach.begin(), {player[0], player[1], player[2]});
+                const auto &e = gps_baxter::kBaxterNodes[gps_baxter::kBaxterExit];
+                const float at[3] = {e[0], e[1], e[2]};
+                const int32_t node = gpsNearestCarNode(rdram, at);
+                if (node != g.startOverride)
+                {
+                    g.startOverride = node;
+                    g.lastSearch = g.frames - 1000u;
+                }
+            }
+            if (g.approach.size() >= 2u && g.route.size() >= 2u)
+            {
+                approached = true;
+                line.push_back({player[0], player[1], 1.0f});
+                for (size_t k = 1; k < g.approach.size(); ++k)
+                    line.push_back({g.approach[k][0], g.approach[k][1], 1.0f});
+                for (size_t k = 0; k < g.route.size(); ++k)
+                    line.push_back({g.route[k][0], g.route[k][1], g.route[k][3]});
+            }
+        }
+        else if (!inBaxter && (g.route.size() < 2u || project(bestSeg, bestP) > 15.0f))
         {
             if (std::hypot(player[0] - g.approachFrom[0], player[1] - g.approachFrom[1]) > 20.0f)
             {
