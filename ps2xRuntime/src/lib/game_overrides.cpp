@@ -3912,8 +3912,11 @@ namespace
         // marker and end node: it costs line-of-sight checks).
         if (intoBaxter)
         {
+            // Lane points count as route (lanes 1), not as the off-road end:
+            // the arrival test looks for the last route point before the
+            // marker, and with lanes 0 it found the road outside the gate.
             for (const auto &q : gpsBaxterPathTo(gps_baxter::kBaxterEntrance, g.target))
-                g.route.push_back({q[0], q[1], q[2], 0.0f});
+                g.route.push_back({q[0], q[1], q[2], 1.0f});
             g.route.push_back({g.target[0], g.target[1], g.target[2], 0.0f});
         }
         else if (std::hypot(g.target[0] - goal[0], g.target[1] - goal[1]) < 120.0f)
