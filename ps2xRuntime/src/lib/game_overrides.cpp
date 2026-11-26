@@ -3295,20 +3295,27 @@ namespace
     // is 8 (the radar) and bit 3 of the frame counter (0x3D9B6C) is clear.
     // The line follows the same rule, from the HUD draw hook.
     PS2Runtime::RecompiledFunction g_lcsOrigHudDraw = nullptr;
+    void gpsQueuePush(bool hidden);
     void lcsHudDrawGps(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         int16_t item = 0;
         uint32_t counter = 0;
         std::memcpy(&item, rdram + 0x003D9C58u, 2);
         std::memcpy(&counter, rdram + 0x003D9B6Cu, 4);
-        const bool hidden = !g_gps->vcs && item == 8 && (counter & 8u) == 0u; // LCS only (VCS: not mapped yet)
+        const bool hidden = item == 8 && (counter & 8u) == 0u;
         g_lcsOrigHudDraw(rdram, ctx, runtime);
-        // The radar pass may run before or after this one, so the line is
-        // taken here once it is there, not cleared up front.
-        // A frame without a radar pass keeps the previous line (the radar is
-        // not drawn every HUD frame) for up to 8 frames, then is dropped
-        // (counted in game frames, so a stall while streaming does not
-        // blank it).
+        gpsQueuePush(hidden);
+    }
+
+    // Queues this frame's line (LCS: after the HUD draw; VCS: after the
+    // radar draw, as the HUD function there is not the radar's per-frame
+    // caller). The radar pass may run before or after the HUD's, so the
+    // line is taken once it is there, not cleared up front. A frame without
+    // a radar pass keeps the previous line (the radar is not drawn every HUD
+    // frame) for up to 8 frames, then it is dropped (counted in game frames,
+    // so a stall while streaming does not blank it).
+    void gpsQueuePush(bool hidden)
+    {
         static uint32_t s_missed = 0;
         std::lock_guard<std::mutex> lock(g_gpsOverlayMutex);
         GpsQueued &next = g_gpsQueue[(g_gpsQueueHead + 1u) % g_gpsQueue.size()];
@@ -3331,10 +3338,24 @@ namespace
     void lcsRadarDrawGps(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         // VCS: the radar draw (0x113418) is a method; $a0 is the radar
-        // object, and the HUD's call returns to 0x26BD74 (the pause map's
-        // elsewhere).
+        // object.
         const uint32_t radarObj = getRegU32(ctx, 4), returnTo = getRegU32(ctx, 31);
+        if (std::getenv("PS2X_GPS_LOG"))
+        {
+            static std::unordered_set<uint32_t> s_seen;
+            if (s_seen.size() < 8u && s_seen.insert(returnTo).second)
+                std::cerr << "[gps] radar draw called, returns to 0x" << std::hex << returnTo << ", $a0 0x" << radarObj
+                          << std::dec << std::endl;
+        }
         g_lcsOrigRadarDraw(rdram, ctx, runtime);
+        struct VcsQueue // VCS: queue the frame's line on the way out
+        {
+            ~VcsQueue()
+            {
+                if (g_gps->vcs)
+                    gpsQueuePush(false);
+            }
+        } vcsQueue;
         LcsGps &g = g_lcsGps;
         if (!g.parsed)
         {
@@ -3358,7 +3379,9 @@ namespace
             return;
         }
         // Only the HUD radar: not the pause map (0x634760 set while it draws).
-        if (g_gps->vcs ? (returnTo != 0x0026BD74u || radarObj == 0u || radarObj >= PS2_RAM_SIZE - 0x2000u)
+        // VCS: $ra is not the call site in the recompiled code, so the pause
+        // map is told apart by the pause-menu flag.
+        if (g_gps->vcs ? (vcsPauseMenuOpen(rdram) || radarObj == 0u || radarObj >= PS2_RAM_SIZE - 0x2000u)
                        : rdram[0x00634760u] != 0u)
             return;
         const R5900Context saved = *ctx;
@@ -3372,6 +3395,14 @@ namespace
         {
             vehicle = findPlayerVehicle(rdram);
             playerPos = vehicle != 0u ? vehicle + 0x30u : 0u;
+            // PS2X_GPS_ONFOOT=1 (testing): on foot too, from the player ped.
+            static const bool s_onFoot = std::getenv("PS2X_GPS_ONFOOT") != nullptr;
+            if (s_onFoot && vehicle == 0u)
+                if (const uint32_t ped = vcsPlayerPed(rdram); ped != 0u)
+                {
+                    vehicle = ped;
+                    playerPos = ped + 0x30u;
+                }
         }
         else
         {
@@ -3695,8 +3726,15 @@ namespace
             s_count = o.points.size();
         }
         if (s_log && o.points.size() < 2u)
+        {
             std::cerr << "[gps] empty line: route " << g.route.size() << " line " << line.size() << " radar "
-                      << radar.size() << " (queue " << g_gpsQueueHead << ")" << std::endl;
+                      << radar.size() << " (queue " << g_gpsQueueHead << ")";
+            for (size_t k = 0; k < radar.size() && k < 3u; ++k)
+                std::cerr << " r" << k << "=(" << radar[k][0] << "," << radar[k][1] << ")";
+            std::cerr << " w2r " << s_w2r[0] << "," << s_w2r[1] << "," << s_w2r[2] << "," << s_w2r[3] << ","
+                      << s_w2r[4] << "," << s_w2r[5] << " aff " << s_aff[0] << "," << s_aff[1] << "," << s_aff[2]
+                      << "," << s_aff[3] << "," << s_aff[4] << "," << s_aff[5] << std::endl;
+        }
         if (s_log && (g.frames % 60u) == 0u)
             std::cerr << "[gps] frame " << g.frames << " vehicle 0x" << std::hex << vehicle << std::dec << " blip "
                       << g.blip << " route " << g.route.size() << " line " << line.size() << " points "
@@ -4984,12 +5022,14 @@ namespace
     void gpsInstallHooks(PS2Runtime &runtime, bool vcs)
     {
         g_gps = vcs ? &kGpsVcs : &kGpsLcs;
-        const uint32_t radarDraw = vcs ? 0x00113418u : 0x00117C08u, hudDraw = vcs ? 0x0026BA60u : 0x0023F438u;
+        const uint32_t radarDraw = vcs ? 0x00113418u : 0x00117C08u, hudDraw = 0x0023F438u;
         const auto draw = runtime.lookupFunction(radarDraw);
         if (draw != &lcsRadarDrawGps)
             g_lcsOrigRadarDraw = draw;
         const bool ok = g_lcsOrigRadarDraw && runtime.replaceFunction(radarDraw, &lcsRadarDrawGps);
         std::cerr << "[gps] radar hook " << (ok ? "installed" : "NOT installed") << (vcs ? " (VCS)" : " (LCS)") << std::endl;
+        if (vcs)
+            return; // the radar hook queues the line itself
         const auto hud = runtime.lookupFunction(hudDraw);
         if (hud != &lcsHudDrawGps)
             g_lcsOrigHudDraw = hud;
