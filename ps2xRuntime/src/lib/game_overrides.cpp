@@ -1104,6 +1104,81 @@ namespace
     // every frame's time step (LCS 0x3D9CE4, read at 0x2B4EA0; VCS 0x4CD168,
     // at 0x2F4A60). The game's own value is kept and put back (missions use
     // it for their own slow motion).
+    // Radio wheel icons (VCS): the station logos the pause menu's Audio page
+    // draws (CUSTOM_ITEM_RADIO_ICONS, 0x1A9878) are textures "radio_1".."radio_9"
+    // (station 0..8) in the "frontend1" dictionary, which the title menu has
+    // loaded at every start. A texture record: +0 raster, +4 dictionary,
+    // +0x10 name; a raster: +8 pixels, +0xC flags (log2 width bits 0-5, log2
+    // height 6-11, depth from bit 12): 64x64 8-bit, the indices in rows, the
+    // 256-colour palette (RGBA, alpha 0..0x80, CSM1 order) right after them.
+    // Found once by their names in RAM (every 2 s until then) and handed to
+    // the wheel, which keeps them in its icon cache.
+    void vcsCaptureRadioIcons(const uint8_t *rdram)
+    {
+        static bool s_done = false;
+        static int s_cooldown = 0;
+        if (s_done)
+            return;
+        if (ps2RadioWheelIconsCached())
+        {
+            s_done = true;
+            return;
+        }
+        if (s_cooldown-- > 0)
+            return;
+        s_cooldown = 120;
+        auto read32 = [rdram](uint32_t a)
+        {
+            uint32_t v = 0;
+            if (a >= 0x00100000u && a + 4u <= PS2_RAM_SIZE)
+                std::memcpy(&v, rdram + a, 4);
+            return v;
+        };
+        int found = 0;
+        bool have[9] = {};
+        const uint8_t *begin = rdram + 0x00100000u, *end = rdram + PS2_RAM_SIZE - 16u;
+        for (const uint8_t *p = begin; found < 9 && p < end;)
+        {
+            p = static_cast<const uint8_t *>(std::memchr(p, 'r', static_cast<size_t>(end - p)));
+            if (p == nullptr)
+                break;
+            const uint32_t at = static_cast<uint32_t>(p - rdram);
+            ++p;
+            if ((at & 3u) != 0u || std::memcmp(rdram + at, "radio_", 6) != 0 || rdram[at + 7] != 0u)
+                continue;
+            const int n = rdram[at + 6] - '1';
+            if (n < 0 || n > 8 || have[n])
+                continue;
+            const uint32_t raster = read32(at - 0x10u);
+            if (read32(at - 0x0Cu) == 0u || raster < 0x00100000u)
+                continue;
+            const uint32_t data = read32(raster + 8u), flags = read32(raster + 0xCu);
+            const uint32_t w = 1u << (flags & 0x3Fu), h = 1u << ((flags >> 6) & 0x3Fu), depth = (flags >> 12) & 0xFFu;
+            if (depth != 8u || w > 256u || h > 256u || data < 0x00100000u || data + w * h + 1024u > PS2_RAM_SIZE)
+                continue;
+            std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+            const uint32_t palette = data + w * h;
+            for (uint32_t k = 0; k < w * h; ++k)
+            {
+                const uint32_t index = rdram[data + k];
+                const uint32_t csm = (index & ~0x18u) | ((index & 0x08u) << 1) | ((index & 0x10u) >> 1);
+                const uint8_t *c = rdram + palette + csm * 4u;
+                rgba[k * 4u + 0] = c[0];
+                rgba[k * 4u + 1] = c[1];
+                rgba[k * 4u + 2] = c[2];
+                rgba[k * 4u + 3] = static_cast<uint8_t>(std::min(255u, c[3] * 2u));
+            }
+            ps2RadioWheelSetIcon(n, static_cast<int>(w), static_cast<int>(h), rgba.data());
+            have[n] = true;
+            ++found;
+        }
+        if (found == 9)
+        {
+            s_done = true;
+            std::cerr << "[radio wheel] station icons taken from the game's textures" << std::endl;
+        }
+    }
+
     void radioWheelTimeScale(uint8_t *rdram, uint32_t timeScale)
     {
         static bool s_slowed = false;
@@ -2357,6 +2432,7 @@ namespace
             }
         }
         radioWheelTimeScale(rdram, 0x004CD168u);
+        vcsCaptureRadioIcons(rdram);
         // The wheel's press has registered once the pending step (0x48613C,
         // +1 per L1 press) is set: replace it with chosen - current. The game
         // previews (station + step) in its pop-up while it waits to apply
@@ -2698,6 +2774,7 @@ namespace
             Ps2RadioWheelGame wheel;
             wheel.stations = kStations;
             wheel.count = 9;
+            wheel.iconKey = "vcs";
             wheel.current = []()
             {
                 const uint32_t station = g_vcsRadioStation.load(std::memory_order_relaxed);

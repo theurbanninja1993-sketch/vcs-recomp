@@ -21,6 +21,9 @@ struct Ps2RadioWheelGame
     int (*current)() = nullptr;
     unsigned char tint[3] = {120, 60, 170}; // over the blurred picture while open
     unsigned char accent[3] = {230, 90, 158}; // the pointed-at station's ring and name (VCS pink)
+    // Short game name for the station icon cache (config/radio_icons/<key>/),
+    // or nullptr when the game gives no icons.
+    const char *iconKey = nullptr;
 };
 constexpr int kRadioWheelCustom = 1000;
 constexpr int kRadioWheelOff = 1001;
@@ -33,6 +36,12 @@ int ps2RadioWheelTakeChoice();
 // Game thread: have the pad play one press of L1 to the game (VCS applies a
 // choice in its own station-change handler, which runs on that press).
 void ps2RadioWheelRequestTap();
+// Any thread: a station's icon, decoded by the game override from the game's
+// own texture (RGBA, 8 bits per channel, straight alpha), for the wheel; it
+// is also saved to the icon cache, so later sessions have it from the start.
+void ps2RadioWheelSetIcon(int station, int width, int height, const uint8_t *rgba);
+// Whether the icon cache already holds every station's icon.
+bool ps2RadioWheelIconsCached();
 
 // Window thread, from the pad backend once per read: whether the game's L1
 // is pressed this frame. `l1Down` is what the host input asks for; `driving`
