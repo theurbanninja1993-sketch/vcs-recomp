@@ -137,6 +137,15 @@ bool ps2RadioWheelFilterL1(bool l1Down, bool driving, float stickX, float stickY
             }
         }
     }
+    // PS2X_RADIO_WHEEL_SHOW=1 (screenshots): the wheel held open while
+    // driving, the fourth entry pointed at.
+    if (static const bool s_show = std::getenv("PS2X_RADIO_WHEEL_SHOW") != nullptr; s_show)
+    {
+        g_state = State::Open;
+        g_open.store(true, std::memory_order_relaxed);
+        g_selected = std::min(3, entryCount() - 1);
+        return false;
+    }
     switch (g_state)
     {
     case State::Idle:
@@ -222,26 +231,38 @@ void ps2RadioWheelDraw(float x, float y, float w, float h)
 {
     if (!g_open.load(std::memory_order_relaxed))
         return;
+    // The Definitive Editions' look: a ring of translucent discs over the
+    // blurred, tinted picture (no panel behind them), the pointed-at one
+    // filled and ringed in the game's colour, its name large in the middle.
     const int n = entryCount();
     const float cx = x + w * 0.5f, cy = y + h * 0.5f;
     const float unit = h / 480.0f;
-    const float radius = 150.0f * unit;
-    // A dark disc behind, then each entry around it.
-    DrawCircleV(Vector2{cx, cy}, radius + 70.0f * unit, Color{0, 0, 0, 150});
-    DrawCircleLinesV(Vector2{cx, cy}, radius + 70.0f * unit, Color{255, 255, 255, 60});
-    const int fontSize = std::max(10, static_cast<int>(std::lround(16.0f * unit)));
+    const float ring = 160.0f * unit;
+    const float disc = std::min(38.0f * unit, ring * 3.14159f / static_cast<float>(n) * 0.82f);
+    const Color accent{g_game.accent[0], g_game.accent[1], g_game.accent[2], 255};
+    const int fontSize = std::max(9, static_cast<int>(std::lround(13.0f * unit)));
     const int current = g_game.current ? entryIndexOf(g_game.current()) : -1;
     for (int i = 0; i < n; ++i)
     {
         const float angle = 6.2831853f * static_cast<float>(i) / static_cast<float>(n);
-        const float ex = cx + std::sin(angle) * radius, ey = cy - std::cos(angle) * radius;
+        const Vector2 at{cx + std::sin(angle) * ring, cy - std::cos(angle) * ring};
         const bool selected = i == g_selected;
         if (selected)
-            DrawCircleV(Vector2{ex, ey}, 46.0f * unit, Color{255, 255, 255, 70});
+        {
+            DrawCircleV(at, disc * 1.08f, accent);
+            DrawCircleV(at, disc * 0.94f, Color{250, 250, 250, 240});
+        }
+        else
+        {
+            DrawCircleV(at, disc, Color{255, 255, 255, 70});
+            if (i == current)
+                DrawRing(at, disc - 2.0f * unit, disc, 0.0f, 360.0f, 48, Color{255, 255, 255, 200});
+        }
+        // The station's name inside its disc (its logo once the icons are
+        // in), wrapped onto two lines at the middle space when too wide.
         const std::string name = entryName(i);
-        // Wrap a long name onto two lines at its middle space.
         std::string lines[2] = {name, ""};
-        if (MeasureText(name.c_str(), fontSize) > static_cast<int>(84.0f * unit))
+        if (MeasureText(name.c_str(), fontSize) > static_cast<int>(disc * 1.7f))
         {
             const size_t mid = name.size() / 2;
             size_t cut = name.rfind(' ', mid);
@@ -254,25 +275,23 @@ void ps2RadioWheelDraw(float x, float y, float w, float h)
                 lines[1] = name.substr(cut + 1);
             }
         }
-        const Color colour = selected ? Color{255, 255, 255, 255}
-                                      : (i == current ? Color{255, 210, 90, 255} : Color{200, 200, 200, 230});
+        const Color colour = selected ? accent : Color{255, 255, 255, 235};
         const int count = lines[1].empty() ? 1 : 2;
         for (int l = 0; l < count; ++l)
         {
             const int tw = MeasureText(lines[l].c_str(), fontSize);
-            const float ty = ey - static_cast<float>(fontSize * count) * 0.5f + static_cast<float>(fontSize * l);
-            DrawText(lines[l].c_str(), static_cast<int>(ex - tw * 0.5f) + 1, static_cast<int>(ty) + 1, fontSize,
-                     Color{0, 0, 0, 200});
-            DrawText(lines[l].c_str(), static_cast<int>(ex - tw * 0.5f), static_cast<int>(ty), fontSize, colour);
+            const float ty = at.y - static_cast<float>(fontSize * count) * 0.5f + static_cast<float>(fontSize * l);
+            DrawText(lines[l].c_str(), static_cast<int>(at.x - tw * 0.5f), static_cast<int>(ty), fontSize, colour);
         }
     }
-    // The chosen entry's name large in the middle.
+    // The pointed-at entry's name, large in the middle.
     if (g_selected >= 0)
     {
         const std::string name = entryName(g_selected);
-        const int big = std::max(12, static_cast<int>(std::lround(22.0f * unit)));
+        const int big = std::max(14, static_cast<int>(std::lround(30.0f * unit)));
         const int tw = MeasureText(name.c_str(), big);
-        DrawText(name.c_str(), static_cast<int>(cx - tw * 0.5f), static_cast<int>(cy - big * 0.5f), big,
-                 Color{255, 255, 255, 255});
+        DrawText(name.c_str(), static_cast<int>(cx - tw * 0.5f) + 2, static_cast<int>(cy - big * 0.5f) + 2, big,
+                 Color{0, 0, 0, 120});
+        DrawText(name.c_str(), static_cast<int>(cx - tw * 0.5f), static_cast<int>(cy - big * 0.5f), big, accent);
     }
 }

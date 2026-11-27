@@ -20,6 +20,7 @@ struct Ps2RadioWheelGame
     // kRadioWheelOff), or -1 when unknown. Read on the window thread.
     int (*current)() = nullptr;
     unsigned char tint[3] = {120, 60, 170}; // over the blurred picture while open
+    unsigned char accent[3] = {230, 90, 158}; // the pointed-at station's ring and name (VCS pink)
 };
 constexpr int kRadioWheelCustom = 1000;
 constexpr int kRadioWheelOff = 1001;

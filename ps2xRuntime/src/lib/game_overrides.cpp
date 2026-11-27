@@ -6161,6 +6161,9 @@ namespace
             wheel.tint[0] = 150; // LCS: dark red behind the wheel (its GPS line is red)
             wheel.tint[1] = 30;
             wheel.tint[2] = 40;
+            wheel.accent[0] = 219; // LCS red, as its GPS line
+            wheel.accent[1] = 36;
+            wheel.accent[2] = 38;
             wheel.current = []()
             {
                 const uint32_t station = g_lcsRadioStation.load(std::memory_order_relaxed);

@@ -4335,7 +4335,7 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
             static std::vector<std::array<float, 3>> s_gps;
             float circle[3];
             uint8_t rgba[4];
-            if (ps2GpsOverlay(s_gps, circle, rgba))
+            if (!ps2RadioWheelOpen() && ps2GpsOverlay(s_gps, circle, rgba)) // under the wheel's blur: hidden
             {
                 // Already clipped to the radar (in the game's radar space).
                 const float sx = dstRect.width / 480.0f, sy = dstRect.height / 272.0f;
