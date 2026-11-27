@@ -4,7 +4,7 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-## 2026-11-26 (Claude): radio wheel (CLAIM: `ps2xRuntime/src/lib/ps2_pad.cpp` radio/L1 input, `ps2_runtime.cpp` overlay draw, `game_overrides.cpp` radio sections (LCS and VCS), `ps2_host_settings.{h,cpp}` + `ps2_debug_panel.cpp` for a radio_wheel setting)
+## 2026-11-26 (Claude): radio wheel (CLAIM: `ps2xRuntime/src/lib/ps2_pad.cpp` radio/L1 input, `ps2_runtime.cpp` overlay draw, `game_overrides.cpp` radio sections (LCS and VCS), `ps2_host_settings.{h,cpp}` + `ps2_debug_panel.cpp` for a radio_wheel setting; 2026-11-27 also trace-only additions in `Kernel/Stubs/Helpers/Support.h` and `ps2xIOP/src/emulator/imports/iop_cdvd.cpp` (PS2X_CD_READ_TRACE))
 
 Owner-approved plan: in a vehicle, hold the next-station button (L1 / its key)
 ~0.3 s to open a wheel of the stations (plus Custom Soundtracks and Radio Off),

@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -744,6 +746,13 @@ namespace ps2x::iop::detail
 
             if (!read && buildVirtualIso())
             {
+                // PS2X_CD_READ_TRACE=1: reads served from the virtual ISO, as
+                // file + offset (the EE-side registry logs its own).
+                static const bool s_readTrace = std::getenv("PS2X_CD_READ_TRACE") != nullptr;
+                if (s_readTrace)
+                    if (IsoNode *node = fileForSector(lsn))
+                        std::fprintf(stderr, "[cd:read:iop] %s +0x%llx 0x%x sectors\n", node->hostPath.string().c_str(),
+                                     static_cast<unsigned long long>(lsn - node->lsn) * kSectorSize, sectors);
                 read = true;
                 for (uint32_t sector = 0u; sector < sectors; ++sector)
                 {

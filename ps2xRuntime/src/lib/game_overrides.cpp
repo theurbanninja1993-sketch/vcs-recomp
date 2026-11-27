@@ -1130,7 +1130,10 @@ namespace
         // (the title menu did not have it): look then, twice a second.
         static uint64_t s_nextFrame = 0;
         const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
-        if (!vcsPauseMenuOpen(rdram) || frame < s_nextFrame)
+        // PS2X_RADIO_ICON_SCAN_ALWAYS=1 (research): look all the time, to see
+        // when the dictionary arrives.
+        static const bool s_always = std::getenv("PS2X_RADIO_ICON_SCAN_ALWAYS") != nullptr;
+        if ((!s_always && !vcsPauseMenuOpen(rdram)) || frame < s_nextFrame)
             return;
         s_nextFrame = frame + 30u;
         (void)s_cooldown;
@@ -2773,7 +2776,8 @@ namespace
                 if (open != s_wasOpen && std::getenv("PS2X_RADIO_TRACE") != nullptr)
                     std::cerr << "[radio wheel] pause menu " << (open ? "opened" : "closed") << std::endl;
                 s_wasOpen = open;
-                if (open)
+                static const bool s_always = std::getenv("PS2X_RADIO_ICON_SCAN_ALWAYS") != nullptr;
+                if (open || s_always)
                     vcsCaptureRadioIcons(rdram);
                 return open;
             },
