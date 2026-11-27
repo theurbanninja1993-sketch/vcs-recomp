@@ -1099,6 +1099,36 @@ namespace
                       << g_vcsButtonSites.size() << " tokens, " << g_vcsMenuPromptSites.size() << " menu strings)" << std::endl;
     }
 
+    // Radio wheel: slow motion while it is open, as the Definitive Editions
+    // do (picking a station without crashing). CTimer::ms_fTimeScale scales
+    // every frame's time step (LCS 0x3D9CE4, read at 0x2B4EA0; VCS 0x4CD168,
+    // at 0x2F4A60). The game's own value is kept and put back (missions use
+    // it for their own slow motion).
+    void radioWheelTimeScale(uint8_t *rdram, uint32_t timeScale)
+    {
+        static bool s_slowed = false;
+        static float s_saved = 1.0f;
+        // The owner's setting (default 0.02: 0.3, then 0.05, still let a fast
+        // car cover too much ground while choosing).
+        const float kWheelTimeScale = std::clamp(ps2HostSettings().radioWheelSlowMo, 0.01f, 1.0f);
+        if (ps2RadioWheelOpen())
+        {
+            if (!s_slowed)
+            {
+                std::memcpy(&s_saved, rdram + timeScale, sizeof(s_saved));
+                if (!std::isfinite(s_saved) || s_saved <= 0.0f || s_saved > 4.0f)
+                    s_saved = 1.0f;
+                s_slowed = true;
+            }
+            std::memcpy(rdram + timeScale, &kWheelTimeScale, sizeof(kWheelTimeScale));
+        }
+        else if (s_slowed)
+        {
+            std::memcpy(rdram + timeScale, &s_saved, sizeof(s_saved));
+            s_slowed = false;
+        }
+    }
+
     uint32_t vcsRadioEntity(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (!g_vcsFnRadioEntity)
@@ -2324,6 +2354,27 @@ namespace
                     g_vcsWheelTarget.store(target, std::memory_order_relaxed);
                     ps2RadioWheelRequestTap();
                 }
+            }
+        }
+        radioWheelTimeScale(rdram, 0x004CD168u);
+        // The wheel's press has registered once the pending step (0x48613C,
+        // +1 per L1 press) is set: replace it with chosen - current. The game
+        // previews (station + step) in its pop-up while it waits to apply
+        // (0x189F68) and applies it later (0x18A024 -> 0x18B8D8), so writing
+        // it here shows the right name throughout; vcsWheelStationChange is the
+        // fallback if the press is applied in the same frame.
+        if (const int target = g_vcsWheelTarget.load(std::memory_order_relaxed); target >= 0)
+        {
+            uint32_t step = 0;
+            std::memcpy(&step, rdram + 0x0048613Cu, sizeof(step));
+            const uint32_t entity = step != 0u ? vcsRadioEntity(rdram, ctx, runtime) : 0u;
+            if (entity >= 0x00100000u && entity + 0x2BAu < PS2_RAM_SIZE && rdram[entity + 0x2BAu] <= 9u)
+            {
+                const uint32_t want = (static_cast<uint32_t>(target) + 10u - rdram[entity + 0x2BAu]) % 10u;
+                std::memcpy(rdram + 0x0048613Cu, &want, sizeof(want)); // 0: stays (already there)
+                g_vcsWheelTarget.store(-1, std::memory_order_relaxed);
+                if (std::getenv("PS2X_RADIO_TRACE") != nullptr)
+                    std::cerr << "[radio] wheel: pending step " << step << " -> " << want << std::endl;
             }
         }
         static bool s_pushedWhileOff = false;
@@ -5955,6 +6006,7 @@ namespace
                     std::cerr << "[radio] retuned to " << station << " -> radio on" << std::endl;
             }
         }
+        radioWheelTimeScale(rdram, 0x003D9CE4u);
         // Radio wheel: a station picked on the wheel is tuned the same way as
         // Radio Off above - the pending step plus one faked L1, in the game's
         // own path (audio and pop-up), with the handler's extra step learned
@@ -6106,6 +6158,9 @@ namespace
             Ps2RadioWheelGame wheel;
             wheel.stations = kStations;
             wheel.count = 10;
+            wheel.tint[0] = 150; // LCS: dark red behind the wheel (its GPS line is red)
+            wheel.tint[1] = 30;
+            wheel.tint[2] = 40;
             wheel.current = []()
             {
                 const uint32_t station = g_lcsRadioStation.load(std::memory_order_relaxed);

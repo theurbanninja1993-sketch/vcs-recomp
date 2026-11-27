@@ -141,6 +141,7 @@ struct PS2HostSettings
     // radar, drawn in the game's colour (Gameplay Enhancements tab).
     bool gpsRoute = true;
     bool radioWheel = true; // hold the radio button in a vehicle for a station wheel (Gameplay Enhancements)
+    float radioWheelSlowMo = 0.02f; // game speed while the wheel is open (1 = normal)
 
     bool musicStation = true;          // play the music folder as a radio station (VCS: the unused 10th station slot)
     float musicStationVolume = 0.8f;

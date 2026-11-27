@@ -4318,6 +4318,7 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         }
         if (!drewHostInterp)
             DrawTexturePro(presentDraw, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        ps2RadioWheelDrawBackdrop(presentDraw, srcRect, dstRect); // only while the radio wheel is open
         if (g_ps2Crosshair.load(std::memory_order_relaxed))
         {
             // Free aim: a single dot, white over a dark outline, sized to the

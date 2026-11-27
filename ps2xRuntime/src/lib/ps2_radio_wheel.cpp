@@ -198,6 +198,26 @@ bool ps2RadioWheelFilterL1(bool l1Down, bool driving, float stickX, float stickY
     return false;
 }
 
+void ps2RadioWheelDrawBackdrop(const Texture &texture, const Rectangle &src, const Rectangle &dst)
+{
+    if (!g_open.load(std::memory_order_relaxed))
+        return;
+    // A blur without a shader: the picture again at offsets on two rings,
+    // each copy's alpha chosen so the stack averages (copy k at 1/(k+2)).
+    const float r = dst.height / 120.0f;
+    int k = 0;
+    for (int ring = 1; ring <= 2; ++ring)
+        for (int a = 0; a < 8; ++a)
+        {
+            const float ang = 0.785398f * static_cast<float>(a) + (ring == 2 ? 0.392699f : 0.0f);
+            const Rectangle d{dst.x + std::cos(ang) * r * ring, dst.y + std::sin(ang) * r * ring, dst.width, dst.height};
+            const unsigned char alpha = static_cast<unsigned char>(255.0f / static_cast<float>(k + 2));
+            DrawTexturePro(texture, src, d, Vector2{0.0f, 0.0f}, 0.0f, Color{255, 255, 255, alpha});
+            ++k;
+        }
+    DrawRectangleRec(dst, Color{g_game.tint[0], g_game.tint[1], g_game.tint[2], 110});
+}
+
 void ps2RadioWheelDraw(float x, float y, float w, float h)
 {
     if (!g_open.load(std::memory_order_relaxed))

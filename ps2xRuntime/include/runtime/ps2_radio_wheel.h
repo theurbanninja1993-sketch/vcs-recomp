@@ -19,6 +19,7 @@ struct Ps2RadioWheelGame
     // The entry currently tuned (station index, or kRadioWheelCustom /
     // kRadioWheelOff), or -1 when unknown. Read on the window thread.
     int (*current)() = nullptr;
+    unsigned char tint[3] = {120, 60, 170}; // over the blurred picture while open
 };
 constexpr int kRadioWheelCustom = 1000;
 constexpr int kRadioWheelOff = 1001;
@@ -41,3 +42,9 @@ bool ps2RadioWheelOpen();
 
 // Window thread, in the overlay pass: the wheel over the picture rectangle.
 void ps2RadioWheelDraw(float x, float y, float w, float h);
+// Window thread, right after the picture is drawn: while the wheel is open,
+// the picture again, blurred and tinted, over it. `texture` is a raylib
+// Texture2D, `src` / `dst` raylib Rectangles (as used for the picture).
+struct Texture;
+struct Rectangle;
+void ps2RadioWheelDrawBackdrop(const Texture &texture, const Rectangle &src, const Rectangle &dst);

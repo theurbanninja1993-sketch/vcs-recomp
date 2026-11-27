@@ -3226,6 +3226,10 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 changed |= ImGui::Checkbox("Radio wheel", &settings.radioWheel);
                 ImGui::TextDisabled("In a vehicle, hold the radio button (L1) to pick a station from a wheel\n"
                                     "with the right stick or the mouse; let go to tune. A tap still changes station.");
+                if (ImGui::SliderFloat("Game speed while open", &settings.radioWheelSlowMo, 0.01f, 1.0f, "%.2fx",
+                                       ImGuiSliderFlags_Logarithmic))
+                    changed = true;
+                ImGui::TextDisabled("1.00x = normal speed. Lower is slower (default 0.02x).");
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }
