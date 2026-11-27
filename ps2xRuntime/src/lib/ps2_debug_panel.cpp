@@ -3220,8 +3220,12 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
 
                 ImGui::SeparatorText("Navigation");
                 changed |= ImGui::Checkbox("GPS route", &settings.gpsRoute);
-                ImGui::TextDisabled("In a vehicle, the radar shows the road route to the mission marker.\n"
-                                    "Liberty City Stories for now.");
+                ImGui::TextDisabled("In a vehicle, the radar shows the road route to the mission marker.");
+
+                ImGui::SeparatorText("Radio");
+                changed |= ImGui::Checkbox("Radio wheel", &settings.radioWheel);
+                ImGui::TextDisabled("In a vehicle, hold the radio button (L1) to pick a station from a wheel\n"
+                                    "with the right stick or the mouse; let go to tune. A tap still changes station.");
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }

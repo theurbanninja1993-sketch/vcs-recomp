@@ -1,5 +1,6 @@
 #include "runtime/ps2_music_station.h"
 #include "runtime/ee_scheduler.h" // beginHostCall (GPS guest queries)
+#include "runtime/ps2_radio_wheel.h"
 #include "runtime/ps2_camera.h"
 void ps2CameraStreamPush(const Ps2CameraState &camera); // gs_frontend.cpp
 void ps2InterpEvent(char event); // gs_frontend.cpp
@@ -543,6 +544,10 @@ namespace
     // True while the plain "Radio Off" stop is selected (the custom stop and off
     // share the silent slot, so they need separate flags for the pop-up names).
     std::atomic<bool> g_vcsOffStation{false};
+    // Radio wheel: the station chosen (0..9; 9, the silent slot, is Custom
+    // Soundtracks), applied by vcsWheelStationChange on the L1 press the
+    // wheel then plays; -1 = none.
+    std::atomic<int> g_vcsWheelTarget{-1};
     PS2Runtime::RecompiledFunction g_vcsOrigRadioUpdate = nullptr;     // FUN_0018aad8
     PS2Runtime::RecompiledFunction g_vcsOrigRadioStationGet = nullptr; // FUN_0018b8d8
     PS2Runtime::RecompiledFunction g_vcsFnRadioEntity = nullptr;       // FUN_1B5768(0x514A90)
@@ -1198,6 +1203,28 @@ namespace
                 << " 576=" << static_cast<int>(rdram[0x4E4756u]) << " 57B=" << static_cast<int>(rdram[0x4E475Bu]) << "]";
             std::cerr << out.str() << std::endl;
         }
+    }
+
+    // Radio wheel: the game's station change (0x18B8D8, run on an L1 press,
+    // applies (station + step) mod 10 with the step at 0x48613C). On the
+    // press the wheel plays for a choice, the step becomes "chosen - current";
+    // every other press is the game's own.
+    PS2Runtime::RecompiledFunction g_vcsOrigWheelStationChange = nullptr;
+    void vcsWheelStationChange(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const int target = g_vcsWheelTarget.exchange(-1, std::memory_order_relaxed);
+        const uint32_t previous = g_vcsRadioStation.load(std::memory_order_relaxed);
+        if (target < 0 || previous > 9u)
+        {
+            g_vcsOrigWheelStationChange(rdram, ctx, runtime);
+            return;
+        }
+        const uint32_t step = (static_cast<uint32_t>(target) + 10u - previous) % 10u;
+        std::memcpy(rdram + 0x0048613Cu, &step, sizeof(step));
+        g_vcsOrigWheelStationChange(rdram, ctx, runtime);
+        if (std::getenv("PS2X_RADIO_TRACE") != nullptr)
+            std::cerr << "[radio] wheel: " << previous << " step " << step << " -> " << (getRegU32(ctx, 2) & 0xFFu)
+                      << std::endl;
     }
 
     // (FUN_002a69e0 / HUD message 0xB2 was checked as the station pop-up; it is
@@ -2280,6 +2307,25 @@ namespace
         // alone - the game's own update then holds the silent slot (no station
         // audio, the engine and atmosphere keep playing), and a later station
         // press is free to move away and switch the radio back on.
+        // Radio wheel: Radio Off is the runtime's switch (as the D-pad hold);
+        // a station or Custom Soundtracks switches it back on and is applied
+        // on one L1 press the pad plays to the game (vcsWheelStationChange).
+        if (const int choice = ps2RadioWheelTakeChoice(); choice >= 0)
+        {
+            if (choice == kRadioWheelOff)
+                ps2MusicStationSetRadioOff(true);
+            else
+            {
+                if (ps2MusicStationRadioOff())
+                    ps2MusicStationSetRadioOff(false);
+                const int target = choice == kRadioWheelCustom ? 9 : choice;
+                if (g_vcsRadioStation.load(std::memory_order_relaxed) != static_cast<uint32_t>(target))
+                {
+                    g_vcsWheelTarget.store(target, std::memory_order_relaxed);
+                    ps2RadioWheelRequestTap();
+                }
+            }
+        }
         static bool s_pushedWhileOff = false;
         if (!ps2MusicStationRadioOff())
             s_pushedWhileOff = false;
@@ -2592,6 +2638,26 @@ namespace
             return value != 0u;
         };
         g_vcsFnRadioEntity = runtime.lookupFunction(0x001B5768u);
+        // Radio wheel: the stations in the game's order (GXT FEA_FM0..8);
+        // the silent slot 9 is Custom Soundtracks or Radio Off.
+        {
+            static const char *const kStations[] = {"Flash FM",     "V-Rock",       "Paradise FM",
+                                                    "VCPR",         "VCFL Radio",   "The Wave 103",
+                                                    "Fresh 105 FM", "Espantoso",    "Emotion 98.3"};
+            Ps2RadioWheelGame wheel;
+            wheel.stations = kStations;
+            wheel.count = 9;
+            wheel.current = []()
+            {
+                const uint32_t station = g_vcsRadioStation.load(std::memory_order_relaxed);
+                if (station == 9u)
+                    return ps2MusicStationRadioOff() ? kRadioWheelOff : kRadioWheelCustom;
+                return station < 9u ? static_cast<int>(station) : -1;
+            };
+            ps2RadioWheelRegister(wheel);
+        }
+        if ((g_vcsOrigWheelStationChange = runtime.lookupFunction(0x0018B8D8u)))
+            runtime.replaceFunction(0x0018B8D8u, &vcsWheelStationChange);
         if ((g_vcsOrigRadioUpdate = runtime.lookupFunction(0x0018AAD8u)))
             runtime.replaceFunction(0x0018AAD8u, &vcsRadioUpdate);
         // NOTE: the game's own cycle already runs ... 8 -> the silent slot -> 0,
@@ -5889,6 +5955,56 @@ namespace
                     std::cerr << "[radio] retuned to " << station << " -> radio on" << std::endl;
             }
         }
+        // Radio wheel: a station picked on the wheel is tuned the same way as
+        // Radio Off above - the pending step plus one faked L1, in the game's
+        // own path (audio and pop-up), with the handler's extra step learned
+        // and the step re-tried until the car is on the chosen station.
+        {
+            static int s_target = -1, s_wait = 0, s_tries = 0;
+            static uint32_t s_wheelExtra = 1u, s_before = 0xFFu;
+            const int choice = ps2RadioWheelTakeChoice();
+            if (choice == kRadioWheelOff)
+            {
+                ps2MusicStationSetRadioOff(true); // re-tuned to the silent slot above
+                s_target = -1;
+            }
+            else if (choice >= 0)
+            {
+                if (ps2MusicStationRadioOff())
+                    ps2MusicStationSetRadioOff(false);
+                s_target = choice == kRadioWheelCustom ? static_cast<int>(kLcsSilentSlot) : choice;
+                s_wait = s_tries = 0;
+            }
+            if (s_target >= 0 && valid && station <= kLcsSilentSlot)
+            {
+                const uint32_t target = static_cast<uint32_t>(s_target);
+                if (station == target)
+                    s_target = -1;
+                else
+                {
+                    if (s_wait > 0 && station != s_before)
+                    {
+                        s_wheelExtra = (s_wheelExtra + station + 11u - target) % 11u;
+                        s_wait = 0;
+                    }
+                    if (s_wait == 0 && s_tries < 4 && g_lcsOrigNextStationPressed != nullptr)
+                    {
+                        const uint32_t step = (target + 22u - station - s_wheelExtra) % 11u;
+                        std::memcpy(rdram + kLcsPendingStationStep, &step, sizeof(step));
+                        g_lcsForceNextStation.store(true, std::memory_order_relaxed);
+                        s_before = station;
+                        s_wait = 90;
+                        ++s_tries;
+                        if (s_trace)
+                            std::cerr << "[radio] wheel: " << station << " -> " << target << " step " << step << std::endl;
+                    }
+                    else if (s_wait > 0)
+                        --s_wait;
+                    else
+                        s_target = -1; // gave up
+                }
+            }
+        }
         if (const uint32_t name = lcsRadioOffNameAddr(rdram))
         {
             static const uint16_t kCustom[10] = {'C', 'u', 's', 't', 'o', 'm', 0, 0, 0, 0};
@@ -5980,6 +6096,25 @@ namespace
         runtime.padBackend().setFreeAimProbe(&lcsFreeAimWeapon, runtime.memory().getRDRAM());
         if ((g_lcsOrigNextStationPressed = runtime.lookupFunction(0x00171D28u)))
             runtime.replaceFunction(0x00171D28u, &lcsNextStationPressed);
+        // Radio wheel: the stations in the game's order (GXT FEA_FM0..9);
+        // the silent slot is Custom Soundtracks, or Radio Off while the
+        // runtime radio is switched off.
+        {
+            static const char *const kStations[] = {"Head Radio", "Double Clef FM", "K-Jah",        "Rise FM",
+                                                    "Lips 106",   "Radio Del Mundo", "MSX 98",      "Flashback FM",
+                                                    "The Liberty Jam", "LCFR"};
+            Ps2RadioWheelGame wheel;
+            wheel.stations = kStations;
+            wheel.count = 10;
+            wheel.current = []()
+            {
+                const uint32_t station = g_lcsRadioStation.load(std::memory_order_relaxed);
+                if (station == kLcsSilentSlot)
+                    return ps2MusicStationRadioOff() ? kRadioWheelOff : kRadioWheelCustom;
+                return station < kLcsSilentSlot ? static_cast<int>(station) : -1;
+            };
+            ps2RadioWheelRegister(wheel);
+        }
         // Draw distance and the per-frame radio work (see lcsSetFarClip).
         if ((g_lcsOrigSetFarClip = runtime.lookupFunction(0x001006A0u)))
             runtime.replaceFunction(0x001006A0u, &lcsSetFarClip);

@@ -1,0 +1,43 @@
+#pragma once
+
+// Radio wheel (Gameplay Enhancements): in a vehicle, hold the game's
+// next-station button (L1) and a wheel of the stations opens; point with the
+// right stick or the mouse and let go to tune. A tap still steps to the next
+// station as before (the press is held back until it is known to be a tap).
+//
+// The game override registers its stations (in the game's own order) and
+// applies a chosen entry on the game thread; the pad backend and the overlay
+// (window thread) do the rest. Entries are the stations 0..count-1, then
+// Custom Soundtracks (the music folder), then Radio Off.
+
+#include <cstdint>
+
+struct Ps2RadioWheelGame
+{
+    const char *const *stations = nullptr; // display names, the game's station order
+    int count = 0;
+    // The entry currently tuned (station index, or kRadioWheelCustom /
+    // kRadioWheelOff), or -1 when unknown. Read on the window thread.
+    int (*current)() = nullptr;
+};
+constexpr int kRadioWheelCustom = 1000;
+constexpr int kRadioWheelOff = 1001;
+
+// Game thread, at startup.
+void ps2RadioWheelRegister(const Ps2RadioWheelGame &game);
+// Game thread, once per frame: the entry the player chose since the last
+// call (station index, kRadioWheelCustom or kRadioWheelOff), or -1.
+int ps2RadioWheelTakeChoice();
+// Game thread: have the pad play one press of L1 to the game (VCS applies a
+// choice in its own station-change handler, which runs on that press).
+void ps2RadioWheelRequestTap();
+
+// Window thread, from the pad backend once per read: whether the game's L1
+// is pressed this frame. `l1Down` is what the host input asks for; `driving`
+// whether the player is in a vehicle (the wheel only opens there); the
+// right stick (-1..1) and the mouse motion since the last call point.
+bool ps2RadioWheelFilterL1(bool l1Down, bool driving, float stickX, float stickY, float mouseDx, float mouseDy);
+bool ps2RadioWheelOpen();
+
+// Window thread, in the overlay pass: the wheel over the picture rectangle.
+void ps2RadioWheelDraw(float x, float y, float w, float h);

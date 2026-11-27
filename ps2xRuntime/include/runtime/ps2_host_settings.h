@@ -140,6 +140,7 @@ struct PS2HostSettings
     // GPS (LCS for now): in a vehicle, a route to the mission marker on the
     // radar, drawn in the game's colour (Gameplay Enhancements tab).
     bool gpsRoute = true;
+    bool radioWheel = true; // hold the radio button in a vehicle for a station wheel (Gameplay Enhancements)
 
     bool musicStation = true;          // play the music folder as a radio station (VCS: the unused 10th station slot)
     float musicStationVolume = 0.8f;

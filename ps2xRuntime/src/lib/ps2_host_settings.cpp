@@ -361,6 +361,8 @@ void ps2HostSettingsLoad()
             s.freeAim = std::atoi(v) != 0;
         else if (key == "gps_route")
             s.gpsRoute = std::atoi(v) != 0;
+        else if (key == "radio_wheel")
+            s.radioWheel = std::atoi(v) != 0;
         else if (key == "mouse_invert_y")
             s.mouseInvertY = std::atoi(v) != 0;
         else if (key == "music_station")
@@ -694,6 +696,7 @@ void ps2HostSettingsSave()
         << "mouse_turns_player=" << (s.mouseTurnsPlayer ? 1 : 0) << "\n"
         << "free_aim=" << (s.freeAim ? 1 : 0) << "\n"
         << "gps_route=" << (s.gpsRoute ? 1 : 0) << "\n"
+        << "radio_wheel=" << (s.radioWheel ? 1 : 0) << "\n"
         << "controller=" << s.controllerName << "\n"
         << "music_station=" << (s.musicStation ? 1 : 0) << "\n"
         << "music_station_volume=" << s.musicStationVolume << "\n"

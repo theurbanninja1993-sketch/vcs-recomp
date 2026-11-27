@@ -1,0 +1,258 @@
+#include "runtime/ps2_radio_wheel.h"
+#include "runtime/ps2_host_settings.h"
+#include "runtime/ps2_music_station.h"
+
+#include "raylib.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+namespace
+{
+    Ps2RadioWheelGame g_game;
+    std::atomic<bool> g_registered{false};
+    std::atomic<int> g_choice{-1};
+    std::atomic<bool> g_tapRequest{false};
+
+    // Hold-to-open: the press is held back this long before it counts as a
+    // hold (a shorter one is a tap and reaches the game as a short press).
+    constexpr double kHoldSeconds = 0.3;
+    constexpr int kTapFrames = 4; // how long a tap's press lasts in the game
+
+    enum class State
+    {
+        Idle,
+        Pending, // pressed, not yet a hold
+        Open,
+        Tap, // replaying a tap to the game
+    };
+    State g_state = State::Idle;
+    double g_pressedAt = 0.0;
+    int g_tapLeft = 0;
+    int g_selected = -1;           // index into entries()
+    float g_pointX = 0.0f, g_pointY = 0.0f; // the mouse pointer, from the centre
+    std::atomic<bool> g_open{false};
+
+    // Stations, then Custom Soundtracks, then Radio Off.
+    int entryCount() { return g_game.count + 2; }
+    int entryId(int i) { return i < g_game.count ? i : (i == g_game.count ? kRadioWheelCustom : kRadioWheelOff); }
+    std::string entryName(int i)
+    {
+        if (i < g_game.count)
+            return g_game.stations[i];
+        return i == g_game.count ? ps2MusicStationName() : "Radio Off";
+    }
+    int entryIndexOf(int id)
+    {
+        if (id >= 0 && id < g_game.count)
+            return id;
+        if (id == kRadioWheelCustom)
+            return g_game.count;
+        if (id == kRadioWheelOff)
+            return g_game.count + 1;
+        return -1;
+    }
+
+    // Entry under a direction (x right, y down), the first at the top,
+    // then clockwise.
+    int entryAt(float x, float y)
+    {
+        const int n = entryCount();
+        float angle = std::atan2(x, -y); // 0 up, clockwise
+        if (angle < 0.0f)
+            angle += 6.2831853f;
+        const float step = 6.2831853f / static_cast<float>(n);
+        return static_cast<int>(std::floor(angle / step + 0.5f)) % n;
+    }
+
+    void close(bool commit)
+    {
+        if (commit && g_selected >= 0)
+        {
+            g_choice.store(entryId(g_selected), std::memory_order_relaxed);
+            std::fprintf(stderr, "[radio wheel] chose %s\n", entryName(g_selected).c_str());
+        }
+        g_state = State::Idle;
+        g_open.store(false, std::memory_order_relaxed);
+    }
+}
+
+void ps2RadioWheelRegister(const Ps2RadioWheelGame &game)
+{
+    g_game = game;
+    g_registered.store(game.stations != nullptr && game.count > 0, std::memory_order_release);
+}
+
+void ps2RadioWheelRequestTap()
+{
+    g_tapRequest.store(true, std::memory_order_relaxed);
+}
+
+int ps2RadioWheelTakeChoice()
+{
+    return g_choice.exchange(-1, std::memory_order_relaxed);
+}
+
+bool ps2RadioWheelOpen()
+{
+    return g_open.load(std::memory_order_relaxed);
+}
+
+bool ps2RadioWheelFilterL1(bool l1Down, bool driving, float stickX, float stickY, float mouseDx, float mouseDy)
+{
+    const bool enabled = ps2HostSettings().radioWheel && g_registered.load(std::memory_order_acquire);
+    if (!enabled || !driving)
+    {
+        // Leaving the vehicle (or switching the option off) closes the wheel
+        // without tuning; a press being held back is let through.
+        const bool wasHolding = g_state == State::Pending || g_state == State::Open;
+        if (g_state != State::Idle)
+            close(false);
+        return l1Down && !wasHolding;
+    }
+    const double now = GetTime();
+    // PS2X_RADIO_WHEEL_TEST=<entry> (scripted tests, which cannot hold a
+    // button through the host input): once, 3 s into a drive, choose that
+    // entry (station index; "custom" / "off") as if from the wheel.
+    {
+        static const char *s_test = std::getenv("PS2X_RADIO_WHEEL_TEST");
+        static double s_drivingSince = 0.0;
+        static bool s_done = false;
+        if (s_test != nullptr && !s_done)
+        {
+            if (s_drivingSince == 0.0)
+                s_drivingSince = now;
+            else if (now - s_drivingSince > 3.0)
+            {
+                s_done = true;
+                const std::string t = s_test;
+                g_selected = entryIndexOf(t == "custom" ? kRadioWheelCustom
+                                                        : (t == "off" ? kRadioWheelOff : std::atoi(s_test)));
+                close(true);
+            }
+        }
+    }
+    switch (g_state)
+    {
+    case State::Idle:
+        if (g_tapRequest.exchange(false, std::memory_order_relaxed))
+        {
+            g_state = State::Tap;
+            g_tapLeft = kTapFrames;
+            return true;
+        }
+        if (!l1Down)
+            return false;
+        g_state = State::Pending;
+        g_pressedAt = now;
+        return false;
+    case State::Pending:
+        if (!l1Down)
+        {
+            g_state = State::Tap; // a tap: the game gets its press now
+            g_tapLeft = kTapFrames;
+            return true;
+        }
+        if (now - g_pressedAt >= kHoldSeconds)
+        {
+            g_state = State::Open;
+            g_open.store(true, std::memory_order_relaxed);
+            g_selected = g_game.current ? entryIndexOf(g_game.current()) : -1;
+            g_pointX = g_pointY = 0.0f;
+        }
+        return false;
+    case State::Open:
+    {
+        // Point with the right stick, or move the mouse: its motion is kept
+        // as a pointer from the wheel's centre (capped), so a short flick in
+        // a direction picks that entry.
+        if (std::hypot(stickX, stickY) > 0.5f)
+            g_selected = entryAt(stickX, stickY);
+        g_pointX += mouseDx;
+        g_pointY += mouseDy;
+        const float len = std::hypot(g_pointX, g_pointY);
+        if (len > 120.0f)
+        {
+            g_pointX *= 120.0f / len;
+            g_pointY *= 120.0f / len;
+        }
+        if ((mouseDx != 0.0f || mouseDy != 0.0f) && std::hypot(g_pointX, g_pointY) > 30.0f)
+            g_selected = entryAt(g_pointX, g_pointY);
+        if (!l1Down)
+            close(true);
+        return false;
+    }
+    case State::Tap:
+        // The tap's press, then idle again (a press during it starts over
+        // once it has played out).
+        if (--g_tapLeft > 0)
+            return true;
+        g_state = State::Idle;
+        return false;
+    }
+    return false;
+}
+
+void ps2RadioWheelDraw(float x, float y, float w, float h)
+{
+    if (!g_open.load(std::memory_order_relaxed))
+        return;
+    const int n = entryCount();
+    const float cx = x + w * 0.5f, cy = y + h * 0.5f;
+    const float unit = h / 480.0f;
+    const float radius = 150.0f * unit;
+    // A dark disc behind, then each entry around it.
+    DrawCircleV(Vector2{cx, cy}, radius + 70.0f * unit, Color{0, 0, 0, 150});
+    DrawCircleLinesV(Vector2{cx, cy}, radius + 70.0f * unit, Color{255, 255, 255, 60});
+    const int fontSize = std::max(10, static_cast<int>(std::lround(16.0f * unit)));
+    const int current = g_game.current ? entryIndexOf(g_game.current()) : -1;
+    for (int i = 0; i < n; ++i)
+    {
+        const float angle = 6.2831853f * static_cast<float>(i) / static_cast<float>(n);
+        const float ex = cx + std::sin(angle) * radius, ey = cy - std::cos(angle) * radius;
+        const bool selected = i == g_selected;
+        if (selected)
+            DrawCircleV(Vector2{ex, ey}, 46.0f * unit, Color{255, 255, 255, 70});
+        const std::string name = entryName(i);
+        // Wrap a long name onto two lines at its middle space.
+        std::string lines[2] = {name, ""};
+        if (MeasureText(name.c_str(), fontSize) > static_cast<int>(84.0f * unit))
+        {
+            const size_t mid = name.size() / 2;
+            size_t cut = name.rfind(' ', mid);
+            const size_t after = name.find(' ', mid);
+            if (cut == std::string::npos || (after != std::string::npos && after - mid < mid - cut))
+                cut = after;
+            if (cut != std::string::npos)
+            {
+                lines[0] = name.substr(0, cut);
+                lines[1] = name.substr(cut + 1);
+            }
+        }
+        const Color colour = selected ? Color{255, 255, 255, 255}
+                                      : (i == current ? Color{255, 210, 90, 255} : Color{200, 200, 200, 230});
+        const int count = lines[1].empty() ? 1 : 2;
+        for (int l = 0; l < count; ++l)
+        {
+            const int tw = MeasureText(lines[l].c_str(), fontSize);
+            const float ty = ey - static_cast<float>(fontSize * count) * 0.5f + static_cast<float>(fontSize * l);
+            DrawText(lines[l].c_str(), static_cast<int>(ex - tw * 0.5f) + 1, static_cast<int>(ty) + 1, fontSize,
+                     Color{0, 0, 0, 200});
+            DrawText(lines[l].c_str(), static_cast<int>(ex - tw * 0.5f), static_cast<int>(ty), fontSize, colour);
+        }
+    }
+    // The chosen entry's name large in the middle.
+    if (g_selected >= 0)
+    {
+        const std::string name = entryName(g_selected);
+        const int big = std::max(12, static_cast<int>(std::lround(22.0f * unit)));
+        const int tw = MeasureText(name.c_str(), big);
+        DrawText(name.c_str(), static_cast<int>(cx - tw * 0.5f), static_cast<int>(cy - big * 0.5f), big,
+                 Color{255, 255, 255, 255});
+    }
+}

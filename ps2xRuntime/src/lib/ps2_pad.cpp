@@ -7,6 +7,7 @@
 extern std::atomic<bool> g_ps2DumpRamRequest; // ps2_runtime.cpp
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_music_station.h"
+#include "runtime/ps2_radio_wheel.h"
 #include "runtime/ps2_audio.h"
 #include "ps2_host_backend.h"
 #include <atomic>
@@ -51,6 +52,10 @@ extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 // runtime, which is how those are fixed without rebuilding.
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
+
+// Mouse motion while the radio wheel is open (it points at a station then,
+// instead of turning the camera); read by readState.
+static std::atomic<float> g_radioWheelMouseX{0.0f}, g_radioWheelMouseY{0.0f};
 
 namespace
 {
@@ -1277,6 +1282,28 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         if (freeAimAllowed && frame >= s_test.first && frame < s_test.second)
             freeAimHeld = true;
     }
+    // Radio wheel (Gameplay Enhancements): in a vehicle the game's L1 is the
+    // radio button; a hold opens the wheel, so the press is held back until
+    // it is known to be a tap (see ps2_radio_wheel.cpp). While the wheel is
+    // open the right stick points at a station, not the camera.
+    {
+        constexpr int kPs2L1 = 10;
+        const bool l1 = (btns & (1u << kPs2L1)) == 0u;
+        const float sx = (static_cast<float>(data[4]) - 128.0f) / 127.0f;
+        const float sy = (static_cast<float>(data[5]) - 128.0f) / 127.0f;
+        const float mdx = g_radioWheelMouseX.exchange(0.0f, std::memory_order_relaxed);
+        const float mdy = g_radioWheelMouseY.exchange(0.0f, std::memory_order_relaxed);
+        const bool l1ToGame = ps2RadioWheelFilterL1(l1, context == ps2controls::InVehicle, sx, sy, mdx, mdy);
+        if (l1ToGame)
+            btns &= static_cast<uint16_t>(~(1u << kPs2L1));
+        else
+        {
+            btns |= static_cast<uint16_t>(1u << kPs2L1);
+            pressure[kPs2L1] = 0u;
+        }
+        if (ps2RadioWheelOpen())
+            data[4] = data[5] = kPadStickCenter;
+    }
     m_freeAimHeld.store(freeAimHeld, std::memory_order_relaxed);
     m_movingInput.store(moving, std::memory_order_relaxed);
     data[2] = static_cast<uint8_t>(btns & 0xFF);
@@ -1460,7 +1487,13 @@ void PSPadBackend::updateHostInput()
     const float radiansPerPixel = 0.001f * settings.mouseSensitivity;
     const float pitchSign = settings.mouseInvertY ? -1.0f : 1.0f;
     const Vector2 delta = GetMouseDelta();
-    if (delta.x != 0.0f || delta.y != 0.0f)
+    // The radio wheel takes the mouse while it is open (the camera holds).
+    if (ps2RadioWheelOpen())
+    {
+        g_radioWheelMouseX.store(g_radioWheelMouseX.load(std::memory_order_relaxed) + delta.x, std::memory_order_relaxed);
+        g_radioWheelMouseY.store(g_radioWheelMouseY.load(std::memory_order_relaxed) + delta.y, std::memory_order_relaxed);
+    }
+    else if (delta.x != 0.0f || delta.y != 0.0f)
     {
         m_lookYaw.store(m_lookYaw.load(std::memory_order_relaxed) + delta.x * radiansPerPixel, std::memory_order_relaxed);
         m_lookPitch.store(m_lookPitch.load(std::memory_order_relaxed) - delta.y * radiansPerPixel * pitchSign,

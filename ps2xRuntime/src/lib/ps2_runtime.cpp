@@ -20,6 +20,7 @@
 extern std::atomic<uint64_t> g_gsComposedFrames;
 #include "runtime/ps2_camera.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_radio_wheel.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
@@ -4357,6 +4358,7 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
                     }
             }
         }
+        ps2RadioWheelDraw(dstRect.x, dstRect.y, dstRect.width, dstRect.height); // only while open
         if (hostSettings.showFps)
         {
             // Two different rates, and the one that matters is the game's. The
