@@ -447,6 +447,12 @@ namespace
 
             const uint64_t relativeLbn = static_cast<uint64_t>(lbn - entry.baseLbn);
             const uint64_t offset = relativeLbn * kCdSectorSize;
+            // PS2X_CD_READ_TRACE=1: every sector read as file + offset (finding
+            // which file a game loads at a given moment).
+            static const bool s_readTrace = std::getenv("PS2X_CD_READ_TRACE") != nullptr;
+            if (s_readTrace)
+                std::fprintf(stderr, "[cd:read] %s +0x%llx 0x%zx bytes\n", entry.hostPath.string().c_str(),
+                             static_cast<unsigned long long>(offset), byteCount);
             return readHostRange(entry.hostPath, offset, dst, byteCount);
         }
 

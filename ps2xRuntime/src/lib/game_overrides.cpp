@@ -477,6 +477,8 @@ namespace
         return rdram != nullptr && rdram[0x004CD2ACu] != 0u;
     }
 
+    void vcsCaptureRadioIcons(const uint8_t *rdram); // radio wheel icons (below)
+
     // Whether a cutscene is playing. Found by RAM-diffing F8 dumps taken
     // during cutscenes (B/C) and in gameplay (A/D): the flag is 1 in the
     // cutscene dumps and 0 in the gameplay ones. The opening logos and
@@ -1124,9 +1126,14 @@ namespace
             s_done = true;
             return;
         }
-        if (s_cooldown-- > 0)
+        // The frontend dictionary is in memory while the pause menu is open
+        // (the title menu did not have it): look then, twice a second.
+        static uint64_t s_nextFrame = 0;
+        const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+        if (!vcsPauseMenuOpen(rdram) || frame < s_nextFrame)
             return;
-        s_cooldown = 120;
+        s_nextFrame = frame + 30u;
+        (void)s_cooldown;
         auto read32 = [rdram](uint32_t a)
         {
             uint32_t v = 0;
@@ -1172,6 +1179,9 @@ namespace
             have[n] = true;
             ++found;
         }
+        if (std::getenv("PS2X_RADIO_TRACE") != nullptr)
+            std::cerr << "[radio wheel] icon scan: " << found << " of 9 (frame "
+                      << g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) << ")" << std::endl;
         if (found == 9)
         {
             s_done = true;
@@ -2432,7 +2442,6 @@ namespace
             }
         }
         radioWheelTimeScale(rdram, 0x004CD168u);
-        vcsCaptureRadioIcons(rdram);
         // The wheel's press has registered once the pending step (0x48613C,
         // +1 per L1 press) is set: replace it with chosen - current. The game
         // previews (station + step) in its pop-up while it waits to apply
@@ -2753,7 +2762,22 @@ namespace
         runtime.padBackend().setFreeAimProbe(&vcsFreeAimWeapon, runtime.memory().getRDRAM());
 
         runtime.padBackend().setVehicleProbe(&vcsPlayerInVehicle, runtime.memory().getRDRAM());
-        runtime.padBackend().setMenuProbe(&vcsPauseMenuOpen, runtime.memory().getRDRAM());
+        // The menu probe (window thread, every pad read) also takes the radio
+        // wheel's station icons while the pause menu is open: the game itself
+        // is paused then, and its hooks may not run (vcsCaptureRadioIcons).
+        runtime.padBackend().setMenuProbe(
+            [](const uint8_t *rdram)
+            {
+                const bool open = vcsPauseMenuOpen(rdram);
+                static bool s_wasOpen = false;
+                if (open != s_wasOpen && std::getenv("PS2X_RADIO_TRACE") != nullptr)
+                    std::cerr << "[radio wheel] pause menu " << (open ? "opened" : "closed") << std::endl;
+                s_wasOpen = open;
+                if (open)
+                    vcsCaptureRadioIcons(rdram);
+                return open;
+            },
+            runtime.memory().getRDRAM());
         runtime.padBackend().setCutsceneProbe(&vcsInCutscene, runtime.memory().getRDRAM());
         // Cutscene dialogue stays with the animation (see g_ps2AudioFollowsGameClock).
         g_ps2AudioFollowsGameClock = [](const uint8_t *rdram)
