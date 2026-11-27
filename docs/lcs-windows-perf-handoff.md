@@ -4,7 +4,7 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-## 2026-11-24 (Claude): GPS route prototype (CLAIM: `ps2xRuntime/src/lib/game_overrides.cpp`, LCS section only; 2026-11-25 also `ps2_debug_panel.cpp` settings tabs, `ps2_host_settings.{h,cpp}` gps key; 2026-11-25 extended to the VCS GPS port: the GPS code in `game_overrides.cpp` plus a VCS radar/HUD hook in `applyGtaVcsUs`; 2026-11-26 also `ps2xRuntime/include/runtime/ee_scheduler.h`, `src/lib/Kernel/EeScheduler.cpp`, `include/ps2_runtime.h` for a host-call guard: guest functions called from host hooks must not stop at scheduler checkpoints)
+## 2026-11-24..26 (Claude): GPS route, LCS and VCS (claim released 2026-11-26)
 
 Owner asked for a Definitive-Edition-style GPS. Research notes in the LCS
 workspace: `docs/gps-research.md`. Prototype: a hook on the LCS radar/map draw
@@ -27,6 +27,16 @@ Open: waypoint placement on the pause map, route on the pause map, recompute
 when off route, VCS. Claim still held on `game_overrides.cpp` (LCS GPS) and
 Update (later 2026-11-24): routes to the mission marker (radar blip table `0x3F6360`), car only (`0x107278`), clipped in radar space (rim and player arrow), keeps the last route on a failed search. Enabled with `PS2X_GPS=1` (`PS2X_GPS_TARGET` still overrides for testing). Claim still held. Since: end node by line of sight to the marker, locked per marker (owner-confirmed at the first safehouse), road-width line, per-game colour (LCS red, VCS pink planned).
 `ps2_runtime.cpp` (overlay block). Local only; not pushed.
+
+Released 2026-11-26: GPS done for now on both games (owner-tested). Touched:
+`game_overrides.cpp` (GPS section, VCS hooks), `ee_scheduler.h` /
+`EeScheduler.cpp` (`beginHostCall`/`endHostCall`: guest functions called from
+host hooks must not stop at checkpoints, or they return early with their work
+undone), settings/panel (gps_route). Local commits only, not pushed. Note: the
+scratch build `/mnt/2TBSSD/tmp/claude-vcs/stories-build` was rebuilt against the
+placeholder `src/runner/register_functions.cpp` and no longer runs VCS; the VCS
+test build is `/mnt/2TBSSD/tmp/claude-vcs/gps-vcs-src` (made with
+`ps2x_build --prepare`). Notes: LCS workspace `docs/gps-research.md`.
 
 ## 2026-11-24 (Claude): lockstep pairing by draw order (claim released)
 
