@@ -38,23 +38,26 @@ namespace
     float g_pointX = 0.0f, g_pointY = 0.0f; // the mouse pointer, from the centre
     std::atomic<bool> g_open{false};
 
-    // Stations, then Custom Soundtracks, then Radio Off.
+    // Around the wheel from the top, clockwise: Radio Off, the stations,
+    // Custom Soundtracks (so Off is at the top and Custom just left of it).
     int entryCount() { return g_game.count + 2; }
-    int entryId(int i) { return i < g_game.count ? i : (i == g_game.count ? kRadioWheelCustom : kRadioWheelOff); }
+    int entryId(int i) { return i == 0 ? kRadioWheelOff : (i <= g_game.count ? i - 1 : kRadioWheelCustom); }
     std::string entryName(int i)
     {
-        if (i < g_game.count)
-            return g_game.stations[i];
-        return i == g_game.count ? ps2MusicStationName() : "Radio Off";
+        if (i == 0)
+            return "Radio Off";
+        if (i <= g_game.count)
+            return g_game.stations[i - 1];
+        return ps2MusicStationName();
     }
     int entryIndexOf(int id)
     {
         if (id >= 0 && id < g_game.count)
-            return id;
+            return id + 1;
         if (id == kRadioWheelCustom)
-            return g_game.count;
-        if (id == kRadioWheelOff)
             return g_game.count + 1;
+        if (id == kRadioWheelOff)
+            return 0;
         return -1;
     }
 
@@ -211,20 +214,44 @@ void ps2RadioWheelDrawBackdrop(const Texture &texture, const Rectangle &src, con
 {
     if (!g_open.load(std::memory_order_relaxed))
         return;
-    // A blur without a shader: the picture again at offsets on two rings,
-    // each copy's alpha chosen so the stack averages (copy k at 1/(k+2)).
-    const float r = dst.height / 120.0f;
-    int k = 0;
+    // A smooth blur without a shader: the picture drawn into a small
+    // render texture (about 1/10 of the picture, bilinear), then that drawn
+    // back up over the picture at offsets on two rings, each copy's alpha
+    // chosen so the stack averages (copy k at 1/(k+2)). Drawing the game's
+    // own low-resolution picture offset showed its pixels.
+    static RenderTexture2D s_small{};
+    const int sw = std::max(24, static_cast<int>(dst.width / 10.0f)), sh = std::max(18, static_cast<int>(dst.height / 10.0f));
+    if (s_small.id == 0 || s_small.texture.width != sw || s_small.texture.height != sh)
+    {
+        if (s_small.id != 0)
+            UnloadRenderTexture(s_small);
+        s_small = LoadRenderTexture(sw, sh);
+        SetTextureFilter(s_small.texture, TEXTURE_FILTER_BILINEAR);
+    }
+    BeginTextureMode(s_small);
+    ClearBackground(BLACK);
+    DrawTexturePro(texture, src, Rectangle{0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh)},
+                   Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+    EndTextureMode();
+    // A render texture is stored upside down: flip it on the way back.
+    const Rectangle smallSrc{0.0f, 0.0f, static_cast<float>(sw), -static_cast<float>(sh)};
+    BeginScissorMode(static_cast<int>(dst.x), static_cast<int>(dst.y), static_cast<int>(dst.width),
+                     static_cast<int>(dst.height));
+    DrawTexturePro(s_small.texture, smallSrc, dst, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+    const float r = dst.height / 90.0f;
+    int k = 1;
     for (int ring = 1; ring <= 2; ++ring)
         for (int a = 0; a < 8; ++a)
         {
             const float ang = 0.785398f * static_cast<float>(a) + (ring == 2 ? 0.392699f : 0.0f);
             const Rectangle d{dst.x + std::cos(ang) * r * ring, dst.y + std::sin(ang) * r * ring, dst.width, dst.height};
-            const unsigned char alpha = static_cast<unsigned char>(255.0f / static_cast<float>(k + 2));
-            DrawTexturePro(texture, src, d, Vector2{0.0f, 0.0f}, 0.0f, Color{255, 255, 255, alpha});
+            const unsigned char alpha = static_cast<unsigned char>(255.0f / static_cast<float>(k + 1));
+            DrawTexturePro(s_small.texture, smallSrc, d, Vector2{0.0f, 0.0f}, 0.0f, Color{255, 255, 255, alpha});
             ++k;
         }
-    DrawRectangleRec(dst, Color{g_game.tint[0], g_game.tint[1], g_game.tint[2], 110});
+    EndScissorMode();
+    // The tint over the whole window (the bars beside the picture too).
+    DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Color{g_game.tint[0], g_game.tint[1], g_game.tint[2], 110});
 }
 
 void ps2RadioWheelDraw(float x, float y, float w, float h)
