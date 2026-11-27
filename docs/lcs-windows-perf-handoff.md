@@ -4,6 +4,14 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+## 2026-11-26 (Claude): radio wheel (CLAIM: `ps2xRuntime/src/lib/ps2_pad.cpp` radio/L1 input, `ps2_runtime.cpp` overlay draw, `game_overrides.cpp` radio sections (LCS and VCS), `ps2_host_settings.{h,cpp}` + `ps2_debug_panel.cpp` for a radio_wheel setting)
+
+Owner-approved plan: in a vehicle, hold the next-station button (L1 / its key)
+~0.3 s to open a wheel of the stations (plus Custom Soundtracks and Radio Off),
+pick with the right stick or mouse, release to tune through the game's own
+change path. A tap still steps as before (held back until release). No
+slow motion for now.
+
 ## 2026-11-24..26 (Claude): GPS route, LCS and VCS (claim released 2026-11-26)
 
 Owner asked for a Definitive-Edition-style GPS. Research notes in the LCS
