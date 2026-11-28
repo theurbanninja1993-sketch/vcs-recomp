@@ -2,6 +2,7 @@
 #include <sys/prctl.h>
 #endif
 #include <cstdlib>
+#include "runtime/ps2_log_capture.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_platform.h"
 #include "runtime/ps2_disc_prepare.h"
@@ -220,6 +221,9 @@ int main(int argc, char *argv[])
 #if defined(__ANDROID__)
     redirectStdioToLogcat();
 #endif
+    // Everything printed from here on also goes to <config>/logs (the
+    // Windows build has no console); see ps2_log_capture.h.
+    ps2LogCaptureStart(argc, argv);
     setupTerminateLogger();
 
 #if defined(__linux__)

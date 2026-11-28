@@ -1,4 +1,5 @@
 #include "ps2_runtime.h"
+#include "runtime/ps2_log_capture.h"
 #include "runtime/gs/gs_gpu_backend.h" // g_gsGpuPresent*: present readback cap
 #include "runtime/gs/gpu/gl_context.h"   // publishHostGlContext
 #include "runtime/ps2_mods.h"
@@ -4377,7 +4378,7 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         static uint64_t s_lastVifCommit = 0;
         static uint64_t s_lastVifTick = 0;
         static uint32_t s_vifTickBins[5] = {};
-        if (const char *perfPath = std::getenv("PS2X_PERF_LOG"))
+        if (const char *perfPath = ps2PerfLogPath()) // PS2X_PERF_LOG, or F2 > Debug
         {
             static double s_lastHostLog = 0.0;
             const double hostNow = GetTime();

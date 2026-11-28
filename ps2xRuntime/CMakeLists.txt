@@ -454,6 +454,7 @@ endif()
 add_library(ps2_runtime STATIC
     src/lib/ps2_platform.cpp
     src/lib/ps2_music_station.cpp
+    src/lib/ps2_log_capture.cpp
     src/lib/game_overrides.cpp
     src/lib/gs/ps2_gif_arbiter.cpp
     src/lib/ps2_audio.cpp
@@ -487,6 +488,21 @@ add_library(ps2_runtime STATIC
     src/lib/games_database.cpp
     src/lib/ps2_achievements.cpp
 )
+
+# The source revision for debug reports (F2 > Debug): the git commit when the
+# build was configured, or "unknown" in a tree without git.
+set(PS2X_SOURCE_REVISION "unknown")
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" describe --always --dirty --tags
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE PS2X_GIT_DESCRIBE OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(PS2X_GIT_DESCRIBE)
+        set(PS2X_SOURCE_REVISION "${PS2X_GIT_DESCRIBE}")
+    endif()
+endif()
+set_source_files_properties(src/lib/ps2_log_capture.cpp PROPERTIES
+    COMPILE_DEFINITIONS "PS2X_SOURCE_REVISION=\"${PS2X_SOURCE_REVISION}\"")
 
 # Host-CPU code generation for the runtime/IOP libraries (VU1 interpreter, GS
 # rasterizer, SPU2). FP contraction stays off so FMA can't change emulated
