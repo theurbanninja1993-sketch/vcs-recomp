@@ -6191,7 +6191,7 @@ namespace
             }
         }
         radioWheelTimeScale(rdram, 0x003D9CE4u);
-        // Radio wheel: a station picked on the wheel is tuned the same way as
+    // Radio wheel: a station picked on the wheel is tuned the same way as
         // Radio Off above - the pending step plus one faked L1, in the game's
         // own path (audio and pop-up), with the handler's extra step learned
         // and the step re-tried until the car is on the chosen station.
@@ -6262,6 +6262,18 @@ namespace
     {
         if (getRegU32(ctx, 31) == 0x001F5DE0u) // the scene camera, once per frame
         {
+            // PS2X_FREEZE_TEST=<seconds>: stall the game thread once, ~20 s into
+            // play, to test the freeze watchdog's log (ps2_log_capture.cpp).
+            if (static const char *s_freeze = std::getenv("PS2X_FREEZE_TEST"); s_freeze != nullptr)
+            {
+                static int s_frames = 0;
+                if (++s_frames == 600)
+                {
+                    std::cerr << "[debug] PS2X_FREEZE_TEST: stalling the game thread for " << std::atoi(s_freeze) << " s"
+                              << std::endl;
+                    std::this_thread::sleep_for(std::chrono::seconds(std::atoi(s_freeze)));
+                }
+            }
             const float scale = lcsDrawDistanceSetting();
             if (scale != 1.0f && std::isfinite(ctx->f[12]) && ctx->f[12] > 0.0f)
                 ctx->f[12] *= scale;

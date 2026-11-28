@@ -36,6 +36,9 @@
       }
     }
   ],
+  "folders": {
+    "logs": [{ "path": "{install}/src/build/ps2xRuntime/config/logs" }]
+  },
   "settings": [
     {
       "id": "resolution",

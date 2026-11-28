@@ -3,6 +3,7 @@
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "ps2_log.h"
+#include "runtime/ps2_log_capture.h"
 #include "runtime/ps2_radio_wheel.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_host_settings.h"
@@ -2347,6 +2348,7 @@ namespace
 
 void PS2DebugPanel::draw(PS2Runtime &runtime)
 {
+    ps2LogSetRuntime(&runtime); // for the freeze watchdog and debug reports
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
     if (!m_initialized)
     {
@@ -2786,7 +2788,7 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
         const float footerH = ImGui::GetFrameHeightWithSpacing() * 2.0f + style.ItemSpacing.y * 2.0f + 4.0f;
         ImGui::PushItemWidth(columnW * 0.5f);
         // L1 / R1 switch tabs.
-        constexpr int kSettingsTabs = 5;
+        constexpr int kSettingsTabs = 6;
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false))
             m_settingsTabRequest = (m_settingsTab + kSettingsTabs - 1) % kSettingsTabs;
         else if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false))
@@ -3367,6 +3369,82 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 m_settingsTab = 4;
                 ImGui::BeginChild("achievements-scroll", ImVec2(0.0f, -footerH));
                 drawAchievementsTab(runtime);
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Debug", nullptr, tabFlags(5)))
+            {
+                m_settingsTab = 5;
+                ImGui::BeginChild("debug-scroll", ImVec2(0.0f, -footerH));
+                static std::string s_reportPath, s_reportError;
+                ImGui::SeparatorText("Report a problem");
+                ImGui::TextWrapped("If the game freezes, crashes or misbehaves, press Save debug report and send the "
+                                   "file it makes (in the logs folder). After a freeze or crash, restart the game first "
+                                   "and also send session-previous.log: it holds the run that went wrong.");
+                if (ImGui::Button("Save debug report"))
+                {
+                    const int monitor = GetCurrentMonitor();
+                    std::string display = "Window: " + std::to_string(GetScreenWidth()) + "x" +
+                                          std::to_string(GetScreenHeight()) + ", monitor " +
+                                          std::to_string(GetMonitorWidth(monitor)) + "x" +
+                                          std::to_string(GetMonitorHeight(monitor)) + " @ " +
+                                          std::to_string(GetMonitorRefreshRate(monitor)) + " Hz" +
+                                          (IsWindowFullscreen() ? ", fullscreen" : "") + "\n";
+                    display += "Controllers:";
+                    bool anyPad = false;
+                    for (int pad = 0; pad < 4; ++pad)
+                        if (IsGamepadAvailable(pad))
+                        {
+                            display += std::string("\n  ") + std::to_string(pad) + ": " + GetGamepadName(pad);
+                            anyPad = true;
+                        }
+                    display += anyPad ? "\n" : " none (keyboard and mouse)\n";
+                    s_reportError.clear();
+                    s_reportPath = ps2WriteDebugReport(display, s_reportError);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Open logs folder"))
+                    ps2OpenFolder(ps2LogDirectory().string());
+                if (!s_reportPath.empty())
+                    ImGui::TextDisabled("Saved: %s", s_reportPath.c_str());
+                {
+                    static const std::filesystem::path s_lastCrash = ps2LogLastCrashReport();
+                    if (!s_lastCrash.empty())
+                    {
+                        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "A crash report from an earlier session: %s",
+                                           s_lastCrash.filename().string().c_str());
+                        ImGui::TextDisabled("Send it (and the .dmp beside it on Windows) with session-previous.log.");
+                    }
+                }
+                if (!s_reportError.empty())
+                    ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", s_reportError.c_str());
+
+                ImGui::SeparatorText("Right now");
+                ImGui::Text("Game: %.0f fps", ps2LogRecentFps());
+                if (ps2LogSecondsSinceFrame() > 2.0)
+                {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "(no new frame for %.0f s)", ps2LogSecondsSinceFrame());
+                }
+                ImGui::Text("Renderer: %s", ps2HostSettingsGpuRenderer() ? "GPU" : "CPU (software)");
+                ImGui::TextWrapped("GPU: %s", ps2HostSettingsGpuInfo().c_str());
+                ImGui::TextDisabled("This session's log: %s", ps2LogSessionPath().string().c_str());
+
+                ImGui::SeparatorText("Performance");
+                bool recording = ps2PerfRecordingOn();
+                if (ImGui::Checkbox("Record frame timings", &recording))
+                    ps2PerfRecordingSet(recording);
+                ImGui::TextDisabled("Writes logs/perf-<date>-<time>.txt every 5 s while on: game and host frame rates,\n"
+                                    "frame pacing and audio. Turn it on, play the slow part, turn it off, send the file.");
+
+                ImGui::SeparatorText("Developer tools");
+                if (ImGui::Button("Runtime debugger (F1)"))
+                    m_visible = true;
+                ImGui::SameLine();
+                if (ImGui::Button("Copy log to clipboard"))
+                    SetClipboardText(ps2LogCaptureTail(256u * 1024u).c_str());
+                ImGui::TextDisabled("Trace switches are environment variables set before starting the game (for\n"
+                                    "example PS2X_RADIO_TRACE=1); the report lists every PS2X_ switch that was set.");
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }
