@@ -35,6 +35,8 @@ say "Assembling $DIR"
 rm -rf "$DIR"; mkdir -p "$DIR"
 # The port's source, exactly as committed.
 (cd "$REPO" && git archive HEAD) | tar -x -C "$DIR" --one-top-level=src
+# Which commit this is, for the debug reports (the archive has no .git).
+(cd "$REPO" && git describe --always --dirty --tags) > "$DIR/src/SOURCE_REVISION"
 
 # The driver, and the placeholder the build replaces.
 if [ "$PLATFORM" = windows ]; then
