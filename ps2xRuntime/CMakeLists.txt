@@ -494,14 +494,19 @@ add_library(ps2_runtime STATIC
 )
 
 # The source revision for debug reports (F2 > Debug): the git commit when the
-# build was configured, or "unknown" in a tree without git.
+# build was configured; in a release bundle (no .git), the SOURCE_REVISION
+# file make_release.sh writes; else "unknown".
 set(PS2X_SOURCE_REVISION "unknown")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../SOURCE_REVISION")
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../SOURCE_REVISION" PS2X_SOURCE_REVISION LIMIT_COUNT 1)
+endif()
 find_package(Git QUIET)
 if(GIT_FOUND)
     execute_process(COMMAND "${GIT_EXECUTABLE}" describe --always --dirty --tags
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        OUTPUT_VARIABLE PS2X_GIT_DESCRIBE OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-    if(PS2X_GIT_DESCRIBE)
+        OUTPUT_VARIABLE PS2X_GIT_DESCRIBE OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET
+        RESULT_VARIABLE PS2X_GIT_RESULT)
+    if(PS2X_GIT_RESULT EQUAL 0 AND PS2X_GIT_DESCRIBE)
         set(PS2X_SOURCE_REVISION "${PS2X_GIT_DESCRIBE}")
     endif()
 endif()
