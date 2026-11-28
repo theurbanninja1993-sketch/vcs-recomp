@@ -26,6 +26,13 @@ credit commits in the launcher repos (`lcs-recomp` 91f2311, `vcs-recomp`
 b77df95, clones in the Claude job scratch folder) until the enhancements
 release - they credit the Custom Soundtracks logo, which ships with it.
 Owner-tested: radio wheel colour pickers (6124f71) work.
+PUBLISHED 2026-11-28 (owner OK): v0.1.13 releases in lcs-recomp and
+vcs-recomp (Latest), bundles from branch `release-v0.1.13` (= release-v0.1.12
++ 5cce083 debug + 6a02068 SOURCE_REVISION), tag `stories-v0.1.13`, both pushed
+to the vcs-recomp remote. Linux bundles tested end to end (prepare, boot, log
+rotation, crash report in the .log) for LCS and VCS; Windows not yet run (the
+owner's laptop build was in progress) - a hotfix release if it fails.
+`stories` itself is NOT pushed.
 
 ## 2026-11-26 (Claude): radio wheel (CLAIM: `ps2xRuntime/src/lib/ps2_pad.cpp` radio/L1 input, `ps2_runtime.cpp` overlay draw, `game_overrides.cpp` radio sections (LCS and VCS), `ps2_host_settings.{h,cpp}` + `ps2_debug_panel.cpp` for a radio_wheel setting; 2026-11-27 also trace-only additions in `Kernel/Stubs/Helpers/Support.h` and `ps2xIOP/src/emulator/imports/iop_cdvd.cpp` (PS2X_CD_READ_TRACE); 2026-11-27 also `ps2_radio_wheel.{h,cpp}`, new `ps2_stories_xtx.{h,cpp}`, `build.sh` custom-logo copy, `games/{lcs,vcs}/custom_logo.png`)
 
