@@ -2,6 +2,7 @@
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_music_station.h"
 #include "runtime/ps2_platform.h"
+#include "runtime/gs/gs_texture_replacements.h"
 
 #include "raylib.h"
 
@@ -30,16 +31,113 @@ namespace
     {
         int w = 0, h = 0;
         std::vector<uint8_t> rgba;
+        int modW = 0, modH = 0; // a mod's replacement, drawn instead when set
+        std::vector<uint8_t> modRgba;
         bool dirty = false, saved = false;
         Texture2D colour{}, white{};
     };
     std::mutex g_iconMutex;
     std::vector<Icon> g_icons;
+    // Custom Soundtracks' logo: custom_logo.png beside the executable (or
+    // PS2X_CUSTOM_LOGO; ps2MusicStationLogoPath), loaded at the first draw.
+    Texture2D g_customLogo{};
+    bool g_customLogoTried = false;
+
+    void loadCustomLogo()
+    {
+        if (g_customLogoTried)
+            return;
+        g_customLogoTried = true;
+        const std::string path = ps2MusicStationLogoPath();
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec))
+            return;
+        g_customLogo = LoadTexture(path.c_str());
+        if (g_customLogo.id != 0)
+        {
+            GenTextureMipmaps(&g_customLogo);
+            SetTextureFilter(g_customLogo, TEXTURE_FILTER_TRILINEAR);
+        }
+    }
     bool g_iconsLoadedFromCache = false;
 
     std::filesystem::path iconPath(int station)
     {
         return ps2ConfigDirectory() / "radio_icons" / g_game.iconKey / ("station_" + std::to_string(station) + ".png");
+    }
+
+    // Texture-pack replacements of the icons: per station the key set by the
+    // game override; re-matched whenever the enabled mods change.
+    struct ModKey
+    {
+        uint64_t clutHash = 0;
+        uint32_t bits = 0;
+    };
+    std::mutex g_modKeyMutex;
+    std::vector<ModKey> g_modKeys;
+    uint64_t g_modKeysVersion = 0, g_modKeysApplied = ~0ull;
+    uint64_t g_modIndexApplied = ~0ull;
+
+    void refreshModIcons()
+    {
+        std::vector<ModKey> keys;
+        uint64_t keysVersion;
+        {
+            std::lock_guard<std::mutex> lock(g_modKeyMutex);
+            keys = g_modKeys;
+            keysVersion = g_modKeysVersion;
+        }
+        const uint64_t indexVersion = gsrepl::currentVersion();
+        if (keys.empty() || (keysVersion == g_modKeysApplied && indexVersion == g_modIndexApplied))
+            return;
+        g_modKeysApplied = keysVersion;
+        g_modIndexApplied = indexVersion;
+        const std::shared_ptr<const gsrepl::Index> index = gsrepl::current();
+        for (size_t s = 0; s < keys.size(); ++s)
+        {
+            const ModKey &key = keys[s];
+            const gsrepl::Entry *entry = nullptr;
+            if (index != nullptr && key.clutHash != 0)
+                for (const auto &[k, e] : index->files)
+                    if (k.clutHash == key.clutHash && k.bits == key.bits && !e.inlineLoad)
+                    {
+                        entry = &e;
+                        break;
+                    }
+            if (entry == nullptr)
+            {
+                ps2RadioWheelSetIconOverride(static_cast<int>(s), 0, 0, nullptr);
+                continue;
+            }
+            gsrepl::Image image;
+            std::string error;
+            if (gsrepl::loadImage(entry->path, image, error) && !image.compressed && !image.levels.empty() &&
+                image.levels[0].data.size() >= static_cast<size_t>(image.levels[0].width) * image.levels[0].height * 4u)
+            {
+                const auto &level = image.levels[0];
+                ps2RadioWheelSetIconOverride(static_cast<int>(s), static_cast<int>(level.width),
+                                             static_cast<int>(level.height), level.data.data());
+                std::fprintf(stderr, "[radio wheel] station %zu icon from mod: %s\n", s, entry->path.c_str());
+            }
+            else
+            {
+                // Block-compressed DDS stays GPU-only; the original is kept.
+                Image fallback = LoadImage(entry->path.c_str());
+                if (fallback.data != nullptr)
+                {
+                    ImageFormat(&fallback, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+                    ps2RadioWheelSetIconOverride(static_cast<int>(s), fallback.width, fallback.height,
+                                                 static_cast<const uint8_t *>(fallback.data));
+                    UnloadImage(fallback);
+                }
+                else
+                {
+                    ps2RadioWheelSetIconOverride(static_cast<int>(s), 0, 0, nullptr);
+                    std::fprintf(stderr, "[radio wheel] station %zu: mod icon %s not usable (%s)\n", s,
+                                 entry->path.c_str(), error.c_str());
+                }
+            }
+        }
     }
 
     // Window thread: new or changed icons become textures (and go to the
@@ -48,6 +146,7 @@ namespace
     {
         if (g_game.iconKey == nullptr)
             return;
+        refreshModIcons();
         std::lock_guard<std::mutex> lock(g_iconMutex);
         if (g_icons.size() < static_cast<size_t>(g_game.count))
             g_icons.resize(static_cast<size_t>(g_game.count));
@@ -79,26 +178,30 @@ namespace
         for (int s = 0; s < g_game.count; ++s)
         {
             Icon &icon = g_icons[static_cast<size_t>(s)];
-            if (!icon.dirty || icon.rgba.empty())
+            if (!icon.dirty || (icon.rgba.empty() && icon.modRgba.empty()))
                 continue;
             icon.dirty = false;
-            Image image{icon.rgba.data(), icon.w, icon.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
-            if (!icon.saved)
+            if (!icon.saved && !icon.rgba.empty())
             {
+                Image original{icon.rgba.data(), icon.w, icon.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
                 std::error_code ec;
                 std::filesystem::create_directories(iconPath(s).parent_path(), ec);
-                ExportImage(image, iconPath(s).string().c_str());
+                ExportImage(original, iconPath(s).string().c_str());
                 icon.saved = true;
             }
+            const bool mod = !icon.modRgba.empty();
+            std::vector<uint8_t> &source = mod ? icon.modRgba : icon.rgba;
+            const int w = mod ? icon.modW : icon.w, h = mod ? icon.modH : icon.h;
+            Image image{source.data(), w, h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
             if (icon.colour.id != 0)
                 UnloadTexture(icon.colour);
             if (icon.white.id != 0)
                 UnloadTexture(icon.white);
             icon.colour = LoadTextureFromImage(image);
-            std::vector<uint8_t> white(icon.rgba);
+            std::vector<uint8_t> white(source);
             for (size_t k = 0; k < white.size(); k += 4)
                 white[k] = white[k + 1] = white[k + 2] = 255;
-            Image whiteImage{white.data(), icon.w, icon.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+            Image whiteImage{white.data(), w, h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
             icon.white = LoadTextureFromImage(whiteImage);
             SetTextureFilter(icon.colour, TEXTURE_FILTER_BILINEAR);
             SetTextureFilter(icon.white, TEXTURE_FILTER_BILINEAR);
@@ -189,7 +292,60 @@ void ps2RadioWheelSetIcon(int station, int width, int height, const uint8_t *rgb
     icon.h = height;
     icon.rgba.assign(rgba, rgba + static_cast<size_t>(width) * height * 4u);
     icon.dirty = true;
+    // Into the cache now (not when the wheel is next drawn), so a later start
+    // has it even if the wheel is never opened this session.
     icon.saved = false;
+    if (g_game.iconKey != nullptr)
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(iconPath(station).parent_path(), ec);
+        Image image{icon.rgba.data(), width, height, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+        icon.saved = ExportImage(image, iconPath(station).string().c_str());
+    }
+}
+
+void ps2RadioWheelSetIconOverride(int station, int width, int height, const uint8_t *rgba)
+{
+    if (station < 0 || station >= 64)
+        return;
+    std::lock_guard<std::mutex> lock(g_iconMutex);
+    if (g_icons.size() <= static_cast<size_t>(station))
+        g_icons.resize(static_cast<size_t>(station) + 1u);
+    Icon &icon = g_icons[static_cast<size_t>(station)];
+    if (rgba == nullptr || width <= 0 || height <= 0)
+    {
+        if (icon.modRgba.empty())
+            return;
+        icon.modRgba.clear();
+        icon.modW = icon.modH = 0;
+    }
+    else
+    {
+        icon.modW = width;
+        icon.modH = height;
+        icon.modRgba.assign(rgba, rgba + static_cast<size_t>(width) * height * 4u);
+        // PCSX2 packs keep the PS2's alpha range (0x80 = opaque), which the
+        // GS draw doubles; an image whose alpha never exceeds 0x80 is in
+        // that range, so scale it to 0..255 like the game's own logos.
+        uint8_t maxAlpha = 0;
+        for (size_t k = 3; k < icon.modRgba.size(); k += 4)
+            maxAlpha = std::max(maxAlpha, icon.modRgba[k]);
+        if (maxAlpha <= 0x80u)
+            for (size_t k = 3; k < icon.modRgba.size(); k += 4)
+                icon.modRgba[k] = static_cast<uint8_t>(std::min(255, icon.modRgba[k] * 2));
+    }
+    icon.dirty = true;
+}
+
+void ps2RadioWheelSetIconModKey(int station, uint64_t clutHash, uint32_t gsBits)
+{
+    if (station < 0 || station >= 64)
+        return;
+    std::lock_guard<std::mutex> lock(g_modKeyMutex);
+    if (g_modKeys.size() <= static_cast<size_t>(station))
+        g_modKeys.resize(static_cast<size_t>(station) + 1u);
+    g_modKeys[static_cast<size_t>(station)] = ModKey{clutHash, gsBits};
+    ++g_modKeysVersion;
 }
 
 bool ps2RadioWheelIconsCached()
@@ -240,23 +396,27 @@ bool ps2RadioWheelFilterL1(bool l1Down, bool driving, float stickX, float stickY
         return l1Down && !wasHolding;
     }
     const double now = GetTime();
-    // PS2X_RADIO_WHEEL_TEST=<entry> (scripted tests, which cannot hold a
-    // button through the host input): once, 3 s into a drive, choose that
-    // entry (station index; "custom" / "off") as if from the wheel.
+    // PS2X_RADIO_WHEEL_TEST=<entry>[,<entry>...] (scripted tests, which
+    // cannot hold a button through the host input): 3 s into a drive, then
+    // every 6 s, choose the next entry (station index; "custom" / "off") as
+    // if from the wheel.
     {
         static const char *s_test = std::getenv("PS2X_RADIO_WHEEL_TEST");
-        static double s_drivingSince = 0.0;
-        static bool s_done = false;
-        if (s_test != nullptr && !s_done)
+        static double s_next = 0.0;
+        static size_t s_at = 0;
+        if (s_test != nullptr && s_test[s_at] != '\0')
         {
-            if (s_drivingSince == 0.0)
-                s_drivingSince = now;
-            else if (now - s_drivingSince > 3.0)
+            if (s_next == 0.0)
+                s_next = now + 3.0;
+            else if (now > s_next)
             {
-                s_done = true;
-                const std::string t = s_test;
+                s_next = now + 6.0;
+                std::string t = s_test + s_at;
+                const size_t comma = t.find(',');
+                s_at += comma == std::string::npos ? t.size() : comma + 1;
+                t = t.substr(0, comma);
                 g_selected = entryIndexOf(t == "custom" ? kRadioWheelCustom
-                                                        : (t == "off" ? kRadioWheelOff : std::atoi(s_test)));
+                                                        : (t == "off" ? kRadioWheelOff : std::atoi(t.c_str())));
                 close(true);
             }
         }
@@ -444,16 +604,31 @@ void ps2RadioWheelDraw(float x, float y, float w, float h)
         // The station's logo inside its disc (white, in colour when pointed
         // at), else its name.
         const int station = entryId(i);
+        if (station == kRadioWheelCustom)
+            loadCustomLogo();
+        if (station == kRadioWheelCustom && g_customLogo.id != 0)
+        {
+            const unsigned char shade = selected ? 255 : 110;
+            const float size = disc * 1.55f;
+            DrawTexturePro(g_customLogo,
+                           Rectangle{0.0f, 0.0f, static_cast<float>(g_customLogo.width), static_cast<float>(g_customLogo.height)},
+                           Rectangle{at.x - size * 0.5f, at.y - size * 0.5f, size, size}, Vector2{0.0f, 0.0f}, 0.0f,
+                           Color{shade, shade, shade, 255});
+            continue;
+        }
         const Icon *icon = nullptr;
         if (station >= 0 && station < static_cast<int>(g_icons.size()) && g_icons[static_cast<size_t>(station)].colour.id != 0)
             icon = &g_icons[static_cast<size_t>(station)];
         if (icon != nullptr)
         {
-            const Texture2D &t = selected ? icon->colour : icon->white;
+            // In colour, darkened until pointed at (as the pause menu's
+            // Audio page shows the logos it has not highlighted).
+            const Texture2D &t = icon->colour;
+            const unsigned char shade = selected ? 255 : 110;
             const float size = disc * 1.55f;
             DrawTexturePro(t, Rectangle{0.0f, 0.0f, static_cast<float>(t.width), static_cast<float>(t.height)},
                            Rectangle{at.x - size * 0.5f, at.y - size * 0.5f, size, size}, Vector2{0.0f, 0.0f}, 0.0f,
-                           Color{255, 255, 255, 255});
+                           Color{shade, shade, shade, 255});
             continue;
         }
         if (entryId(i) == kRadioWheelOff)

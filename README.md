@@ -16,6 +16,11 @@ before it was kept. The numbers in `docs/vcs-handoff.md` are measurements from
 real runs, and the things that did not work are written down there with the
 reason they were set aside.
 
+AI was also used for some artwork: the Custom Soundtracks logos on the radio
+wheel (`games/lcs/custom_logo.png`, `games/vcs/custom_logo.png`) were generated
+with Google Gemini, then cut out and resized for the wheel. Replace either file
+with your own to use a different logo.
+
 This is here, near the top, on purpose: some people would rather not use
 software made this way, and that is a fair position to hold. If it is yours, no
 argument from me — and you have found out before spending an evening on a build

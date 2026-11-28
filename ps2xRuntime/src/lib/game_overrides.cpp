@@ -1,6 +1,7 @@
 #include "runtime/ps2_music_station.h"
 #include "runtime/ee_scheduler.h" // beginHostCall (GPS guest queries)
 #include "runtime/ps2_radio_wheel.h"
+#include "runtime/ps2_stories_xtx.h"
 #include "runtime/ps2_camera.h"
 void ps2CameraStreamPush(const Ps2CameraState &camera); // gs_frontend.cpp
 void ps2InterpEvent(char event); // gs_frontend.cpp
@@ -22,6 +23,7 @@ void ps2InterpEvent(char event); // gs_frontend.cpp
 #include "runtime/ps2_pad.h"
 #include "runtime/gs/gs_gpu_backend.h"
 #include <algorithm>
+#include <thread>
 #include <cmath>
 #include <array>
 #include <atomic>
@@ -2410,6 +2412,39 @@ namespace
     // camera's frame, so the look offset reaches rendering only.
     PS2Runtime::RecompiledFunction g_vcsOrigFrameUpdate = nullptr;
 
+    // The radio wheel's station logos, from the game's own GAME.DTZ (names in
+    // station order; see ps2_stories_xtx.cpp). Read in the background at
+    // every start: it fills the icon cache when incomplete and gives each
+    // logo's texture-pack key, so a mod that replaces a logo replaces it on
+    // the wheel too.
+    void storiesLoadWheelIcons(std::vector<std::string> names, Ps2StoriesLayout layout,
+                               const std::filesystem::path &relativeDtz)
+    {
+        // Each game's own path: VCS PS2/GAME.DTZ, LCS CHK/PS2/GAME.DTZ.
+        const std::filesystem::path dtz = PS2Runtime::getIoPaths().cdRoot / relativeDtz;
+        const bool cached = ps2RadioWheelIconsCached();
+        std::thread([dtz, cached, names = std::move(names), layout]()
+                    {
+                        const auto start = std::chrono::steady_clock::now();
+                        const auto textures = ps2StoriesReadTextures(dtz, names, layout);
+                        for (const auto &t : textures)
+                        {
+                            const int station = static_cast<int>(
+                                std::find(names.begin(), names.end(), t.name) - names.begin());
+                            ps2RadioWheelSetIconModKey(station, t.clutHash, t.gsBits);
+                            if (!cached)
+                                ps2RadioWheelSetIcon(station, t.width, t.height, t.rgba.data());
+                        }
+                        std::cerr << "[radio wheel] " << textures.size() << " of " << names.size()
+                                  << " station icons read from " << dtz.string() << " in "
+                                  << std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - start)
+                                         .count()
+                                  << " ms" << std::endl;
+                    })
+            .detach();
+    }
+
     void vcsFrameUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         vcsPedDump(rdram);
@@ -2811,6 +2846,15 @@ namespace
                 return station < 9u ? static_cast<int>(station) : -1;
             };
             ps2RadioWheelRegister(wheel);
+        }
+        // Its station logos: the frontend dictionary in PS2/GAME.DTZ holds
+        // "radio_1".."radio_9" (stations 0..8). The pause-menu capture
+        // (vcsCaptureRadioIcons) stays as the fallback.
+        {
+            std::vector<std::string> names;
+            for (int n = 1; n <= 9; ++n)
+                names.push_back("radio_" + std::to_string(n));
+            storiesLoadWheelIcons(std::move(names), Ps2StoriesLayout::Vcs, std::filesystem::path("PS2") / "GAME.DTZ");
         }
         if ((g_vcsOrigWheelStationChange = runtime.lookupFunction(0x0018B8D8u)))
             runtime.replaceFunction(0x0018B8D8u, &vcsWheelStationChange);
@@ -6276,7 +6320,13 @@ namespace
                     return ps2MusicStationRadioOff() ? kRadioWheelOff : kRadioWheelCustom;
                 return station < kLcsSilentSlot ? static_cast<int>(station) : -1;
             };
+            wheel.iconKey = "lcs";
             ps2RadioWheelRegister(wheel);
+            // Its logos: the LCS frontend dictionary in PS2/GAME.DTZ names
+            // them after the stations (the Audio page shows them).
+            storiesLoadWheelIcons({"head", "doubleclef", "kjah", "rise", "lips106", "radiodelmundo", "msx",
+                                   "flashback", "libertyjam", "libertyfree"},
+                                  Ps2StoriesLayout::Lcs, std::filesystem::path("CHK") / "PS2" / "GAME.DTZ");
         }
         // Draw distance and the per-frame radio work (see lcsSetFarClip).
         if ((g_lcsOrigSetFarClip = runtime.lookupFunction(0x001006A0u)))

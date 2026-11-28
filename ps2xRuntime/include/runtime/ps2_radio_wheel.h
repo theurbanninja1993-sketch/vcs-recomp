@@ -40,6 +40,14 @@ void ps2RadioWheelRequestTap();
 // own texture (RGBA, 8 bits per channel, straight alpha), for the wheel; it
 // is also saved to the icon cache, so later sessions have it from the start.
 void ps2RadioWheelSetIcon(int station, int width, int height, const uint8_t *rgba);
+// Any thread: a mod's replacement for a station's icon (null clears it). It
+// is drawn in place of the game's icon while set and never cached, so
+// disabling the mod brings the original back.
+void ps2RadioWheelSetIconOverride(int station, int width, int height, const uint8_t *rgba);
+// Any thread: how a texture-pack mod would name the station's icon (the
+// palette half of the PCSX2 name and the format bits; see
+// ps2_stories_xtx.h). An enabled mod with a matching file replaces the icon.
+void ps2RadioWheelSetIconModKey(int station, uint64_t clutHash, uint32_t gsBits);
 // Whether the icon cache already holds every station's icon.
 bool ps2RadioWheelIconsCached();
 

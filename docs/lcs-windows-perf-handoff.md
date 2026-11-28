@@ -4,7 +4,20 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-## 2026-11-26 (Claude): radio wheel (CLAIM: `ps2xRuntime/src/lib/ps2_pad.cpp` radio/L1 input, `ps2_runtime.cpp` overlay draw, `game_overrides.cpp` radio sections (LCS and VCS), `ps2_host_settings.{h,cpp}` + `ps2_debug_panel.cpp` for a radio_wheel setting; 2026-11-27 also trace-only additions in `Kernel/Stubs/Helpers/Support.h` and `ps2xIOP/src/emulator/imports/iop_cdvd.cpp` (PS2X_CD_READ_TRACE))
+## 2026-11-26 (Claude): radio wheel (CLAIM: `ps2xRuntime/src/lib/ps2_pad.cpp` radio/L1 input, `ps2_runtime.cpp` overlay draw, `game_overrides.cpp` radio sections (LCS and VCS), `ps2_host_settings.{h,cpp}` + `ps2_debug_panel.cpp` for a radio_wheel setting; 2026-11-27 also trace-only additions in `Kernel/Stubs/Helpers/Support.h` and `ps2xIOP/src/emulator/imports/iop_cdvd.cpp` (PS2X_CD_READ_TRACE); 2026-11-27 also `ps2_radio_wheel.{h,cpp}`, new `ps2_stories_xtx.{h,cpp}`, `build.sh` custom-logo copy, `games/{lcs,vcs}/custom_logo.png`)
+
+State 2026-11-27 (owner-tested, LCS and VCS): station logos are read from the
+game's own `GAME.DTZ` at every start (VCS `PS2/`, LCS `CHK/PS2/`; ~45 ms,
+background thread; `ps2_stories_xtx.cpp` documents both raster layouts), so
+the wheel has them from the first launch. Texture-pack mods replace a logo
+(matched on the PCSX2 CLUT hash + format bits; VCS keys checked against a
+dump, LCS keys not yet). Unselected logos darkened. Custom Soundtracks logo:
+`custom_logo.png` beside the runner (owner-supplied, made with Google Gemini;
+README credits it). `PS2X_RADIO_WHEEL_TEST` takes a list (`5,8,custom`).
+Open: one owner report of LCS choices not tuning (Head pop-up flashing, no
+audio) did not reproduce, scripted or by the owner; next time run with
+`PS2X_RADIO_TRACE=1`. Next: the radio script font for the centre name
+(`fancytext` in the fonts dictionary), two lines for long names.
 
 Owner-approved plan: in a vehicle, hold the next-station button (L1 / its key)
 ~0.3 s to open a wheel of the stations (plus Custom Soundtracks and Radio Off),

@@ -544,6 +544,14 @@ if [ "$FROM" -le 6 ] && [ "$TO" -ge 6 ]; then
     if [ -f "$PS2RECOMP/build-win/ps2xRuntime/ps2EntryRunner.exe" ]; then
         make_platforms="--linux --windows"
     fi
+    # The game's Custom Soundtracks logo (radio wheel), beside the runner like
+    # the achievement set; make_portable_build copies it on from there.
+    if [ -f "$GAME_DIR/custom_logo.png" ]; then
+        run cp "$GAME_DIR/custom_logo.png" "$PS2RECOMP/build/ps2xRuntime/custom_logo.png"
+        if [ -d "$PS2RECOMP/build-win/ps2xRuntime" ]; then
+            run cp "$GAME_DIR/custom_logo.png" "$PS2RECOMP/build-win/ps2xRuntime/custom_logo.png"
+        fi
+    fi
     run "$make_portable" $make_platforms --out "$OUT" --game "$disc_dir" \
         --achievements "$GAME_DIR/achievements.toml"
     # The development runner reads the set from beside itself, like a portable one.
