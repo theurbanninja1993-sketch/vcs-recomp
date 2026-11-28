@@ -4,6 +4,29 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+## 2026-11-28 (Claude): debug logs and report (CLAIM: new `ps2xRuntime/src/lib/ps2_log_capture.cpp` + `include/runtime/ps2_log_capture.h`, `ps2xRuntime/src/main.cpp` startup call, `ps2_debug_panel.cpp` new Debug tab, `ps2xRuntime/CMakeLists.txt` source list)
+
+Owner request: an F2 Debug tab so players can send useful logs (a Windows
+LCS player froze after leaving the bus at 3x; the GUI build drops stderr).
+Plan: stdout/stderr teed into `logs/session-latest.log` (previous run kept
+as `session-previous.log`), a stall watchdog, a "Save debug report" button
+(system, GPU/driver, settings, mods, frame times, log tail), open-folder,
+and developer helpers.
+State 2026-11-28: built (LCS, VCS); Windows syntax-checked with llvm-mingw.
+Tested on Linux, LCS: session log matches the terminal output; crash report
+(PS2X_CRASH_TEST=1) written and copied into session-latest.log; freeze
+watchdog (PS2X_FREEZE_TEST=30) logs the stall with game state (scheduler,
+threads, PC/RA) at 5 s and 20 s and the resume. Owner tested the Debug tab
+report in LCS. Not run on Windows yet. RecompLauncher manifests declare
+`folders.logs` (the launcher sends the newest .log with a crash report).
+Release plan (owner, 2026-11-28): ship the debug work alone as v0.1.13
+(branch `release-v0.1.13` from `release-v0.1.12`, cherry-pick only the debug
+commit), ahead of the Gameplay Enhancements release. HOLD the local README
+credit commits in the launcher repos (`lcs-recomp` 91f2311, `vcs-recomp`
+b77df95, clones in the Claude job scratch folder) until the enhancements
+release - they credit the Custom Soundtracks logo, which ships with it.
+Owner-tested: radio wheel colour pickers (6124f71) work.
+
 ## 2026-11-26 (Claude): radio wheel (CLAIM: `ps2xRuntime/src/lib/ps2_pad.cpp` radio/L1 input, `ps2_runtime.cpp` overlay draw, `game_overrides.cpp` radio sections (LCS and VCS), `ps2_host_settings.{h,cpp}` + `ps2_debug_panel.cpp` for a radio_wheel setting; 2026-11-27 also trace-only additions in `Kernel/Stubs/Helpers/Support.h` and `ps2xIOP/src/emulator/imports/iop_cdvd.cpp` (PS2X_CD_READ_TRACE); 2026-11-27 also `ps2_radio_wheel.{h,cpp}`, new `ps2_stories_xtx.{h,cpp}`, `build.sh` custom-logo copy, `games/{lcs,vcs}/custom_logo.png`)
 
 State 2026-11-27 (owner-tested, LCS and VCS): station logos are read from the
