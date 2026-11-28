@@ -40,6 +40,85 @@ namespace
     std::vector<Icon> g_icons;
     // Custom Soundtracks' logo: custom_logo.png beside the executable (or
     // PS2X_CUSTOM_LOGO; ps2MusicStationLogoPath), loaded at the first draw.
+    // The name font (ps2RadioWheelSetFont): pixels from any thread, made a
+    // texture on the window thread.
+    struct NameFont
+    {
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        const Ps2RadioWheelGlyph *glyphs = nullptr;
+        int count = 0, lineHeight = 0, space = 0;
+        float size = 1.0f;
+        bool dirty = false;
+        Texture2D texture{};
+    };
+    NameFont g_font;
+
+    const Ps2RadioWheelGlyph *findGlyph(char c)
+    {
+        for (int i = 0; i < g_font.count; ++i)
+            if (g_font.glyphs[i].c == c)
+                return &g_font.glyphs[i];
+        return nullptr;
+    }
+
+    // Width in sheet pixels of one line in the name font.
+    float fontLineWidth(const std::string &text)
+    {
+        float width = 0.0f;
+        for (const char c : text)
+        {
+            const Ps2RadioWheelGlyph *g = findGlyph(c);
+            width += g != nullptr ? static_cast<float>(g->padLeft + g->w + g->padRight) : static_cast<float>(g_font.space);
+        }
+        return width;
+    }
+
+    void drawFontLine(const std::string &text, float x, float y, float scale, Color colour)
+    {
+        for (const char c : text)
+        {
+            const Ps2RadioWheelGlyph *g = findGlyph(c);
+            if (g == nullptr)
+            {
+                x += g_font.space * scale;
+                continue;
+            }
+            x += g->padLeft * scale;
+            DrawTexturePro(g_font.texture,
+                           Rectangle{static_cast<float>(g->x), static_cast<float>(g->y), static_cast<float>(g->w),
+                                     static_cast<float>(g->h)},
+                           Rectangle{x, y + g->yOffset * scale, g->w * scale, g->h * scale}, Vector2{0.0f, 0.0f}, 0.0f,
+                           colour);
+            x += (g->w + g->padRight) * scale;
+        }
+    }
+
+    // A name too wide for the middle splits at the space nearest its centre.
+    std::vector<std::string> splitName(const std::string &name, bool tooWide)
+    {
+        if (!tooWide)
+            return {name};
+        size_t best = std::string::npos;
+        for (size_t i = 0; i < name.size(); ++i)
+            if (name[i] == ' ' && (best == std::string::npos ||
+                                   std::abs(static_cast<long>(i) - static_cast<long>(name.size() / 2)) <
+                                       std::abs(static_cast<long>(best) - static_cast<long>(name.size() / 2))))
+                best = i;
+        if (best == std::string::npos)
+            return {name};
+        return {name.substr(0, best), name.substr(best + 1)};
+    }
+
+    // A colour from the settings (0xRRGGBB), or the game's own when -1.
+    Color wheelColour(int setting, const unsigned char (&fallback)[3])
+    {
+        if (setting < 0)
+            return Color{fallback[0], fallback[1], fallback[2], 255};
+        return Color{static_cast<unsigned char>((setting >> 16) & 0xFF), static_cast<unsigned char>((setting >> 8) & 0xFF),
+                     static_cast<unsigned char>(setting & 0xFF), 255};
+    }
+
     Texture2D g_customLogo{};
     bool g_customLogoTried = false;
 
@@ -348,6 +427,32 @@ void ps2RadioWheelSetIconModKey(int station, uint64_t clutHash, uint32_t gsBits)
     ++g_modKeysVersion;
 }
 
+void ps2RadioWheelSetFont(int width, int height, const uint8_t *rgba, const Ps2RadioWheelGlyph *glyphs,
+                          int glyphCount, int lineHeight, int spaceAdvance, float size)
+{
+    if (width <= 0 || height <= 0 || rgba == nullptr || glyphs == nullptr || glyphCount <= 0)
+        return;
+    std::lock_guard<std::mutex> lock(g_iconMutex);
+    g_font.rgba.assign(rgba, rgba + static_cast<size_t>(width) * height * 4u);
+    g_font.w = width;
+    g_font.h = height;
+    g_font.glyphs = glyphs;
+    g_font.count = glyphCount;
+    g_font.lineHeight = lineHeight;
+    g_font.space = spaceAdvance;
+    g_font.size = size > 0.0f ? size : 1.0f;
+    g_font.dirty = true;
+}
+
+bool ps2RadioWheelDefaultColours(int &tint, int &accent)
+{
+    if (g_game.count <= 0)
+        return false;
+    tint = (g_game.tint[0] << 16) | (g_game.tint[1] << 8) | g_game.tint[2];
+    accent = (g_game.accent[0] << 16) | (g_game.accent[1] << 8) | g_game.accent[2];
+    return true;
+}
+
 bool ps2RadioWheelIconsCached()
 {
     if (g_game.iconKey == nullptr)
@@ -565,7 +670,8 @@ void ps2RadioWheelDrawBackdrop(const Texture &texture, const Rectangle &src, con
     }
     DrawTexturePro(g_blurA.texture, flipped, dst, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
     // The tint over the whole window (the bars beside the picture too).
-    DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Color{g_game.tint[0], g_game.tint[1], g_game.tint[2], 110});
+    const Color tint = wheelColour(ps2HostSettings().radioWheelTint, g_game.tint);
+    DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Color{tint.r, tint.g, tint.b, 110});
 }
 
 void ps2RadioWheelDraw(float x, float y, float w, float h)
@@ -580,7 +686,7 @@ void ps2RadioWheelDraw(float x, float y, float w, float h)
     const float unit = h / 480.0f;
     const float ring = 160.0f * unit;
     const float disc = std::min(38.0f * unit, ring * 3.14159f / static_cast<float>(n) * 0.82f);
-    const Color accent{g_game.accent[0], g_game.accent[1], g_game.accent[2], 255};
+    const Color accent = wheelColour(ps2HostSettings().radioWheelAccent, g_game.accent);
     const int fontSize = std::max(9, static_cast<int>(std::lround(13.0f * unit)));
     const int current = g_game.current ? entryIndexOf(g_game.current()) : -1;
     refreshIcons();
@@ -669,10 +775,44 @@ void ps2RadioWheelDraw(float x, float y, float w, float h)
     if (g_selected >= 0)
     {
         const std::string name = entryName(g_selected);
-        const int big = std::max(14, static_cast<int>(std::lround(30.0f * unit)));
-        const int tw = MeasureText(name.c_str(), big);
-        DrawText(name.c_str(), static_cast<int>(cx - tw * 0.5f) + 2, static_cast<int>(cy - big * 0.5f) + 2, big,
-                 Color{0, 0, 0, 120});
-        DrawText(name.c_str(), static_cast<int>(cx - tw * 0.5f), static_cast<int>(cy - big * 0.5f), big, accent);
+        const float maxWidth = (ring - disc) * 1.6f; // inside the ring of discs
+        if (g_font.dirty)
+        {
+            g_font.dirty = false;
+            if (g_font.texture.id != 0)
+                UnloadTexture(g_font.texture);
+            Image image{g_font.rgba.data(), g_font.w, g_font.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+            g_font.texture = LoadTextureFromImage(image);
+            SetTextureFilter(g_font.texture, TEXTURE_FILTER_BILINEAR);
+        }
+        if (g_font.texture.id != 0)
+        {
+            // The game's radio font (VCS: its script), as the station pop-up.
+            const float scale = 50.0f * unit * g_font.size / static_cast<float>(std::max(1, g_font.lineHeight));
+            const auto lines = splitName(name, fontLineWidth(name) * scale > maxWidth);
+            const float lineH = g_font.lineHeight * scale;
+            float ty = cy - lineH * static_cast<float>(lines.size()) * 0.5f;
+            for (const std::string &line : lines)
+            {
+                const float tx = cx - fontLineWidth(line) * scale * 0.5f;
+                drawFontLine(line, tx + 2.0f * unit, ty + 2.0f * unit, scale, Color{0, 0, 0, 150});
+                drawFontLine(line, tx, ty, scale, accent);
+                ty += lineH;
+            }
+        }
+        else
+        {
+            const int big = std::max(14, static_cast<int>(std::lround(30.0f * unit)));
+            const auto lines = splitName(name, MeasureText(name.c_str(), big) > maxWidth);
+            float ty = cy - big * 1.1f * static_cast<float>(lines.size()) * 0.5f;
+            for (const std::string &line : lines)
+            {
+                const int tw = MeasureText(line.c_str(), big);
+                DrawText(line.c_str(), static_cast<int>(cx - tw * 0.5f) + 2, static_cast<int>(ty) + 2, big,
+                         Color{0, 0, 0, 120});
+                DrawText(line.c_str(), static_cast<int>(cx - tw * 0.5f), static_cast<int>(ty), big, accent);
+                ty += big * 1.1f;
+            }
+        }
     }
 }

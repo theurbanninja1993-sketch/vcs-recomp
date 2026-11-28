@@ -365,6 +365,15 @@ void ps2HostSettingsLoad()
             s.radioWheel = std::atoi(v) != 0;
         else if (key == "radio_wheel_slowmo")
             s.radioWheelSlowMo = std::clamp(static_cast<float>(std::atof(v)), 0.01f, 1.0f);
+        else if (key == "radio_wheel_tint" || key == "radio_wheel_accent")
+        {
+            // "#RRGGBB" / "RRGGBB", or empty / "default" for the game's own.
+            const char *hex = (*v == '#') ? v + 1 : v;
+            char *end = nullptr;
+            const long value = std::strtol(hex, &end, 16);
+            const int colour = (*hex != '\0' && end == hex + 6 && value >= 0) ? static_cast<int>(value) : -1;
+            (key == "radio_wheel_tint" ? s.radioWheelTint : s.radioWheelAccent) = colour;
+        }
         else if (key == "mouse_invert_y")
             s.mouseInvertY = std::atoi(v) != 0;
         else if (key == "music_station")
@@ -655,6 +664,19 @@ bool ps2HostSettingsGpuRenderer()
     return g_gsGpuActive.load(std::memory_order_relaxed);
 }
 
+namespace
+{
+    // A radio wheel colour for the settings file: "#RRGGBB", or "default".
+    std::string hexColour(int colour)
+    {
+        if (colour < 0)
+            return "default";
+        char text[8];
+        std::snprintf(text, sizeof(text), "#%06X", colour & 0xFFFFFF);
+        return text;
+    }
+}
+
 void ps2HostSettingsSave()
 {
     const PS2HostSettings &s = g_settings;
@@ -700,6 +722,8 @@ void ps2HostSettingsSave()
         << "gps_route=" << (s.gpsRoute ? 1 : 0) << "\n"
         << "radio_wheel=" << (s.radioWheel ? 1 : 0) << "\n"
         << "radio_wheel_slowmo=" << s.radioWheelSlowMo << "\n"
+        << "radio_wheel_tint=" << hexColour(s.radioWheelTint) << "\n"
+        << "radio_wheel_accent=" << hexColour(s.radioWheelAccent) << "\n"
         << "controller=" << s.controllerName << "\n"
         << "music_station=" << (s.musicStation ? 1 : 0) << "\n"
         << "music_station_volume=" << s.musicStationVolume << "\n"

@@ -48,6 +48,25 @@ void ps2RadioWheelSetIconOverride(int station, int width, int height, const uint
 // palette half of the PCSX2 name and the format bits; see
 // ps2_stories_xtx.h). An enabled mod with a matching file replaces the icon.
 void ps2RadioWheelSetIconModKey(int station, uint64_t clutHash, uint32_t gsBits);
+// One glyph of a bitmap font sheet: its box on the sheet, its offset from
+// the line's top, and the space before and after it (negative: overlap, as
+// joined script letters do).
+struct Ps2RadioWheelGlyph
+{
+    char c;
+    uint16_t x, y, w, h;
+    int8_t yOffset, padLeft, padRight;
+};
+// Any thread: the font for the station name in the middle (the game's own
+// radio font, decoded from its files). Without one the overlay's default
+// font is used. `glyphs` must outlive the program (a static table);
+// `lineHeight` and `spaceAdvance` are in sheet pixels; `size` scales the
+// drawn text (1 = a line about a tenth of the screen height).
+void ps2RadioWheelSetFont(int width, int height, const uint8_t *rgba, const Ps2RadioWheelGlyph *glyphs,
+                          int glyphCount, int lineHeight, int spaceAdvance, float size = 1.0f);
+// The registered game's own colours (0xRRGGBB), for the settings panel's
+// "default" buttons; false when no game has registered a wheel.
+bool ps2RadioWheelDefaultColours(int &tint, int &accent);
 // Whether the icon cache already holds every station's icon.
 bool ps2RadioWheelIconsCached();
 

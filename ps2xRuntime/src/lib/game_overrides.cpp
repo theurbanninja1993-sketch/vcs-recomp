@@ -2855,6 +2855,41 @@ namespace
             for (int n = 1; n <= 9; ++n)
                 names.push_back("radio_" + std::to_string(n));
             storiesLoadWheelIcons(std::move(names), Ps2StoriesLayout::Vcs, std::filesystem::path("PS2") / "GAME.DTZ");
+            // The station name in the radio's script font: "fancytext" in the
+            // fonts dictionary of GAME.DTZ, a packed 256x256 sheet. Glyph boxes
+            // measured from the sheet (rows of 30-31 px; joined letters overlap
+            // by a pixel; punctuation padded so it does not read as a stroke).
+            static const Ps2RadioWheelGlyph kFancyText[] = {
+                {'!', 8, 4, 9, 15, 2, 0, -1}, {'"', 23, 5, 7, 4, 3, 0, -1}, {'$', 31, 3, 13, 17, 1, 0, -1}, {'%', 47, 4, 12, 17, 2, 0, -1},
+                {'\'', 65, 5, 4, 4, 3, 0, -1}, {'+', 72, 7, 9, 9, 5, 0, -1}, {',', 82, 17, 4, 5, 15, 2, 2}, {'-', 88, 16, 6, 1, 14, 2, 2},
+                {'.', 95, 17, 2, 3, 15, 2, 2}, {'0', 102, 4, 13, 15, 2, 0, -1}, {'1', 117, 5, 8, 14, 3, 0, -1}, {'2', 126, 5, 13, 13, 3, 0, -1},
+                {'3', 140, 6, 12, 12, 4, 0, -1}, {'4', 153, 4, 13, 16, 2, 0, -1}, {'5', 167, 4, 15, 15, 2, 0, -1}, {'6', 183, 4, 12, 14, 2, 0, -1},
+                {'7', 198, 5, 11, 13, 3, 0, -1}, {'8', 211, 4, 13, 15, 2, 0, -1}, {'9', 226, 4, 13, 15, 2, 0, -1}, {':', 240, 13, 3, 7, 11, 0, -1},
+                {';', 246, 13, 4, 9, 11, 0, -1}, {'?', 4, 35, 14, 14, 3, 0, -1}, {'A', 19, 33, 14, 17, 1, 0, -1}, {'B', 35, 35, 15, 14, 3, 0, -1},
+                {'C', 53, 34, 12, 15, 2, 0, -1}, {'D', 67, 35, 17, 14, 3, 0, -1}, {'E', 85, 34, 14, 16, 2, 0, -1}, {'F', 100, 34, 15, 19, 2, 0, -1},
+                {'G', 117, 35, 13, 23, 3, 0, -1}, {'H', 133, 33, 18, 17, 1, 0, -1}, {'I', 153, 33, 11, 18, 1, 0, -1}, {'J', 165, 34, 13, 22, 2, 0, -1},
+                {'K', 182, 33, 16, 17, 1, 0, -1}, {'L', 199, 33, 17, 17, 1, 0, -1}, {'M', 217, 37, 23, 12, 5, 0, -1}, {'N', 1, 67, 18, 12, 5, 0, -1},
+                {'O', 21, 64, 14, 15, 2, 0, -1}, {'P', 36, 64, 18, 15, 2, 0, -1}, {'Q', 57, 63, 13, 18, 1, 0, -1}, {'R', 74, 64, 16, 18, 2, 0, -1},
+                {'S', 93, 64, 17, 17, 2, 0, -1}, {'T', 112, 63, 18, 16, 1, 0, -1}, {'U', 135, 64, 14, 15, 2, 0, -1}, {'V', 152, 64, 18, 15, 2, 0, -1},
+                {'W', 171, 64, 20, 15, 2, 0, -1}, {'X', 192, 64, 17, 15, 2, 0, -1}, {'Y', 213, 64, 14, 23, 2, 0, -1}, {'Z', 228, 65, 15, 22, 3, 0, -1},
+                {'`', 248, 68, 3, 3, 6, 0, -1}, {'a', 1, 102, 10, 7, 9, 0, -1}, {'b', 12, 94, 9, 15, 1, 0, -1}, {'c', 22, 102, 9, 7, 9, 0, -1},
+                {'d', 32, 95, 13, 14, 2, 0, -1}, {'e', 46, 102, 9, 7, 9, 0, -1}, {'f', 56, 95, 11, 23, 2, 0, -1}, {'g', 68, 103, 11, 13, 10, 0, -1},
+                {'h', 81, 94, 12, 15, 1, 0, -1}, {'i', 94, 98, 7, 11, 5, 0, -1}, {'j', 102, 97, 12, 23, 4, 0, -1}, {'k', 115, 95, 10, 14, 2, 0, -1},
+                {'l', 126, 94, 10, 15, 1, 0, -1}, {'m', 137, 103, 15, 6, 10, 0, -1}, {'n', 153, 103, 12, 6, 10, 0, -1}, {'o', 166, 102, 7, 8, 9, 0, -1},
+                {'p', 176, 102, 16, 15, 9, 0, -1}, {'q', 193, 102, 13, 20, 9, 0, -1}, {'r', 206, 102, 9, 7, 9, 0, -1}, {'s', 216, 102, 9, 8, 9, 0, -1},
+                {'t', 226, 96, 15, 13, 3, 0, -1}, {'u', 242, 103, 13, 6, 10, 0, -1}, {'v', 1, 133, 10, 6, 10, 0, -1}, {'w', 12, 132, 12, 7, 9, 0, -1},
+                {'x', 26, 132, 11, 7, 9, 0, -1}, {'y', 38, 133, 12, 13, 10, 0, -1}, {'z', 51, 132, 11, 14, 9, 0, -1},
+            };
+            const std::filesystem::path dtz = PS2Runtime::getIoPaths().cdRoot / "PS2" / "GAME.DTZ";
+            std::thread([dtz]()
+                        {
+                            const auto fonts = ps2StoriesReadTextures(dtz, {"fancytext"});
+                            if (!fonts.empty())
+                                ps2RadioWheelSetFont(fonts[0].width, fonts[0].height, fonts[0].rgba.data(), kFancyText,
+                                                     static_cast<int>(sizeof(kFancyText) / sizeof(kFancyText[0])), 30, 7);
+                            std::cerr << "[radio wheel] name font " << (fonts.empty() ? "not found" : "read") << std::endl;
+                        })
+                .detach();
         }
         if ((g_vcsOrigWheelStationChange = runtime.lookupFunction(0x0018B8D8u)))
             runtime.replaceFunction(0x0018B8D8u, &vcsWheelStationChange);
@@ -6307,9 +6342,9 @@ namespace
             Ps2RadioWheelGame wheel;
             wheel.stations = kStations;
             wheel.count = 10;
-            wheel.tint[0] = 150; // LCS: dark red behind the wheel (its GPS line is red)
-            wheel.tint[1] = 30;
-            wheel.tint[2] = 40;
+            wheel.tint[0] = 120; // LCS: the GTA III Definitive Edition's olive (darkened) behind the wheel
+            wheel.tint[1] = 110;
+            wheel.tint[2] = 62;
             wheel.accent[0] = 219; // LCS red, as its GPS line
             wheel.accent[1] = 36;
             wheel.accent[2] = 38;
@@ -6327,6 +6362,46 @@ namespace
             storiesLoadWheelIcons({"head", "doubleclef", "kjah", "rise", "lips106", "radiodelmundo", "msx",
                                    "flashback", "libertyjam", "libertyfree"},
                                   Ps2StoriesLayout::Lcs, std::filesystem::path("CHK") / "PS2" / "GAME.DTZ");
+            // The station name in the radio pop-up's font: "font2" in the
+            // fonts dictionary, an ASCII grid from the space (16 x 20 px cells,
+            // 16 per row). Each glyph is its cell trimmed to the ink, with the
+            // pop-up's wide letter spacing; lower case shows as capitals, as
+            // the pop-up does.
+            std::thread([]()
+                        {
+                            const std::filesystem::path dtz =
+                                PS2Runtime::getIoPaths().cdRoot / "CHK" / "PS2" / "GAME.DTZ";
+                            const auto fonts = ps2StoriesReadTextures(dtz, {"font2"}, Ps2StoriesLayout::Lcs);
+                            if (fonts.empty() || fonts[0].width < 256 || fonts[0].height < 120)
+                            {
+                                std::cerr << "[radio wheel] name font not found" << std::endl;
+                                return;
+                            }
+                            const auto &sheet = fonts[0];
+                            static std::vector<Ps2RadioWheelGlyph> s_glyphs;
+                            for (int c = 33; c < 127; ++c)
+                            {
+                                const int cell = (c >= 'a' && c <= 'z' ? c - 32 : c) - 32;
+                                const int cx = (cell % 16) * 16, cy = (cell / 16) * 20;
+                                int lo = 16, hi = -1;
+                                for (int y = 0; y < 20 && cy + y < sheet.height; ++y)
+                                    for (int x = 0; x < 16; ++x)
+                                        if (sheet.rgba[(static_cast<size_t>(cy + y) * sheet.width + cx + x) * 4u + 3u] > 30)
+                                        {
+                                            lo = std::min(lo, x);
+                                            hi = std::max(hi, x);
+                                        }
+                                if (hi < lo)
+                                    continue;
+                                s_glyphs.push_back(Ps2RadioWheelGlyph{static_cast<char>(c), static_cast<uint16_t>(cx + lo),
+                                                                      static_cast<uint16_t>(cy),
+                                                                      static_cast<uint16_t>(hi - lo + 1), 20, 0, 0, 3});
+                            }
+                            ps2RadioWheelSetFont(sheet.width, sheet.height, sheet.rgba.data(), s_glyphs.data(),
+                                                 static_cast<int>(s_glyphs.size()), 24, 8, 0.55f);
+                            std::cerr << "[radio wheel] name font read (" << s_glyphs.size() << " glyphs)" << std::endl;
+                        })
+                .detach();
         }
         // Draw distance and the per-frame radio work (see lcsSetFarClip).
         if ((g_lcsOrigSetFarClip = runtime.lookupFunction(0x001006A0u)))

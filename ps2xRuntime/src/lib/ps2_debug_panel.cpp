@@ -3,6 +3,7 @@
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "ps2_log.h"
+#include "runtime/ps2_radio_wheel.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_pad.h"
@@ -28,6 +29,7 @@ extern int (*g_ps2xImGuiPadSelector)();
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -3230,6 +3232,38 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                                        ImGuiSliderFlags_Logarithmic))
                     changed = true;
                 ImGui::TextDisabled("1.00x = normal speed. Lower is slower (default 0.02x).");
+                {
+                    // Colours: the game's own until changed; "Default" goes back.
+                    int defaultTint = 0, defaultAccent = 0;
+                    const bool haveDefaults = ps2RadioWheelDefaultColours(defaultTint, defaultAccent);
+                    auto colourRow = [&](const char *label, const char *resetId, int &setting, int fallback)
+                    {
+                        const int value = setting >= 0 ? setting : fallback;
+                        float rgb[3] = {((value >> 16) & 0xFF) / 255.0f, ((value >> 8) & 0xFF) / 255.0f,
+                                        (value & 0xFF) / 255.0f};
+                        if (ImGui::ColorEdit3(label, rgb))
+                        {
+                            setting = (static_cast<int>(std::lround(rgb[0] * 255.0f)) << 16) |
+                                      (static_cast<int>(std::lround(rgb[1] * 255.0f)) << 8) |
+                                      static_cast<int>(std::lround(rgb[2] * 255.0f));
+                            changed = true;
+                        }
+                        ImGui::SameLine();
+                        ImGui::BeginDisabled(setting < 0);
+                        if (ImGui::Button(resetId))
+                        {
+                            setting = -1;
+                            changed = true;
+                        }
+                        ImGui::EndDisabled();
+                    };
+                    if (haveDefaults)
+                    {
+                        colourRow("Background tint", "Default##radio-tint", settings.radioWheelTint, defaultTint);
+                        colourRow("Name and ring colour", "Default##radio-accent", settings.radioWheelAccent, defaultAccent);
+                        ImGui::TextDisabled("Hold L1 in a vehicle to see the colours while you change them.");
+                    }
+                }
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }

@@ -142,6 +142,10 @@ struct PS2HostSettings
     bool gpsRoute = true;
     bool radioWheel = true; // hold the radio button in a vehicle for a station wheel (Gameplay Enhancements)
     float radioWheelSlowMo = 0.02f; // game speed while the wheel is open (1 = normal)
+    // The wheel's colours as 0xRRGGBB, or -1 for the game's own default
+    // (LCS olive / red, VCS purple / pink).
+    int radioWheelTint = -1;   // over the blurred picture
+    int radioWheelAccent = -1; // the station name and the pointed-at ring
 
     bool musicStation = true;          // play the music folder as a radio station (VCS: the unused 10th station slot)
     float musicStationVolume = 0.8f;
