@@ -1,7 +1,9 @@
 #include "runtime/ps2_music_station.h"
 #include "runtime/ee_scheduler.h" // beginHostCall (GPS guest queries)
 #include "runtime/ps2_radio_wheel.h"
+#include "runtime/ps2_weapon_wheel.h"
 #include "runtime/ps2_stories_xtx.h"
+#include "runtime/ps2_cheats.h"
 #include "runtime/ps2_camera.h"
 void ps2CameraStreamPush(const Ps2CameraState &camera); // gs_frontend.cpp
 void ps2InterpEvent(char event); // gs_frontend.cpp
@@ -20,6 +22,7 @@ void ps2InterpEvent(char event); // gs_frontend.cpp
 #include "ps2_log.h"
 #include "runtime/ps2_camera.h"
 #include "runtime/ps2_platform.h"
+#include "raylib.h" // LoadImage: the port's own weapon icons
 #include "runtime/ps2_pad.h"
 #include "runtime/gs/gs_gpu_backend.h"
 #include <algorithm>
@@ -1200,8 +1203,10 @@ namespace
         static float s_saved = 1.0f;
         // The owner's setting (default 0.02: 0.3, then 0.05, still let a fast
         // car cover too much ground while choosing).
-        const float kWheelTimeScale = std::clamp(ps2HostSettings().radioWheelSlowMo, 0.01f, 1.0f);
-        if (ps2RadioWheelOpen())
+        const float kWheelTimeScale = std::clamp(ps2WeaponWheelOpen() ? ps2HostSettings().weaponWheelSlowMo
+                                                                      : ps2HostSettings().radioWheelSlowMo,
+                                                 0.01f, 1.0f);
+        if (ps2RadioWheelOpen() || ps2WeaponWheelOpen())
         {
             if (!s_slowed)
             {
@@ -2445,8 +2450,87 @@ namespace
             .detach();
     }
 
+    // ---- Weapon wheel (VCS) ------------------------------------------------
+    // The player's weapon slots: 10 at ped +0x578, 0x1C each (type +0, clip
+    // +8, total +0xC), the current slot the byte at +0x789; choosing a slot
+    // writes the player's selected slot (+0xCC8) and the game switches to it
+    // itself, as from its own weapon cycling.
+    std::atomic<uint8_t *> g_vcsRdram{nullptr};
+
+    const char *vcsWeaponName(int type)
+    {
+        // The game's weapon types (its list at 0x3C4548, Unarmed..Binoculars),
+        // named as players know them; where the internal name and the HUD
+        // icon disagree the icon wins (Tec9 slot: Skorpion, M60: M249).
+        static const char *const kNames[] = {
+            "Fist", "Brass Knuckles", "Screwdriver", "Golf Club", "Nightstick", "Knife", "Baseball Bat", "Hammer",
+            "Meat Cleaver", "Machete", "Katana", "Chainsaw", "Grenades", "Remote Grenades", "Land Mines",
+            "Sea Mines", "Tear Gas", "Molotovs", "Rocket", "Pistol", "Python", "Shotgun", "SPAS-12",
+            "Stubby Shotgun", "Skorpion", "Uzi", "Silenced Ingram", "MP5", "M4", "AK-47", "Sniper Rifle",
+            "Laser Scope Sniper", "Rocket Launcher", "Flamethrower", "M249", "Minigun", "Detonator",
+            "Heli Cannon", "Camera", "Binoculars"};
+        return (type >= 0 && type < static_cast<int>(sizeof(kNames) / sizeof(kNames[0]))) ? kNames[type] : "";
+    }
+
+    bool vcsWeaponShowsAmmo(int type)
+    {
+        return type >= 12 && type != 36 && type != 39; // thrown and guns (camera: film)
+    }
+
+    bool vcsWeaponSlots(Ps2WeaponSlot *slots, int &current)
+    {
+        const uint8_t *rdram = g_vcsRdram.load(std::memory_order_acquire);
+        if (rdram == nullptr)
+            return false;
+        const uint32_t ped = vcsPlayerPed(rdram);
+        if (ped == 0u || ped + 0xD00u > PS2_RAM_SIZE)
+            return false;
+        auto read32 = [rdram](uint32_t a)
+        {
+            int32_t v = 0;
+            std::memcpy(&v, rdram + a, 4);
+            return v;
+        };
+        for (int k = 0; k < kWeaponWheelSlots; ++k)
+        {
+            const uint32_t at = ped + 0x578u + static_cast<uint32_t>(k) * 0x1Cu;
+            const int type = read32(at);
+            slots[k].type = (type > 0 && type < 64) || k == 0 ? std::max(0, type) : -1;
+            slots[k].clip = read32(at + 8u);
+            slots[k].total = read32(at + 0xCu);
+        }
+        current = static_cast<int8_t>(rdram[ped + 0x789u]);
+        return true;
+    }
+
+    // The HUD icon of each weapon type: a texture in that weapon's own
+    // dictionary in GTA3PS2.IMG ("" where none is known).
+    const char *const kVcsWeaponIcons[] = {
+        "fist", "brassknuckle", "butt_knife", "golfclub", "nitestick", "knifecur", "bat", "handaxe", "gaff",
+        "machete", "katana", "chnsaw", "grenade", "gren_rem", "landmine", "", "teargas", "molotov", "",
+        "beretta", "python", "chromegun", "shotgspa", "buddyshot", "skorpion", "uzi", "ingramsl", "mplng", "m16",
+        "ak47", "sniper", "laser", "rocketla", "flame", "m249", "minigun", "bomb", "", "camera", "binoculars"};
+
     void vcsFrameUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // PS2X_WEAPON_SLOT_TEST=<vsync>:<slot> (research, weapon wheel): select
+        // a weapon slot by the player's "selected slot" byte (+0xCC8); the
+        // game's own switch (compared with current, +0x789) does the rest.
+        if (static const char *s_slotTest = std::getenv("PS2X_WEAPON_SLOT_TEST"); s_slotTest != nullptr)
+        {
+            static bool s_done = false;
+            const uint64_t tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+            if (!s_done && tick >= std::strtoull(s_slotTest, nullptr, 10))
+                if (const uint32_t ped = vcsPlayerPed(rdram); ped != 0u)
+                {
+                    s_done = true;
+                    const char *colon = std::strchr(s_slotTest, ':');
+                    const int slot = colon ? std::atoi(colon + 1) : 0;
+                    std::cerr << "[weapon] select slot " << slot << " (current " << int(rdram[ped + 0x789u])
+                              << ", selected " << int(rdram[ped + 0xCC8u]) << ")" << std::endl;
+                    rdram[ped + 0xCC8u] = static_cast<uint8_t>(slot);
+                }
+        }
         vcsPedDump(rdram);
         // The game's silent slot is our Custom Soundtracks station: keep its GXT
         // name "Custom" (or "Radio Off" while the radio is switched off).
@@ -2463,6 +2547,12 @@ namespace
         // Radio wheel: Radio Off is the runtime's switch (as the D-pad hold);
         // a station or Custom Soundtracks switches it back on and is applied
         // on one L1 press the pad plays to the game (vcsWheelStationChange).
+        // Weapon wheel: the window thread reads the slots from here; a choice
+        // becomes the player's selected slot (the game does the switch).
+        g_vcsRdram.store(rdram, std::memory_order_release);
+        if (const int slot = ps2WeaponWheelTakeChoice(); slot >= 0 && slot < kWeaponWheelSlots)
+            if (const uint32_t ped = vcsPlayerPed(rdram); ped != 0u && ped + 0xD00u <= PS2_RAM_SIZE)
+                rdram[ped + 0xCC8u] = static_cast<uint8_t>(slot);
         if (const int choice = ps2RadioWheelTakeChoice(); choice >= 0)
         {
             if (choice == kRadioWheelOff)
@@ -2838,6 +2928,108 @@ namespace
             wheel.stations = kStations;
             wheel.count = 9;
             wheel.iconKey = "vcs";
+            // Cheats (F2 > Cheats, or typed): the PS2 combos (Grand Theft Wiki,
+            // Cheats_in_GTA_Vice_City_Stories, PS2 table), words from the PC
+            // Vice City where one fits. "Pedestrians attack" ends in a bare
+            // "R" there, read as R1.
+            static const Ps2Cheat kVcsCheats[] = {
+                {"Weapons (tier 1)", "THUGSTOOLS", "left,right,cross,up,down,square,left,right"},
+                {"Weapons (tier 2)", "PROFESSIONALTOOLS", "left,right,square,up,down,triangle,left,right"},
+                {"Weapons (tier 3)", "NUTTERTOOLS", "left,right,triangle,up,down,circle,left,right"},
+                {"Full health", "ASPIRINE", "up,down,left,right,circle,circle,l1,r1"},
+                {"Armour", "PRECIOUSPROTECTION", "up,down,left,right,square,square,l1,r1"},
+                {"$250,000", "DOLLADOLLA", "up,down,left,right,cross,cross,l1,r1"},
+                {"Never wanted", "LEAVEMEALONE", "up,right,triangle,triangle,down,left,cross,cross"},
+                {"Raise wanted level", "YOUWONTTAKEMEALIVE", "up,right,square,square,down,left,circle,circle"},
+                {"Sunny weather", "ALOVELYDAY", "left,down,r1,l1,right,up,left,circle"},
+                {"Clear weather", "APLEASANTDAY", "left,down,r1,l1,right,up,left,cross"},
+                {"Overcast weather", "ABITDRIEG", "left,down,l1,r1,right,up,left,square"},
+                {"Rainy weather", "CATSANDDOGS", "left,down,l1,r1,right,up,left,triangle"},
+                {"Foggy weather", "CANTSEEATHING", "left,down,triangle,cross,right,up,left,l1"},
+                {"Faster game time", "LIFEISPASSINGMEBY", "r1,l1,l1,down,up,cross,down,l1"},
+                {"Faster gameplay", "ONSPEED", "left,left,r1,r1,up,triangle,down,cross"},
+                {"Slower gameplay", "BOOOOOORING", "left,left,circle,circle,down,up,triangle,cross"},
+                {"Spawn Rhino tank", "PANZER", "up,l1,down,r1,left,l1,right,r1"},
+                {"Spawn Trashmaster", "RUBBISHCAR", "down,up,right,triangle,l1,triangle,l1,triangle"},
+                {"Destroy all cars", "BIGBANG", "l1,r1,r1,left,right,square,down,r1"},
+                {"Perfect handling", "GRIPISEVERYTHING", "down,left,up,l1,r1,triangle,circle,cross"},
+                {"Chrome traffic", "CHROMEPLATED", "right,up,left,down,triangle,triangle,l1,r1"},
+                {"Traffic avoids you", "OUTOFMYWAY", "up,up,right,left,triangle,circle,circle,square"},
+                {"Pedestrians attack you", "NOBODYLIKESME", "down,triangle,up,cross,l1,r1,l1,r1"},
+                {"Pedestrians have weapons", "OURGODGIVENRIGHTTOBEARARMS", "up,l1,down,r1,left,circle,right,triangle"},
+                {"Pedestrians riot", "FIGHTFIGHTFIGHT", "r1,l1,l1,down,left,circle,down,l1"},
+                {"Pedestrians follow you", "FANNYMAGNET", "right,l1,down,l1,circle,up,l1,square"},
+                {"Pedestrian gets in your vehicle", "HOPIN", "down,up,right,l1,l1,square,up,l1"},
+                {"Commit suicide", "ICANTTAKEITANYMORE", "right,right,circle,circle,l1,r1,down,cross"},
+            };
+            ps2CheatsRegister(kVcsCheats, static_cast<int>(sizeof(kVcsCheats) / sizeof(kVcsCheats[0])));
+            // Weapon wheel: pink icons with cyan highlights on light segments
+            // (the VCS Definitive Edition's colours).
+            {
+                Ps2WeaponWheelGame weapons;
+                weapons.read = &vcsWeaponSlots;
+                weapons.name = &vcsWeaponName;
+                weapons.showsAmmo = &vcsWeaponShowsAmmo;
+                weapons.iconColour = 0xEB50A5;
+                weapons.iconHighlight = 0x46D7EB;
+                weapons.twoTone = true;
+                ps2WeaponWheelRegister(weapons);
+                const std::filesystem::path img = PS2Runtime::getIoPaths().cdRoot / "GTA3PS2.IMG";
+                std::thread([img]()
+                            {
+                                std::vector<std::string> names;
+                                for (const char *n : kVcsWeaponIcons)
+                                    if (*n)
+                                        names.push_back(n);
+                                const auto start = std::chrono::steady_clock::now();
+                                auto icons = ps2StoriesReadArchiveTextures(img, names, Ps2StoriesLayout::Vcs);
+                                // The fist and remote grenade are HUD textures in GAME.DTZ.
+                                for (auto &t : ps2StoriesReadTextures(img.parent_path() / "PS2" / "GAME.DTZ",
+                                                                      {"fist", "gren_rem"}, Ps2StoriesLayout::Vcs))
+                                    icons.push_back(std::move(t));
+                                // The game's icons, plus the port's modern ones (weapon_icons/
+                                // <Name>.png beside the runner: games/vcs/weapon_icons) and the
+                                // player's own (config/weapon_icons/<Name>.png) when present.
+                                const std::filesystem::path own = ps2ExecutableDirectory() / "weapon_icons";
+                                const std::filesystem::path mine = ps2WeaponWheelPlayerIconFolder();
+                                int ownCount = 0, mineCount = 0;
+                                auto loadPng = [](const std::filesystem::path &path, int type, Ps2WeaponIconSource source)
+                                {
+                                    std::error_code ec;
+                                    if (!std::filesystem::exists(path, ec))
+                                        return false;
+                                    Image image = LoadImage(path.string().c_str());
+                                    if (image.data == nullptr)
+                                        return false;
+                                    ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+                                    ps2WeaponWheelSetIcon(type, image.width, image.height,
+                                                          static_cast<const uint8_t *>(image.data), source);
+                                    UnloadImage(image);
+                                    return true;
+                                };
+                                for (const auto &t : icons)
+                                    for (int type = 0; type < static_cast<int>(sizeof(kVcsWeaponIcons) / sizeof(kVcsWeaponIcons[0])); ++type)
+                                        if (t.name == kVcsWeaponIcons[type])
+                                        {
+                                            ps2WeaponWheelSetIcon(type, t.width, t.height, t.rgba.data());
+                                            ps2WeaponWheelSetIconModKey(type, t.clutHash, t.gsBits);
+                                            std::string file = vcsWeaponName(type);
+                                            std::replace(file.begin(), file.end(), ' ', '_');
+                                            ownCount += loadPng(own / (file + ".png"), type, Ps2WeaponIconSource::Port);
+                                            mineCount += loadPng(mine / (file + ".png"), type, Ps2WeaponIconSource::Player);
+                                        }
+                                std::cerr << "[weapon wheel] " << ownCount << " modern icons, " << mineCount
+                                          << " of the player's own (" << mine.string() << ")" << std::endl;
+
+                                std::cerr << "[weapon wheel] " << icons.size() << " of " << names.size()
+                                          << " weapon icons read from " << img.string() << " in "
+                                          << std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 std::chrono::steady_clock::now() - start)
+                                                 .count()
+                                          << " ms" << std::endl;
+                            })
+                    .detach();
+            }
             wheel.current = []()
             {
                 const uint32_t station = g_vcsRadioStation.load(std::memory_order_relaxed);
@@ -6096,6 +6288,109 @@ namespace
         return s_addr;
     }
 
+    // ---- Weapon wheel (LCS) ------------------------------------------------
+    // The player's weapon slots: 10 at ped +0x594, 0x1C each (type +0, clip
+    // +8, total +0xC), the current slot the byte at +0x6B8. Choosing a slot
+    // writes the player's selected slot, +0xB64: the byte the game's weapon
+    // switch (0x34BE08) writes as VCS's (0x237048) writes +0xCC8.
+    std::atomic<uint8_t *> g_lcsRdram{nullptr};
+    constexpr uint32_t kLcsPedWeapons = 0x594u, kLcsPedCurrentSlot = 0x6B8u, kLcsPedSelectedSlot = 0xB64u;
+
+    const char *lcsWeaponName(int type)
+    {
+        // The game's weapon types (CWeaponInfo order, Unarmed..Camera).
+        static const char *const kNames[] = {
+            "Fist", "Brass Knuckles", "Screwdriver", "Golf Club", "Nightstick", "Knife", "Baseball Bat", "Hammer",
+            "Meat Cleaver", "Machete", "Katana", "Chainsaw", "Grenades", "Remote Grenades", "Tear Gas", "Molotovs",
+            "Rocket", "Pistol", "Magnum", "Shotgun", "Combat Shotgun", "Stubby Shotgun", "Tec-9", "Micro SMG",
+            "Silenced Ingram", "MP5", "M4", "AK-47", "Sniper Rifle", "Laser Scope Sniper", "Rocket Launcher",
+            "Flamethrower", "M60", "Minigun", "Detonator", "Heli Cannon", "Camera"};
+        return (type >= 0 && type < static_cast<int>(sizeof(kNames) / sizeof(kNames[0]))) ? kNames[type] : "";
+    }
+
+    bool lcsWeaponShowsAmmo(int type)
+    {
+        return type >= 12 && type != 34 && type != 36;
+    }
+
+    bool lcsWeaponSlots(Ps2WeaponSlot *slots, int &current)
+    {
+        const uint8_t *rdram = g_lcsRdram.load(std::memory_order_acquire);
+        if (rdram == nullptr)
+            return false;
+        const uint32_t ped = lcsPlayerPed(rdram);
+        if (ped == 0u || ped + 0xC00u > PS2_RAM_SIZE)
+            return false;
+        auto read32 = [rdram](uint32_t a)
+        {
+            int32_t v = 0;
+            std::memcpy(&v, rdram + a, 4);
+            return v;
+        };
+        for (int k = 0; k < kWeaponWheelSlots; ++k)
+        {
+            const uint32_t at = ped + kLcsPedWeapons + static_cast<uint32_t>(k) * 0x1Cu;
+            const int type = read32(at);
+            slots[k].type = (type > 0 && type < 64) || k == 0 ? std::max(0, type) : -1;
+            slots[k].clip = read32(at + 8u);
+            slots[k].total = read32(at + 0xCu);
+        }
+        current = static_cast<int8_t>(rdram[ped + kLcsPedCurrentSlot]);
+        return true;
+    }
+
+    // The HUD icon of each weapon type in GTA3PS2.IMG ("" where none).
+    const char *const kLcsWeaponIcons[] = {
+        "fist", "brassknuckle", "screwdriver", "golfclub", "nitestick", "knifecur", "bat", "handaxe", "cleaver",
+        "machete", "katana", "chnsaw", "grenade", "", "teargas", "molotov", "", "colt45", "python", "chromegun",
+        "shotgspa", "buddyshot", "tec9", "uzi", "ingramsl", "mp5lng", "m4", "ruger", "sniper", "laser", "rocketla",
+        "flame", "m60", "minigun", "bomb", "", "camera"};
+
+    // Window thread side runs off g_lcsRdram; game thread, once a frame:
+    // apply a choice; PS2X_WEAPON_SLOT_TEST=<vsync>:<slot> selects a slot the
+    // same way (research), logging the slots.
+    void lcsWeaponWheelFrame(uint8_t *rdram, PS2Runtime *runtime)
+    {
+        g_lcsRdram.store(rdram, std::memory_order_release);
+        if (static const char *s_slotTest = std::getenv("PS2X_WEAPON_SLOT_TEST"); s_slotTest != nullptr && runtime != nullptr)
+        {
+            static bool s_done = false;
+            static uint64_t s_logAt = 0;
+            const uint64_t tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+            const uint32_t ped = lcsPlayerPed(rdram);
+            if (ped != 0u && tick >= std::strtoull(s_slotTest, nullptr, 10) && (!s_done || tick >= s_logAt))
+            {
+                std::ostringstream line;
+                line << "[weapon] lcs current " << int(rdram[ped + kLcsPedCurrentSlot]) << " selected "
+                     << int(rdram[ped + kLcsPedSelectedSlot]) << " slots";
+                for (int k = 0; k < 10; ++k)
+                {
+                    const uint32_t at = ped + kLcsPedWeapons + k * 0x1Cu;
+                    line << " " << vcsRead32(rdram, at) << "/" << vcsRead32(rdram, at + 8u) << "/" << vcsRead32(rdram, at + 0xCu);
+                }
+                std::cerr << line.str() << std::endl;
+                s_logAt = tick + 60u;
+                if (!s_done)
+                {
+                    // "<vsync>:<slot>[,<vsync>:<slot>...]": the next pair waits for its vsync.
+                    static const char *s_at = s_slotTest;
+                    const char *colon = std::strchr(s_at, ':');
+                    rdram[ped + kLcsPedSelectedSlot] = static_cast<uint8_t>(colon ? std::atoi(colon + 1) : 0);
+                    std::cerr << "[weapon] lcs select slot " << (colon ? std::atoi(colon + 1) : 0) << std::endl;
+                    const char *comma = std::strchr(s_at, ',');
+                    if (comma == nullptr)
+                        s_done = true;
+                    else
+                        s_at = comma + 1;
+                    s_slotTest = s_at; // the next pair's vsync gates the outer check
+                }
+            }
+        }
+        if (const int slot = ps2WeaponWheelTakeChoice(); slot >= 0 && slot < kWeaponWheelSlots)
+            if (const uint32_t ped = lcsPlayerPed(rdram); ped != 0u && ped + 0xC00u <= PS2_RAM_SIZE)
+                rdram[ped + kLcsPedSelectedSlot] = static_cast<uint8_t>(slot);
+    }
+
     void lcsRadioFrame(uint8_t *rdram)
     {
         static const bool s_trace = std::getenv("PS2X_RADIO_TRACE") != nullptr;
@@ -6292,6 +6587,7 @@ namespace
                 s_written = lod;
             }
             lcsRadioFrame(rdram);
+            lcsWeaponWheelFrame(rdram, runtime);
         }
         g_lcsOrigSetFarClip(rdram, ctx, runtime);
     }
@@ -6368,7 +6664,127 @@ namespace
                 return station < kLcsSilentSlot ? static_cast<int>(station) : -1;
             };
             wheel.iconKey = "lcs";
+            // Cheats (F2 > Cheats, or typed): the PS2 combos (Grand Theft Wiki,
+            // Cheats_in_GTA_Liberty_City_Stories, PS2 table), words from the
+            // PC GTA III where one fits.
+            static const Ps2Cheat kLcsCheats[] = {
+                {"Weapon set 1", "GUNSGUNSGUNS", "up,square,square,down,left,square,square,right"},
+                {"Weapon set 2", "PROFESSIONALTOOLS", "up,circle,circle,down,left,circle,circle,right"},
+                {"Weapon set 3", "NUTTERTOOLS", "up,cross,cross,down,left,cross,cross,right"},
+                {"Full health", "GESUNDHEIT", "l1,r1,cross,l1,r1,square,l1,r1"},
+                {"Full armour", "TORTOISE", "l1,r1,circle,l1,r1,cross,l1,r1"},
+                {"$250,000", "IFIWEREARICHMAN", "l1,r1,triangle,l1,r1,circle,l1,r1"},
+                {"Never wanted", "NOPOLICEPLEASE", "l1,l1,triangle,r1,r1,cross,square,circle"},
+                {"Raise wanted level (2 stars)", "MOREPOLICEPLEASE", "l1,r1,square,l1,r1,triangle,l1,r1"},
+                {"Sunny weather", "SKINCANCERFORME", "l1,l1,circle,r1,r1,square,triangle,cross"},
+                {"Clear weather", "APLEASANTDAY", "up,down,circle,up,down,square,l1,r1"},
+                {"Overcast weather", "ILIKESCOTLAND", "up,down,cross,up,down,triangle,l1,r1"},
+                {"Rainy weather", "ILOVESCOTLAND", "up,down,square,up,down,circle,l1,r1"},
+                {"Foggy weather", "PEASOUP", "up,down,triangle,up,down,cross,l1,r1"},
+                {"Faster clock", "TIMEFLIESWHENYOU", "l1,l1,left,l1,l1,right,circle,cross"},
+                {"Faster gameplay", "ONSPEED", "r1,r1,l1,r1,r1,l1,down,cross"},
+                {"Slower gameplay", "BOOOOOORING", "r1,triangle,cross,r1,square,circle,left,right"},
+                {"Spawn Rhino tank", "GIVEUSATANK", "l1,l1,left,l1,l1,right,triangle,circle"},
+                {"Spawn Trashmaster", "RUBBISHCAR", "triangle,circle,down,triangle,circle,up,l1,l1"},
+                {"Destroy all cars", "BANGBANGBANG", "l1,l1,left,l1,l1,right,cross,square"},
+                {"Perfect traction", "CORNERSLIKEMAD", "l1,up,left,r1,triangle,circle,down,cross"},
+                {"Cars drive on water", "SEAWAYS", "circle,cross,down,circle,cross,up,l1,l1"},
+                {"All vehicles chrome plated", "CHROMEPLATED", "triangle,r1,l1,down,down,r1,r1,triangle"},
+                {"Black cars", "IWANTITPAINTEDBLACK", "circle,circle,r1,triangle,triangle,l1,square,square"},
+                {"White cars", "WHITECARS", "cross,cross,r1,circle,circle,l1,triangle,triangle"},
+                {"Bike tyre size", "BIGWHEELS", "circle,right,cross,up,right,cross,l1,square"},
+                {"Aggressive drivers", "MADDRIVERS", "square,square,r1,cross,cross,l1,circle,circle"},
+                {"All green lights", "GREENLIGHT", "triangle,triangle,r1,square,square,l1,cross,cross"},
+                {"Big heads", "BIGHEADS", "down,down,down,circle,circle,cross,l1,r1"},
+                {"People follow you", "FANNYMAGNET", "down,down,down,triangle,triangle,circle,l1,r1"},
+                {"Pedestrian gets in your vehicle", "HOPIN", "cross,square,down,cross,square,up,r1,r1"},
+                {"Pedestrians have weapons", "WEAPONSFORALL", "r1,r1,l1,r1,r1,l1,right,circle"},
+                {"Pedestrians riot", "ITSALLGOINGWRONG", "l1,l1,r1,l1,l1,r1,left,square"},
+                {"Pedestrians attack you", "NOBODYLIKESME", "l1,l1,r1,l1,l1,r1,up,triangle"},
+                {"Media attention", "MEDIAATTENTION", "l1,up,right,r1,triangle,square,down,cross"},
+                {"Commit suicide", "ICANTTAKEITANYMORE", "l1,down,left,r1,cross,circle,up,triangle"},
+                {"Game credits", "CREDITS", "l1,r1,l1,r1,up,down,l1,r1"},
+            };
+            ps2CheatsRegister(kLcsCheats, static_cast<int>(sizeof(kLcsCheats) / sizeof(kLcsCheats[0])));
             ps2RadioWheelRegister(wheel);
+            // Weapon wheel: dark segments in the wheel's tint, icons in one
+            // colour: the DE's tan (owner choice).
+            {
+                Ps2WeaponWheelGame weapons;
+                weapons.read = &lcsWeaponSlots;
+                weapons.name = &lcsWeaponName;
+                weapons.showsAmmo = &lcsWeaponShowsAmmo;
+                weapons.iconColour = 0xD8B278;
+                weapons.iconHighlight = 0xF2DDB0;
+                weapons.twoTone = false;
+                ps2WeaponWheelRegister(weapons);
+                const std::filesystem::path img = PS2Runtime::getIoPaths().cdRoot / "MODELS" / "GTA3PS2.IMG";
+                std::thread([img]()
+                            {
+                                std::vector<std::string> names;
+                                for (const char *n : kLcsWeaponIcons)
+                                    if (*n)
+                                        names.push_back(n);
+                                const auto start = std::chrono::steady_clock::now();
+                                auto icons = ps2StoriesReadArchiveTextures(img, names, Ps2StoriesLayout::Lcs);
+                                for (auto &t : ps2StoriesReadTextures(PS2Runtime::getIoPaths().cdRoot / "CHK" / "PS2" / "GAME.DTZ",
+                                                                      {"fist"}, Ps2StoriesLayout::Lcs))
+                                    icons.push_back(std::move(t));
+                                const std::filesystem::path own = ps2ExecutableDirectory() / "weapon_icons";
+                                const std::filesystem::path mine = ps2WeaponWheelPlayerIconFolder();
+                                int ownCount = 0, mineCount = 0;
+                                auto loadPng = [](const std::filesystem::path &path, int type, Ps2WeaponIconSource source)
+                                {
+                                    std::error_code ec;
+                                    if (!std::filesystem::exists(path, ec))
+                                        return false;
+                                    Image image = LoadImage(path.string().c_str());
+                                    if (image.data == nullptr)
+                                        return false;
+                                    ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+                                    ps2WeaponWheelSetIcon(type, image.width, image.height,
+                                                          static_cast<const uint8_t *>(image.data), source);
+                                    UnloadImage(image);
+                                    return true;
+                                };
+                                std::string missing;
+                                for (int type = 0; type < static_cast<int>(sizeof(kLcsWeaponIcons) / sizeof(kLcsWeaponIcons[0])); ++type)
+                                {
+                                    bool found = false;
+                                    for (const auto &t : icons)
+                                        if (*kLcsWeaponIcons[type] && t.name == kLcsWeaponIcons[type])
+                                        {
+                                            // PS2X_WEAPON_ICON_DUMP=<dir> (art reference): each icon as <Name>.png.
+                                            if (const char *dump = std::getenv("PS2X_WEAPON_ICON_DUMP"))
+                                            {
+                                                std::string file = lcsWeaponName(type);
+                                                std::replace(file.begin(), file.end(), ' ', '_');
+                                                Image image{const_cast<uint8_t *>(t.rgba.data()), t.width, t.height, 1,
+                                                            PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+                                                ExportImage(image, (std::string(dump) + "/" + file + ".png").c_str());
+                                            }
+                                            ps2WeaponWheelSetIcon(type, t.width, t.height, t.rgba.data());
+                                            ps2WeaponWheelSetIconModKey(type, t.clutHash, t.gsBits);
+                                            found = true;
+                                            break;
+                                        }
+                                    std::string file = lcsWeaponName(type);
+                                    std::replace(file.begin(), file.end(), ' ', '_');
+                                    ownCount += loadPng(own / (file + ".png"), type, Ps2WeaponIconSource::Port);
+                                    mineCount += loadPng(mine / (file + ".png"), type, Ps2WeaponIconSource::Player);
+                                    if (!found && *kLcsWeaponIcons[type])
+                                        missing += std::string(" ") + kLcsWeaponIcons[type];
+                                }
+                                std::cerr << "[weapon wheel] " << icons.size() << " of " << names.size()
+                                          << " weapon icons read from " << img.string() << " in "
+                                          << std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 std::chrono::steady_clock::now() - start)
+                                                 .count()
+                                          << " ms; missing:" << missing << "; " << ownCount << " modern, " << mineCount
+                                          << " of the player's own" << std::endl;
+                            })
+                    .detach();
+            }
             // Its logos: the LCS frontend dictionary in PS2/GAME.DTZ names
             // them after the stations (the Audio page shows them).
             storiesLoadWheelIcons({"head", "doubleclef", "kjah", "rise", "lips106", "radiodelmundo", "msx",

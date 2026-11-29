@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -363,16 +364,34 @@ void ps2HostSettingsLoad()
             s.gpsRoute = std::atoi(v) != 0;
         else if (key == "radio_wheel")
             s.radioWheel = std::atoi(v) != 0;
+        else if (key == "weapon_wheel_slowmo")
+            s.weaponWheelSlowMo = std::clamp(static_cast<float>(std::atof(v)), 0.01f, 1.0f);
         else if (key == "radio_wheel_slowmo")
             s.radioWheelSlowMo = std::clamp(static_cast<float>(std::atof(v)), 0.01f, 1.0f);
-        else if (key == "radio_wheel_tint" || key == "radio_wheel_accent")
+        else if (key == "typed_cheats")
+            s.typedCheats = std::atoi(v) != 0;
+        else if (key == "weapon_wheel")
+            s.weaponWheel = std::atoi(v) != 0;
+        else if (key == "scroll_opens_wheel")
+            s.scrollOpensWheel = std::atoi(v) != 0;
+        else if (key == "name_font_style")
+            s.nameFontStyle = std::atoi(v) == 1 ? 1 : 0;
+        else if (key == "weapon_icon_style")
+            s.weaponIconStyle = std::atoi(v) == 1 ? 1 : 0;
+        else if (key == "weapon_icon_two_tone")
+            s.weaponIconTwoTone = (std::strcmp(v, "default") == 0 || *v == '\0') ? -1 : (std::atoi(v) != 0 ? 1 : 0);
+        else if (key == "radio_wheel_tint" || key == "radio_wheel_accent" || key == "weapon_icon_colour" ||
+                 key == "weapon_icon_highlight")
         {
             // "#RRGGBB" / "RRGGBB", or empty / "default" for the game's own.
             const char *hex = (*v == '#') ? v + 1 : v;
             char *end = nullptr;
             const long value = std::strtol(hex, &end, 16);
             const int colour = (*hex != '\0' && end == hex + 6 && value >= 0) ? static_cast<int>(value) : -1;
-            (key == "radio_wheel_tint" ? s.radioWheelTint : s.radioWheelAccent) = colour;
+            (key == "radio_wheel_tint"     ? s.radioWheelTint
+             : key == "radio_wheel_accent" ? s.radioWheelAccent
+             : key == "weapon_icon_colour" ? s.weaponIconColour
+                                           : s.weaponIconHighlight) = colour;
         }
         else if (key == "mouse_invert_y")
             s.mouseInvertY = std::atoi(v) != 0;
@@ -722,8 +741,18 @@ void ps2HostSettingsSave()
         << "gps_route=" << (s.gpsRoute ? 1 : 0) << "\n"
         << "radio_wheel=" << (s.radioWheel ? 1 : 0) << "\n"
         << "radio_wheel_slowmo=" << s.radioWheelSlowMo << "\n"
+        << "weapon_wheel_slowmo=" << s.weaponWheelSlowMo << "\n"
         << "radio_wheel_tint=" << hexColour(s.radioWheelTint) << "\n"
         << "radio_wheel_accent=" << hexColour(s.radioWheelAccent) << "\n"
+        << "typed_cheats=" << (s.typedCheats ? 1 : 0) << "\n"
+        << "weapon_wheel=" << (s.weaponWheel ? 1 : 0) << "\n"
+        << "weapon_icon_style=" << s.weaponIconStyle << "\n"
+        << "name_font_style=" << s.nameFontStyle << "\n"
+        << "scroll_opens_wheel=" << (s.scrollOpensWheel ? 1 : 0) << "\n"
+        << "weapon_icon_colour=" << hexColour(s.weaponIconColour) << "\n"
+        << "weapon_icon_highlight=" << hexColour(s.weaponIconHighlight) << "\n"
+        << "weapon_icon_two_tone="
+        << (s.weaponIconTwoTone < 0 ? std::string("default") : std::to_string(s.weaponIconTwoTone)) << "\n"
         << "controller=" << s.controllerName << "\n"
         << "music_station=" << (s.musicStation ? 1 : 0) << "\n"
         << "music_station_volume=" << s.musicStationVolume << "\n"

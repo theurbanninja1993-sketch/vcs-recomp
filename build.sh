@@ -546,6 +546,22 @@ if [ "$FROM" -le 6 ] && [ "$TO" -ge 6 ]; then
     fi
     # The game's Custom Soundtracks logo (radio wheel), beside the runner like
     # the achievement set; make_portable_build copies it on from there.
+    # The weapon wheel's icons (games/<id>/weapon_icons), beside the runner too.
+    if [ -d "$GAME_DIR/weapon_icons" ]; then
+        run rm -rf "$PS2RECOMP/build/ps2xRuntime/weapon_icons"
+        run cp -r "$GAME_DIR/weapon_icons" "$PS2RECOMP/build/ps2xRuntime/weapon_icons"
+        if [ -d "$PS2RECOMP/build-win/ps2xRuntime" ]; then
+            run rm -rf "$PS2RECOMP/build-win/ps2xRuntime/weapon_icons"
+            run cp -r "$GAME_DIR/weapon_icons" "$PS2RECOMP/build-win/ps2xRuntime/weapon_icons"
+        fi
+    fi
+    # The wheels' name font (games/<id>/name_font.png + .txt), beside the runner.
+    for f in name_font.png name_font.txt; do
+        if [ -f "$GAME_DIR/$f" ]; then
+            run cp "$GAME_DIR/$f" "$PS2RECOMP/build/ps2xRuntime/$f"
+            [ -d "$PS2RECOMP/build-win/ps2xRuntime" ] && run cp "$GAME_DIR/$f" "$PS2RECOMP/build-win/ps2xRuntime/$f"
+        fi
+    done
     if [ -f "$GAME_DIR/custom_logo.png" ]; then
         run cp "$GAME_DIR/custom_logo.png" "$PS2RECOMP/build/ps2xRuntime/custom_logo.png"
         if [ -d "$PS2RECOMP/build-win/ps2xRuntime" ]; then

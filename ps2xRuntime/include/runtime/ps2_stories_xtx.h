@@ -30,6 +30,13 @@ enum class Ps2StoriesLayout
     Lcs, // pixels at raster +0x0, flags +0x4; indices pre-swizzled for upload
 };
 
+// Decodes the named textures from a streaming archive (MODELS/GTA3PS2.IMG,
+// GTA3PS2.IMG): its texture dictionaries start on 2 KB sectors, uncompressed.
+// Each name is taken from the first dictionary that has it.
+std::vector<Ps2StoriesTexture> ps2StoriesReadArchiveTextures(const std::filesystem::path &archive,
+                                                             const std::vector<std::string> &names,
+                                                             Ps2StoriesLayout layout = Ps2StoriesLayout::Vcs);
+
 // Decodes the named textures from the GAME.DTZ dictionary that holds the
 // first of `names` (4- and 8-bit palettised). Returns the ones found.
 std::vector<Ps2StoriesTexture> ps2StoriesReadTextures(const std::filesystem::path &gameDtz,

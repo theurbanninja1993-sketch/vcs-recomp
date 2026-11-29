@@ -1,4 +1,5 @@
 #include <GLFW/glfw3.h>
+#include "runtime/ps2_cheats.h"
 #include "runtime/ps2_pad.h"
 #include "runtime/ps2_platform.h"
 #include "runtime/ps2_mods.h"
@@ -8,6 +9,7 @@ extern std::atomic<bool> g_ps2DumpRamRequest; // ps2_runtime.cpp
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_music_station.h"
 #include "runtime/ps2_radio_wheel.h"
+#include "runtime/ps2_weapon_wheel.h"
 #include "runtime/ps2_audio.h"
 #include "ps2_host_backend.h"
 #include <atomic>
@@ -56,6 +58,9 @@ extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 // Mouse motion while the radio wheel is open (it points at a station then,
 // instead of turning the camera); read by readState.
 static std::atomic<float> g_radioWheelMouseX{0.0f}, g_radioWheelMouseY{0.0f};
+static std::atomic<float> g_weaponWheelMouseX{0.0f}, g_weaponWheelMouseY{0.0f};
+    // Mouse-wheel notches for the wheels (+ clockwise), from the keyboard path.
+    std::atomic<int> g_wheelScrollPending{0};
 
 namespace
 {
@@ -1056,6 +1061,29 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             hostDown[b] = down;
             anyDown = anyDown || down;
         }
+        // Cheat combos by the buttons' Classic positions when the layout
+        // remaps them (in Classic the game reads the combos itself).
+        {
+            static int s_classic[ps2controls::kContextCount][ps2controls::kHostButtonCount];
+            static bool s_classicReady = false;
+            if (!s_classicReady)
+            {
+                ps2controls::presetGamepad(ps2controls::GamepadLayout::Classic, s_classic);
+                s_classicReady = true;
+            }
+            const auto &map = ps2HostSettings().gamepadMap;
+            if (std::memcmp(map[ps2controls::OnFoot], s_classic[ps2controls::OnFoot], sizeof(s_classic[0])) != 0)
+            {
+                static const uint32_t kClassicBit[ps2controls::kHostButtonCount] = {
+                    0x4000, 0x2000, 0x8000, 0x1000, 0x0400, 0x0800, 0x0100, 0x0200, 0, 0, 0, 0,
+                    0x0010, 0x0040, 0x0080, 0x0020};
+                uint32_t classic = 0u;
+                for (int b = 0; b < ps2controls::kHostButtonCount; ++b)
+                    if (hostDown[b])
+                        classic |= kClassicBit[b];
+                ps2CheatsHostButtons(classic);
+            }
+        }
         filterMenuCombo(hostDown[ps2controls::PadBack], hostDown[ps2controls::PadStart]);
         if (s_padHeldByMenu && !anyDown)
             s_padHeldByMenu = false;
@@ -1250,7 +1278,12 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         if (!inMenu)
         {
             const int steps = m_wheelSteps.exchange(0, std::memory_order_relaxed);
-            if (m_weaponPulse == 0 && steps != 0)
+            // Scroll wheel: opens the weapon wheel on foot and the radio wheel
+            // in a vehicle (down = clockwise), or cycles weapons as before
+            // (F2 > Gameplay Enhancements > Scroll wheel).
+            if (steps != 0 && (driving || settings.scrollOpensWheel))
+                g_wheelScrollPending.fetch_add(-steps, std::memory_order_relaxed);
+            else if (m_weaponPulse == 0 && steps != 0)
                 m_weaponPulse = steps < 0 ? 4 : -4;
             auto pressedNow = [](int binding)
             {
@@ -1258,8 +1291,17 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                     return binding >= pc::kMouseBase && IsMouseButtonPressed(binding - pc::kMouseBase);
                 return IsKeyPressed(binding);
             };
-            if (m_weaponPulse == 0 && (pressedNow(settings.keys[pc::NextWeapon][0]) || pressedNow(settings.keys[pc::NextWeapon][1])))
-                m_weaponPulse = 4;
+            // The Next weapon key holds R2 for as long as it is held: a tap
+            // still cycles, a hold opens the weapon wheel (ps2_weapon_wheel).
+            auto heldNow = [](int binding)
+            {
+                if (binding == pc::kNone)
+                    return false;
+                return binding >= pc::kMouseBase ? IsMouseButtonDown(binding - pc::kMouseBase) : IsKeyDown(binding);
+            };
+            if (!driving && (heldNow(settings.keys[pc::NextWeapon][0]) || heldNow(settings.keys[pc::NextWeapon][1])))
+                press(R2);
+            (void)pressedNow;
             if (!driving && m_weaponPulse > 0)
                 press(R2);
             if (!driving && m_weaponPulse < 0)
@@ -1293,6 +1335,28 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         const float sy = (static_cast<float>(data[5]) - 128.0f) / 127.0f;
         const float mdx = g_radioWheelMouseX.exchange(0.0f, std::memory_order_relaxed);
         const float mdy = g_radioWheelMouseY.exchange(0.0f, std::memory_order_relaxed);
+        int scroll = g_wheelScrollPending.exchange(0, std::memory_order_relaxed);
+        // PS2X_WHEEL_SCROLL_TEST=<seconds>:<notches>[,...] (scripted tests):
+        // mouse-wheel notches at those times (+ = down, clockwise).
+        {
+            static const char *s_test = std::getenv("PS2X_WHEEL_SCROLL_TEST");
+            static size_t s_at = 0;
+            if (s_test != nullptr && s_test[s_at] != '\0')
+            {
+                const std::string t = s_test + s_at;
+                const size_t colon = t.find(':'), comma = t.find(',');
+                if (colon != std::string::npos && GetTime() >= std::atof(t.c_str()))
+                {
+                    scroll += std::atoi(t.c_str() + colon + 1);
+                    std::fprintf(stderr, "[pad] scroll test %d\n", std::atoi(t.c_str() + colon + 1));
+                    s_at = comma == std::string::npos ? std::strlen(s_test) : s_at + comma + 1;
+                }
+            }
+        }
+        if (scroll != 0 && context == ps2controls::InVehicle)
+            ps2RadioWheelScroll(scroll, true);
+        else if (scroll != 0 && context == ps2controls::OnFoot)
+            ps2WeaponWheelScroll(scroll, true);
         const bool l1ToGame = ps2RadioWheelFilterL1(l1, context == ps2controls::InVehicle, sx, sy, mdx, mdy);
         if (l1ToGame)
             btns &= static_cast<uint16_t>(~(1u << kPs2L1));
@@ -1302,6 +1366,31 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             pressure[kPs2L1] = 0u;
         }
         if (ps2RadioWheelOpen())
+            data[4] = data[5] = kPadStickCenter;
+    }
+    // Weapon wheel (Gameplay Enhancements): on foot, a hold of the game's
+    // weapon-cycle button (L2 / R2, wherever the layout puts it) opens the
+    // wheel; a tap still cycles (held back until it is known to be a tap).
+    {
+        constexpr int kPs2L2 = 8, kPs2R2 = 9;
+        const bool l2 = (btns & (1u << kPs2L2)) == 0u, r2 = (btns & (1u << kPs2R2)) == 0u;
+        const float sx = (static_cast<float>(data[4]) - 128.0f) / 127.0f;
+        const float sy = (static_cast<float>(data[5]) - 128.0f) / 127.0f;
+        const float mdx = g_weaponWheelMouseX.exchange(0.0f, std::memory_order_relaxed);
+        const float mdy = g_weaponWheelMouseY.exchange(0.0f, std::memory_order_relaxed);
+        const unsigned toGame = ps2WeaponWheelFilter(l2, r2, context == ps2controls::OnFoot, sx, sy, mdx, mdy);
+        for (int k = 0; k < 2; ++k)
+        {
+            const int bit = k == 0 ? kPs2L2 : kPs2R2;
+            if (toGame & (1u << k))
+                btns &= static_cast<uint16_t>(~(1u << bit));
+            else
+            {
+                btns |= static_cast<uint16_t>(1u << bit);
+                pressure[bit] = 0u;
+            }
+        }
+        if (ps2WeaponWheelOpen())
             data[4] = data[5] = kPadStickCenter;
     }
     m_freeAimHeld.store(freeAimHeld, std::memory_order_relaxed);
@@ -1487,8 +1576,13 @@ void PSPadBackend::updateHostInput()
     const float radiansPerPixel = 0.001f * settings.mouseSensitivity;
     const float pitchSign = settings.mouseInvertY ? -1.0f : 1.0f;
     const Vector2 delta = GetMouseDelta();
-    // The radio wheel takes the mouse while it is open (the camera holds).
-    if (ps2RadioWheelOpen())
+    // The wheels take the mouse while open (the camera holds).
+    if (ps2WeaponWheelOpen())
+    {
+        g_weaponWheelMouseX.store(g_weaponWheelMouseX.load(std::memory_order_relaxed) + delta.x, std::memory_order_relaxed);
+        g_weaponWheelMouseY.store(g_weaponWheelMouseY.load(std::memory_order_relaxed) + delta.y, std::memory_order_relaxed);
+    }
+    else if (ps2RadioWheelOpen())
     {
         g_radioWheelMouseX.store(g_radioWheelMouseX.load(std::memory_order_relaxed) + delta.x, std::memory_order_relaxed);
         g_radioWheelMouseY.store(g_radioWheelMouseY.load(std::memory_order_relaxed) + delta.y, std::memory_order_relaxed);
@@ -1503,6 +1597,12 @@ void PSPadBackend::updateHostInput()
             std::fprintf(stderr, "[pad] mouse d=(%.1f,%.1f)\n", delta.x, delta.y);
     }
     const float wheel = GetMouseWheelMove();
-    if (wheel != 0.0f)
+    // While a wheel is open the mouse wheel moves its choice: down
+    // clockwise, up anticlockwise; otherwise it cycles weapons / zooms.
+    if (wheel != 0.0f && ps2WeaponWheelOpen())
+        ps2WeaponWheelScroll(wheel < 0.0f ? 1 : -1);
+    else if (wheel != 0.0f && ps2RadioWheelOpen())
+        ps2RadioWheelScroll(wheel < 0.0f ? 1 : -1);
+    else if (wheel != 0.0f)
         m_wheelSteps.fetch_add(wheel > 0.0f ? 1 : -1, std::memory_order_relaxed);
 }

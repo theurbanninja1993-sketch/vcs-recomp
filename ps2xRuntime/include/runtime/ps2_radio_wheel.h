@@ -67,6 +67,11 @@ void ps2RadioWheelSetFont(int width, int height, const uint8_t *rgba, const Ps2R
 // The registered game's own colours (0xRRGGBB), for the settings panel's
 // "default" buttons; false when no game has registered a wheel.
 bool ps2RadioWheelDefaultColours(int &tint, int &accent);
+// Shared with the weapon wheel: the wheels' colours (the settings, else the
+// game's), and the large name in the middle (the game's radio font) with an
+// optional smaller line under it. Window thread.
+void ps2WheelColours(unsigned char tint[3], unsigned char accent[3]);
+void ps2WheelDrawCentreName(const char *name, const char *sub, float cx, float cy, float unit, float maxWidth);
 // Whether the icon cache already holds every station's icon.
 bool ps2RadioWheelIconsCached();
 
@@ -75,6 +80,8 @@ bool ps2RadioWheelIconsCached();
 // whether the player is in a vehicle (the wheel only opens there); the
 // right stick (-1..1) and the mouse motion since the last call point.
 bool ps2RadioWheelFilterL1(bool l1Down, bool driving, float stickX, float stickY, float mouseDx, float mouseDy);
+// Window thread: move the choice by mouse-wheel notches (+ clockwise).
+void ps2RadioWheelScroll(int steps, bool mayOpen = false);
 bool ps2RadioWheelOpen();
 
 // Window thread, in the overlay pass: the wheel over the picture rectangle.

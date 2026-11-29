@@ -2,6 +2,7 @@
 #include <vector>
 #include <atomic>
 #include <sstream>
+#include "runtime/ps2_cheats.h"
 #include "Common.h"
 #include "Pad.h"
 #include "runtime/ps2_pad.h"
@@ -430,8 +431,16 @@ namespace ps2_stubs
 
             if (port == 0)
             {
-                const uint32_t scripted = scriptedPadButtonsDown(runtime);
+                // PS2X_PAD_SCRIPT, and a cheat combo from F2 > Cheats or a typed word.
+                const uint32_t scripted =
+                    scriptedPadButtonsDown(runtime) |
+                    ps2CheatsInjectedButtons(runtime ? runtime->memory().gs().vsyncTick.load(std::memory_order_acquire) : 0u);
                 state.buttons = static_cast<uint16_t>(state.buttons & ~scripted);
+                // Pressed fully: a game reading the pad in pressure mode
+                // (VCS) sees a 0-pressure press as no press.
+                for (int bit = 0; bit < 16; ++bit)
+                    if (scripted & (1u << bit))
+                        state.pressure[bit] = 0xFF;
                 if (scripted & 0x10000u) state.lx = 0x00;
                 if (scripted & 0x20000u) state.lx = 0xFF;
                 if (scripted & 0x40000u) state.ly = 0x00;

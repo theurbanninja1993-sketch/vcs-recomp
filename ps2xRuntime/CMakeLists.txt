@@ -455,8 +455,10 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_platform.cpp
     src/lib/ps2_music_station.cpp
     src/lib/ps2_radio_wheel.cpp
+    src/lib/ps2_weapon_wheel.cpp
     src/lib/ps2_stories_xtx.cpp
     src/lib/ps2_log_capture.cpp
+    src/lib/ps2_cheats.cpp
     src/lib/game_overrides.cpp
     src/lib/gs/ps2_gif_arbiter.cpp
     src/lib/ps2_audio.cpp

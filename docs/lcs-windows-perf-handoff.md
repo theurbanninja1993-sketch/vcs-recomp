@@ -4,6 +4,24 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+## 2026-11-28 (Claude): weapon wheel (CLAIM: new `ps2xRuntime/src/lib/ps2_weapon_wheel.cpp` + `include/runtime/ps2_weapon_wheel.h`; `ps2_radio_wheel.{h,cpp}` shared name/colour/backdrop helpers; `ps2_pad.cpp` L2/R2 hold filter; `ps2_runtime.cpp` overlay draw; `ps2_stories_xtx.{h,cpp}` archive (IMG) reader; `game_overrides.cpp` VCS weapon section; `ps2_host_settings.{h,cpp}` + `ps2_debug_panel.cpp` settings; `CMakeLists.txt`)
+
+Owner-approved design: on foot, hold the weapon-cycle button (PS2 L2/R2:
+Classic L2/R2, Modern LB/RB; a tap still cycles) for a DE-style ring of
+curved segments, one per weapon slot; icons from the player's GTA3PS2.IMG,
+recoloured (icon colour + optional two-tone highlight; two-tone default VCS);
+name in the game's radio font + clip/total ammo. VCS facts: slots at ped
++0x578 (stride 0x1C: type +0, clip +8, total +0xC), current slot +0x789,
+selecting = write +0xCC8 (the game switches itself; scripted test passed).
+Weapon type names: ELF list at 0x3C4548 (Unarmed .. Binoculars).
+
+## 2026-11-28 (Claude): cheats menu + typed cheats (CLAIM: new `ps2xRuntime/src/lib/ps2_cheats.cpp` + `include/runtime/ps2_cheats.h`, one call in `Kernel/Stubs/Pad.cpp` scriptedPadButtonsDown, `ps2_debug_panel.cpp` Cheats tab, `game_overrides.cpp` cheat tables (LCS, VCS), `CMakeLists.txt` source list)
+
+Owner request: activate the game's cheats from F2 or by typing a word (the
+button combos are hard on a keyboard). The runtime plays the game's own PS2
+combo into the pad (same path as PS2X_PAD_SCRIPT), so the game does the rest.
+Combos: Grand Theft Wiki PS2 tables (Cheats_in_GTA_Vice/Liberty_City_Stories).
+
 ## 2026-11-28 (Claude): debug logs and report (CLAIM: new `ps2xRuntime/src/lib/ps2_log_capture.cpp` + `include/runtime/ps2_log_capture.h`, `ps2xRuntime/src/main.cpp` startup call, `ps2_debug_panel.cpp` new Debug tab, `ps2xRuntime/CMakeLists.txt` source list)
 
 Owner request: an F2 Debug tab so players can send useful logs (a Windows
@@ -32,6 +50,7 @@ vcs-recomp (Latest), bundles from branch `release-v0.1.13` (= release-v0.1.12
 to the vcs-recomp remote. Linux bundles tested end to end (prepare, boot, log
 rotation, crash report in the .log) for LCS and VCS; Windows not yet run (the
 owner's laptop build was in progress) - a hotfix release if it fails.
+Owner 2026-11-28: logs work on Windows (RecompLauncher build of v0.1.13).
 `stories` itself is NOT pushed.
 
 ## 2026-11-26 (Claude): radio wheel (CLAIM: `ps2xRuntime/src/lib/ps2_pad.cpp` radio/L1 input, `ps2_runtime.cpp` overlay draw, `game_overrides.cpp` radio sections (LCS and VCS), `ps2_host_settings.{h,cpp}` + `ps2_debug_panel.cpp` for a radio_wheel setting; 2026-11-27 also trace-only additions in `Kernel/Stubs/Helpers/Support.h` and `ps2xIOP/src/emulator/imports/iop_cdvd.cpp` (PS2X_CD_READ_TRACE); 2026-11-27 also `ps2_radio_wheel.{h,cpp}`, new `ps2_stories_xtx.{h,cpp}`, `build.sh` custom-logo copy, `games/{lcs,vcs}/custom_logo.png`)
@@ -643,3 +662,10 @@ env PS2X_GSGPU_SAMPLE="Z:$T/gsgpu-sample.txt" PS2X_CONFIG_DIR="Z:$T/config" PS2X
 ```
 
 Wine needs a monitor on (`xrandr --listmonitors` not 0), or GLFW fails with exit 5.
+
+- 2026-11-28 Claude (weapon wheel, uncommitted, claim continues on ps2_weapon_wheel/ps2_radio_wheel/ps2_pad/
+  ps2_host_settings/ps2_debug_panel/game_overrides/ps2_runtime): scroll wheel opens the wheels (auto-close
+  1.5 s, setting `scroll_opens_wheel`), soft segment edges, DE edge highlight, Modern/Original name fonts
+  (games/*/name_font.*), LCS weapon wheel (ped+0x594 slots, +0x6B8 current, +0xB64 selected - verified
+  0->3 by PS2X_WEAPON_SLOT_TEST). LCS icons missing: colt45 screwdriver golfclub mp5lng (depth-0 rasters).
+  New test switches: PS2X_WHEEL_SCROLL_TEST, PS2X_HOST_CAPTURE_VSYNC. Owner test pending.

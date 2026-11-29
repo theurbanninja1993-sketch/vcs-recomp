@@ -505,6 +505,29 @@ namespace
         return true;
     }
 
+    // A record named `name` anywhere in `x` whose raster looks right (for
+    // dictionaries kept uncompressed inside GAME.DTZ itself, where the
+    // dictionary sits elsewhere than +0x20 and offsets are from the file's
+    // start; VCS keeps the HUD's fist and remote-grenade icons there).
+    size_t findRecordAnywhere(const std::vector<uint8_t> &x, const std::string &name)
+    {
+        const std::string key = name + std::string(1, '\0');
+        for (auto it = x.begin(); (it = std::search(it, x.end(), key.begin(), key.end())) != x.end(); ++it)
+        {
+            const size_t at = static_cast<size_t>(it - x.begin());
+            if (at < 0x10 || (at & 3u) != 0u)
+                continue;
+            const uint32_t raster = read32(x, at - 0x10), dict = read32(x, at - 0x0C);
+            if (raster == 0u || raster + 16u > x.size() || dict == 0u || dict >= x.size())
+                continue;
+            const uint32_t flags = read32(x, raster + 12u);
+            const uint32_t depth = (flags >> 12) & 0xFu;
+            if ((flags & 0x3Fu) <= 10u && ((flags >> 6) & 0x3Fu) <= 10u && (depth == 4u || depth == 8u))
+                return at - 0x10;
+        }
+        return 0;
+    }
+
     // The texture record named `name` in dictionary `x` (its name field at a
     // word boundary, the dictionary pointer before it 0x20), or 0.
     size_t findRecord(const std::vector<uint8_t> &x, const std::string &name)
@@ -554,7 +577,53 @@ std::vector<Ps2StoriesTexture> ps2StoriesReadTextures(const std::filesystem::pat
             if (const size_t record = findRecord(x, name); record != 0 && decode(x, record, layout, texture))
                 found.push_back(std::move(texture));
         }
-        break;
+        return found;
+    }
+    // Not in a compressed dictionary: an uncompressed one inside the file.
+    for (const std::string &name : names)
+    {
+        Ps2StoriesTexture texture;
+        texture.name = name;
+        if (const size_t record = findRecordAnywhere(game, name); record != 0 && decode(game, record, layout, texture))
+            found.push_back(std::move(texture));
+    }
+    return found;
+}
+
+std::vector<Ps2StoriesTexture> ps2StoriesReadArchiveTextures(const std::filesystem::path &archive,
+                                                             const std::vector<std::string> &names,
+                                                             Ps2StoriesLayout layout)
+{
+    std::vector<Ps2StoriesTexture> found;
+    std::ifstream file(archive, std::ios::binary);
+    if (!file || names.empty())
+        return found;
+    const std::vector<uint8_t> img((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    std::vector<bool> done(names.size(), false);
+    size_t left = names.size();
+    for (size_t sector = 0; sector + 0x40 <= img.size() && left > 0; sector += 2048)
+    {
+        if (std::memcmp(img.data() + sector, "xet", 4) != 0)
+            continue;
+        // The resource's size (header +0x8), within reason.
+        uint32_t size = read32(img, sector + 8);
+        if (size < 0x40 || size > (4u << 20) || sector + size > img.size())
+            size = static_cast<uint32_t>(std::min<size_t>(img.size() - sector, 1u << 20));
+        const std::vector<uint8_t> dict(img.begin() + static_cast<std::ptrdiff_t>(sector),
+                                        img.begin() + static_cast<std::ptrdiff_t>(sector + size));
+        for (size_t n = 0; n < names.size(); ++n)
+        {
+            if (done[n])
+                continue;
+            Ps2StoriesTexture texture;
+            texture.name = names[n];
+            if (const size_t record = findRecord(dict, names[n]); record != 0 && decode(dict, record, layout, texture))
+            {
+                found.push_back(std::move(texture));
+                done[n] = true;
+                --left;
+            }
+        }
     }
     return found;
 }

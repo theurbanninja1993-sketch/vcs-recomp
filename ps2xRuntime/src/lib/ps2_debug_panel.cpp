@@ -3,8 +3,10 @@
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "ps2_log.h"
+#include "runtime/ps2_cheats.h"
 #include "runtime/ps2_log_capture.h"
 #include "runtime/ps2_radio_wheel.h"
+#include "runtime/ps2_weapon_wheel.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_pad.h"
@@ -2379,6 +2381,10 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
     // "F2: Settings" hint for the first seconds of a run.
     const bool showHint = GetTime() < 10.0;
     const bool settingsOpen = g_ps2SettingsMenuOpen.load(std::memory_order_relaxed);
+    // Typed cheat words, while the game has the keyboard (before ImGui takes
+    // the typed characters for the frame).
+    if (!settingsOpen && !m_visible && ps2HostSettings().typedCheats)
+        ps2CheatsTypedKeys();
     // Music folder station: the track title for a few seconds when it starts.
     double trackStarted = 0.0;
     const std::string track = ps2MusicStationNowPlaying(trackStarted);
@@ -2788,7 +2794,7 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
         const float footerH = ImGui::GetFrameHeightWithSpacing() * 2.0f + style.ItemSpacing.y * 2.0f + 4.0f;
         ImGui::PushItemWidth(columnW * 0.5f);
         // L1 / R1 switch tabs.
-        constexpr int kSettingsTabs = 6;
+        constexpr int kSettingsTabs = 7;
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false))
             m_settingsTabRequest = (m_settingsTab + kSettingsTabs - 1) % kSettingsTabs;
         else if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false))
@@ -3264,6 +3270,88 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                         colourRow("Background tint", "Default##radio-tint", settings.radioWheelTint, defaultTint);
                         colourRow("Name and ring colour", "Default##radio-accent", settings.radioWheelAccent, defaultAccent);
                         ImGui::TextDisabled("Hold L1 in a vehicle to see the colours while you change them.");
+                        const char *fonts[] = {"Modern", "Original (the game's)"};
+                        if (ImGui::Combo("Name font", &settings.nameFontStyle, fonts, 2))
+                            changed = true;
+                        ImGui::TextDisabled("The station and weapon names in the middle of the wheels.");
+                    }
+                }
+
+                ImGui::SeparatorText("Weapons");
+                changed |= ImGui::Checkbox("Weapon wheel", &settings.weaponWheel);
+                ImGui::TextDisabled("On foot, hold the weapon-cycle button (L2 / R2, or LB / RB with Modern controls)\n"
+                                    "to pick a weapon from a wheel; let go to switch. A tap still cycles weapons.\n"
+                                    "Uses the radio wheel's background, colours and game speed.");
+                if (ImGui::SliderFloat("Game speed while open##weapon", &settings.weaponWheelSlowMo, 0.01f, 1.0f, "%.2fx",
+                                       ImGuiSliderFlags_Logarithmic))
+                    changed = true;
+                ImGui::TextDisabled("1.00x = normal speed. Lower is slower (default 0.02x).");
+                {
+                    int scrollMode = settings.scrollOpensWheel ? 0 : 1;
+                    const char *scrollModes[] = {"Opens the weapon wheel", "Cycles weapons"};
+                    if (ImGui::Combo("Scroll wheel", &scrollMode, scrollModes, 2))
+                    {
+                        settings.scrollOpensWheel = scrollMode == 0;
+                        changed = true;
+                    }
+                    ImGui::TextDisabled("On foot. In a vehicle the scroll wheel opens the radio wheel.");
+                }
+                {
+                    int defaultColour = 0, defaultHighlight = 0;
+                    bool defaultTwoTone = false;
+                    if (ps2WeaponWheelDefaultIconColours(defaultColour, defaultHighlight, defaultTwoTone))
+                    {
+                        const char *styles[] = {"Modern", "Original (the game's)"};
+                        if (ImGui::Combo("Icon style", &settings.weaponIconStyle, styles, 2))
+                            changed = true;
+                        ImGui::SameLine();
+                        if (ImGui::Button("Open my icons folder"))
+                            ps2OpenFolder(ps2WeaponWheelPlayerIconFolder());
+                        ImGui::TextDisabled("Your own icons go in that folder, named after the weapon (Pistol.png,\n"
+                                            "AK-47.png, Brass_Knuckles.png ...): a white or light icon with a dark\n"
+                                            "outline on a transparent background. They replace the style's icon; the\n"
+                                            "wheel recolours them. Restart the game after adding icons.");
+                        auto colourRow = [&](const char *label, const char *resetId, int &setting, int fallback)
+                        {
+                            const int value = setting >= 0 ? setting : fallback;
+                            float rgb[3] = {((value >> 16) & 0xFF) / 255.0f, ((value >> 8) & 0xFF) / 255.0f,
+                                            (value & 0xFF) / 255.0f};
+                            if (ImGui::ColorEdit3(label, rgb))
+                            {
+                                setting = (static_cast<int>(std::lround(rgb[0] * 255.0f)) << 16) |
+                                          (static_cast<int>(std::lround(rgb[1] * 255.0f)) << 8) |
+                                          static_cast<int>(std::lround(rgb[2] * 255.0f));
+                                changed = true;
+                            }
+                            ImGui::SameLine();
+                            ImGui::BeginDisabled(setting < 0);
+                            if (ImGui::Button(resetId))
+                            {
+                                setting = -1;
+                                changed = true;
+                            }
+                            ImGui::EndDisabled();
+                        };
+                        colourRow("Icon colour", "Default##weapon-colour", settings.weaponIconColour, defaultColour);
+                        bool twoTone = settings.weaponIconTwoTone >= 0 ? settings.weaponIconTwoTone != 0 : defaultTwoTone;
+                        if (ImGui::Checkbox("Gradient", &twoTone))
+                        {
+                            settings.weaponIconTwoTone = twoTone ? 1 : 0;
+                            changed = true;
+                        }
+                        ImGui::SameLine();
+                        ImGui::BeginDisabled(settings.weaponIconTwoTone < 0);
+                        if (ImGui::Button("Default##weapon-two-tone"))
+                        {
+                            settings.weaponIconTwoTone = -1;
+                            changed = true;
+                        }
+                        ImGui::EndDisabled();
+                        ImGui::BeginDisabled(!twoTone);
+                        colourRow("Second colour", "Default##weapon-highlight", settings.weaponIconHighlight,
+                                  defaultHighlight);
+                        ImGui::EndDisabled();
+                        ImGui::TextDisabled("Gradient: each icon blends from the icon colour (bottom left) to the second colour (top right).");
                     }
                 }
                 ImGui::EndChild();
@@ -3372,9 +3460,55 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Debug", nullptr, tabFlags(5)))
+            if (ImGui::BeginTabItem("Cheats", nullptr, tabFlags(5)))
             {
                 m_settingsTab = 5;
+                ImGui::BeginChild("cheats-scroll", ImVec2(0.0f, -footerH));
+                ImGui::TextWrapped("Activate a cheat here, or type its word on the keyboard while playing (as on PC). "
+                                   "This enters the game's own button combo for you, so it works wherever the combo "
+                                   "would: during play, not in menus or cutscenes (the game ignores cheats while a cutscene "
+                                   "plays). A cheat picked here goes in when you close this menu.");
+                if (ImGui::Checkbox("Type cheat words on the keyboard", &settings.typedCheats))
+                    changed = true;
+                if (ps2CheatsBusy())
+                {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "queued: close the menu to enter it");
+                }
+                ImGui::Spacing();
+                if (ps2CheatsCount() == 0)
+                    ImGui::TextDisabled("No cheats for this game.");
+                else if (ImGui::BeginTable("cheats", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
+                {
+                    ImGui::TableSetupColumn("Cheat", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed);
+                    ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed);
+                    ImGui::TableHeadersRow();
+                    for (int i = 0; i < ps2CheatsCount(); ++i)
+                    {
+                        const Ps2Cheat *cheat = ps2CheatsAt(i);
+                        ImGui::TableNextRow();
+                        ImGui::TableNextColumn();
+                        ImGui::TextUnformatted(cheat->name);
+                        ImGui::TableNextColumn();
+                        ImGui::TextDisabled("%s", cheat->word);
+                        ImGui::TableNextColumn();
+                        ImGui::PushID(i);
+                        if (ImGui::SmallButton("Activate"))
+                            ps2CheatsActivate(i);
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTable();
+                }
+                ImGui::Spacing();
+                ImGui::TextDisabled("As on the console, cheats are noted in the game's stats, and some cannot be undone "
+                                    "until you reload.");
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Debug", nullptr, tabFlags(6)))
+            {
+                m_settingsTab = 6;
                 ImGui::BeginChild("debug-scroll", ImVec2(0.0f, -footerH));
                 static std::string s_reportPath, s_reportError;
                 ImGui::SeparatorText("Report a problem");

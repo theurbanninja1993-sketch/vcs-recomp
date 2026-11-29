@@ -22,6 +22,7 @@ extern std::atomic<uint64_t> g_gsComposedFrames;
 #include "runtime/ps2_camera.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_radio_wheel.h"
+#include "runtime/ps2_weapon_wheel.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
@@ -4250,6 +4251,17 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
             ++s_hostFrames;
             if (s_captureAt != nullptr && s_hostFrames == static_cast<uint64_t>(std::strtoull(s_captureAt, nullptr, 10)))
                 s_hostCaptureLeft = 24;
+            // PS2X_HOST_CAPTURE_VSYNC=<vsync>: the same by the game's vsync count.
+            static const char *s_captureVsync = std::getenv("PS2X_HOST_CAPTURE_VSYNC");
+            // A list ("9600,9800") captures at each.
+            static const char *s_vsyncNext = s_captureVsync;
+            if (s_vsyncNext != nullptr && *s_vsyncNext != '\0' &&
+                m_memory.gs().vsyncTick.load(std::memory_order_relaxed) >= std::strtoull(s_vsyncNext, nullptr, 10))
+            {
+                const char *comma = std::strchr(s_vsyncNext, ',');
+                s_vsyncNext = comma ? comma + 1 : "";
+                s_hostCaptureLeft = 4;
+            }
         }
 #if !defined(PLATFORM_VITA)
         ps2HostSettingsApplyWindow();
@@ -4336,7 +4348,7 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
             static std::vector<std::array<float, 3>> s_gps;
             float circle[3];
             uint8_t rgba[4];
-            if (!ps2RadioWheelOpen() && ps2GpsOverlay(s_gps, circle, rgba)) // under the wheel's blur: hidden
+            if (!ps2RadioWheelOpen() && !ps2WeaponWheelOpen() && ps2GpsOverlay(s_gps, circle, rgba)) // under the wheel's blur: hidden
             {
                 // Already clipped to the radar (in the game's radar space).
                 const float sx = dstRect.width / 480.0f, sy = dstRect.height / 272.0f;
@@ -4361,6 +4373,7 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
             }
         }
         ps2RadioWheelDraw(dstRect.x, dstRect.y, dstRect.width, dstRect.height); // only while open
+        ps2WeaponWheelDraw(dstRect.x, dstRect.y, dstRect.width, dstRect.height); // only while open
         if (hostSettings.showFps)
         {
             // Two different rates, and the one that matters is the game's. The
@@ -4581,7 +4594,8 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
             capturePrefix != nullptr && s_hostCaptureLeft > 0)
         {
             char path[1024];
-            std::snprintf(path, sizeof(path), "%s_%04d.png", capturePrefix, 24 - s_hostCaptureLeft);
+            static int s_captureIndex = 0; // numbered across captures, so a later one does not overwrite
+            std::snprintf(path, sizeof(path), "%s_%04d.png", capturePrefix, s_captureIndex++);
             --s_hostCaptureLeft;
             TakeScreenshot(path);
             std::cerr << "[host] captured " << path << std::endl;

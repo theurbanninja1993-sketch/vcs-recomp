@@ -142,10 +142,30 @@ struct PS2HostSettings
     bool gpsRoute = true;
     bool radioWheel = true; // hold the radio button in a vehicle for a station wheel (Gameplay Enhancements)
     float radioWheelSlowMo = 0.02f; // game speed while the wheel is open (1 = normal)
+    float weaponWheelSlowMo = 0.02f; // the same for the weapon wheel
     // The wheel's colours as 0xRRGGBB, or -1 for the game's own default
     // (LCS olive / red, VCS purple / pink).
     int radioWheelTint = -1;   // over the blurred picture
     int radioWheelAccent = -1; // the station name and the pointed-at ring
+    bool typedCheats = true;   // typing a cheat's word activates it (F2 > Cheats)
+    // Weapon wheel (Gameplay Enhancements): on foot, hold the weapon-cycle
+    // button. Icon colours as 0xRRGGBB, or -1 for the game's own; two-tone
+    // -1 = the game's default, 0 off, 1 on.
+    bool weaponWheel = true;
+    int weaponIconColour = -1;
+    int weaponIconHighlight = -1;
+    int weaponIconTwoTone = -1;
+    // 0 = the port's modern icons (weapon_icons/ beside the runner), 1 = the
+    // game's original HUD icons. A player's own icons (config/weapon_icons/)
+    // win over both.
+    int weaponIconStyle = 0;
+    // The wheels' name font: 0 = the port's modern font (name_font.png), 1 =
+    // the game's own (upscaled).
+    int nameFontStyle = 0;
+    // The mouse wheel on foot: true opens the weapon wheel (it stays up while
+    // scrolling and closes a moment after); false cycles weapons. In a
+    // vehicle it always opens the radio wheel.
+    bool scrollOpensWheel = true;
 
     bool musicStation = true;          // play the music folder as a radio station (VCS: the unused 10th station slot)
     float musicStationVolume = 0.8f;
