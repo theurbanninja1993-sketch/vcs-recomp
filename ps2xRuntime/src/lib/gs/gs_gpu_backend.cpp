@@ -162,6 +162,7 @@ GSGpuBackend::Command GSGpuBackend::makeLocked(CommandType type)
     command.type = type;
     command.payload = std::move(m_freePayloads.back());
     m_freePayloads.pop_back();
+    m_freePayloadsApprox.store(m_freePayloads.size(), std::memory_order_relaxed);
     return command;
 }
 
@@ -181,6 +182,7 @@ void GSGpuBackend::flushPendingLocked()
                     m_freePayloads.push_back(std::move(payload));
                 m_spentPayloads.clear();
             }
+            m_freePayloadsApprox.store(m_freePayloads.size(), std::memory_order_relaxed);
         }
         bool wasEmpty = false;
         {
@@ -212,6 +214,7 @@ void GSGpuBackend::flushPendingLocked()
                 m_freePayloads.push_back(std::move(payload));
             m_spentPayloads.clear();
         }
+        m_freePayloadsApprox.store(m_freePayloads.size(), std::memory_order_relaxed);
         wasEmpty = m_queue.empty();
         if (wasEmpty)
             m_queue.swap(m_pending);
@@ -367,9 +370,14 @@ void GSGpuBackend::renderLoop()
             // free on the other. They are bounded by what is in flight anyway.
             {
                 const Ps2SamplerPhase recyclePhase{"recycle"};
+                // Capped: past this many waiting for reuse the rest are
+                // freed (the pool otherwise only grew - one per command ever
+                // in flight at once, never shrinking).
+                constexpr size_t kMaxSpare = 16384;
                 for (auto &payload : spent)
-                    m_spentPayloads.push_back(std::move(payload));
-                spent.clear();
+                    if (m_spentPayloads.size() + m_freePayloadsApprox.load(std::memory_order_relaxed) < kMaxSpare)
+                        m_spentPayloads.push_back(std::move(payload));
+                spent.clear(); // the rest are freed here
             }
             m_workAvailable.wait(lock, [this]()
                                  { return m_stop || !m_queue.empty(); });
@@ -386,7 +394,10 @@ void GSGpuBackend::renderLoop()
             if (Payload *payload = command.payload.get())
             {
                 payload->call = nullptr;
-                if (payload->data.capacity() > (256u << 10))
+                // Recycled payloads keep a small buffer for the next upload; a
+                // big one is given back (it was the LCS leak: every payload
+                // kept its last image, up to 256 KB, forever).
+                if (payload->data.capacity() > (32u << 10))
                     std::vector<uint8_t>().swap(payload->data);
                 else
                     payload->data.clear();

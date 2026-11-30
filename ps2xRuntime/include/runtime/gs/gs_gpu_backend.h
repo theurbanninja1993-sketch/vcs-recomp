@@ -203,6 +203,7 @@ private:
     std::mutex m_pendingMutex;
     std::vector<Command> m_pending;
     std::vector<std::unique_ptr<Payload>> m_freePayloads; // under m_pendingMutex
+    std::atomic<size_t> m_freePayloadsApprox{0}; // its size, for the render thread's cap
     bool m_stop = false;
     std::thread m_thread;
 };
