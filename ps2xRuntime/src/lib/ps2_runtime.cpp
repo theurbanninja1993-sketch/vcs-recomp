@@ -1500,7 +1500,16 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
 
     if (header.magic != ELF_MAGIC)
     {
-        std::cerr << "Invalid ELF magic number" << std::endl;
+        // A disc image given instead of the game's program (ISO 9660: "CD001"
+        // at 0x8001): say what to run instead.
+        char iso[5] = {};
+        if (fileSize > 0x8006 && file.seekg(0x8001) && file.read(iso, 5) && std::memcmp(iso, "CD001", 5) == 0)
+            std::cerr << "This is a disc image, not the game's program: " << elfPath << "\n"
+                      << "Build the game from it first (ps2x_build --prepare --game <this image> --id <lcs|vcs>),\n"
+                      << "then start it with ps2x_build --play, or run ps2EntryRunner with the extracted\n"
+                      << "program: src/build/disc/SLUS_214.23 (LCS) or src/build/disc/SLUS_215.90 (VCS)." << std::endl;
+        else
+            std::cerr << "Invalid ELF magic number" << std::endl;
         return false;
     }
 
@@ -4408,6 +4417,20 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
                     shared = 0;
                 drawLine(s_gps2, rgba2, -1.0f);
                 drawLine(s_gps, rgba, 1.0f);
+            }
+        }
+        {
+            // The pause menu's mouse cursor (game screen units -> the picture).
+            float mx = 0.0f, my = 0.0f;
+            if (ps2PadMenuCursor(mx, my))
+            {
+                const float sx = dstRect.width / 640.0f, sy = dstRect.height / 448.0f;
+                const Vector2 tip{dstRect.x + mx * sx, dstRect.y + my * sy};
+                const float u = dstRect.height / 448.0f;
+                const Vector2 a{tip.x, tip.y}, b{tip.x, tip.y + 16.0f * u}, c{tip.x + 11.0f * u, tip.y + 11.0f * u};
+                DrawTriangle(Vector2{a.x - 1.5f * u, a.y - 2.5f * u}, Vector2{b.x - 1.5f * u, b.y + 2.0f * u},
+                             Vector2{c.x + 2.5f * u, c.y + 1.0f * u}, Color{0, 0, 0, 220});
+                DrawTriangle(a, b, c, Color{255, 255, 255, 245});
             }
         }
         ps2RadioWheelDraw(dstRect.x, dstRect.y, dstRect.width, dstRect.height); // only while open
