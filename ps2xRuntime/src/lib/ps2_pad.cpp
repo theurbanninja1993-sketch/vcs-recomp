@@ -63,6 +63,32 @@ static std::atomic<float> g_radioWheelMouseX{0.0f}, g_radioWheelMouseY{0.0f};
 Ps2MapMouseHook g_ps2MapMouseHook = nullptr;
 void ps2SetMapMouseHook(Ps2MapMouseHook hook) { g_ps2MapMouseHook = hook; }
 static std::atomic<int> g_mapTargetPulse{0};
+// Presses a game override asks for (ps2PadInjectPress): frames left per PS2
+// button bit (Select .. Square), sent while the game's menus are up.
+static std::atomic<int> g_injectFrames[16];
+void ps2PadInjectPress(int ps2ButtonBit, int frames)
+{
+    if (ps2ButtonBit >= 0 && ps2ButtonBit < 16)
+        g_injectFrames[ps2ButtonBit].store(frames, std::memory_order_relaxed);
+}
+static std::atomic<bool> g_menuCursorShown{false};
+static std::atomic<float> g_menuCursorX{0.0f}, g_menuCursorY{0.0f};
+static std::atomic<double> g_menuCursorAt{0.0};
+void ps2PadSetMenuCursor(bool shown, float x, float y)
+{
+    g_menuCursorAt.store(GetTime(), std::memory_order_relaxed);
+    g_menuCursorX.store(x, std::memory_order_relaxed);
+    g_menuCursorY.store(y, std::memory_order_relaxed);
+    g_menuCursorShown.store(shown, std::memory_order_relaxed);
+}
+bool ps2PadMenuCursor(float &x, float &y)
+{
+    x = g_menuCursorX.load(std::memory_order_relaxed);
+    y = g_menuCursorY.load(std::memory_order_relaxed);
+    // Only while the hook keeps it up to date (it stops when the menu closes
+    // or the mouse is released).
+    return g_menuCursorShown.load(std::memory_order_relaxed) && GetTime() - g_menuCursorAt.load() < 0.25;
+}
 static std::atomic<bool> g_padDirectionHeld{false};
 bool ps2PadDirectionHeld() { return g_padDirectionHeld.load(std::memory_order_relaxed); } // frames of the map's "target" button (Square) to send
 static std::atomic<float> g_weaponWheelMouseX{0.0f}, g_weaponWheelMouseY{0.0f};
@@ -1175,8 +1201,10 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             if (held(pc::MapTarget))
                 press(Square); // the map's Target On/Off
         }
+        // Esc: in the game's menus it is Back (out of a page, then out of the
+        // menu), elsewhere it opens the pause menu.
         if (held(pc::Pause))
-            press(Start);
+            press(inMenu ? Triangle : Start);
         // Cutscene skip: Cross, but only while a cutscene plays (when the
         // probe is wired), so it cannot fire during normal gameplay.
         const bool cutscene =
@@ -1210,6 +1238,13 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             g_mapTargetPulse.fetch_sub(1, std::memory_order_relaxed);
             press(Square); // the map's "target" (place / remove the marker)
         }
+        if (inMenu)
+            for (int bit = 0; bit < 16; ++bit)
+                if (g_injectFrames[bit].load(std::memory_order_relaxed) > 0)
+                {
+                    g_injectFrames[bit].fetch_sub(1, std::memory_order_relaxed);
+                    press(bit);
+                }
         if (inMenu)
         {
             int zoom = m_wheelSteps.exchange(0, std::memory_order_relaxed);
@@ -1602,11 +1637,7 @@ void PSPadBackend::updateHostInput()
         const float toGame = 448.0f / static_cast<float>(std::max(1, GetScreenHeight()));
         const bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
         if (g_ps2MapMouseHook(delta.x * toGame, delta.y * toGame, click))
-        {
-            if (click)
-                g_mapTargetPulse.store(4, std::memory_order_relaxed);
-            return;
-        }
+            return; // the hook presses what a click means (ps2PadInjectPress)
     }
     // The wheels take the mouse while open (the camera holds).
     if (ps2WeaponWheelOpen())

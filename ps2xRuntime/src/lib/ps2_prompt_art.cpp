@@ -138,6 +138,7 @@ namespace
             case 6: return MenuDown;
             case 7: return MenuLeft;
             case 5: return MenuRight;
+            case 15: return MapTarget; // Square: Target On/Off on the map
             default: break;
             }
         }
@@ -656,6 +657,9 @@ bool ps2PromptArtRefreshIfNeeded()
                 return makeKeycap("MOUSE WHEEL", size, font);
             if (ps2Button == 11)
                 return GenImageColor(size, size, BLANK);
+            // The map target: the mouse's left button (Space works too).
+            if (ps2Button == 15 && ps2controls::currentContext() == ps2controls::Menus)
+                return makeKeycap("LMB", size, font);
             return makeKeycap(bindingLabel(keyboardActionFor(ps2Button)), size, font);
         }
         const int host = hostButtonForPs2(ps2Button, context);

@@ -162,3 +162,10 @@ using Ps2MapMouseHook = bool (*)(float dx, float dy, bool click);
 void ps2SetMapMouseHook(Ps2MapMouseHook hook);
 // Whether the game's D-pad or left stick is being pushed (last pad read).
 bool ps2PadDirectionHeld();
+// A game override's request to press a PS2 button (bit: Select 0 .. Square
+// 15) for that many pad reads, while the game's menus are up.
+void ps2PadInjectPress(int ps2ButtonBit, int frames);
+// The menu mouse cursor (game screen units, 640 x 448): set by a game
+// override, drawn by the runtime over the picture.
+void ps2PadSetMenuCursor(bool shown, float x, float y);
+bool ps2PadMenuCursor(float &x, float &y);

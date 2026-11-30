@@ -5297,6 +5297,8 @@ namespace
         *ctx = saved;
     }
 
+    std::atomic<uint8_t *> g_lcsRdram{nullptr}; // set each frame (lcsWeaponWheelFrame)
+
     // ---- Pause map: mouse and faster scrolling (LCS) -----------------------
     // The pause map scrolls under a fixed crosshair: its offset is the floats
     // at 0x634AA4 (x, +right) and 0x634AA0 (y, -down), in screen units; the
@@ -5309,12 +5311,75 @@ namespace
     {
         return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
-    bool lcsMapMouseHook(float dx, float dy, bool)
+    // The pause menu with the mouse (window thread, every pad read while the
+    // mouse is captured). Tab: word 0x634610 (0 = no menu; 1 Map, 2 Brief, 3
+    // Game, 4 Stats on the top row, 5 Controls, 6 Audio, 7 Display below;
+    // Right cycles within a row, Down / Up change row). Interactive map:
+    // byte 0x634BC4. The tab bar's boxes are measured from the menu (game
+    // screen units, 640 x 448).
+    struct LcsTabBox { int tab; float x0, x1, y0, y1; };
+    const LcsTabBox kLcsTabs[] = {
+        {1, 193, 239, 382, 407}, {2, 239, 305, 382, 407}, {3, 305, 363, 382, 407}, {4, 363, 427, 382, 407},
+        {5, 197, 287, 407, 432}, {6, 287, 347, 407, 432}, {7, 347, 427, 407, 432}};
+    float g_lcsCursorX = 320.0f, g_lcsCursorY = 224.0f;
+    int g_lcsTargetTab = 0;
+    int64_t g_lcsNextNavMs = 0;
+    bool lcsMapMouseHook(float dx, float dy, bool click)
     {
-        if (lcsNowMs() - g_lcsMapDrawnAtMs.load() > 150)
+        const uint8_t *rdram = g_lcsRdram.load(std::memory_order_acquire);
+        // Only while the pause menu is up (its own flag: the tab word keeps
+        // its value after the menu closes).
+        const uint32_t tab =
+            rdram != nullptr && rdram[0x003D9CB4u] != 0u ? vcsRead32(rdram, 0x00634610u) : 0u;
+        if (rdram == nullptr || tab < 1u || tab > 7u)
+        {
+            ps2PadSetMenuCursor(false, 0.0f, 0.0f);
+            g_lcsTargetTab = 0;
             return false;
-        g_lcsMapMouseX.store(g_lcsMapMouseX.load() + dx);
-        g_lcsMapMouseY.store(g_lcsMapMouseY.load() + dy);
+        }
+        const bool interactive = tab == 1u && rdram[0x00634BC4u] != 0u;
+        if (interactive && lcsNowMs() - g_lcsMapDrawnAtMs.load() < 150)
+        {
+            // The map follows the mouse; a click places the target (Square).
+            ps2PadSetMenuCursor(false, 0.0f, 0.0f);
+            g_lcsMapMouseX.store(g_lcsMapMouseX.load() + dx);
+            g_lcsMapMouseY.store(g_lcsMapMouseY.load() + dy);
+            if (click)
+                ps2PadInjectPress(15, 4); // Square: the target
+            if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT))
+                ps2PadInjectPress(12, 4); // Triangle: the legend on / off
+            return true;
+        }
+        g_lcsCursorX = std::clamp(g_lcsCursorX + dx, 0.0f, 639.0f);
+        g_lcsCursorY = std::clamp(g_lcsCursorY + dy, 0.0f, 447.0f);
+        ps2PadSetMenuCursor(true, g_lcsCursorX, g_lcsCursorY);
+        if (click)
+        {
+            bool onTab = false;
+            for (const LcsTabBox &b : kLcsTabs)
+                if (g_lcsCursorX >= b.x0 && g_lcsCursorX < b.x1 && g_lcsCursorY >= b.y0 && g_lcsCursorY < b.y1)
+                {
+                    g_lcsTargetTab = b.tab;
+                    onTab = true;
+                }
+            // A click on the page (not the tab bar) enters it, as Enter does:
+            // the map's interactive mode, Game's list, Audio's / Display's rows.
+            if (!onTab && g_lcsCursorY < 370.0f)
+                ps2PadInjectPress(14, 4);
+        }
+        // A clicked tab: selected at once (the game's tab word), then entered
+        // as Enter would (Cross) once the menu shows it.
+        if (g_lcsTargetTab != 0)
+        {
+            if (static_cast<int>(tab) != g_lcsTargetTab)
+            {
+                const uint32_t want = static_cast<uint32_t>(g_lcsTargetTab);
+                std::memcpy(const_cast<uint8_t *>(rdram) + 0x00634610u, &want, 4);
+                g_lcsNextNavMs = lcsNowMs() + 80;
+            }
+            else
+                g_lcsTargetTab = 0; // shown; a click on the page enters it
+        }
         return true;
     }
     void lcsMapFrame(uint8_t *rdram)
@@ -6444,7 +6509,6 @@ namespace
     // +8, total +0xC), the current slot the byte at +0x6B8. Choosing a slot
     // writes the player's selected slot, +0xB64: the byte the game's weapon
     // switch (0x34BE08) writes as VCS's (0x237048) writes +0xCC8.
-    std::atomic<uint8_t *> g_lcsRdram{nullptr};
     constexpr uint32_t kLcsPedWeapons = 0x594u, kLcsPedCurrentSlot = 0x6B8u, kLcsPedSelectedSlot = 0xB64u;
 
     const char *lcsWeaponName(int type)
