@@ -153,3 +153,12 @@ private:
 };
 
 #endif
+
+// Window thread: a game override's pause-map mouse handler. Called with mouse
+// motion (in the game's 640x448 screen units) and whether the left button was
+// clicked, while the mouse is captured; it returns true when the map is open
+// and it took them (a click then presses the map's target button, Square).
+using Ps2MapMouseHook = bool (*)(float dx, float dy, bool click);
+void ps2SetMapMouseHook(Ps2MapMouseHook hook);
+// Whether the game's D-pad or left stick is being pushed (last pad read).
+bool ps2PadDirectionHeld();

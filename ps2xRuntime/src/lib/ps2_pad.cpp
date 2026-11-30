@@ -58,6 +58,13 @@ extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 // Mouse motion while the radio wheel is open (it points at a station then,
 // instead of turning the camera); read by readState.
 static std::atomic<float> g_radioWheelMouseX{0.0f}, g_radioWheelMouseY{0.0f};
+// A game override's pause-map mouse handler (ps2_pad.h): motion in the game's
+// 640x448 screen units and left clicks; true = it took the mouse this frame.
+Ps2MapMouseHook g_ps2MapMouseHook = nullptr;
+void ps2SetMapMouseHook(Ps2MapMouseHook hook) { g_ps2MapMouseHook = hook; }
+static std::atomic<int> g_mapTargetPulse{0};
+static std::atomic<bool> g_padDirectionHeld{false};
+bool ps2PadDirectionHeld() { return g_padDirectionHeld.load(std::memory_order_relaxed); } // frames of the map's "target" button (Square) to send
 static std::atomic<float> g_weaponWheelMouseX{0.0f}, g_weaponWheelMouseY{0.0f};
     // Mouse-wheel notches for the wheels (+ clockwise), from the keyboard path.
     std::atomic<int> g_wheelScrollPending{0};
@@ -1198,6 +1205,11 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         // game's menus the wheel zooms the map (R1 in, L1 out); navigation is
         // the menu keys above (arrows plus WASD).
         float moveX = 0.0f, moveY = 0.0f;
+        if (inMenu && g_mapTargetPulse.load(std::memory_order_relaxed) > 0)
+        {
+            g_mapTargetPulse.fetch_sub(1, std::memory_order_relaxed);
+            press(Square); // the map's "target" (place / remove the marker)
+        }
         if (inMenu)
         {
             int zoom = m_wheelSteps.exchange(0, std::memory_order_relaxed);
@@ -1395,6 +1407,13 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     }
     m_freeAimHeld.store(freeAimHeld, std::memory_order_relaxed);
     m_movingInput.store(moving, std::memory_order_relaxed);
+    {
+        // Whether the player is scrolling with the D-pad / left stick (bits 4-7
+        // pressed are active-low; sticks off centre), for the map speed-up.
+        const bool dpad = (btns & 0x00F0u) != 0x00F0u;
+        const bool stick = std::abs(static_cast<int>(data[6]) - 128) > 40 || std::abs(static_cast<int>(data[7]) - 128) > 40;
+        g_padDirectionHeld.store(dpad || stick, std::memory_order_relaxed);
+    }
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);
     // Analog pressure, by PS2 button bit, for readPadPortData to pick up.
@@ -1576,6 +1595,19 @@ void PSPadBackend::updateHostInput()
     const float radiansPerPixel = 0.001f * settings.mouseSensitivity;
     const float pitchSign = settings.mouseInvertY ? -1.0f : 1.0f;
     const Vector2 delta = GetMouseDelta();
+    // The pause map (a game override says when it is open) takes the mouse:
+    // the map follows it and a left click places the map target.
+    if (g_ps2MapMouseHook != nullptr)
+    {
+        const float toGame = 448.0f / static_cast<float>(std::max(1, GetScreenHeight()));
+        const bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+        if (g_ps2MapMouseHook(delta.x * toGame, delta.y * toGame, click))
+        {
+            if (click)
+                g_mapTargetPulse.store(4, std::memory_order_relaxed);
+            return;
+        }
+    }
     // The wheels take the mouse while open (the camera holds).
     if (ps2WeaponWheelOpen())
     {

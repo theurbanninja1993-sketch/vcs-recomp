@@ -166,6 +166,14 @@ struct PS2HostSettings
     // scrolling and closes a moment after); false cycles weapons. In a
     // vehicle it always opens the radio wheel.
     bool scrollOpensWheel = true;
+    // Save to slot 1 ("Autosave") after each mission pass (LCS; VCS to come).
+    bool autosave = true;
+    // GPS line colours (0xRRGGBB, -1 = the game's: the mission line LCS red /
+    // VCS pink, the map-target line the wheel background tint).
+    int gpsColour = -1;
+    int gpsTargetColour = -1;
+    // Pause map: how much faster than the game the keys / stick scroll it.
+    float mapScrollSpeed = 3.0f;
 
     bool musicStation = true;          // play the music folder as a radio station (VCS: the unused 10th station slot)
     float musicStationVolume = 0.8f;

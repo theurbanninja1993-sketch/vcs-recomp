@@ -52,6 +52,13 @@ rotation, crash report in the .log) for LCS and VCS; Windows not yet run (the
 owner's laptop build was in progress) - a hotfix release if it fails.
 Owner 2026-11-28: logs work on Windows (RecompLauncher build of v0.1.13).
 `stories` itself is NOT pushed.
+PUBLISHED 2026-11-29 (owner OK): v0.1.14 (Latest) in lcs-recomp and vcs-recomp
+- the RecompLauncher update fix only: same game source as v0.1.13 (branch
+`release-v0.1.14`, tag `stories-v0.1.14`, pushed to the vcs remote) with the
+new ps2x_build (ps2x-launcher 0b07d37, local): Play rebuilds when the game is
+the placeholder an update leaves, or was built from other source. Tested on a
+copy of the owner's VCS RecompLauncher install (rebuilt, then started).
+Windows not run.
 
 ## 2026-11-26 (Claude): radio wheel (CLAIM: `ps2xRuntime/src/lib/ps2_pad.cpp` radio/L1 input, `ps2_runtime.cpp` overlay draw, `game_overrides.cpp` radio sections (LCS and VCS), `ps2_host_settings.{h,cpp}` + `ps2_debug_panel.cpp` for a radio_wheel setting; 2026-11-27 also trace-only additions in `Kernel/Stubs/Helpers/Support.h` and `ps2xIOP/src/emulator/imports/iop_cdvd.cpp` (PS2X_CD_READ_TRACE); 2026-11-27 also `ps2_radio_wheel.{h,cpp}`, new `ps2_stories_xtx.{h,cpp}`, `build.sh` custom-logo copy, `games/{lcs,vcs}/custom_logo.png`)
 

@@ -41,6 +41,10 @@ void ps2AchievementsFrame(uint8_t *rdram);
 
 // The unlock banner, drawn over the game. Does nothing when nothing is showing.
 void ps2AchievementsDrawOverlay();
+// Any thread: a short notice banner (heading + one line), in the achievement
+// banner's style, for the port's own messages to the player (drawn by
+// ps2AchievementsDrawOverlay for `seconds`).
+void ps2ShowNotice(const std::string &heading, const std::string &body, double seconds = 5.0);
 
 // The set, for the panel to list. Cheap enough to call every frame the panel is
 // open, and it is the only thing the panel needs from here.

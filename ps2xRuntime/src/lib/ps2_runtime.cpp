@@ -4253,6 +4253,15 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
                 s_hostCaptureLeft = 24;
             // PS2X_HOST_CAPTURE_VSYNC=<vsync>: the same by the game's vsync count.
             static const char *s_captureVsync = std::getenv("PS2X_HOST_CAPTURE_VSYNC");
+            // PS2X_RAM_DUMP_VSYNC=<vsync>[,...]: an EE RAM snapshot (as F8) at each.
+            static const char *s_dumpNext = std::getenv("PS2X_RAM_DUMP_VSYNC");
+            if (s_dumpNext != nullptr && *s_dumpNext != '\0' &&
+                m_memory.gs().vsyncTick.load(std::memory_order_relaxed) >= std::strtoull(s_dumpNext, nullptr, 10))
+            {
+                const char *comma = std::strchr(s_dumpNext, ',');
+                s_dumpNext = comma ? comma + 1 : "";
+                g_ps2DumpRamRequest.store(true, std::memory_order_relaxed);
+            }
             // A list ("9600,9800") captures at each.
             static const char *s_vsyncNext = s_captureVsync;
             if (s_vsyncNext != nullptr && *s_vsyncNext != '\0' &&
@@ -4344,11 +4353,12 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         {
             // GPS route (LCS, PS2X_GPS_TARGET): points in the game's HUD space
             // (480x272), clipped to the radar circle, over the picture.
-            bool ps2GpsOverlay(std::vector<std::array<float, 3>> & points, float circle[3], uint8_t color[4]);
-            static std::vector<std::array<float, 3>> s_gps;
+            bool ps2GpsOverlay(std::vector<std::array<float, 3>> & points, float circle[3], uint8_t color[4],
+                               std::vector<std::array<float, 3>> & points2, uint8_t color2[4]);
+            static std::vector<std::array<float, 3>> s_gps, s_gps2;
             float circle[3];
-            uint8_t rgba[4];
-            if (!ps2RadioWheelOpen() && !ps2WeaponWheelOpen() && ps2GpsOverlay(s_gps, circle, rgba)) // under the wheel's blur: hidden
+            uint8_t rgba[4], rgba2[4];
+            if (!ps2RadioWheelOpen() && !ps2WeaponWheelOpen() && ps2GpsOverlay(s_gps, circle, rgba, s_gps2, rgba2)) // under the wheel's blur: hidden
             {
                 // Already clipped to the radar (in the game's radar space).
                 const float sx = dstRect.width / 480.0f, sy = dstRect.height / 272.0f;
@@ -4358,18 +4368,46 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
                 // At least the old thin line; as wide as the road (its lanes,
                 // p[2] in HUD units) where that is wider.
                 const float minThick = std::max(2.0f, dstRect.height / 180.0f);
-                const Color col{rgba[0], rgba[1], rgba[2], rgba[3]};
-                for (size_t i = 1; i < s_gps.size(); ++i)
-                    if (ok(s_gps[i - 1]) && ok(s_gps[i]))
+                // Where both routes run the same way (the same leading points)
+                // each takes half the road, side by side; past the split each
+                // is full width.
+                size_t shared = 0;
+                while (shared < s_gps.size() && shared < s_gps2.size() && ok(s_gps[shared]) && ok(s_gps2[shared]) &&
+                       std::fabs(s_gps[shared][0] - s_gps2[shared][0]) < 0.6f &&
+                       std::fabs(s_gps[shared][1] - s_gps2[shared][1]) < 0.6f)
+                    ++shared;
+                const auto drawLine = [&](const std::vector<std::array<float, 3>> &line, const uint8_t *c, float side)
+                {
+                    const Color col{c[0], c[1], c[2], c[3]};
+                    for (size_t i = 1; i < line.size(); ++i)
                     {
-                        const float thick = std::max(minThick, s_gps[i][2] * sy);
-                        DrawLineEx(at(s_gps[i - 1]), at(s_gps[i]), thick, col);
-                        if (i + 1 < s_gps.size() && ok(s_gps[i + 1]))
+                        if (!ok(line[i - 1]) || !ok(line[i]))
+                            continue;
+                        float thick = std::max(minThick, line[i][2] * sy);
+                        Vector2 a = at(line[i - 1]), b = at(line[i]);
+                        const bool half = i < shared;
+                        if (half)
                         {
-                            const float next = std::max(minThick, s_gps[i + 1][2] * sy);
-                            DrawCircleV(at(s_gps[i]), std::min(thick, next) * 0.5f, col); // round joint
+                            // Shift to one side by a quarter of the road.
+                            const float dx = b.x - a.x, dy = b.y - a.y, len = std::max(0.001f, std::hypot(dx, dy));
+                            const float ox = -dy / len * thick * 0.25f * side, oy = dx / len * thick * 0.25f * side;
+                            a = Vector2{a.x + ox, a.y + oy};
+                            b = Vector2{b.x + ox, b.y + oy};
+                            thick *= 0.5f;
+                        }
+                        DrawLineEx(a, b, thick, col);
+                        if (!half && i + 1 < line.size() && ok(line[i + 1]))
+                        {
+                            const float next = std::max(minThick, line[i + 1][2] * sy);
+                            DrawCircleV(b, std::min(thick, next) * 0.5f, col); // round joint
                         }
                     }
+                };
+                const bool both = s_gps.size() >= 2u && s_gps2.size() >= 2u;
+                if (!both)
+                    shared = 0;
+                drawLine(s_gps2, rgba2, -1.0f);
+                drawLine(s_gps, rgba, 1.0f);
             }
         }
         ps2RadioWheelDraw(dstRect.x, dstRect.y, dstRect.width, dstRect.height); // only while open

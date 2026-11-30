@@ -1,5 +1,7 @@
 #include "Common.h"
 #include "MemoryCard.h"
+#include <atomic>
+#include <mutex>
 
 namespace ps2_stubs
 {
@@ -995,12 +997,56 @@ RUNTIME_LOG("[MC] GetDir port=" << port << " '" << rawPath
         setReturnS32(ctx, 0);
     }
 
+    std::atomic<McWriteGuard> g_mcWriteGuard{nullptr};
+    void setMemoryCardWriteGuard(McWriteGuard guard)
+    {
+        g_mcWriteGuard.store(guard);
+    }
+
+    std::mutex g_mcLastReadMutex;
+    std::string g_mcLastRead;
+    uint32_t g_mcLastReadSerial = 0;
+    std::string memoryCardLastRead(uint32_t *serial)
+    {
+        std::lock_guard<std::mutex> lock(g_mcLastReadMutex);
+        if (serial != nullptr)
+            *serial = g_mcLastReadSerial;
+        return g_mcLastRead;
+    }
+
     void sceMcOpen(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const int32_t port = static_cast<int32_t>(getRegU32(ctx, 4));
         const int32_t slot = static_cast<int32_t>(getRegU32(ctx, 5));
         const std::string path = readPs2CStringBounded(rdram, getRegU32(ctx, 6), kMcMaxPathLen);
         const uint32_t flags = getRegU32(ctx, 7);
+        // PS2X_MC_TRACE=1 (research: autosave): each open with its mode and
+        // the guest code that asked.
+        static const bool s_trace = std::getenv("PS2X_MC_TRACE") != nullptr;
+        if (s_trace)
+        {
+            // The callers above: stack words that are return addresses (the
+            // instruction two before them is a jal).
+            std::string chain;
+            const uint32_t sp = getRegU32(ctx, 29);
+            int found = 0;
+            for (uint32_t at = sp; at < sp + 0x800u && at + 4u <= PS2_RAM_SIZE && found < 10; at += 4u)
+            {
+                uint32_t v = 0, insn = 0;
+                std::memcpy(&v, rdram + at, 4);
+                if (v < 0x00100008u || v >= 0x00400000u || (v & 3u) != 0u)
+                    continue;
+                std::memcpy(&insn, rdram + v - 8u, 4);
+                if ((insn >> 26) != 3u)
+                    continue;
+                char text[32];
+                std::snprintf(text, sizeof(text), " 0x%x", v);
+                chain += text;
+                ++found;
+            }
+            std::fprintf(stderr, "[mc] open %d:%d \"%s\" flags 0x%x ra 0x%x callers%s\n", port, slot, path.c_str(),
+                         flags, getRegU32(ctx, 31), chain.c_str());
+        }
 
         int32_t result = kMcResultNoEntry;
         {
@@ -1026,6 +1072,22 @@ RUNTIME_LOG("[MC] GetDir port=" << port << " '" << rawPath
                     else if (exists && std::filesystem::is_directory(hostPath, ec))
                     {
                         result = kMcResultDeniedPermit;
+                    }
+                    else if (McWriteGuard guard = g_mcWriteGuard.load();
+                             guard != nullptr && ((flags & PS2_FIO_O_WRONLY) != 0u || (flags & PS2_FIO_O_CREAT) != 0u) &&
+                             !guard(guestPath))
+                    {
+                        result = kMcResultDeniedPermit;
+                    }
+                    else if (exists && (flags & (PS2_FIO_O_WRONLY | PS2_FIO_O_CREAT)) == 0u &&
+                             [&]
+                             {
+                                 std::lock_guard<std::mutex> lock(g_mcLastReadMutex);
+                                 g_mcLastRead = guestPath;
+                                 ++g_mcLastReadSerial;
+                                 return false; // only noted; the open goes on below
+                             }())
+                    {
                     }
                     else if (!exists && !create)
                     {
@@ -1054,6 +1116,8 @@ RUNTIME_LOG("[MC] GetDir port=" << port << " '" << rawPath
                 }
             }
             setMcCommandResultLocked(kMcCmdOpen, result);
+            if (s_trace)
+                std::fprintf(stderr, "[mc] open result %d\n", result);
         }
         setReturnS32(ctx, 0);
     }
@@ -1285,6 +1349,8 @@ RUNTIME_LOG("[MC] GetDir port=" << port << " '" << rawPath
         const uint32_t srcAddr = getRegU32(ctx, 5);
         const int32_t size = static_cast<int32_t>(getRegU32(ctx, 6));
         const uint8_t *src = (size > 0) ? getConstMemPtr(rdram, srcAddr) : nullptr;
+        if (std::getenv("PS2X_MC_TRACE") != nullptr)
+            std::fprintf(stderr, "[mc] write fd %d size %d ra 0x%x\n", fd, size, getRegU32(ctx, 31));
 
         int32_t result = kMcResultNoEntry;
         {

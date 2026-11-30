@@ -3230,8 +3230,50 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
 
                 ImGui::SeparatorText("Navigation");
                 changed |= ImGui::Checkbox("GPS route", &settings.gpsRoute);
+                {
+                    // The two line colours; Default = the game's (mission: the
+                    // wheel's ring colour, map target: its background tint).
+                    int defaultTint = 0, defaultAccent = 0;
+                    if (ps2RadioWheelDefaultColours(defaultTint, defaultAccent))
+                    {
+                        auto gpsRow = [&](const char *label, const char *resetId, int &setting, int fallback)
+                        {
+                            const int value = setting >= 0 ? setting : fallback;
+                            float rgb[3] = {((value >> 16) & 0xFF) / 255.0f, ((value >> 8) & 0xFF) / 255.0f,
+                                            (value & 0xFF) / 255.0f};
+                            if (ImGui::ColorEdit3(label, rgb))
+                            {
+                                setting = (static_cast<int>(std::lround(rgb[0] * 255.0f)) << 16) |
+                                          (static_cast<int>(std::lround(rgb[1] * 255.0f)) << 8) |
+                                          static_cast<int>(std::lround(rgb[2] * 255.0f));
+                                changed = true;
+                            }
+                            ImGui::SameLine();
+                            ImGui::BeginDisabled(setting < 0);
+                            if (ImGui::Button(resetId))
+                            {
+                                setting = -1;
+                                changed = true;
+                            }
+                            ImGui::EndDisabled();
+                        };
+                        gpsRow("Mission route colour", "Default##gps-mission", settings.gpsColour, defaultAccent);
+                        gpsRow("Map target route colour", "Default##gps-target", settings.gpsTargetColour, defaultTint);
+                        ImGui::TextDisabled("Both routes show at once; where they share a road each takes half its width.\n"
+                                            "The map target is the marker you place on the pause map (Enter, then Space).");
+                        if (ImGui::SliderFloat("Map scroll speed", &settings.mapScrollSpeed, 1.0f, 8.0f, "%.1fx"))
+                            changed = true;
+                        ImGui::TextDisabled("Pause map, keys and stick (1.0x = the game's). With the mouse captured the\n"
+                                            "map follows the mouse and a left click places the target.");
+                    }
+                }
                 ImGui::TextDisabled("In a vehicle, the radar shows the road route to the mission marker.");
 
+                ImGui::SeparatorText("Saving");
+                changed |= ImGui::Checkbox("Autosave after missions", &settings.autosave);
+                ImGui::TextDisabled("Saves to slot 1 (\"Autosave\") a few seconds after each mission passed; slot 1 is\n"
+                                    "then for autosaves only. A save of yours already in slot 1 is moved to the\n"
+                                    "first free slot (and backed up). Off: slot 1 is a normal slot again.");
                 ImGui::SeparatorText("Radio");
                 changed |= ImGui::Checkbox("Radio wheel", &settings.radioWheel);
                 ImGui::TextDisabled("In a vehicle, hold the radio button (L1) to pick a station from a wheel\n"

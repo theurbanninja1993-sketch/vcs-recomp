@@ -31,6 +31,7 @@
 // on. A block with no trigger is listed but never unlocks - which is how the set
 // keeps its shape while an address is still being hunted.
 
+#include <mutex>
 #include "runtime/ps2_achievements.h"
 
 #include "runtime/ps2_platform.h"
@@ -587,8 +588,59 @@ std::vector<Ps2AchievementView> ps2AchievementsView()
     return view;
 }
 
+namespace
+{
+    std::mutex g_noticeMutex;
+    std::string g_noticeHeading, g_noticeBody;
+    double g_noticeUntil = 0.0, g_noticeSeconds = 0.0;
+    bool g_noticeNew = false;
+}
+
+void ps2ShowNotice(const std::string &heading, const std::string &body, double seconds)
+{
+    std::lock_guard<std::mutex> lock(g_noticeMutex);
+    g_noticeHeading = heading;
+    g_noticeBody = body;
+    g_noticeSeconds = seconds;
+    g_noticeNew = true; // timed from its first draw (GetTime is the window thread's)
+}
+
+static void drawNotice()
+{
+    std::string heading, body;
+    double until = 0.0, seconds = 0.0;
+    {
+        std::lock_guard<std::mutex> lock(g_noticeMutex);
+        if (g_noticeNew)
+        {
+            g_noticeNew = false;
+            g_noticeUntil = GetTime() + g_noticeSeconds;
+        }
+        heading = g_noticeHeading;
+        body = g_noticeBody;
+        until = g_noticeUntil;
+        seconds = g_noticeSeconds;
+    }
+    const double left = until - GetTime();
+    if (left <= 0.0 || body.empty())
+        return;
+    const float alpha = static_cast<float>(std::min(1.0, std::min(left, seconds - left + 0.25) / 0.5));
+    const int headingWidth = MeasureText(heading.c_str(), 18);
+    const int bodyWidth = MeasureText(body.c_str(), 24);
+    const int boxWidth = std::max(headingWidth, bodyWidth) + 48;
+    const int x = (GetScreenWidth() - boxWidth) / 2;
+    const int y = GetScreenHeight() / 2 - 39;
+    DrawRectangleRounded(Rectangle{static_cast<float>(x), static_cast<float>(y), static_cast<float>(boxWidth), 78.0f},
+                         0.18f, 6, Color{12, 14, 20, static_cast<unsigned char>(230 * alpha)});
+    DrawText(heading.c_str(), x + (boxWidth - headingWidth) / 2, y + 12, 18,
+             Color{240, 200, 90, static_cast<unsigned char>(255 * alpha)});
+    DrawText(body.c_str(), x + (boxWidth - bodyWidth) / 2, y + 38, 24,
+             Color{236, 240, 248, static_cast<unsigned char>(255 * alpha)});
+}
+
 void ps2AchievementsDrawOverlay()
 {
+    drawNotice();
     if (s_toasts.empty())
         return;
 

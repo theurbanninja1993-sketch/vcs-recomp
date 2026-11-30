@@ -10,6 +10,14 @@
 
 namespace ps2_stubs
 {
+    // A game override's veto on opening a card file for writing (guest path,
+    // e.g. "/BASLUS-21423GTA30001/1: Home"): false refuses it (the game sees a
+    // permission error). Used to keep a reserved save slot for the port.
+    using McWriteGuard = bool (*)(const std::string &guestPath);
+    void setMemoryCardWriteGuard(McWriteGuard guard);
+    // The guest path of the last card file opened for reading (a save being
+    // loaded), and a counter that changes with each such open.
+    std::string memoryCardLastRead(uint32_t *serial = nullptr);
 
     struct MemoryCardDebugOpenFile
     {

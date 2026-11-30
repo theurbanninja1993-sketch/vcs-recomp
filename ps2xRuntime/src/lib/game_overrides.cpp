@@ -18,6 +18,8 @@ void ps2InterpEvent(char event); // gs_frontend.cpp
 #include "ps2_runtime_calls.h"
 #include "ps2_stubs.h"
 #include "Kernel/Stubs/MPEG.h"
+#include "Kernel/Stubs/MemoryCard.h"
+#include "runtime/ps2_achievements.h"
 #include "ps2_syscalls.h"
 #include "ps2_log.h"
 #include "runtime/ps2_camera.h"
@@ -26,6 +28,7 @@ void ps2InterpEvent(char event); // gs_frontend.cpp
 #include "runtime/ps2_pad.h"
 #include "runtime/gs/gs_gpu_backend.h"
 #include <algorithm>
+#include <fstream>
 #include <thread>
 #include <cmath>
 #include <array>
@@ -3207,11 +3210,17 @@ namespace
         std::vector<std::array<float, 3>> points; // x, y, line width (HUD units)
         float circle[3] = {};
         uint8_t color[4] = {219, 36, 38, 255}; // per game: LCS red, from the LCS logo (VCS: pink)
+        std::vector<std::array<float, 3>> points2; // the map-target route, as points
+        uint8_t color2[4] = {112, 99, 51, 255};
         std::chrono::steady_clock::time_point stamp{};
     };
     std::mutex g_gpsOverlayMutex;
     GpsOverlay g_gpsOverlay;        // what the host draws now (delayed, see lcsHudDrawGps)
+    // When the game last drew its HUD: pausing (or any menu) stops it, and
+    // the line goes with it within a quarter second.
+    std::chrono::steady_clock::time_point g_gpsHudDrawnAt{};
     bool g_gpsOverlayHidden = false; // ... and whether the radar is flashed off then
+    bool g_gpsRouteMarker = false; // which route lcsBlipPosition picks blips for (see lcsGpsRoute)
     struct LcsGps
     {
         bool parsed = false, envTarget = false, relative = false;
@@ -3309,6 +3318,8 @@ namespace
             // vehicle at +0x480 when 0x219D50 says they are in one: read
             // here as a vehicle pointer there), objects 0x471818 with
             // *(0x487AA4); position at entity+0x30.
+            if (g_gpsRouteMarker)
+                return false; // VCS's map target is not mapped yet
             uint32_t radar = 0;
             std::memcpy(&radar, rdram + 0x0048F548u, 4);
             if (radar == 0u || radar >= PS2_RAM_SIZE - 0x1000u)
@@ -3354,7 +3365,10 @@ namespace
         int16_t display = 0, sprite = 0;
         std::memcpy(&display, e + 0x3E, 2);
         std::memcpy(&sprite, e + 0x40, 2);
-        if (e[0x33] == 0u || e[0x42] != 0u || (display != 2 && display != 3) || sprite != 0)
+        // Mission markers are plain (sprite 0); the player's map target is the
+        // coordinate blip with sprite 0x31 ("Player Target", LCS).
+        if (e[0x33] == 0u || e[0x42] != 0u || (display != 2 && display != 3) ||
+            sprite != (g_gpsRouteMarker ? 0x31 : 0))
             return false;
         uint32_t type = 0, handle = 0;
         std::memcpy(&type, e + 4, 4);
@@ -4127,10 +4141,10 @@ namespace
 
     // Searches a route from `startPos` to g.target into g.route; keeps the
     // previous route when the search fails (no flicker on a bad frame).
-    void lcsGpsSearch(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp, const float startPos[3])
+    struct LcsGps;
+    void lcsGpsSearch(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp, const float startPos[3], LcsGps &g)
     {
         static const bool s_log = std::getenv("PS2X_GPS_LOG") != nullptr;
-        LcsGps &g = g_lcsGps;
         uint32_t paths = 0;
         std::memcpy(&paths, rdram + g_gps->pathsPtr, 4);
         if (paths == 0u || paths >= PS2_RAM_SIZE)
@@ -4557,6 +4571,36 @@ namespace
     // is 8 (the radar) and bit 3 of the frame counter (0x3D9B6C) is clear.
     // The line follows the same rule, from the HUD draw hook.
     PS2Runtime::RecompiledFunction g_lcsOrigHudDraw = nullptr;
+    // Two routes (mission marker, player's map target): each one's latest
+    // line, and whether it produced one this frame.
+    LcsGps g_lcsGpsTarget;
+    GpsOverlay g_gpsRouteOut[2];
+    bool g_gpsRouteFresh[2] = {};
+    void gpsRoutePublish(bool marker, GpsOverlay &&o)
+    {
+        g_gpsRouteOut[marker ? 1 : 0] = std::move(o);
+        g_gpsRouteFresh[marker ? 1 : 0] = true;
+    }
+    // The line colours: the settings', else the game's (mission: LCS red /
+    // VCS pink; map target: the wheel's background tint - LCS olive / VCS
+    // purple).
+    void gpsApplyColours(GpsOverlay &o)
+    {
+        const PS2HostSettings &st = ps2HostSettings();
+        int mission = st.gpsColour, target = st.gpsTargetColour;
+        int tint = 0, accent = 0;
+        const bool wheel = ps2RadioWheelDefaultColours(tint, accent);
+        if (mission < 0)
+            mission = wheel ? accent : (g_gps->vcs ? 0xE65A9E : 0xDB2426);
+        if (target < 0)
+            target = wheel ? tint : (g_gps->vcs ? 0x6E3C8C : 0x706333);
+        o.color[0] = static_cast<uint8_t>(mission >> 16);
+        o.color[1] = static_cast<uint8_t>(mission >> 8);
+        o.color[2] = static_cast<uint8_t>(mission);
+        o.color2[0] = static_cast<uint8_t>(target >> 16);
+        o.color2[1] = static_cast<uint8_t>(target >> 8);
+        o.color2[2] = static_cast<uint8_t>(target);
+    }
     void gpsQueuePush(bool hidden);
     void lcsHudDrawGps(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -4591,6 +4635,7 @@ namespace
     {
         static uint32_t s_missed = 0;
         std::lock_guard<std::mutex> lock(g_gpsOverlayMutex);
+        g_gpsHudDrawnAt = std::chrono::steady_clock::now();
         GpsQueued &next = g_gpsQueue[(g_gpsQueueHead + 1u) % g_gpsQueue.size()];
         if (g_gpsPendingSet)
         {
@@ -4608,20 +4653,12 @@ namespace
         g_gpsOverlayHidden = g_gpsQueue[(g_gpsQueueHead - static_cast<uint32_t>(lcsGpsDelay())) % g_gpsQueue.size()].hidden;
     }
 
-    void lcsRadarDrawGps(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    // One route, run after the radar draw: `marker` false = the mission
+    // marker (sprite 0 blips), true = the player's own map target (the
+    // coordinate blip with sprite 0x31). Its line goes to g_gpsRouteOut.
+    void lcsGpsRoute(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, LcsGps &g, bool marker, uint32_t radarObj)
     {
-        // VCS: the radar draw (0x113418) is a method; $a0 is the radar
-        // object.
-        const uint32_t radarObj = getRegU32(ctx, 4), returnTo = getRegU32(ctx, 31);
-        if (std::getenv("PS2X_GPS_LOG"))
-        {
-            static std::unordered_set<uint32_t> s_seen;
-            if (s_seen.size() < 8u && s_seen.insert(returnTo).second)
-                std::cerr << "[gps] radar draw called, returns to 0x" << std::hex << returnTo << ", $a0 0x" << radarObj
-                          << std::dec << std::endl;
-        }
-        g_lcsOrigRadarDraw(rdram, ctx, runtime);
-        LcsGps &g = g_lcsGps;
+        g_gpsRouteMarker = marker;
         if (!g.parsed)
         {
             g.parsed = true;
@@ -4639,7 +4676,7 @@ namespace
             if (!g.route.empty())
             {
                 g.route.clear();
-                lcsPublishGps(GpsOverlay{});
+                gpsRoutePublish(marker, GpsOverlay{});
             }
             return;
         }
@@ -4652,6 +4689,30 @@ namespace
         const R5900Context saved = *ctx;
         const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
         ++g.frames;
+        // PS2X_GPS_BLIPS=1 (research, LCS): every 120 frames, each radar blip
+        // in use: index, type, display, sprite, hidden, position (coordinate
+        // blips) - to tell the player's own map marker from mission ones.
+        if (static const bool s_blips = std::getenv("PS2X_GPS_BLIPS") != nullptr; s_blips && !g_gps->vcs && g.frames % 120u == 0u)
+        {
+            std::ostringstream line;
+            line << "[gps] blips:";
+            for (int i = 0; i < 75; ++i)
+            {
+                const uint8_t *e = rdram + 0x003F6360u + static_cast<uint32_t>(i) * 0x50u;
+                if (e[0x33] == 0u)
+                    continue;
+                int16_t display = 0, sprite = 0;
+                uint32_t type = 0;
+                float pos[3];
+                std::memcpy(&display, e + 0x3E, 2);
+                std::memcpy(&sprite, e + 0x40, 2);
+                std::memcpy(&type, e + 4, 4);
+                std::memcpy(pos, e + 0xC, 12);
+                line << " #" << i << " t" << type << " d" << display << " s" << sprite << " h" << int(e[0x42]) << " ("
+                     << static_cast<int>(pos[0]) << "," << static_cast<int>(pos[1]) << ")";
+            }
+            std::cerr << line.str() << std::endl;
+        }
         // Driving only (LCS 0x107278 = the player's vehicle or 0; VCS the
         // same from findPlayerVehicle). The player's position: LCS 0x107408;
         // VCS the vehicle's (entity+0x30).
@@ -4691,7 +4752,7 @@ namespace
             if (++g.blank < 6u)
                 return; // the HUD hook holds the previous line
             g.route.clear();
-            lcsPublishGps(GpsOverlay{});
+            gpsRoutePublish(marker, GpsOverlay{});
         };
         if (vehicle == 0u || playerPos == 0u || playerPos >= PS2_RAM_SIZE - 16u)
         {
@@ -4813,7 +4874,7 @@ namespace
         if (arrived)
         {
             g.route.clear();
-            lcsPublishGps(GpsOverlay{});
+            gpsRoutePublish(marker, GpsOverlay{});
             *ctx = saved;
             return;
         }
@@ -4873,7 +4934,7 @@ namespace
                  std::hypot(g.target[0] - g.routedTo[0], g.target[1] - g.routedTo[1]) > 30.0f)
         {
             g.lastSearch = g.frames;
-            lcsGpsSearch(rdram, ctx, runtime, sp, player);
+            lcsGpsSearch(rdram, ctx, runtime, sp, player, g);
         }
 
         // The line starts at the player's projection (not at the player,
@@ -5232,8 +5293,98 @@ namespace
             std::cerr << "[gps] frame " << g.frames << " vehicle 0x" << std::hex << vehicle << std::dec << " blip "
                       << g.blip << " route " << g.route.size() << " line " << line.size() << " points "
                       << o.points.size() << std::endl;
-        lcsPublishGps(std::move(o));
+        gpsRoutePublish(marker, std::move(o));
         *ctx = saved;
+    }
+
+    // ---- Pause map: mouse and faster scrolling (LCS) -----------------------
+    // The pause map scrolls under a fixed crosshair: its offset is the floats
+    // at 0x634AA4 (x, +right) and 0x634AA0 (y, -down), in screen units; the
+    // radar draw runs while it draws (0x634760 set). The mouse moves the
+    // offset 1:1 (window thread -> pending motion, applied here on the game
+    // thread); the game's own key / stick step is multiplied by the setting.
+    std::atomic<int64_t> g_lcsMapDrawnAtMs{0};
+    std::atomic<float> g_lcsMapMouseX{0.0f}, g_lcsMapMouseY{0.0f};
+    int64_t lcsNowMs()
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    bool lcsMapMouseHook(float dx, float dy, bool)
+    {
+        if (lcsNowMs() - g_lcsMapDrawnAtMs.load() > 150)
+            return false;
+        g_lcsMapMouseX.store(g_lcsMapMouseX.load() + dx);
+        g_lcsMapMouseY.store(g_lcsMapMouseY.load() + dy);
+        return true;
+    }
+    void lcsMapFrame(uint8_t *rdram)
+    {
+        g_lcsMapDrawnAtMs.store(lcsNowMs());
+        static float s_lastX = 0.0f, s_lastY = 0.0f;
+        static int64_t s_lastAt = 0;
+        float x = 0.0f, y = 0.0f;
+        std::memcpy(&x, rdram + 0x00634AA4u, 4);
+        std::memcpy(&y, rdram + 0x00634AA0u, 4);
+        const int64_t now = lcsNowMs();
+        // Only while the keys / stick scroll: the game also moves the offset
+        // when it zooms (entering the interactive map), which must not be
+        // multiplied.
+        if (now - s_lastAt < 200 && ps2PadDirectionHeld())
+        {
+            // The game's own scroll this frame (keys / stick), sped up.
+            const float speed = std::clamp(ps2HostSettings().mapScrollSpeed, 1.0f, 8.0f);
+            const float gx = x - s_lastX, gy = y - s_lastY;
+            if (std::fabs(gx) > 0.0f && std::fabs(gx) < 30.0f)
+                x += gx * (speed - 1.0f);
+            if (std::fabs(gy) > 0.0f && std::fabs(gy) < 30.0f)
+                y += gy * (speed - 1.0f);
+        }
+        // The mouse motion, as the map follows it. PS2X_MAP_MOUSE_TEST=<dx>,<dy>
+        // (scripted): that much fake mouse motion every map frame.
+        if (static const char *s_fake = std::getenv("PS2X_MAP_MOUSE_TEST"); s_fake != nullptr)
+        {
+            float fx = 0.0f, fy = 0.0f;
+            if (std::sscanf(s_fake, "%f,%f", &fx, &fy) == 2)
+                lcsMapMouseHook(fx, fy, false);
+        }
+        x += g_lcsMapMouseX.exchange(0.0f);
+        y -= g_lcsMapMouseY.exchange(0.0f);
+        std::memcpy(rdram + 0x00634AA4u, &x, 4);
+        std::memcpy(rdram + 0x00634AA0u, &y, 4);
+        s_lastX = x;
+        s_lastY = y;
+        s_lastAt = now;
+    }
+
+    // Both routes each radar frame, merged into one overlay: the mission line
+    // (its colour) and the map-target line (points2, color2); the host draws
+    // them side by side where they share the road.
+    void lcsRadarDrawGps(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // VCS: the radar draw (0x113418) is a method; $a0 is the radar
+        // object.
+        const uint32_t radarObj = getRegU32(ctx, 4), returnTo = getRegU32(ctx, 31);
+        if (std::getenv("PS2X_GPS_LOG"))
+        {
+            static std::unordered_set<uint32_t> s_seen;
+            if (s_seen.size() < 8u && s_seen.insert(returnTo).second)
+                std::cerr << "[gps] radar draw called, returns to 0x" << std::hex << returnTo << ", $a0 0x" << radarObj
+                          << std::dec << std::endl;
+        }
+        g_lcsOrigRadarDraw(rdram, ctx, runtime);
+        if (!g_gps->vcs && rdram[0x00634760u] != 0u)
+            lcsMapFrame(rdram);
+        g_gpsRouteFresh[0] = g_gpsRouteFresh[1] = false;
+        lcsGpsRoute(rdram, ctx, runtime, g_lcsGps, false, radarObj);
+        lcsGpsRoute(rdram, ctx, runtime, g_lcsGpsTarget, true, radarObj);
+        if (!g_gpsRouteFresh[0] && !g_gpsRouteFresh[1])
+            return; // neither changed: the HUD hook keeps the previous line
+        GpsOverlay merged = g_gpsRouteOut[0];
+        merged.points2 = g_gpsRouteOut[1].points;
+        if (merged.points.empty() && !merged.points2.empty())
+            std::copy(g_gpsRouteOut[1].circle, g_gpsRouteOut[1].circle + 3, merged.circle);
+        gpsApplyColours(merged);
+        lcsPublishGps(std::move(merged));
     }
 
     // ---- 60 fps (opt-in, PS2X_LCS_60FPS=1) ---------------------------------
@@ -6391,6 +6542,272 @@ namespace
                 rdram[ped + kLcsPedSelectedSlot] = static_cast<uint8_t>(slot);
     }
 
+    // ---- Autosave (LCS) ------------------------------------------------------
+    // The pause menu's save (0x339200 at 0x3396E0..0x339700) is: prepare
+    // 0x2D0FE8(storage, 0), the flag 0x3D505C = 1, then save 0x2D1D18(storage,
+    // slot) with the storage object 0x60D780 and a 0-based slot. The card file
+    // is "<slot+1>: <last mission>" in BASLUS-21423GTA30001, and the Load Game
+    // menu lists file names: the autosave is renamed "1: Autosave" (owner:
+    // slot 1, as the Definitive Editions).
+    constexpr uint32_t kLcsSaveStorage = 0x0060D780u;
+    std::atomic<bool> g_lcsAutosaveRequest{false};
+    bool g_lcsAutosaveRenamePending = false;
+    bool g_lcsAutosaveTailCall = false;
+    uint32_t g_lcsSavePointAt = 0;
+    uint8_t g_lcsSavePointWas[12] = {};
+    // Slot 1 is the autosave's (owner): the save menu may not write it. The
+    // card refuses a write to a "1: ..." file unless the autosave is saving
+    // (the game then reports the save as failed).
+    std::atomic<bool> g_lcsAutosaveSaving{false};
+    bool lcsCardWriteGuard(const std::string &guestPath)
+    {
+        const size_t slash = guestPath.find_last_of('/');
+        const std::string name = slash == std::string::npos ? guestPath : guestPath.substr(slash + 1);
+        // With autosave off, slot 1 is an ordinary slot again (the base game);
+        // turning it back on moves a save made there meanwhile to a free slot
+        // before the next autosave (lcsProtectSlot1).
+        if (name.rfind("1: ", 0) != 0 || g_lcsAutosaveSaving.load() || !ps2HostSettings().autosave)
+            return true;
+        std::cerr << "[autosave] refused a save to slot 1 (\"" << name << "\"): it is the autosave slot" << std::endl;
+        ps2ShowNotice("AUTOSAVE SLOT", "Slot 1 is for autosaves only. Please save to slots 2-8.");
+        return false;
+    }
+
+    // The end of the frame hook: when an autosave is due, continue into the
+    // game's save 0x2D1D18(storage, slot 0) with this hook's own return
+    // address, as if the game called it there; it returns to the game.
+    void lcsAutosaveTail(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (!g_lcsAutosaveTailCall)
+            return;
+        g_lcsAutosaveTailCall = false;
+        static PS2Runtime::RecompiledFunction s_save = runtime->lookupFunction(0x002D1D18u);
+        if (!s_save)
+            return;
+        SET_GPR_U32(ctx, 4, kLcsSaveStorage);
+        SET_GPR_U32(ctx, 5, 0u);
+        g_lcsAutosaveSaving.store(true); // cleared once the file is renamed
+        // Whether the player is outside (the HUD's "inside an interior" flag,
+        // $gp+0x2F18 = 0x3D9E08, which hides the radar): a load sets it, and
+        // only walking out of an interior clears it - so a load of an autosave
+        // made outside clears it (lcsAutosaveLoaded) or the radar stays off.
+        {
+            std::ofstream out(ps2ConfigDirectory() / "autosave_outside.txt", std::ios::trunc);
+            out << (vcsRead32(rdram, 0x003D9E08u) == 0u ? 1 : 0) << "\n";
+        }
+        // Where the load puts the player: the mission script's save-point
+        // variable (script space +0x1C, x y z; the safehouse a normal save is
+        // made at). An autosave is made anywhere, so it points at the player
+        // for the save and is put back once the file is written.
+        const uint32_t space = vcsRead32(rdram, 0x003CF0F4u);
+        const uint32_t ped = lcsPlayerPed(rdram);
+        if (space >= 0x00100000u && space + 0x30u <= PS2_RAM_SIZE && ped != 0u)
+        {
+            std::memcpy(g_lcsSavePointWas, rdram + space + 0x1Cu, 12);
+            g_lcsSavePointAt = space + 0x1Cu;
+            std::memcpy(rdram + g_lcsSavePointAt, rdram + ped + 0x30u, 12);
+            float p[3];
+            std::memcpy(p, rdram + g_lcsSavePointAt, 12);
+            std::cerr << "[autosave] save point -> " << p[0] << ", " << p[1] << ", " << p[2] << std::endl;
+        }
+        s_save(rdram, ctx, runtime);
+    }
+
+    void lcsRenameAutosaveFile()
+    {
+        const std::filesystem::path dir = PS2Runtime::getIoPaths().mcRoot / "BASLUS-21423GTA30001";
+        std::error_code ec;
+        std::filesystem::path written;
+        for (const auto &e : std::filesystem::directory_iterator(dir, ec))
+        {
+            const std::string name = e.path().filename().string();
+            if (name.rfind("1: ", 0) == 0 && name != "1: Autosave")
+                written = e.path();
+        }
+        if (written.empty())
+            return;
+        std::filesystem::remove(dir / "1: Autosave", ec);
+        std::filesystem::rename(written, dir / "1: Autosave", ec);
+        std::cerr << "[autosave] saved to slot 1 (" << written.filename().string() << " -> 1: Autosave)"
+                  << (ec ? " rename failed" : "") << std::endl;
+    }
+
+    // Before the first autosave: a player's own save already in slot 1 (any
+    // name but "Autosave") is kept - copied to config/save_backups, then moved
+    // to the first free slot 2..8 (the menu lists a slot by its file name, so
+    // it shows and loads there); with no free slot it stays only in the backup.
+    void lcsProtectSlot1()
+    {
+        const std::filesystem::path dir = PS2Runtime::getIoPaths().mcRoot / "BASLUS-21423GTA30001";
+        std::error_code ec;
+        std::filesystem::path mine;
+        bool used[10] = {};
+        for (const auto &e : std::filesystem::directory_iterator(dir, ec))
+        {
+            const std::string name = e.path().filename().string();
+            if (name.size() > 3 && name[1] == ':' && name[2] == ' ' && name[0] >= '1' && name[0] <= '8')
+            {
+                used[name[0] - '0'] = true;
+                if (name[0] == '1' && name != "1: Autosave")
+                    mine = e.path();
+            }
+        }
+        if (mine.empty())
+            return;
+        const std::filesystem::path backups = ps2ConfigDirectory() / "save_backups";
+        std::filesystem::create_directories(backups, ec);
+        std::filesystem::copy_file(mine, backups / mine.filename(), std::filesystem::copy_options::overwrite_existing, ec);
+        const std::string title = mine.filename().string().substr(3);
+        for (int slot = 2; slot <= 8; ++slot)
+            if (!used[slot])
+            {
+                const std::filesystem::path to = dir / (std::to_string(slot) + ": " + title);
+                std::filesystem::rename(mine, to, ec);
+                std::cerr << "[autosave] your slot 1 save \"" << title << "\" moved to slot " << slot
+                          << (ec ? " (failed)" : "") << "; a copy is in " << backups.string() << std::endl;
+                return;
+            }
+        std::cerr << "[autosave] slot 1 \"" << title << "\": no free slot to move it to; kept in " << backups.string()
+                  << std::endl;
+    }
+
+    void lcsAutosaveFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // PS2X_SLOT1_GUARD_TEST=<vsync> (scripted): a manual save to slot 1, as
+        // the card sees it, to show the refusal message.
+        if (static const char *s_guard = std::getenv("PS2X_SLOT1_GUARD_TEST"); s_guard != nullptr)
+        {
+            static bool s_done = false;
+            if (!s_done && runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed) >= std::strtoull(s_guard, nullptr, 10))
+            {
+                s_done = true;
+                std::cerr << "[autosave] guard test: " << lcsCardWriteGuard("/BASLUS-21423GTA30001/1: Test") << std::endl;
+            }
+        }
+        // PS2X_AUTOSAVE_TEST=<vsync> (research): autosave once at that vsync.
+        if (static const char *s_test = std::getenv("PS2X_AUTOSAVE_TEST"); s_test != nullptr)
+        {
+            static bool s_done = false;
+            if (!s_done && runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed) >= std::strtoull(s_test, nullptr, 10))
+            {
+                s_done = true;
+                g_lcsAutosaveRequest.store(true);
+            }
+        }
+        // The card writes land over the next frames: rename once the slot
+        // file has stopped growing (checked every half second).
+        if (g_lcsAutosaveRenamePending)
+        {
+            static uintmax_t s_lastSize = 0;
+            static uint64_t s_nextCheck = 0;
+            const uint64_t tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+            if (tick >= s_nextCheck)
+            {
+                s_nextCheck = tick + 30u;
+                const std::filesystem::path dir = PS2Runtime::getIoPaths().mcRoot / "BASLUS-21423GTA30001";
+                std::error_code ec;
+                uintmax_t size = 0;
+                for (const auto &e : std::filesystem::directory_iterator(dir, ec))
+                {
+                    const std::string name = e.path().filename().string();
+                    if (name.rfind("1: ", 0) == 0 && name != "1: Autosave")
+                        size = e.file_size(ec);
+                }
+                if (size > 0u && size == s_lastSize)
+                {
+                    g_lcsAutosaveRenamePending = false;
+                    s_lastSize = 0;
+                    lcsRenameAutosaveFile();
+                    g_lcsAutosaveSaving.store(false);
+                    if (g_lcsSavePointAt != 0u)
+                    {
+                        std::memcpy(rdram + g_lcsSavePointAt, g_lcsSavePointWas, 12);
+                        g_lcsSavePointAt = 0;
+                    }
+                }
+                else
+                    s_lastSize = size;
+            }
+        }
+        // A mission pass: the game records the passed mission's name key at
+        // 0x3D9F18 (the save files are named after it). Loading a save sets it
+        // too, but a load also makes a new player ped - so a change with the
+        // same ped is a pass. The save follows a few seconds later, after the
+        // "mission passed" message (owner: DE style, slot 1).
+        {
+            static std::string s_lastKey;
+            static uint32_t s_lastPed = 0;
+            static uint64_t s_saveAt = 0;
+            const uint64_t tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+            // PS2X_MISSION_PASS_TEST=<vsync> (scripted): fake a pass by naming
+            // a new last-passed mission, as the game does on a pass.
+            if (static const char *s_pass = std::getenv("PS2X_MISSION_PASS_TEST"); s_pass != nullptr)
+            {
+                static bool s_done = false;
+                if (!s_done && tick >= std::strtoull(s_pass, nullptr, 10))
+                {
+                    s_done = true;
+                    std::memcpy(rdram + 0x003D9F18u, "TESTPAS", 8);
+                }
+            }
+            const uint32_t ped = lcsPlayerPed(rdram);
+            const std::string key(reinterpret_cast<const char *>(rdram + 0x003D9F18u),
+                                  strnlen(reinterpret_cast<const char *>(rdram + 0x003D9F18u), 8));
+            if (ped != 0u && ped == s_lastPed && !key.empty() && key != s_lastKey && !s_lastKey.empty() &&
+                ps2HostSettings().autosave)
+            {
+                std::cerr << "[autosave] mission passed (" << s_lastKey << " -> " << key << "); saving shortly" << std::endl;
+                s_saveAt = tick + 240u;
+            }
+            // A load (a new player ped): the autosave made outside gets its
+            // radar back. The load opens the slot file just before.
+            if (ped != 0u && ped != s_lastPed) // a load, or the start-up auto-load
+            {
+                const std::string loaded = ps2_stubs::memoryCardLastRead();
+                if (loaded.size() >= 11u && loaded.compare(loaded.size() - 11u, 11u, "1: Autosave") == 0)
+                {
+                    std::ifstream in(ps2ConfigDirectory() / "autosave_outside.txt");
+                    int outside = 0;
+                    in >> outside;
+                    if (outside == 1)
+                    {
+                        const uint32_t zero = 0u;
+                        std::memcpy(rdram + 0x003D9E08u, &zero, 4);
+                        std::cerr << "[autosave] loaded the autosave (made outside): radar on" << std::endl;
+                    }
+                }
+            }
+            if (ped != 0u)
+            {
+                s_lastKey = key;
+                s_lastPed = ped;
+            }
+            if (s_saveAt != 0u && tick >= s_saveAt && ped != 0u)
+            {
+                s_saveAt = 0;
+                g_lcsAutosaveRequest.store(true);
+            }
+        }
+        if (!g_lcsAutosaveRequest.exchange(false))
+            return;
+        if (lcsPlayerPed(rdram) == 0u)
+            return;
+        lcsProtectSlot1();
+        // The menu's checks run as host calls (they do not wait); the save
+        // itself waits on the card, which switches guest threads - inside a
+        // host call that unwinds it half done - so it runs as a real guest
+        // call: a tail call at the end of this frame hook (lcsAutosaveTail).
+        const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
+        const uint32_t check = lcsCallGuest(rdram, ctx, runtime, 0x002D0200u, sp, {kLcsSaveStorage, 0u});
+        lcsCallGuest(rdram, ctx, runtime, 0x002D0FE8u, sp, {kLcsSaveStorage, 0u});
+        const uint32_t one = 1u;
+        std::memcpy(rdram + 0x003D505Cu, &one, 4);
+        std::cerr << "[autosave] check " << check << ", card status " << vcsRead32(rdram, kLcsSaveStorage + 0x54u)
+                  << "; saving to slot 1" << std::endl;
+        g_lcsAutosaveTailCall = true;
+        g_lcsAutosaveRenamePending = true;
+    }
+
     void lcsRadioFrame(uint8_t *rdram)
     {
         static const bool s_trace = std::getenv("PS2X_RADIO_TRACE") != nullptr;
@@ -6588,8 +7005,11 @@ namespace
             }
             lcsRadioFrame(rdram);
             lcsWeaponWheelFrame(rdram, runtime);
+            lcsAutosaveFrame(rdram, ctx, runtime);
         }
         g_lcsOrigSetFarClip(rdram, ctx, runtime);
+        if (getRegU32(ctx, 31) == 0x001F5DE0u)
+            lcsAutosaveTail(rdram, ctx, runtime);
     }
 
     void applyGtaLcsUs(PS2Runtime &runtime)
@@ -6707,6 +7127,8 @@ namespace
             };
             ps2CheatsRegister(kLcsCheats, static_cast<int>(sizeof(kLcsCheats) / sizeof(kLcsCheats[0])));
             ps2RadioWheelRegister(wheel);
+            ps2_stubs::setMemoryCardWriteGuard(&lcsCardWriteGuard);
+            ps2SetMapMouseHook(&lcsMapMouseHook);
             // Weapon wheel: dark segments in the wheel's tint, icons in one
             // colour: the DE's tan (owner choice).
             {
@@ -6892,22 +7314,27 @@ PS2_REGISTER_GAME_OVERRIDE("GTA Liberty City Stories (SLUS_214.23)", "SLUS_214.2
 // The GPS route for the host overlay (ps2_runtime.cpp): points in the game's
 // HUD space (480x272; NaN = break) and the radar circle; false when the game
 // has not drawn its radar in the last quarter second.
-bool ps2GpsOverlay(std::vector<std::array<float, 3>> &points, float circle[3], uint8_t color[4])
+bool ps2GpsOverlay(std::vector<std::array<float, 3>> &points, float circle[3], uint8_t color[4],
+                   std::vector<std::array<float, 3>> &points2, uint8_t color2[4])
 {
     std::lock_guard<std::mutex> lock(g_gpsOverlayMutex);
-    const bool stale = std::chrono::steady_clock::now() - g_gpsOverlay.stamp > std::chrono::seconds(2);
+    const auto now = std::chrono::steady_clock::now();
+    const bool stale = now - g_gpsOverlay.stamp > std::chrono::seconds(2) ||
+                       now - g_gpsHudDrawnAt > std::chrono::milliseconds(250);
     if (std::getenv("PS2X_GPS_LOG"))
     {
         static int s_last = -1;
-        const int state = g_gpsOverlayHidden ? 1 : g_gpsOverlay.points.size() < 2u ? 2 : stale ? 3 : 0;
+        const int state = g_gpsOverlayHidden ? 1 : (g_gpsOverlay.points.size() < 2u && g_gpsOverlay.points2.size() < 2u) ? 2 : stale ? 3 : 0;
         if (state != s_last)
             std::cerr << "[gps] host overlay " << (state == 0 ? "shown" : state == 1 ? "flash-hidden" : state == 2 ? "empty" : "stale")
                       << " (queue " << g_gpsQueueHead << ")" << std::endl;
         s_last = state;
     }
-    if (g_gpsOverlayHidden || g_gpsOverlay.points.size() < 2u || stale)
+    if (g_gpsOverlayHidden || (g_gpsOverlay.points.size() < 2u && g_gpsOverlay.points2.size() < 2u) || stale)
         return false;
     points = g_gpsOverlay.points;
+    points2 = g_gpsOverlay.points2;
+    std::copy(g_gpsOverlay.color2, g_gpsOverlay.color2 + 4, color2);
     std::copy(g_gpsOverlay.circle, g_gpsOverlay.circle + 3, circle);
     std::copy(g_gpsOverlay.color, g_gpsOverlay.color + 4, color);
     return true;

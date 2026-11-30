@@ -372,6 +372,10 @@ void ps2HostSettingsLoad()
             s.typedCheats = std::atoi(v) != 0;
         else if (key == "weapon_wheel")
             s.weaponWheel = std::atoi(v) != 0;
+        else if (key == "map_scroll_speed")
+            s.mapScrollSpeed = std::clamp(static_cast<float>(std::atof(v)), 1.0f, 8.0f);
+        else if (key == "autosave")
+            s.autosave = std::atoi(v) != 0;
         else if (key == "scroll_opens_wheel")
             s.scrollOpensWheel = std::atoi(v) != 0;
         else if (key == "name_font_style")
@@ -381,7 +385,7 @@ void ps2HostSettingsLoad()
         else if (key == "weapon_icon_two_tone")
             s.weaponIconTwoTone = (std::strcmp(v, "default") == 0 || *v == '\0') ? -1 : (std::atoi(v) != 0 ? 1 : 0);
         else if (key == "radio_wheel_tint" || key == "radio_wheel_accent" || key == "weapon_icon_colour" ||
-                 key == "weapon_icon_highlight")
+                 key == "weapon_icon_highlight" || key == "gps_colour" || key == "gps_target_colour")
         {
             // "#RRGGBB" / "RRGGBB", or empty / "default" for the game's own.
             const char *hex = (*v == '#') ? v + 1 : v;
@@ -391,6 +395,8 @@ void ps2HostSettingsLoad()
             (key == "radio_wheel_tint"     ? s.radioWheelTint
              : key == "radio_wheel_accent" ? s.radioWheelAccent
              : key == "weapon_icon_colour" ? s.weaponIconColour
+             : key == "gps_colour"         ? s.gpsColour
+             : key == "gps_target_colour"  ? s.gpsTargetColour
                                            : s.weaponIconHighlight) = colour;
         }
         else if (key == "mouse_invert_y")
@@ -749,6 +755,10 @@ void ps2HostSettingsSave()
         << "weapon_icon_style=" << s.weaponIconStyle << "\n"
         << "name_font_style=" << s.nameFontStyle << "\n"
         << "scroll_opens_wheel=" << (s.scrollOpensWheel ? 1 : 0) << "\n"
+        << "autosave=" << (s.autosave ? 1 : 0) << "\n"
+        << "gps_colour=" << hexColour(s.gpsColour) << "\n"
+        << "map_scroll_speed=" << s.mapScrollSpeed << "\n"
+        << "gps_target_colour=" << hexColour(s.gpsTargetColour) << "\n"
         << "weapon_icon_colour=" << hexColour(s.weaponIconColour) << "\n"
         << "weapon_icon_highlight=" << hexColour(s.weaponIconHighlight) << "\n"
         << "weapon_icon_two_tone="
