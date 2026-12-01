@@ -5331,8 +5331,10 @@ namespace
         const uint8_t *rdram = g_lcsRdram.load(std::memory_order_acquire);
         // Only while the pause menu is up (its own flag: the tab word keeps
         // its value after the menu closes).
-        const uint32_t tab =
-            rdram != nullptr && rdram[0x003D9CB4u] != 0u ? vcsRead32(rdram, 0x00634610u) : 0u;
+        // (The retry screen also uses that pause; the menu is not up then.)
+        const uint32_t tab = rdram != nullptr && rdram[0x003D9CB4u] != 0u && !ps2RetryScreenIsOpen()
+                                 ? vcsRead32(rdram, 0x00634610u)
+                                 : 0u;
         if (rdram == nullptr || tab < 1u || tab > 7u)
         {
             ps2PadSetMenuCursor(false, 0.0f, 0.0f);
@@ -6897,16 +6899,12 @@ namespace
     // The retry screen's pause (lcsAutosaveFrame): the speed it replaced, put
     // back from the window thread when the choice is made.
     std::atomic<bool> g_lcsRetryFrozen{false};
-    std::atomic<float> g_lcsRetrySpeed{1.0f};
     void lcsRetryUnfreeze(int)
     {
         if (!g_lcsRetryFrozen.exchange(false))
             return;
         if (uint8_t *rdram = g_lcsRdram.load(std::memory_order_acquire); rdram != nullptr)
-        {
-            const float speed = g_lcsRetrySpeed.load();
-            std::memcpy(rdram + 0x003D9CE4u, &speed, 4);
-        }
+            rdram[0x003D9CB4u] = 0u; // CTimer::EndUserPause (0x2B50C8)
     }
 
     void lcsAutosaveFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -7112,26 +7110,19 @@ namespace
                     std::cerr << "[retry] mission failed: offering a retry" << std::endl;
                 }
             }
-            // While the screen is up the world stands still: the game speed
-            // (0x3D9CE4, as the wheels slow it) near zero. Put back by the
-            // screen itself the moment a choice is made (lcsRetryUnfreeze):
-            // the game can be in a loading wait behind the screen, where this
-            // frame code does not run and which never ends while frozen
-            // (owner run 2026-12-01: stuck on "Loading...").
-            if (ps2RetryScreenIsOpen() && !g_lcsRetryFrozen.load())
+            // While the screen is up the world stands still: the timer's user
+            // pause (0x3D9CB4, CTimer::StartUserPause 0x2B50B8 sets it - the
+            // pause menu's own pause, under which its menu sounds still play;
+            // slowing the game speed instead also stopped the sounds). Ended
+            // by the screen itself the moment a choice is made
+            // (lcsRetryUnfreeze): the game can be in a loading wait behind
+            // the screen, where this frame code does not run (owner run
+            // 2026-12-01: stuck on "Loading...").
+            if (ps2RetryScreenIsOpen())
             {
-                float speed = 1.0f;
-                std::memcpy(&speed, rdram + 0x003D9CE4u, 4);
-                if (!std::isfinite(speed) || speed <= 0.0f || speed > 4.0f)
-                    speed = 1.0f;
-                g_lcsRetrySpeed.store(speed);
-                g_lcsRetryFrozen.store(true);
-                ps2RetryScreenSetCloseHook(&lcsRetryUnfreeze);
-            }
-            if (g_lcsRetryFrozen.load() && ps2RetryScreenIsOpen())
-            {
-                const float still = 0.001f;
-                std::memcpy(rdram + 0x003D9CE4u, &still, 4);
+                if (!g_lcsRetryFrozen.exchange(true))
+                    ps2RetryScreenSetCloseHook(&lcsRetryUnfreeze);
+                rdram[0x003D9CB4u] = 1u;
             }
             // The screen's sounds, as the game's own menu sounds (the pause
             // menu calls 0x2A2120(audio 0x3D99E0, id, 0) with ids 0xC3-0xC5).

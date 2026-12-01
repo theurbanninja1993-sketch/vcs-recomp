@@ -1589,7 +1589,9 @@ void PSPadBackend::updateHostInput()
     // so a close is noticed even though the menu-open branch returns.
     static bool s_settingsWasOpen = false;
     static bool s_wantCapture = false;
-    const bool settingsOpenNow = g_ps2SettingsMenuOpen.load(std::memory_order_relaxed);
+    // The mission retry screen frees the cursor like the settings menu (it is
+    // clicked with the real cursor), and the capture comes back after.
+    const bool settingsOpenNow = g_ps2SettingsMenuOpen.load(std::memory_order_relaxed) || ps2RetryScreenIsOpen();
     const bool settingsJustClosed = s_settingsWasOpen && !settingsOpenNow;
     s_settingsWasOpen = settingsOpenNow;
     const bool mouseLookMode =
