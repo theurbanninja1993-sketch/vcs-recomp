@@ -20,6 +20,7 @@ void ps2InterpEvent(char event); // gs_frontend.cpp
 #include "Kernel/Stubs/MPEG.h"
 #include "Kernel/Stubs/MemoryCard.h"
 #include "runtime/ps2_achievements.h"
+#include "runtime/ps2_log_capture.h"
 #include "ps2_syscalls.h"
 #include "ps2_log.h"
 #include "runtime/ps2_camera.h"
@@ -7034,10 +7035,59 @@ namespace
         return std::clamp(ps2HostSettings().drawDistance, 0.5f, 4.0f);
     }
 
+    // Perf recording (PS2X_PERF_LOG or F2 > Debug): each game frame that took
+    // 3+ VBlanks or over 50 ms, with the game thread's own CPU time in it -
+    // near the wall time = the game thread was busy (its work), far below =
+    // it waited (GPU queue, disc, a lock). Once per frame from the scene
+    // camera hook (game thread).
+    void lcsFrameTiming(PS2Runtime *runtime)
+    {
+        const char *path = ps2PerfLogPath();
+        static uint64_t s_lastTick = 0;
+        static double s_lastWall = 0.0, s_lastCpu = 0.0;
+        static uint64_t s_frames = 0, s_slow = 0;
+        const double cpuNow = ps2ThreadCpuSeconds();
+        const double wallNow = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const uint64_t tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+        static uint64_t s_hist[6] = {};
+        if (path != nullptr && s_lastTick != 0u)
+            ++s_hist[std::min<uint64_t>(tick - s_lastTick, 5u)];
+        if (path != nullptr && s_frames % 600u == 599u)
+            if (FILE *f = std::fopen(path, "a"))
+            {
+                std::fprintf(f, "[frame] gaps 0:%llu 1:%llu 2:%llu 3:%llu 4:%llu 5+:%llu\n",
+                             (unsigned long long)s_hist[0], (unsigned long long)s_hist[1], (unsigned long long)s_hist[2],
+                             (unsigned long long)s_hist[3], (unsigned long long)s_hist[4], (unsigned long long)s_hist[5]);
+                std::fclose(f);
+            }
+        if (path != nullptr && s_lastTick != 0u)
+        {
+            ++s_frames;
+            const uint64_t vblanks = tick - s_lastTick;
+            const double wallMs = (wallNow - s_lastWall) * 1000.0, cpuMs = (cpuNow - s_lastCpu) * 1000.0;
+            if (vblanks >= 3u || wallMs > 50.0)
+            {
+                ++s_slow;
+                if (FILE *f = std::fopen(path, "a"))
+                {
+                    std::fprintf(f, "[frame] tick=%llu vblanks=%llu wallMs=%.1f cpuMs=%.1f %s slow=%llu/%llu\n",
+                                 static_cast<unsigned long long>(tick), static_cast<unsigned long long>(vblanks), wallMs,
+                                 cpuMs, cpuMs > wallMs * 0.8 ? "busy" : "waited", static_cast<unsigned long long>(s_slow),
+                                 static_cast<unsigned long long>(s_frames));
+                    std::fclose(f);
+                }
+            }
+        }
+        s_lastTick = tick;
+        s_lastWall = wallNow;
+        s_lastCpu = cpuNow;
+    }
+
     void lcsSetFarClip(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (getRegU32(ctx, 31) == 0x001F5DE0u) // the scene camera, once per frame
         {
+            lcsFrameTiming(runtime);
             // PS2X_FREEZE_TEST=<seconds>: stall the game thread once, ~20 s into
             // play, to test the freeze watchdog's log (ps2_log_capture.cpp).
             if (static const char *s_freeze = std::getenv("PS2X_FREEZE_TEST"); s_freeze != nullptr)

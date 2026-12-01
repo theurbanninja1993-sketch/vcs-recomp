@@ -37,6 +37,8 @@ const char *ps2PerfLogPath();
 // For the Debug tab: frames per second over the last second, seconds since
 // the game last presented a frame, and this session's log file.
 double ps2LogRecentFps();
+// CPU time the calling thread has used, in seconds (for busy vs waiting).
+double ps2ThreadCpuSeconds();
 double ps2LogSecondsSinceFrame();
 std::filesystem::path ps2LogSessionPath();
 class PS2Runtime;

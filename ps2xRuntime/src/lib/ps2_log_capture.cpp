@@ -887,6 +887,21 @@ const char *ps2PerfLogPath()
     return g_perfOn.load(std::memory_order_relaxed) ? g_perfPath : nullptr;
 }
 
+double ps2ThreadCpuSeconds()
+{
+#if defined(_WIN32)
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user))
+        return 0.0;
+    const auto ticks = [](const FILETIME &t) { return (static_cast<uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+    return (ticks(kernel) + ticks(user)) * 1e-7;
+#else
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+#endif
+}
+
 double ps2LogRecentFps()
 {
     return g_recentFps.load(std::memory_order_relaxed);
