@@ -7105,11 +7105,33 @@ namespace
             // moved, only once it has been 0 for a second: a move during the
             // death sequence was undone by the hospital respawn (owner run).
             static uint32_t s_playingFor = 0;
-            {
-                const uint32_t info = 0x00408E40u + uint32_t(rdram[0x003D9BC8u]) * 0x190u;
-                s_playingFor = rdram[info + 0xE8u] == 0u ? s_playingFor + 1u : 0u;
-            }
             static bool s_moveDue = false;
+            {
+                // And no cutscene or scripted sequence (the first-time hospital
+                // tutorial after a wasted ran with the mission's own intro when
+                // moved during it - owner run): bytes that read 1 during an
+                // in-engine cutscene and 0 in every gameplay dump. Not yet known
+                // which one each sequence uses, so all of them, logged while
+                // they hold the retry, and given up on after 30 s.
+                static const uint32_t kCutsceneFlags[4] = {0x003D8BDCu, 0x003D9DC0u, 0x003DA010u, 0x003D5AC0u};
+                static uint32_t s_heldFor = 0, s_heldLogged = 0;
+                uint32_t held = 0u;
+                for (uint32_t i = 0; i < 4; ++i)
+                    if (rdram[kCutsceneFlags[i]] != 0u)
+                        held |= 1u << i;
+                const bool waiting = s_moveDue || s_promptAt != 0u;
+                s_heldFor = held != 0u && waiting ? s_heldFor + 1u : 0u;
+                if (held != 0u && waiting && held != s_heldLogged)
+                {
+                    s_heldLogged = held;
+                    std::cerr << "[retry] waiting for a cutscene to end (flags " << held << ")" << std::endl;
+                }
+                if (held == 0u)
+                    s_heldLogged = 0u;
+                const uint32_t info = 0x00408E40u + uint32_t(rdram[0x003D9BC8u]) * 0x190u;
+                const bool free = held == 0u || s_heldFor > 1800u;
+                s_playingFor = rdram[info + 0xE8u] == 0u && free ? s_playingFor + 1u : 0u;
+            }
             if (s_moveDue && s_playingFor >= 60u && ped != 0u)
             {
                 s_moveDue = false;
