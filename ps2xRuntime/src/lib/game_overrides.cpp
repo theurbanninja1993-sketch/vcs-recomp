@@ -7010,6 +7010,23 @@ namespace
                 s_marks = 0;
             }
         }
+        // PS2X_PED_FLOAT_TEST=<vsync>:<offset hex>=<value> (scripted research):
+        // write a float into the player ped once (e.g. its health, to be wasted).
+        if (static const char *s_pf = std::getenv("PS2X_PED_FLOAT_TEST"); s_pf != nullptr)
+        {
+            static bool s_done = false;
+            unsigned long long v = 0;
+            unsigned off = 0;
+            float val = 0.0f;
+            const uint32_t ped = lcsPlayerPed(rdram);
+            if (!s_done && std::sscanf(s_pf, "%llu:%x=%f", &v, &off, &val) == 3 && ped != 0u && off < 0x1000u &&
+                runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed) >= v)
+            {
+                s_done = true;
+                std::memcpy(rdram + ped + off, &val, 4);
+                std::cerr << "[test] ped +0x" << std::hex << off << std::dec << " = " << val << std::endl;
+            }
+        }
         // PS2X_TELEPORT_TEST=<vsync>:<x>,<y>,<z>;... (scripted research): put
         // the player there at that vsync (the city loads around them).
         if (static const char *s_tp = std::getenv("PS2X_TELEPORT_TEST"); s_tp != nullptr)
@@ -7113,10 +7130,14 @@ namespace
                 // in-engine cutscene and 0 in every gameplay dump. Not yet known
                 // which one each sequence uses, so all of them, logged while
                 // they hold the retry, and given up on after 30 s.
-                static const uint32_t kCutsceneFlags[4] = {0x003D8BDCu, 0x003D9DC0u, 0x003DA010u, 0x003D5AC0u};
+                // 0x4083CD: set in the cutscene and in the hospital tutorial
+                // (owner F8 dumps), 0 in all gameplay - the player's controls
+                // switched off; the others: cutscene only.
+                static const uint32_t kCutsceneFlags[5] = {0x004083CDu, 0x003D8BDCu, 0x003D9DC0u, 0x003DA010u,
+                                                           0x003D5AC0u};
                 static uint32_t s_heldFor = 0, s_heldLogged = 0;
                 uint32_t held = 0u;
-                for (uint32_t i = 0; i < 4; ++i)
+                for (uint32_t i = 0; i < 5; ++i)
                     if (rdram[kCutsceneFlags[i]] != 0u)
                         held |= 1u << i;
                 const bool waiting = s_moveDue || s_promptAt != 0u;
