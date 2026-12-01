@@ -174,6 +174,8 @@ struct PS2HostSettings
     int gpsTargetColour = -1;
     // Pause map: how much faster than the game the keys / stick scroll it.
     float mapScrollSpeed = 3.0f;
+    // The map target removes itself when the player reaches it (newer GTAs).
+    bool mapTargetAutoClear = true;
 
     bool musicStation = true;          // play the music folder as a radio station (VCS: the unused 10th station slot)
     float musicStationVolume = 0.8f;
@@ -204,6 +206,9 @@ struct PS2HostSettings
     // Experimental present pacing (no 60 cap with VSync, even picture holds).
     // Made the picture jitter on a 180 Hz display, hence off by default.
     bool presentPacing = false;
+    // Lock the game's VBlank to the display (VSync on, refresh a multiple of
+    // 60 Hz): each picture is held for the same number of refreshes.
+    bool displaySync = true;
 
     std::string controllerName; // controller to use when several are connected ("" = the first)
     ps2controls::GamepadLayout gamepadLayout = ps2controls::GamepadLayout::Classic;

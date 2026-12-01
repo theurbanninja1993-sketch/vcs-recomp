@@ -1912,6 +1912,35 @@ const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
 
 
 std::atomic<bool> g_ps2DumpRamRequest{false}; // F8 RAM snapshot (ps2_pad.cpp)
+// Display sync (genlock): the game's VBlank period, N display refreshes as
+// measured, and the time of the latest refresh (steady clock, ns); 0 = off.
+// Written by the window thread after each swap, read by the EE scheduler.
+std::atomic<int64_t> g_ps2GenlockPeriodNs{0};
+std::atomic<int64_t> g_ps2GenlockSwapNs{0};
+std::atomic<bool> g_ps2GenlockWanted{false};
+// PS2X_LOOP_TIMING=1: average ms per window-loop segment (0 = loop top ->
+// upload, 1 upload, 2 drawing, 3 swap), every 5 s.
+static void ps2LoopMark(int mark)
+{
+    static const bool s_on = std::getenv("PS2X_LOOP_TIMING") != nullptr;
+    if (!s_on)
+        return;
+    static double s_last = 0.0, s_sum[5] = {}, s_report = 0.0;
+    static int s_n = 0;
+    const double now = GetTime();
+    if (s_last != 0.0)
+        s_sum[mark] += now - s_last;
+    s_last = now;
+    if (mark == 4 && ++s_n && now - s_report > 5.0)
+    {
+        std::fprintf(stderr, "[loop] ms/frame: top->upload %.2f upload %.2f draw %.2f swap %.2f (n=%d)\n",
+                     1000 * s_sum[1] / s_n, 1000 * s_sum[2] / s_n, 1000 * s_sum[3] / s_n, 1000 * s_sum[4] / s_n, s_n);
+        s_report = now;
+        s_n = 0;
+        for (double &v : s_sum)
+            v = 0.0;
+    }
+} // wanted and the display qualifies (the cap comes off)
 extern std::atomic<float> g_gsInterpLastPhase;  // gs_gpu_renderer.cpp, for PS2X_INTERP_LOG
 extern std::atomic<float> g_gsInterpShownYaw;
 bool g_ps2TraceBoolWrites = std::getenv("PS2X_WATCH_BOOL_WRITES") != nullptr;
@@ -3980,6 +4009,7 @@ void PS2Runtime::run()
                 g_gsGpuPresentHeight.store(windowHeight, std::memory_order_relaxed);
         }
         Texture2D presentDraw = frameTex;
+        ps2LoopMark(1);
         UploadFrame(frameTex, this, presentWidth, presentHeight, presentDraw);
 
         // The reprojection pass needs a camera sample per presented picture. The
@@ -4042,7 +4072,13 @@ void PS2Runtime::run()
             const bool s_pacingOff =
                 s_pacingEnv != nullptr ? std::atoi(s_pacingEnv) == 0 : !ps2HostSettings().presentPacing;
             int wanted = static_cast<int>(rate);
-            if (ps2HostSettings().vsync && s_pacingOff)
+            // Display sync: no software cap at all, the swap paces every
+            // refresh (a guard of twice the refresh for a driver that forces
+            // VSync off).
+            const bool genlock = g_ps2GenlockWanted.load(std::memory_order_relaxed);
+            if (genlock)
+                wanted = GetMonitorRefreshRate(GetCurrentMonitor()) * 2;
+            else if (ps2HostSettings().vsync && s_pacingOff)
                 wanted = rate > 60u ? 0 : static_cast<int>(rate);
             else if (ps2HostSettings().vsync)
             {
@@ -4053,6 +4089,8 @@ void PS2Runtime::run()
             {
                 s_appliedRate = wanted;
                 SetTargetFPS(wanted);
+                std::fprintf(stderr, "[display] host cap %d fps (vsync %d, display sync wanted %d)\n", wanted,
+                             ps2HostSettings().vsync ? 1 : 0, genlock ? 1 : 0);
             }
         }
         // Frame interpolation (PS2X_FRAME_INTERP=1): on a frame the game produced
@@ -4319,6 +4357,7 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
                               << "," << g_ps2Camera.front[1] << "," << g_ps2Camera.front[2] << std::endl;
             }
         }
+        ps2LoopMark(2);
         BeginDrawing();
         ClearBackground(BLACK);
         const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
@@ -4645,7 +4684,84 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
+        ps2LoopMark(3);
         EndDrawing();
+        ps2LoopMark(4);
+        {
+            // Display sync: measure the refresh from the swaps and publish N of
+            // them as the game's VBlank period, with the latest swap as the
+            // phase (the scheduler steers its VBlank to just after it).
+            static int64_t s_lastSwap = 0;
+            static double s_refreshNs = 0.0;
+            static double s_onBeat = 0.0;
+            const int64_t swapNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count();
+            const int hz = GetMonitorRefreshRate(GetCurrentMonitor());
+            static const char *s_forceEnv = std::getenv("PS2X_GENLOCK");
+            const bool want = s_forceEnv != nullptr ? std::atoi(s_forceEnv) != 0
+                                                    : ps2HostSettings().displaySync && ps2HostSettings().vsync;
+            // Why sync is off, once every 10 s while it is wanted: the reported
+            // refresh and what the swaps actually do.
+            {
+                static int64_t s_diagAt = 0;
+                static uint32_t s_short = 0, s_mid = 0, s_long = 0;
+                const double iv = static_cast<double>(swapNs - s_lastSwap) / 1e6;
+                if (s_lastSwap != 0)
+                    (iv < 7.0 ? s_short : iv < 13.0 ? s_mid : s_long)++;
+                if (want && g_ps2GenlockPeriodNs.load(std::memory_order_relaxed) == 0 && swapNs - s_diagAt > 10'000'000'000LL)
+                {
+                    s_diagAt = swapNs;
+                    std::fprintf(stderr, "[display] sync off: monitor reports %d Hz; swap intervals <7ms:%u 7-13ms:%u >13ms:%u;"
+                                         " measured %.3f Hz, on beat %.2f\n",
+                                 hz, s_short, s_mid, s_long, s_refreshNs > 0.0 ? 1e9 / s_refreshNs : 0.0, s_onBeat);
+                    s_short = s_mid = s_long = 0;
+                }
+            }
+            // The rate the swaps really run at decides, not the monitor's
+            // report (a compositor can present a 180 Hz screen's window at 60):
+            // a slow average of the swap interval, the share of swaps that land
+            // one such interval apart, and N = how many make ~60 Hz.
+            g_ps2GenlockWanted.store(want, std::memory_order_relaxed);
+            const double interval = static_cast<double>(swapNs - s_lastSwap);
+            if (want && s_lastSwap != 0 && interval > 3e6 && interval < 50e6)
+            {
+                if (s_refreshNs == 0.0)
+                    s_refreshNs = interval;
+                const bool oneRefresh = interval > s_refreshNs * 0.8 && interval < s_refreshNs * 1.2;
+                // Only on-beat swaps feed the average: a late frame (two
+                // refreshes) would otherwise bias the rate low.
+                if (oneRefresh)
+                    s_refreshNs += (interval - s_refreshNs) * 0.01;
+                else if (s_onBeat < 0.3)
+                    s_refreshNs = interval; // seeded on an outlier: start over
+                s_onBeat += ((oneRefresh ? 1.0 : 0.0) - s_onBeat) * 0.02;
+            }
+            const double measuredHz = s_refreshNs > 0.0 ? 1e9 / s_refreshNs : 0.0;
+            const int n = measuredHz >= 55.0 ? static_cast<int>(std::lround(measuredHz / 59.94)) : 0;
+            // Hysteresis: stricter to switch on than to stay on, so a rate or
+            // beat share near the limit does not flap sync on and off.
+            static bool s_tracking = false;
+            const double tol = (s_tracking ? 0.03 : 0.015) * 59.94 * n;
+            const bool multiple = n >= 1 && std::fabs(measuredHz - 59.94 * n) <= tol;
+            const bool tracking = want && multiple && s_onBeat > (s_tracking ? 0.7 : 0.85);
+            s_tracking = tracking;
+            g_ps2GenlockSwapNs.store(swapNs, std::memory_order_relaxed);
+            g_ps2GenlockPeriodNs.store(tracking ? static_cast<int64_t>(s_refreshNs * n) : 0, std::memory_order_release);
+            static bool s_reported = false;
+            if (tracking != s_reported)
+            {
+                s_reported = tracking;
+                std::fprintf(stderr, "[display] sync %s: swaps at %.3f Hz (monitor reports %d Hz), VBlank every %d\n",
+                             tracking ? "on" : "off", measuredHz, hz, n);
+            }
+            if (!want)
+            {
+                s_refreshNs = 0.0;
+                s_onBeat = 0.0;
+            }
+            s_lastSwap = swapNs;
+        }
 
         // F8 / PS2X_HOST_CAPTURE: the frame the host drew. TakeScreenshot reads
         // after the swap, so a minority of these come back black - that is the

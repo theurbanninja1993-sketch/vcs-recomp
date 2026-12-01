@@ -28,6 +28,9 @@ std::atomic<uint64_t> g_ps2VBlankCount{0}, g_ps2VBlankLateCount{0};
 std::atomic<int64_t> g_ps2VBlankHostNs{0};
 std::atomic<uint64_t> g_ps2VBlankHostTick{0};
 
+extern std::atomic<int64_t> g_ps2GenlockPeriodNs; // ps2_runtime.cpp (display sync)
+extern std::atomic<int64_t> g_ps2GenlockSwapNs;
+
 namespace
 {
     const char *g_rescheduleReason = "?";
@@ -2347,8 +2350,28 @@ void EeScheduler::processDueDeadlines()
                         s_lateMs = 0.0;
                     }
                 }
+                // Display sync (ps2_runtime.cpp): the period is N display
+                // refreshes, and the phase is steered (a small step each
+                // VBlank) to 1 ms after a refresh, so every picture is held
+                // for the same number of refreshes instead of beating.
+                auto next = anchor + kVBlankPeriod;
+                if (const int64_t period = g_ps2GenlockPeriodNs.load(std::memory_order_acquire); period > 0)
+                {
+                    const int64_t swap = g_ps2GenlockSwapNs.load(std::memory_order_relaxed);
+                    const int64_t want = swap + 1'000'000;
+                    int64_t at = std::chrono::duration_cast<std::chrono::nanoseconds>(anchor.time_since_epoch()).count() +
+                                 period;
+                    int64_t err = (at - want) % period;
+                    if (err > period / 2)
+                        err -= period;
+                    else if (err < -period / 2)
+                        err += period;
+                    at -= std::clamp<int64_t>(err / 8, -500'000, 500'000);
+                    next = std::chrono::steady_clock::time_point(
+                        std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(at)));
+                }
                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              anchor + kVBlankPeriod,
+                              next,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);

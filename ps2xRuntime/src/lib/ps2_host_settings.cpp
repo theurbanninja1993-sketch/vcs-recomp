@@ -372,6 +372,8 @@ void ps2HostSettingsLoad()
             s.typedCheats = std::atoi(v) != 0;
         else if (key == "weapon_wheel")
             s.weaponWheel = std::atoi(v) != 0;
+        else if (key == "map_target_auto_clear")
+            s.mapTargetAutoClear = std::atoi(v) != 0;
         else if (key == "map_scroll_speed")
             s.mapScrollSpeed = std::clamp(static_cast<float>(std::atof(v)), 1.0f, 8.0f);
         else if (key == "autosave")
@@ -438,6 +440,8 @@ void ps2HostSettingsLoad()
             s.fps60 = std::atoi(v) != 0;
         else if (key == "present_pacing")
             s.presentPacing = std::atoi(v) != 0;
+        else if (key == "display_sync")
+            s.displaySync = std::atoi(v) != 0;
         else if (key == "gamepad_layout")
         {
             s.gamepadLayout = static_cast<ps2controls::GamepadLayout>(clampMode(std::atoi(v)));
@@ -719,6 +723,7 @@ void ps2HostSettingsSave()
         << "show_fps=" << (s.showFps ? 1 : 0) << "\n"
         << "fps60=" << (s.fps60 ? 1 : 0) << "\n"
         << "present_pacing=" << (s.presentPacing ? 1 : 0) << "\n"
+        << "display_sync=" << (s.displaySync ? 1 : 0) << "\n"
         << "pnach_cheats=" << (s.pnachCheats ? 1 : 0) << "\n"
         << "button_prompts=" << static_cast<int>(s.buttonPrompts) << "\n";
     out << "mods_disabled=";
@@ -758,6 +763,7 @@ void ps2HostSettingsSave()
         << "autosave=" << (s.autosave ? 1 : 0) << "\n"
         << "gps_colour=" << hexColour(s.gpsColour) << "\n"
         << "map_scroll_speed=" << s.mapScrollSpeed << "\n"
+        << "map_target_auto_clear=" << (s.mapTargetAutoClear ? 1 : 0) << "\n"
         << "gps_target_colour=" << hexColour(s.gpsTargetColour) << "\n"
         << "weapon_icon_colour=" << hexColour(s.weaponIconColour) << "\n"
         << "weapon_icon_highlight=" << hexColour(s.weaponIconHighlight) << "\n"

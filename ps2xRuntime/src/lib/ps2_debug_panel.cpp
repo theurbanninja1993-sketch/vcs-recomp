@@ -2873,6 +2873,9 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                     ImGui::TextDisabled("The game draws 60 pictures a second instead of 30. Needs a fast PC:");
                     ImGui::TextDisabled("if the game fps drops below 60, the whole game slows down.");
                 }
+                changed |= ImGui::Checkbox("Lock to display refresh", &settings.displaySync);
+                ImGui::TextDisabled("With VSync on and a 60/120/180/240 Hz display: the game runs in step with the");
+                ImGui::TextDisabled("screen, so every picture is shown equally long (no once-a-second judder).");
                 changed |= ImGui::Checkbox("Frame pacing (experimental)", &settings.presentPacing);
                 ImGui::TextDisabled("Evens out how long each picture stays on screen. Can cause jitter");
                 ImGui::TextDisabled("on high refresh rate displays (120 Hz and above).");
@@ -3261,6 +3264,7 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                         gpsRow("Map target route colour", "Default##gps-target", settings.gpsTargetColour, defaultTint);
                         ImGui::TextDisabled("Both routes show at once; where they share a road each takes half its width.\n"
                                             "The map target is the marker you place on the pause map (Enter, then Space).");
+                        changed |= ImGui::Checkbox("Remove the map target when you reach it", &settings.mapTargetAutoClear);
                         if (ImGui::SliderFloat("Map scroll speed", &settings.mapScrollSpeed, 1.0f, 8.0f, "%.1fx"))
                             changed = true;
                         ImGui::TextDisabled("Pause map, keys and stick (1.0x = the game's). With the mouse captured the\n"

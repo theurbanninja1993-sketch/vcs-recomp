@@ -676,3 +676,12 @@ Wine needs a monitor on (`xrandr --listmonitors` not 0), or GLFW fails with exit
   (games/*/name_font.*), LCS weapon wheel (ped+0x594 slots, +0x6B8 current, +0xB64 selected - verified
   0->3 by PS2X_WEAPON_SLOT_TEST). LCS icons missing: colt45 screwdriver golfclub mp5lng (depth-0 rasters).
   New test switches: PS2X_WHEEL_SCROLL_TEST, PS2X_HOST_CAPTURE_VSYNC. Owner test pending.
+
+- 2026-11-30/12-01 Claude (LCS perf + fixes): COMMITTED fec4a35 GPU upload-payload pool
+  leak (LCS 292 MB -> 2.8 GB in 10 min, now flat ~800 MB); 574603e GPU renderer draws GS
+  points/lines (LCS rain streaks were missing); 51bdf99 LCS slow-frame perf log. Finding:
+  LCS game frames pace evenly (2998/2999 at 2 VBlanks) - the ~1/s judder is presentation
+  (game VBlank timer vs display clock). UNCOMMITTED, owner test pending: display sync
+  (genlock: VBlank period = N measured swap intervals, phase-steered; setting
+  display_sync, PS2X_GENLOCK; ps2_runtime.cpp + EeScheduler.cpp) and map target
+  auto-clear on arrival (ClearBlip 0x119408 / flag 0x3D8BC8; map_target_auto_clear).

@@ -5440,6 +5440,36 @@ namespace
         g_lcsOrigRadarDraw(rdram, ctx, runtime);
         if (!g_gps->vcs && rdram[0x00634760u] != 0u)
             lcsMapFrame(rdram);
+        // The map target clears itself on arrival (newer GTAs): the pause
+        // map's own clear - while "a target is placed" ($gp+0x1CD8 =
+        // 0x3D8BC8), ClearBlip (0x119408) its blip handle ($gp+0x1CDC) and
+        // drop the flag, as the map's Target button does. Not on the pause map.
+        if (!g_gps->vcs && rdram[0x00634760u] == 0u && rdram[0x003D8BC8u] != 0u && ps2HostSettings().mapTargetAutoClear)
+        {
+            const uint8_t *e = nullptr;
+            for (int i = 0; i < 75 && e == nullptr; ++i)
+            {
+                const uint8_t *b = rdram + 0x003F6360u + static_cast<uint32_t>(i) * 0x50u;
+                int16_t sprite = 0;
+                std::memcpy(&sprite, b + 0x40, 2);
+                if (b[0x33] != 0u && sprite == 0x31)
+                    e = b;
+            }
+            const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
+            const uint32_t playerPos = e != nullptr ? lcsCallGuest(rdram, ctx, runtime, 0x00107408u, sp, {}) : 0u;
+            if (e != nullptr && playerPos != 0u && playerPos + 12u <= PS2_RAM_SIZE)
+            {
+                float t[3], p[3];
+                std::memcpy(t, e + 0xC, 12);
+                std::memcpy(p, rdram + playerPos, 12);
+                if (std::isfinite(p[0]) && std::hypot(t[0] - p[0], t[1] - p[1]) < 15.0f)
+                {
+                    lcsCallGuest(rdram, ctx, runtime, 0x00119408u, sp, {vcsRead32(rdram, 0x003D8BCCu)});
+                    rdram[0x003D8BC8u] = 0u;
+                    std::cerr << "[gps] map target reached: cleared" << std::endl;
+                }
+            }
+        }
         g_gpsRouteFresh[0] = g_gpsRouteFresh[1] = false;
         lcsGpsRoute(rdram, ctx, runtime, g_lcsGps, false, radarObj);
         lcsGpsRoute(rdram, ctx, runtime, g_lcsGpsTarget, true, radarObj);
