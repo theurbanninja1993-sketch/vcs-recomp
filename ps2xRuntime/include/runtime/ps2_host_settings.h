@@ -168,6 +168,7 @@ struct PS2HostSettings
     bool scrollOpensWheel = true;
     // Save to slot 1 ("Autosave") after each mission pass (LCS; VCS to come).
     bool autosave = true;
+    bool missionRetry = true; // LCS: offer to go back to a failed mission's start marker
     // GPS line colours (0xRRGGBB, -1 = the game's: the mission line LCS red /
     // VCS pink, the map-target line the wheel background tint).
     int gpsColour = -1;

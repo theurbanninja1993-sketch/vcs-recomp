@@ -6962,6 +6962,156 @@ namespace
                     s_lastSize = size;
             }
         }
+        // PS2X_GLOBALS_LOG=<dir> (playtest research): every second, the game's
+        // globals 0x3C0000-0x410000 to <dir>/g_<vsync>.bin and a line in
+        // <dir>/index.txt (vsync, position, area, F7 marks) - two drives
+        // compared around the moment something breaks.
+        if (static const char *s_gl = std::getenv("PS2X_GLOBALS_LOG"); s_gl != nullptr)
+        {
+            static uint64_t s_nextAt = 0;
+            static int s_marks = 0;
+            s_marks += ps2PadTakeMarks();
+            const uint64_t tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+            const uint32_t ped = lcsPlayerPed(rdram);
+            if (tick >= s_nextAt && ped != 0u)
+            {
+                s_nextAt = tick + 60u;
+                std::error_code ec;
+                std::filesystem::create_directories(s_gl, ec);
+                const std::string dir(s_gl);
+                if (FILE *f = std::fopen((dir + "/g_" + std::to_string(tick) + ".bin").c_str(), "wb"))
+                {
+                    std::fwrite(rdram + 0x003C0000u, 1, 0x50000u, f);
+                    std::fclose(f);
+                }
+                float q[3];
+                const uint32_t veh = lcsPlayerVehicle(rdram);
+                std::memcpy(q, rdram + (veh != 0u ? veh : ped) + 0x30u, 12);
+                if (FILE *f = std::fopen((dir + "/index.txt").c_str(), "a"))
+                {
+                    std::fprintf(f, "%llu %.1f %.1f %.1f area %u marks %d\n", static_cast<unsigned long long>(tick), q[0], q[1],
+                                 q[2], vcsRead32(rdram, 0x003DA048u), s_marks);
+                    std::fclose(f);
+                }
+                s_marks = 0;
+            }
+        }
+        // PS2X_TELEPORT_TEST=<vsync>:<x>,<y>,<z>;... (scripted research): put
+        // the player there at that vsync (the city loads around them).
+        if (static const char *s_tp = std::getenv("PS2X_TELEPORT_TEST"); s_tp != nullptr)
+        {
+            static size_t s_next = 0;
+            const uint64_t tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+            const std::string all(s_tp);
+            size_t at = 0;
+            for (size_t k = 0; at < all.size(); ++k)
+            {
+                const size_t end = std::min(all.find(';', at), all.size());
+                if (k == s_next)
+                {
+                    unsigned long long v = 0;
+                    float q[3];
+                    if (std::sscanf(all.c_str() + at, "%llu:%f,%f,%f", &v, &q[0], &q[1], &q[2]) == 4 && tick >= v)
+                    {
+                        const uint32_t ped = lcsPlayerPed(rdram);
+                        if (ped != 0u)
+                        {
+                            std::memcpy(rdram + ped + 0x30u, q, 12);
+                            std::cerr << "[teleport] " << q[0] << ", " << q[1] << ", " << q[2] << std::endl;
+                        }
+                        ++s_next;
+                    }
+                    break;
+                }
+                at = end + 1;
+            }
+        }
+        // Mission retry (owner request; GTA III autosave mod / Definitive
+        // Edition idea). "On a mission": the script variable whose offset the
+        // game keeps at 0x3D9C10 (script space *0x3CF0F4). Where the player
+        // stood when it turned on is the mission's start marker. When it turns
+        // off without a pass (the passed-mission key 0x3D9F18 unchanged), a
+        // prompt offers to put the player back on that marker - the game then
+        // starts the mission itself, cutscene and all. Shown a few seconds
+        // later, and again after a respawn (wasted / busted), so a respawn
+        // does not undo the move.
+        if (ps2HostSettings().missionRetry)
+        {
+            static uint32_t s_wasOn = 0;
+            static float s_marker[3] = {0.0f, 0.0f, 0.0f};
+            static bool s_haveMarker = false;
+            static std::string s_keyAtStart;
+            static uint64_t s_promptAt = 0, s_promptUntil = 0;
+            static uint32_t s_promptPed = 0;
+            static uint16_t s_lastButtons = 0xFFFFu;
+            const uint64_t tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+            const uint32_t space = vcsRead32(rdram, 0x003CF0F4u);
+            const uint32_t flagAt = vcsRead32(rdram, 0x003D9C10u);
+            const uint32_t ped = lcsPlayerPed(rdram);
+            const std::string key(reinterpret_cast<const char *>(rdram + 0x003D9F18u),
+                                  strnlen(reinterpret_cast<const char *>(rdram + 0x003D9F18u), 8));
+            uint32_t on = 0u;
+            if (space >= 0x00100000u && flagAt != 0u && flagAt < 0x20000u && space + flagAt + 4u <= PS2_RAM_SIZE)
+                on = vcsRead32(rdram, space + flagAt);
+            if (on != 0u && s_wasOn == 0u && ped != 0u)
+            {
+                const uint32_t veh = lcsPlayerVehicle(rdram);
+                std::memcpy(s_marker, rdram + (veh != 0u ? veh : ped) + 0x30u, 12);
+                s_haveMarker = true;
+                s_keyAtStart = key;
+                s_promptAt = s_promptUntil = 0;
+                std::cerr << "[retry] mission started at " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2]
+                          << std::endl;
+            }
+            if (on == 0u && s_wasOn != 0u && s_haveMarker)
+            {
+                s_promptAt = tick + 180u; // after "MISSION FAILED" / a pass's own message
+                s_promptPed = ped;
+            }
+            s_wasOn = on;
+            if (s_promptAt != 0u && ped != s_promptPed)
+            {
+                s_promptAt = tick + 180u; // respawned: ask once the new player is up
+                s_promptPed = ped;
+                s_promptUntil = 0;
+            }
+            if (s_promptAt != 0u && tick >= s_promptAt && s_promptUntil == 0u)
+            {
+                if (key != s_keyAtStart || on != 0u || ped == 0u)
+                    s_promptAt = 0; // passed (or a new mission already): nothing to retry
+                else
+                {
+                    s_promptUntil = tick + 600u;
+                    ps2PadTakeYesNo();
+                    ps2ShowNotice("RETRY MISSION?", "Right / Y = Yes      Left / N = No", 10.0);
+                    std::cerr << "[retry] mission failed: offering a retry" << std::endl;
+                }
+            }
+            const uint16_t buttons = ps2PadButtons();
+            if (s_promptUntil != 0u)
+            {
+                const int yn = ps2PadTakeYesNo();
+                const bool rightNow = (buttons & 0x20u) == 0u && (s_lastButtons & 0x20u) != 0u;
+                const bool leftNow = (buttons & 0x80u) == 0u && (s_lastButtons & 0x80u) != 0u;
+                if (yn > 0 || rightNow)
+                {
+                    const uint32_t veh = lcsPlayerVehicle(rdram);
+                    if (ped != 0u)
+                        std::memcpy(rdram + (veh != 0u ? veh : ped) + 0x30u, s_marker, 12);
+                    ps2ShowNotice("RETRY MISSION", "Back to the mission start", 2.0);
+                    std::cerr << "[retry] yes: back to " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2]
+                              << std::endl;
+                    s_promptAt = s_promptUntil = 0;
+                }
+                else if (yn < 0 || leftNow || tick >= s_promptUntil)
+                {
+                    ps2ShowNotice("", "", 0.0);
+                    std::cerr << "[retry] no" << std::endl;
+                    s_promptAt = s_promptUntil = 0;
+                }
+            }
+            s_lastButtons = buttons;
+        }
         // A mission pass: the game records the passed mission's name key at
         // 0x3D9F18 (the save files are named after it). Loading a save sets it
         // too, but a load also makes a new player ped - so a change with the

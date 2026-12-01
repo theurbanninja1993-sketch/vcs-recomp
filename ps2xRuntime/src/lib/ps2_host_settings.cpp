@@ -378,6 +378,8 @@ void ps2HostSettingsLoad()
             s.mapScrollSpeed = std::clamp(static_cast<float>(std::atof(v)), 1.0f, 8.0f);
         else if (key == "autosave")
             s.autosave = std::atoi(v) != 0;
+        else if (key == "mission_retry")
+            s.missionRetry = std::atoi(v) != 0;
         else if (key == "scroll_opens_wheel")
             s.scrollOpensWheel = std::atoi(v) != 0;
         else if (key == "name_font_style")
@@ -761,6 +763,7 @@ void ps2HostSettingsSave()
         << "name_font_style=" << s.nameFontStyle << "\n"
         << "scroll_opens_wheel=" << (s.scrollOpensWheel ? 1 : 0) << "\n"
         << "autosave=" << (s.autosave ? 1 : 0) << "\n"
+        << "mission_retry=" << (s.missionRetry ? 1 : 0) << "\n"
         << "gps_colour=" << hexColour(s.gpsColour) << "\n"
         << "map_scroll_speed=" << s.mapScrollSpeed << "\n"
         << "map_target_auto_clear=" << (s.mapTargetAutoClear ? 1 : 0) << "\n"

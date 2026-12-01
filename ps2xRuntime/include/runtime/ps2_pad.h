@@ -169,3 +169,9 @@ void ps2PadInjectPress(int ps2ButtonBit, int frames);
 // override, drawn by the runtime over the picture.
 void ps2PadSetMenuCursor(bool shown, float x, float y);
 bool ps2PadMenuCursor(float &x, float &y);
+// F7 presses not yet taken (a playtest marker): returns and clears the count.
+int ps2PadTakeMarks();
+// The last pad read's buttons (PS2 order, active-low: a pressed button's bit is 0).
+uint16_t ps2PadButtons();
+// A Y / N key press not yet taken: +1 Y, -1 N, 0 none (game-override prompts).
+int ps2PadTakeYesNo();

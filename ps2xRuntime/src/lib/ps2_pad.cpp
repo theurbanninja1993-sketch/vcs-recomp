@@ -45,6 +45,8 @@ extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 #undef KEY_F7
 #undef KEY_F8
 #undef KEY_F9
+#undef KEY_Y
+#undef KEY_N
 #endif
 
 // GLFW's gamepad mappings (from SDL's database, generated into mappings.h at
@@ -60,6 +62,8 @@ extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 static std::atomic<float> g_radioWheelMouseX{0.0f}, g_radioWheelMouseY{0.0f};
 // A game override's pause-map mouse handler (ps2_pad.h): motion in the game's
 // 640x448 screen units and left clicks; true = it took the mouse this frame.
+std::atomic<int> g_ps2PadMarks{0};
+int ps2PadTakeMarks() { return g_ps2PadMarks.exchange(0); }
 Ps2MapMouseHook g_ps2MapMouseHook = nullptr;
 void ps2SetMapMouseHook(Ps2MapMouseHook hook) { g_ps2MapMouseHook = hook; }
 static std::atomic<int> g_mapTargetPulse{0};
@@ -90,6 +94,10 @@ bool ps2PadMenuCursor(float &x, float &y)
     return g_menuCursorShown.load(std::memory_order_relaxed) && GetTime() - g_menuCursorAt.load() < 0.25;
 }
 static std::atomic<bool> g_padDirectionHeld{false};
+static std::atomic<uint16_t> g_padButtons{0xFFFFu};
+uint16_t ps2PadButtons() { return g_padButtons.load(std::memory_order_relaxed); }
+static std::atomic<int> g_padYesNo{0};
+int ps2PadTakeYesNo() { return g_padYesNo.exchange(0); }
 bool ps2PadDirectionHeld() { return g_padDirectionHeld.load(std::memory_order_relaxed); } // frames of the map's "target" button (Square) to send
 static std::atomic<float> g_weaponWheelMouseX{0.0f}, g_weaponWheelMouseY{0.0f};
     // Mouse-wheel notches for the wheels (+ clockwise), from the keyboard path.
@@ -1448,6 +1456,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         const bool dpad = (btns & 0x00F0u) != 0x00F0u;
         const bool stick = std::abs(static_cast<int>(data[6]) - 128) > 40 || std::abs(static_cast<int>(data[7]) - 128) > 40;
         g_padDirectionHeld.store(dpad || stick, std::memory_order_relaxed);
+        g_padButtons.store(btns, std::memory_order_relaxed);
     }
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);
@@ -1531,8 +1540,13 @@ void PSPadBackend::updateHostInput()
     // e.g. finding the radio station variable).
     if (IsKeyPressed(KEY_F8) || IsKeyPressed(KEY_F9))
         g_ps2DumpRamRequest.store(true, std::memory_order_relaxed);
+    if (IsKeyPressed(KEY_Y))
+        g_padYesNo.store(1);
+    if (IsKeyPressed(KEY_N))
+        g_padYesNo.store(-1);
     if (IsKeyPressed(KEY_F7))
     {
+        g_ps2PadMarks.fetch_add(1);
         std::fprintf(stderr, "[mark] frame=%llu\n", static_cast<unsigned long long>(g_ps2PresentedFrameCounter.load()));
         if (FILE *f = std::fopen("boolwrites.log", "a"))
         {

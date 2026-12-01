@@ -3278,6 +3278,9 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 ImGui::TextDisabled("Saves to slot 1 (\"Autosave\") a few seconds after each mission passed; slot 1 is\n"
                                     "then for autosaves only. A save of yours already in slot 1 is moved to the\n"
                                     "first free slot (and backed up). Off: slot 1 is a normal slot again.");
+                changed |= ImGui::Checkbox("Offer to retry a failed mission", &settings.missionRetry);
+                ImGui::TextDisabled("After a mission fails: Right / Y puts you back on its start marker, and the game\n"
+                                    "starts it again. Left / N or waiting 10 seconds declines.");
                 ImGui::SeparatorText("Radio");
                 changed |= ImGui::Checkbox("Radio wheel", &settings.radioWheel);
                 ImGui::TextDisabled("In a vehicle, hold the radio button (L1) to pick a station from a wheel\n"
