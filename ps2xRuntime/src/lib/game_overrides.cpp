@@ -5354,6 +5354,47 @@ namespace
         g_lcsCursorX = std::clamp(g_lcsCursorX + dx, 0.0f, 639.0f);
         g_lcsCursorY = std::clamp(g_lcsCursorY + dy, 0.0f, 447.0f);
         ps2PadSetMenuCursor(true, g_lcsCursorX, g_lcsCursorY);
+        // Inside an option page (0x634BC4 set; Game, Controls, Audio, Display):
+        // hovering a row selects it (the row word 0x634B9C), a click changes
+        // its value (Right) or opens it (Cross: Game's list, Screen Position),
+        // the wheel steps the value (Right / Left). Row centres and half
+        // heights measured from the pages (game screen units).
+        if (rdram[0x00634BC4u] != 0u && tab != 1u)
+        {
+            struct Rows { float y0, step, half; int count, crossFrom; };
+            Rows r{};
+            switch (tab)
+            {
+            case 3u: r = {124.0f, 50.0f, 20.0f, 3, 0}; break;   // Load / New / Delete
+            case 5u: r = {58.5f, 24.5f, 12.0f, 4, 4}; break;    // Controls
+            case 6u: r = {76.0f, 33.5f, 16.0f, 2, 3}; break;    // Audio: two volumes, station below
+            case 7u: r = {76.0f, 33.0f, 16.0f, 6, 5}; break;    // Display: Screen Position opens
+            default: break;
+            }
+            int row = -1;
+            if (r.count > 0 && g_lcsCursorX > 100.0f && g_lcsCursorX < 540.0f)
+            {
+                for (int i = 0; i < r.count; ++i)
+                    if (std::fabs(g_lcsCursorY - (r.y0 + r.step * static_cast<float>(i))) <= r.half)
+                        row = i;
+                if (tab == 6u && std::fabs(g_lcsCursorY - 174.0f) <= 16.0f)
+                    row = 2; // Radio Station, set apart from the volumes
+            }
+            if (row >= 0)
+            {
+                const uint32_t want = static_cast<uint32_t>(row);
+                if ((dx != 0.0f || dy != 0.0f || click) && vcsRead32(rdram, 0x00634B9Cu) != want)
+                    std::memcpy(const_cast<uint8_t *>(rdram) + 0x00634B9Cu, &want, 4);
+                const float wheel = GetMouseWheelMove();
+                if (click)
+                    ps2PadInjectPress(row >= r.crossFrom ? 14 : 5, 4); // Cross, or Right
+                else if (wheel > 0.0f)
+                    ps2PadInjectPress(5, 4);
+                else if (wheel < 0.0f)
+                    ps2PadInjectPress(7, 4);
+            }
+            return true; // the page: no tab clicks, no Enter-anywhere
+        }
         if (click)
         {
             bool onTab = false;
@@ -6654,8 +6695,30 @@ namespace
     // card refuses a write to a "1: ..." file unless the autosave is saving
     // (the game then reports the save as failed).
     std::atomic<bool> g_lcsAutosaveSaving{false};
+    // The safehouse for the autosave (autosave_safehouse.txt: x y z area):
+    // the game's save point and current interior area at a real safehouse
+    // moment - a manual save at a bed, or loading a save other than the
+    // autosave. (Not "inside near the save point": an old autosave's load
+    // leaves interior state outdoors and would teach it the wrong spot.)
+    void lcsRememberSafehouse(const uint8_t *rdram, const char *why)
+    {
+        const uint32_t area = vcsRead32(rdram, 0x003DA048u);
+        const uint32_t space = vcsRead32(rdram, 0x003CF0F4u);
+        if (area == 0u || area >= 32u || space < 0x00100000u || space + 0x30u > PS2_RAM_SIZE)
+            return;
+        float sp[3];
+        std::memcpy(sp, rdram + space + 0x1Cu, 12);
+        std::ofstream out(ps2ConfigDirectory() / "autosave_safehouse.txt", std::ios::trunc);
+        out << sp[0] << " " << sp[1] << " " << sp[2] << " " << area << "\n";
+        std::cerr << "[autosave] safehouse (" << why << ") " << sp[0] << ", " << sp[1] << ", " << sp[2] << " area " << area
+                  << std::endl;
+    }
+
     bool lcsCardWriteGuard(const std::string &guestPath)
     {
+        if (!g_lcsAutosaveSaving.load())
+            if (const uint8_t *rd = g_lcsRdram.load(std::memory_order_acquire); rd != nullptr)
+                lcsRememberSafehouse(rd, "manual save");
         const size_t slash = guestPath.find_last_of('/');
         const std::string name = slash == std::string::npos ? guestPath : guestPath.substr(slash + 1);
         // With autosave off, slot 1 is an ordinary slot again (the base game);
@@ -6689,6 +6752,46 @@ namespace
         {
             std::ofstream out(ps2ConfigDirectory() / "autosave_outside.txt", std::ios::trunc);
             out << (vcsRead32(rdram, 0x003D9E08u) == 0u ? 1 : 0) << "\n";
+        }
+        // Saved as if at the safehouse (owner idea, 2026-12-01): when the
+        // safehouse's interior is known (remembered while the player was in
+        // it, autosave_safehouse.txt: x y z area), the file keeps the game's
+        // save point there and records that interior as the current area
+        // (0x3DA048) and the inside flag, as a save made at the bed does - so
+        // the load sets up the interior like a normal save. Loading outdoors
+        // instead left interior state behind (dark lighting, missing outdoor
+        // textures). The area and flag are put back at once: the save data is
+        // built during the call. Unknown interior: the older behaviour below.
+        {
+            std::ifstream in(ps2ConfigDirectory() / "autosave_safehouse.txt");
+            float h[3] = {0.0f, 0.0f, 0.0f};
+            uint32_t area = 0u;
+            const uint32_t space = vcsRead32(rdram, 0x003CF0F4u);
+            // Research only (PS2X_AUTOSAVE_SAFEHOUSE=1): in a scripted test the
+            // load put the player in the right room with the right area, but
+            // the interior stayed dark and unfurnished, so other world state
+            // in the save still says outdoors.
+            if (std::getenv("PS2X_AUTOSAVE_SAFEHOUSE") != nullptr && (in >> h[0] >> h[1] >> h[2] >> area) && area != 0u && area < 32u && space >= 0x00100000u &&
+                space + 0x30u <= PS2_RAM_SIZE)
+            {
+                {
+                    std::ofstream out(ps2ConfigDirectory() / "autosave_outside.txt", std::ios::trunc);
+                    out << 0 << "\n";
+                }
+                std::memcpy(g_lcsSavePointWas, rdram + space + 0x1Cu, 12);
+                g_lcsSavePointAt = space + 0x1Cu;
+                std::memcpy(rdram + g_lcsSavePointAt, h, 12);
+                const uint32_t areaWas = vcsRead32(rdram, 0x003DA048u), insideWas = vcsRead32(rdram, 0x003D9E08u);
+                const uint32_t one = 1u;
+                std::memcpy(rdram + 0x003DA048u, &area, 4);
+                std::memcpy(rdram + 0x003D9E08u, &one, 4);
+                std::cerr << "[autosave] saved as at the safehouse " << h[0] << ", " << h[1] << ", " << h[2] << " area "
+                          << area << std::endl;
+                s_save(rdram, ctx, runtime);
+                std::memcpy(rdram + 0x003DA048u, &areaWas, 4);
+                std::memcpy(rdram + 0x003D9E08u, &insideWas, 4);
+                return;
+            }
         }
         // Where the load puts the player: the mission script's save-point
         // variable (script space +0x1C, x y z; the safehouse a normal save is
@@ -6859,7 +6962,10 @@ namespace
             if (ped != 0u && ped != s_lastPed) // a load, or the start-up auto-load
             {
                 const std::string loaded = ps2_stubs::memoryCardLastRead();
-                if (loaded.size() >= 11u && loaded.compare(loaded.size() - 11u, 11u, "1: Autosave") == 0)
+                const bool autosave = loaded.size() >= 11u && loaded.compare(loaded.size() - 11u, 11u, "1: Autosave") == 0;
+                if (!autosave)
+                    lcsRememberSafehouse(rdram, "load");
+                if (autosave)
                 {
                     std::ifstream in(ps2ConfigDirectory() / "autosave_outside.txt");
                     int outside = 0;
@@ -6868,7 +6974,13 @@ namespace
                     {
                         const uint32_t zero = 0u;
                         std::memcpy(rdram + 0x003D9E08u, &zero, 4);
-                        std::cerr << "[autosave] loaded the autosave (made outside): radar on" << std::endl;
+                        // And the current area (0x3DA048, 0 = outdoors; the
+                        // game sets it with the flag above): the load leaves
+                        // it at the safehouse interior, which outdoors gave
+                        // interior lighting and hid outdoor buildings (owner
+                        // run 2026-12-01). 0x28CE60 reads it the same way.
+                        std::memcpy(rdram + 0x003DA048u, &zero, 4);
+                        std::cerr << "[autosave] loaded the autosave (made outside): radar on, area outdoors" << std::endl;
                     }
                 }
             }
