@@ -221,7 +221,7 @@ void ps2RetryScreenDraw()
     // The question (the mock: two lines centred a little above the middle).
     const float cap = H * 0.036f;
     drawText("Mission Failed!", W / 2.0f, H * 0.335f, cap, WHITE);
-    drawText("Retry From Last Checkpoint?", W / 2.0f, H * 0.39f, cap, WHITE);
+    drawText("Retry From the Beginning of the Mission?", W / 2.0f, H * 0.39f, cap, WHITE);
 
     // The two boxes, side by side below.
     const float bw = W * 0.295f;
@@ -232,6 +232,7 @@ void ps2RetryScreenDraw()
 
     // Input: mouse hover / click, keys, pad (edges of the raw pad, which the
     // game does not see while this is open).
+    const int selectedBefore = g_selected;
     const Vector2 mouse = GetMousePosition();
     static Vector2 s_lastMouse{-1, -1};
     const bool mouseMoved = mouse.x != s_lastMouse.x || mouse.y != s_lastMouse.y;
@@ -245,9 +246,19 @@ void ps2RetryScreenDraw()
             if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
                 clicked = i;
         }
-    const int selectedBefore = g_selected;
+    // The pad as the game would see it - but a mouse button can be mapped to a
+    // pad button (left click = attack = Circle, which is Cancel here), so the
+    // pad's buttons do not count while a mouse button is held or just was
+    // (owner run: a click on Confirm cancelled).
+    static int s_mouseQuiet = 0;
+    if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) || IsMouseButtonDown(MOUSE_BUTTON_RIGHT) ||
+        IsMouseButtonDown(MOUSE_BUTTON_MIDDLE))
+        s_mouseQuiet = 20;
+    else if (s_mouseQuiet > 0)
+        --s_mouseQuiet;
     const uint16_t buttons = ps2PadButtons();
-    auto pressed = [&](uint16_t bit) { return (buttons & bit) == 0u && (g_lastButtons & bit) != 0u; };
+    auto pressed = [&](uint16_t bit)
+    { return s_mouseQuiet == 0 && (buttons & bit) == 0u && (g_lastButtons & bit) != 0u; };
     if (IsKeyPressed(KEY_LEFT) || IsKeyPressed(KEY_A) || pressed(0x0080u))
         g_selected = 0;
     if (IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_D) || pressed(0x0020u))
