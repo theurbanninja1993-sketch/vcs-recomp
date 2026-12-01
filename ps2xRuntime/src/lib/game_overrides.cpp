@@ -7145,22 +7145,25 @@ namespace
                 if (held != 0u && waiting && held != s_heldLogged)
                 {
                     s_heldLogged = held;
-                    std::cerr << "[retry] waiting for a cutscene to end (flags " << held << ")" << std::endl;
+                    std::cerr << "[retry] vsync " << runtime->memory().gs().vsyncTick.load() << ": waiting for a cutscene to end (flags "
+                              << held << ")" << std::endl;
                 }
+                if (held == 0u && s_heldLogged != 0u && waiting)
+                    std::cerr << "[retry] vsync " << runtime->memory().gs().vsyncTick.load() << ": cutscene flags clear" << std::endl;
                 if (held == 0u)
                     s_heldLogged = 0u;
                 const uint32_t info = 0x00408E40u + uint32_t(rdram[0x003D9BC8u]) * 0x190u;
-                const bool free = held == 0u || s_heldFor > 1800u;
+                const bool free = held == 0u || s_heldFor > 480u; // 8 s: the byte can stay set after a respawn with control back (owner run)
                 s_playingFor = rdram[info + 0xE8u] == 0u && free ? s_playingFor + 1u : 0u;
             }
-            if (s_moveDue && s_playingFor >= 60u && ped != 0u)
+            if (s_moveDue && s_playingFor >= 120u && ped != 0u)
             {
                 s_moveDue = false;
                 const uint32_t veh = lcsPlayerVehicle(rdram);
                 std::memcpy(rdram + (veh != 0u ? veh : ped) + 0x30u, s_marker, 12);
                 std::cerr << "[retry] back to " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2] << std::endl;
             }
-            if (s_promptAt != 0u && tick >= s_promptAt && s_promptUntil == 0u && s_playingFor >= 60u)
+            if (s_promptAt != 0u && tick >= s_promptAt && s_promptUntil == 0u && s_playingFor >= 120u)
             {
                 if (key != s_keyAtStart || on != 0u || ped == 0u)
                     s_promptAt = 0; // passed (or a new mission already): nothing to retry
@@ -7168,7 +7171,7 @@ namespace
                 {
                     s_promptUntil = 1u; // the screen is up
                     ps2RetryScreenOpen();
-                    std::cerr << "[retry] mission failed: offering a retry" << std::endl;
+                    std::cerr << "[retry] vsync " << tick << ": mission failed: offering a retry" << std::endl;
                 }
             }
             // While the screen is up the world stands still: the timer's user
@@ -7199,7 +7202,7 @@ namespace
                 if (choice > 0)
                 {
                     s_moveDue = true; // once playing (above), not mid respawn
-                    std::cerr << "[retry] confirm" << std::endl;
+                    std::cerr << "[retry] vsync " << tick << ": confirm" << std::endl;
                     s_promptAt = s_promptUntil = 0;
                 }
                 else if (choice < 0)
