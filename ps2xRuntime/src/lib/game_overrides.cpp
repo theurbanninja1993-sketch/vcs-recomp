@@ -6690,6 +6690,8 @@ namespace
     bool g_lcsAutosaveRenamePending = false;
     bool g_lcsAutosaveTailCall = false;
     uint32_t g_lcsSavePointAt = 0;
+    uint32_t g_lcsClockWas[2] = {0u, 0u};
+    bool g_lcsClockSaved = false;
     uint8_t g_lcsSavePointWas[12] = {};
     // Slot 1 is the autosave's (owner): the save menu may not write it. The
     // card refuses a write to a "1: ..." file unless the autosave is saving
@@ -6745,6 +6747,19 @@ namespace
         SET_GPR_U32(ctx, 4, kLcsSaveStorage);
         SET_GPR_U32(ctx, 5, 0u);
         g_lcsAutosaveSaving.store(true); // cleared once the file is renamed
+        // The game's clock (hour 0x3D9B74, minute 0x3D9B80): the save moves it
+        // on six hours, as sleeping at a bed does (owner run 2026-12-01: the
+        // time-of-day lighting jumped to evening). Put back once saved, as the
+        // GTA III autosave mod does with that game's clock.
+        g_lcsClockWas[0] = vcsRead32(rdram, 0x003D9B74u);
+        g_lcsClockWas[1] = vcsRead32(rdram, 0x003D9B80u);
+        g_lcsClockSaved = true;
+        {
+            // And the file: the save adds the six hours before it writes, so it
+            // starts six hours back and records the real time.
+            const uint32_t back = (g_lcsClockWas[0] + 18u) % 24u;
+            std::memcpy(rdram + 0x003D9B74u, &back, 4);
+        }
         // Whether the player is outside (the HUD's "inside an interior" flag,
         // $gp+0x2F18 = 0x3D9E08, which hides the radar): a load sets it, and
         // only walking out of an interior clears it - so a load of an autosave
@@ -6787,7 +6802,16 @@ namespace
                 std::memcpy(rdram + 0x003D9E08u, &one, 4);
                 std::cerr << "[autosave] saved as at the safehouse " << h[0] << ", " << h[1] << ", " << h[2] << " area "
                           << area << std::endl;
+                const uint32_t ped = lcsPlayerPed(rdram);
+                float pedWas[3] = {0.0f, 0.0f, 0.0f};
+                if (ped != 0u)
+                {
+                    std::memcpy(pedWas, rdram + ped + 0x30u, 12);
+                    std::memcpy(rdram + ped + 0x30u, h, 12); // the player too, as at the bed
+                }
                 s_save(rdram, ctx, runtime);
+                if (ped != 0u)
+                    std::memcpy(rdram + ped + 0x30u, pedWas, 12);
                 std::memcpy(rdram + 0x003DA048u, &areaWas, 4);
                 std::memcpy(rdram + 0x003D9E08u, &insideWas, 4);
                 return;
@@ -6917,6 +6941,17 @@ namespace
                     s_lastSize = 0;
                     lcsRenameAutosaveFile();
                     g_lcsAutosaveSaving.store(false);
+                    // The "saving" flag set before the save: the menu clears it
+                    // right after (0x339714); it was left set here.
+                    std::memset(rdram + 0x003D505Cu, 0, 4);
+                    if (g_lcsClockSaved)
+                    {
+                        g_lcsClockSaved = false;
+                        std::cerr << "[autosave] clock " << vcsRead32(rdram, 0x003D9B74u) << ":" << vcsRead32(rdram, 0x003D9B80u)
+                                  << " put back to " << g_lcsClockWas[0] << ":" << g_lcsClockWas[1] << std::endl;
+                        std::memcpy(rdram + 0x003D9B74u, &g_lcsClockWas[0], 4);
+                        std::memcpy(rdram + 0x003D9B80u, &g_lcsClockWas[1], 4);
+                    }
                     if (g_lcsSavePointAt != 0u)
                     {
                         std::memcpy(rdram + g_lcsSavePointAt, g_lcsSavePointWas, 12);
