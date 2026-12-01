@@ -7099,7 +7099,25 @@ namespace
                     ps2RetryScreenOpen();
                 }
             }
-            if (s_promptAt != 0u && tick >= s_promptAt && s_promptUntil == 0u)
+            // The player's state (player info 0x408E40 + index (0x3D9BC8) *
+            // 0x190, byte +0xE8; 0 = playing, else wasted / busted - the game's
+            // own "Player state is not PLAYING" check reads it). Asked, and
+            // moved, only once it has been 0 for a second: a move during the
+            // death sequence was undone by the hospital respawn (owner run).
+            static uint32_t s_playingFor = 0;
+            {
+                const uint32_t info = 0x00408E40u + uint32_t(rdram[0x003D9BC8u]) * 0x190u;
+                s_playingFor = rdram[info + 0xE8u] == 0u ? s_playingFor + 1u : 0u;
+            }
+            static bool s_moveDue = false;
+            if (s_moveDue && s_playingFor >= 60u && ped != 0u)
+            {
+                s_moveDue = false;
+                const uint32_t veh = lcsPlayerVehicle(rdram);
+                std::memcpy(rdram + (veh != 0u ? veh : ped) + 0x30u, s_marker, 12);
+                std::cerr << "[retry] back to " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2] << std::endl;
+            }
+            if (s_promptAt != 0u && tick >= s_promptAt && s_promptUntil == 0u && s_playingFor >= 60u)
             {
                 if (key != s_keyAtStart || on != 0u || ped == 0u)
                     s_promptAt = 0; // passed (or a new mission already): nothing to retry
@@ -7137,11 +7155,8 @@ namespace
                 const int choice = ps2RetryScreenTakeChoice();
                 if (choice > 0)
                 {
-                    const uint32_t veh = lcsPlayerVehicle(rdram);
-                    if (ped != 0u)
-                        std::memcpy(rdram + (veh != 0u ? veh : ped) + 0x30u, s_marker, 12);
-                    std::cerr << "[retry] confirm: back to " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2]
-                              << std::endl;
+                    s_moveDue = true; // once playing (above), not mid respawn
+                    std::cerr << "[retry] confirm" << std::endl;
                     s_promptAt = s_promptUntil = 0;
                 }
                 else if (choice < 0)
