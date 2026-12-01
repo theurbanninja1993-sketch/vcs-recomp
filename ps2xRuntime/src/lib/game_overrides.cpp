@@ -7166,7 +7166,7 @@ namespace
             // In control: the player has moved a metre since settling (no
             // tutorial or scripted hold then - those keep the player still,
             // and moving the player during one let its own "control on" land
-            // in the mission's intro, owner run), or 10 s have passed.
+            // in the mission's intro, owner run).
             static float s_settledAt[3] = {0.0f, 0.0f, 0.0f};
             static bool s_inControl = false;
             if (s_playingFor < 120u || ped == 0u)
@@ -7179,12 +7179,14 @@ namespace
                 if (s_playingFor == 120u)
                     std::memcpy(s_settledAt, q, 12);
                 const float dx = q[0] - s_settledAt[0], dy = q[1] - s_settledAt[1];
-                if (!s_inControl && (dx * dx + dy * dy > 1.0f || s_playingFor >= 720u))
+                // No time limit: the busted tutorial holds the player still for
+                // longer than 10 s, and a timeout opened the screen during it
+                // (owner run).
+                if (!s_inControl && dx * dx + dy * dy > 1.0f)
                 {
                     s_inControl = true;
                     if (s_promptAt != 0u || s_moveDue)
-                        std::cerr << "[retry] vsync " << tick << ": in control (" << (s_playingFor >= 720u ? "10 s" : "moved")
-                                  << ")" << std::endl;
+                        std::cerr << "[retry] vsync " << tick << ": in control (moved)" << std::endl;
                 }
             }
             if (s_promptAt != 0u && tick >= s_promptAt && s_promptUntil == 0u && s_inControl)
