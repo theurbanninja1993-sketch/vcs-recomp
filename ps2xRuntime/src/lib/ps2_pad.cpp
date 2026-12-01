@@ -1,4 +1,5 @@
 #include <GLFW/glfw3.h>
+#include "runtime/ps2_retry_screen.h"
 #include "runtime/ps2_cheats.h"
 #include "runtime/ps2_pad.h"
 #include "runtime/ps2_platform.h"
@@ -1457,6 +1458,13 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         const bool stick = std::abs(static_cast<int>(data[6]) - 128) > 40 || std::abs(static_cast<int>(data[7]) - 128) > 40;
         g_padDirectionHeld.store(dpad || stick, std::memory_order_relaxed);
         g_padButtons.store(btns, std::memory_order_relaxed);
+    }
+    if (ps2RetryScreenIsOpen())
+    {
+        // The retry screen has the pad (it reads g_padButtons): the game sees
+        // nothing pressed and the sticks centred.
+        btns = 0xFFFFu;
+        data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
     }
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);

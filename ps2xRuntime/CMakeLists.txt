@@ -493,6 +493,7 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_programs.cpp
     src/lib/games_database.cpp
     src/lib/ps2_achievements.cpp
+    src/lib/ps2_retry_screen.cpp
 )
 
 # The source revision for debug reports (F2 > Debug): the git commit when the

@@ -1,3 +1,4 @@
+#include "runtime/ps2_retry_screen.h"
 #include "runtime/ps2_music_station.h"
 #include "runtime/ee_scheduler.h" // beginHostCall (GPS guest queries)
 #include "runtime/ps2_radio_wheel.h"
@@ -7043,7 +7044,6 @@ namespace
             static std::string s_keyAtStart;
             static uint64_t s_promptAt = 0, s_promptUntil = 0;
             static uint32_t s_promptPed = 0;
-            static uint16_t s_lastButtons = 0xFFFFu;
             const uint64_t tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
             const uint32_t space = vcsRead32(rdram, 0x003CF0F4u);
             const uint32_t flagAt = vcsRead32(rdram, 0x003D9C10u);
@@ -7075,42 +7075,69 @@ namespace
                 s_promptPed = ped;
                 s_promptUntil = 0;
             }
+            // PS2X_RETRY_SCREEN_TEST=<vsync> (scripted): open the screen then.
+            if (static const char *s_rt = std::getenv("PS2X_RETRY_SCREEN_TEST"); s_rt != nullptr)
+            {
+                static bool s_done = false;
+                if (!s_done && tick >= std::strtoull(s_rt, nullptr, 10))
+                {
+                    s_done = true;
+                    s_promptUntil = 1u;
+                    ps2RetryScreenOpen();
+                }
+            }
             if (s_promptAt != 0u && tick >= s_promptAt && s_promptUntil == 0u)
             {
                 if (key != s_keyAtStart || on != 0u || ped == 0u)
                     s_promptAt = 0; // passed (or a new mission already): nothing to retry
                 else
                 {
-                    s_promptUntil = tick + 600u;
-                    ps2PadTakeYesNo();
-                    ps2ShowNotice("RETRY MISSION?", "Right / Y = Yes      Left / N = No", 10.0);
+                    s_promptUntil = 1u; // the screen is up
+                    ps2RetryScreenOpen();
                     std::cerr << "[retry] mission failed: offering a retry" << std::endl;
                 }
             }
-            const uint16_t buttons = ps2PadButtons();
+            // While the screen is up the world stands still: the game speed
+            // (0x3D9CE4, as the wheels slow it) near zero, put back after.
+            {
+                static bool s_frozen = false;
+                static float s_speed = 1.0f;
+                if (ps2RetryScreenIsOpen())
+                {
+                    if (!s_frozen)
+                    {
+                        std::memcpy(&s_speed, rdram + 0x003D9CE4u, 4);
+                        if (!std::isfinite(s_speed) || s_speed <= 0.0f || s_speed > 4.0f)
+                            s_speed = 1.0f;
+                        s_frozen = true;
+                    }
+                    const float still = 0.001f;
+                    std::memcpy(rdram + 0x003D9CE4u, &still, 4);
+                }
+                else if (s_frozen)
+                {
+                    std::memcpy(rdram + 0x003D9CE4u, &s_speed, 4);
+                    s_frozen = false;
+                }
+            }
             if (s_promptUntil != 0u)
             {
-                const int yn = ps2PadTakeYesNo();
-                const bool rightNow = (buttons & 0x20u) == 0u && (s_lastButtons & 0x20u) != 0u;
-                const bool leftNow = (buttons & 0x80u) == 0u && (s_lastButtons & 0x80u) != 0u;
-                if (yn > 0 || rightNow)
+                const int choice = ps2RetryScreenTakeChoice();
+                if (choice > 0)
                 {
                     const uint32_t veh = lcsPlayerVehicle(rdram);
                     if (ped != 0u)
                         std::memcpy(rdram + (veh != 0u ? veh : ped) + 0x30u, s_marker, 12);
-                    ps2ShowNotice("RETRY MISSION", "Back to the mission start", 2.0);
-                    std::cerr << "[retry] yes: back to " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2]
+                    std::cerr << "[retry] confirm: back to " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2]
                               << std::endl;
                     s_promptAt = s_promptUntil = 0;
                 }
-                else if (yn < 0 || leftNow || tick >= s_promptUntil)
+                else if (choice < 0)
                 {
-                    ps2ShowNotice("", "", 0.0);
-                    std::cerr << "[retry] no" << std::endl;
+                    std::cerr << "[retry] cancel" << std::endl;
                     s_promptAt = s_promptUntil = 0;
                 }
             }
-            s_lastButtons = buttons;
         }
         // A mission pass: the game records the passed mission's name key at
         // 0x3D9F18 (the save files are named after it). Loading a save sets it

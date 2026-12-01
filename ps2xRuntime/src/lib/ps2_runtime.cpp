@@ -1,4 +1,5 @@
 #include "ps2_runtime.h"
+#include "runtime/ps2_retry_screen.h"
 #include "runtime/ps2_log_capture.h"
 #include "runtime/gs/gs_gpu_backend.h" // g_gsGpuPresent*: present readback cap
 #include "runtime/gs/gpu/gl_context.h"   // publishHostGlContext
@@ -4523,6 +4524,7 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
             }
         }
         ps2AchievementsDrawOverlay();
+        ps2RetryScreenDraw(); // over everything: the mission retry choice
         // The host rate in the perf log too, independent of the overlay: the game
         // rate is already there and the two together are how a pacing change is
         // checked without a visible window.
