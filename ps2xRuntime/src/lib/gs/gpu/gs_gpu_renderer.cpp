@@ -2727,8 +2727,57 @@ void main()
         }
         const GSContext &ctx = state.context;
         const GSPrimType type = state.prim.type;
+        // Points and lines (LCS's falling rain is GS lines): drawn as thin
+        // triangle pairs one GS pixel wide, through the triangle path, so they
+        // get the same texturing, blending, fog and depth. A line's colour is
+        // per vertex (Gouraud) or the last vertex's (flat), as the GS does.
         if (type == GS_PRIM_POINT || type == GS_PRIM_LINE || type == GS_PRIM_LINESTRIP)
-            return; // TODO: points and lines (unused by VCS so far)
+        {
+            GSDrawState tri = state;
+            tri.prim.type = GS_PRIM_TRIANGLE;
+            GSVertex q[4];
+            if (type == GS_PRIM_POINT)
+            {
+                if (vertexCount < 1u)
+                    return;
+                for (int i = 0; i < 4; ++i)
+                    q[i] = vertices[0];
+                q[1].x += 1.0f;
+                q[2].y += 1.0f;
+                q[3].x += 1.0f;
+                q[3].y += 1.0f;
+            }
+            else
+            {
+                if (vertexCount < 2u)
+                    return;
+                const GSVertex &a = vertices[0], &b = vertices[1];
+                const float dx = b.x - a.x, dy = b.y - a.y;
+                const float len = std::sqrt(dx * dx + dy * dy);
+                if (!(len > 0.0f))
+                    return;
+                const float nx = -dy / len * 0.5f, ny = dx / len * 0.5f; // half a pixel each side
+                q[0] = a;
+                q[1] = a;
+                q[2] = b;
+                q[3] = b;
+                q[0].x += nx;
+                q[0].y += ny;
+                q[1].x -= nx;
+                q[1].y -= ny;
+                q[2].x += nx;
+                q[2].y += ny;
+                q[3].x -= nx;
+                q[3].y -= ny;
+                if (!state.prim.iip)
+                    q[0].r = q[1].r = b.r, q[0].g = q[1].g = b.g, q[0].b = q[1].b = b.b, q[0].a = q[1].a = b.a;
+            }
+            const GSVertex t0[3] = {q[0], q[1], q[2]};
+            const GSVertex t1[3] = {q[1], q[3], q[2]};
+            submitPrimitive(tri, t0, 3u, stateChanged);
+            submitPrimitive(tri, t1, 3u, false);
+            return;
+        }
         const bool lockstep = blended != nullptr && !m_isGeomWorker && geomMode() == 1;
         if (!m_isGeomWorker && geomMode() == 2)
             geomRecordPrim(state, vertices, vertexCount, stateChanged);
