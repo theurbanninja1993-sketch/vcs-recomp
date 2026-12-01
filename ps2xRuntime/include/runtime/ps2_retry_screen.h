@@ -13,3 +13,11 @@ bool ps2RetryScreenIsOpen();
 int ps2RetryScreenTakeChoice();
 // Window thread, after the picture: draw and read keys, pad and mouse.
 void ps2RetryScreenDraw();
+// Called (window thread) the moment a choice is made, before the game's own
+// code next runs - e.g. to undo a pause the game could otherwise wait on.
+using Ps2RetryCloseHook = void (*)(int choice);
+void ps2RetryScreenSetCloseHook(Ps2RetryCloseHook hook);
+// Sounds the screen asks for, oldest first (any thread): 1 move, 2 confirm,
+// 3 cancel, 0 none - played by the game override with the game's own menu
+// sounds.
+int ps2RetryScreenTakeSound();

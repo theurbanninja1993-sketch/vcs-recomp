@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -33,6 +34,15 @@ namespace
     int g_selected = 1; // 0 Cancel, 1 Confirm
     uint16_t g_lastButtons = 0xFFFFu;
     bool g_justOpened = false;
+    std::atomic<Ps2RetryCloseHook> g_closeHook{nullptr};
+    std::mutex g_soundMutex;
+    std::vector<int> g_sounds;
+    void queueSound(int s)
+    {
+        std::lock_guard<std::mutex> lock(g_soundMutex);
+        if (g_sounds.size() < 8)
+            g_sounds.push_back(s);
+    }
 
     struct Glyph
     {
@@ -168,6 +178,18 @@ bool ps2RetryScreenIsOpen() { return g_open.load(); }
 
 int ps2RetryScreenTakeChoice() { return g_choice.exchange(0); }
 
+void ps2RetryScreenSetCloseHook(Ps2RetryCloseHook hook) { g_closeHook.store(hook); }
+
+int ps2RetryScreenTakeSound()
+{
+    std::lock_guard<std::mutex> lock(g_soundMutex);
+    if (g_sounds.empty())
+        return 0;
+    const int s = g_sounds.front();
+    g_sounds.erase(g_sounds.begin());
+    return s;
+}
+
 void ps2RetryScreenDraw()
 {
     if (!g_open.load())
@@ -223,6 +245,7 @@ void ps2RetryScreenDraw()
             if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
                 clicked = i;
         }
+    const int selectedBefore = g_selected;
     const uint16_t buttons = ps2PadButtons();
     auto pressed = [&](uint16_t bit) { return (buttons & bit) == 0u && (g_lastButtons & bit) != 0u; };
     if (IsKeyPressed(KEY_LEFT) || IsKeyPressed(KEY_A) || pressed(0x0080u))
@@ -237,6 +260,10 @@ void ps2RetryScreenDraw()
     else if (IsKeyPressed(KEY_BACKSPACE) || pressed(0x2000u))
         choice = -1;
     g_lastButtons = buttons;
+    if (g_selected != selectedBefore)
+        queueSound(1);
+    if (choice != 0)
+        queueSound(choice > 0 ? 2 : 3);
 
     for (int i = 0; i < 2; ++i)
     {
@@ -267,5 +294,7 @@ void ps2RetryScreenDraw()
     {
         g_choice.store(choice);
         g_open.store(false);
+        if (Ps2RetryCloseHook hook = g_closeHook.load())
+            hook(choice);
     }
 }

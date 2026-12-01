@@ -6894,6 +6894,21 @@ namespace
                   << std::endl;
     }
 
+    // The retry screen's pause (lcsAutosaveFrame): the speed it replaced, put
+    // back from the window thread when the choice is made.
+    std::atomic<bool> g_lcsRetryFrozen{false};
+    std::atomic<float> g_lcsRetrySpeed{1.0f};
+    void lcsRetryUnfreeze(int)
+    {
+        if (!g_lcsRetryFrozen.exchange(false))
+            return;
+        if (uint8_t *rdram = g_lcsRdram.load(std::memory_order_acquire); rdram != nullptr)
+        {
+            const float speed = g_lcsRetrySpeed.load();
+            std::memcpy(rdram + 0x003D9CE4u, &speed, 4);
+        }
+    }
+
     void lcsAutosaveFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         // PS2X_SLOT1_GUARD_TEST=<vsync> (scripted): a manual save to slot 1, as
@@ -7098,27 +7113,33 @@ namespace
                 }
             }
             // While the screen is up the world stands still: the game speed
-            // (0x3D9CE4, as the wheels slow it) near zero, put back after.
+            // (0x3D9CE4, as the wheels slow it) near zero. Put back by the
+            // screen itself the moment a choice is made (lcsRetryUnfreeze):
+            // the game can be in a loading wait behind the screen, where this
+            // frame code does not run and which never ends while frozen
+            // (owner run 2026-12-01: stuck on "Loading...").
+            if (ps2RetryScreenIsOpen() && !g_lcsRetryFrozen.load())
             {
-                static bool s_frozen = false;
-                static float s_speed = 1.0f;
-                if (ps2RetryScreenIsOpen())
-                {
-                    if (!s_frozen)
-                    {
-                        std::memcpy(&s_speed, rdram + 0x003D9CE4u, 4);
-                        if (!std::isfinite(s_speed) || s_speed <= 0.0f || s_speed > 4.0f)
-                            s_speed = 1.0f;
-                        s_frozen = true;
-                    }
-                    const float still = 0.001f;
-                    std::memcpy(rdram + 0x003D9CE4u, &still, 4);
-                }
-                else if (s_frozen)
-                {
-                    std::memcpy(rdram + 0x003D9CE4u, &s_speed, 4);
-                    s_frozen = false;
-                }
+                float speed = 1.0f;
+                std::memcpy(&speed, rdram + 0x003D9CE4u, 4);
+                if (!std::isfinite(speed) || speed <= 0.0f || speed > 4.0f)
+                    speed = 1.0f;
+                g_lcsRetrySpeed.store(speed);
+                g_lcsRetryFrozen.store(true);
+                ps2RetryScreenSetCloseHook(&lcsRetryUnfreeze);
+            }
+            if (g_lcsRetryFrozen.load() && ps2RetryScreenIsOpen())
+            {
+                const float still = 0.001f;
+                std::memcpy(rdram + 0x003D9CE4u, &still, 4);
+            }
+            // The screen's sounds, as the game's own menu sounds (the pause
+            // menu calls 0x2A2120(audio 0x3D99E0, id, 0) with ids 0xC3-0xC5).
+            for (int sound; (sound = ps2RetryScreenTakeSound()) != 0;)
+            {
+                static const uint32_t kIds[4] = {0u, 0xC3u, 0xC4u, 0xC5u}; // move, confirm, cancel
+                const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
+                lcsCallGuest(rdram, ctx, runtime, 0x002A2120u, sp, {0x003D99E0u, kIds[sound & 3], 0u});
             }
             if (s_promptUntil != 0u)
             {
