@@ -7130,14 +7130,14 @@ namespace
                 // in-engine cutscene and 0 in every gameplay dump. Not yet known
                 // which one each sequence uses, so all of them, logged while
                 // they hold the retry, and given up on after 30 s.
-                // 0x4083CD: set in the cutscene and in the hospital tutorial
-                // (owner F8 dumps), 0 in all gameplay - the player's controls
-                // switched off; the others: cutscene only.
-                static const uint32_t kCutsceneFlags[5] = {0x004083CDu, 0x003D8BDCu, 0x003D9DC0u, 0x003DA010u,
-                                                           0x003D5AC0u};
+                // (0x4083CD, seen in the cutscene and the hospital tutorial,
+                // also stays set after an ordinary respawn with control back,
+                // so it is not used: whether the player can move is judged
+                // by the player moving - below.)
+                static const uint32_t kCutsceneFlags[4] = {0x003D8BDCu, 0x003D9DC0u, 0x003DA010u, 0x003D5AC0u};
                 static uint32_t s_heldFor = 0, s_heldLogged = 0;
                 uint32_t held = 0u;
-                for (uint32_t i = 0; i < 5; ++i)
+                for (uint32_t i = 0; i < 4; ++i)
                     if (rdram[kCutsceneFlags[i]] != 0u)
                         held |= 1u << i;
                 const bool waiting = s_moveDue || s_promptAt != 0u;
@@ -7163,7 +7163,31 @@ namespace
                 std::memcpy(rdram + (veh != 0u ? veh : ped) + 0x30u, s_marker, 12);
                 std::cerr << "[retry] back to " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2] << std::endl;
             }
-            if (s_promptAt != 0u && tick >= s_promptAt && s_promptUntil == 0u && s_playingFor >= 120u)
+            // In control: the player has moved a metre since settling (no
+            // tutorial or scripted hold then - those keep the player still,
+            // and moving the player during one let its own "control on" land
+            // in the mission's intro, owner run), or 10 s have passed.
+            static float s_settledAt[3] = {0.0f, 0.0f, 0.0f};
+            static bool s_inControl = false;
+            if (s_playingFor < 120u || ped == 0u)
+                s_inControl = false;
+            else
+            {
+                float q[3];
+                const uint32_t veh = lcsPlayerVehicle(rdram);
+                std::memcpy(q, rdram + (veh != 0u ? veh : ped) + 0x30u, 12);
+                if (s_playingFor == 120u)
+                    std::memcpy(s_settledAt, q, 12);
+                const float dx = q[0] - s_settledAt[0], dy = q[1] - s_settledAt[1];
+                if (!s_inControl && (dx * dx + dy * dy > 1.0f || s_playingFor >= 720u))
+                {
+                    s_inControl = true;
+                    if (s_promptAt != 0u || s_moveDue)
+                        std::cerr << "[retry] vsync " << tick << ": in control (" << (s_playingFor >= 720u ? "10 s" : "moved")
+                                  << ")" << std::endl;
+                }
+            }
+            if (s_promptAt != 0u && tick >= s_promptAt && s_promptUntil == 0u && s_inControl)
             {
                 if (key != s_keyAtStart || on != 0u || ped == 0u)
                     s_promptAt = 0; // passed (or a new mission already): nothing to retry
