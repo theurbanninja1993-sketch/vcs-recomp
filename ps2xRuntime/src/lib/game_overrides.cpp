@@ -6838,6 +6838,123 @@ namespace
         s_save(rdram, ctx, runtime);
     }
 
+
+    // ---- Autosave load: leave the safehouse through its own door ----------
+    // A save loads with the player in the safehouse interior (area 0x3DA048
+    // set, the script's interior set-up done); walking out of the door runs
+    // the script's exit, which undoes all of it. An autosave made outdoors
+    // loads outside, so the exit never ran: dark lighting, outdoor textures
+    // and rain broken further away (owner drives 2026-12-01; resetting the
+    // area and the inside flag by hand was not enough). So the player is put
+    // on the interior's exit trigger, the game's exit runs (area -> 0, player
+    // outside the door), and the player is then put back where the autosave
+    // was made. Exit triggers: the last interior position before an area
+    // n -> 0 change, learned whenever the player walks out
+    // (autosave_doors.txt: area x y z); Saint Mark's (area 1) measured.
+    struct LcsDoor { uint32_t area; float at[3]; };
+    std::vector<LcsDoor> &lcsDoors()
+    {
+        static std::vector<LcsDoor> s_doors;
+        static bool s_loaded = false;
+        if (!s_loaded)
+        {
+            s_loaded = true;
+            s_doors.push_back(LcsDoor{1u, {1146.9f, -247.0f, 23.1f}}); // Saint Mark's (owner drive)
+            std::ifstream in(ps2ConfigDirectory() / "autosave_doors.txt");
+            LcsDoor d{};
+            while (in >> d.area >> d.at[0] >> d.at[1] >> d.at[2])
+            {
+                bool found = false;
+                for (LcsDoor &e : s_doors)
+                    if (e.area == d.area)
+                    {
+                        e = d;
+                        found = true;
+                    }
+                if (!found)
+                    s_doors.push_back(d);
+            }
+        }
+        return s_doors;
+    }
+    int g_lcsDoorExitState = 0; // 0 none, 1 waiting for the exit, 2 settling outside
+    float g_lcsDoorTarget[3] = {0.0f, 0.0f, 0.0f};
+    uint32_t g_lcsDoorFrames = 0;
+    bool lcsStartDoorExit(uint8_t *rdram)
+    {
+        const uint32_t area = vcsRead32(rdram, 0x003DA048u);
+        const uint32_t ped = lcsPlayerPed(rdram);
+        if (area == 0u || ped == 0u)
+            return false;
+        for (const LcsDoor &d : lcsDoors())
+            if (d.area == area)
+            {
+                std::memcpy(g_lcsDoorTarget, rdram + ped + 0x30u, 12);
+                std::memcpy(rdram + ped + 0x30u, d.at, 12);
+                g_lcsDoorExitState = 1;
+                g_lcsDoorFrames = 0;
+                std::cerr << "[autosave] leaving the safehouse (area " << area << ") through its door, then back to "
+                          << g_lcsDoorTarget[0] << ", " << g_lcsDoorTarget[1] << ", " << g_lcsDoorTarget[2] << std::endl;
+                return true;
+            }
+        std::cerr << "[autosave] no door known for area " << area << ": resetting the area by hand" << std::endl;
+        return false;
+    }
+    void lcsDoorExitFrame(uint8_t *rdram)
+    {
+        const uint32_t area = vcsRead32(rdram, 0x003DA048u);
+        const uint32_t ped = lcsPlayerPed(rdram);
+        // Learn doors: the last interior position before the area goes to 0
+        // on its own (not during the sequence below).
+        static uint32_t s_lastArea = 0;
+        static float s_lastInside[3] = {0.0f, 0.0f, 0.0f};
+        if (ped != 0u && g_lcsDoorExitState == 0)
+        {
+            if (area != 0u)
+                std::memcpy(s_lastInside, rdram + ped + 0x30u, 12);
+            else if (s_lastArea != 0u && s_lastArea < 32u)
+            {
+                bool known = false;
+                for (LcsDoor &d : lcsDoors())
+                    if (d.area == s_lastArea)
+                        known = true;
+                if (!known)
+                {
+                    lcsDoors().push_back(LcsDoor{s_lastArea, {s_lastInside[0], s_lastInside[1], s_lastInside[2]}});
+                    std::ofstream out(ps2ConfigDirectory() / "autosave_doors.txt", std::ios::app);
+                    out << s_lastArea << " " << s_lastInside[0] << " " << s_lastInside[1] << " " << s_lastInside[2] << "\n";
+                    std::cerr << "[autosave] learned the door of area " << s_lastArea << ": " << s_lastInside[0] << ", "
+                              << s_lastInside[1] << ", " << s_lastInside[2] << std::endl;
+                }
+            }
+        }
+        s_lastArea = area;
+        if (g_lcsDoorExitState == 0 || ped == 0u)
+            return;
+        ++g_lcsDoorFrames;
+        if (g_lcsDoorExitState == 1 && area == 0u)
+        {
+            g_lcsDoorExitState = 2; // out: let the exit finish (its fade, the move outside)
+            g_lcsDoorFrames = 0;
+        }
+        else if (g_lcsDoorExitState == 1 && g_lcsDoorFrames > 600u)
+        {
+            // No exit in 10 s: the old way, by hand.
+            const uint32_t zero = 0u;
+            std::memcpy(rdram + 0x003D9E08u, &zero, 4);
+            std::memcpy(rdram + 0x003DA048u, &zero, 4);
+            std::memcpy(rdram + ped + 0x30u, g_lcsDoorTarget, 12);
+            g_lcsDoorExitState = 0;
+            std::cerr << "[autosave] the door did not open: area reset by hand" << std::endl;
+        }
+        else if (g_lcsDoorExitState == 2 && g_lcsDoorFrames > 90u)
+        {
+            std::memcpy(rdram + ped + 0x30u, g_lcsDoorTarget, 12);
+            g_lcsDoorExitState = 0;
+            std::cerr << "[autosave] out of the safehouse; back where the autosave was made" << std::endl;
+        }
+    }
+
     void lcsRenameAutosaveFile()
     {
         const std::filesystem::path dir = PS2Runtime::getIoPaths().mcRoot / "BASLUS-21423GTA30001";
@@ -6909,6 +7026,7 @@ namespace
 
     void lcsAutosaveFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        lcsDoorExitFrame(rdram);
         // PS2X_SLOT1_GUARD_TEST=<vsync> (scripted): a manual save to slot 1, as
         // the card sees it, to show the refusal message.
         if (static const char *s_guard = std::getenv("PS2X_SLOT1_GUARD_TEST"); s_guard != nullptr)
@@ -7281,7 +7399,11 @@ namespace
                     std::ifstream in(ps2ConfigDirectory() / "autosave_outside.txt");
                     int outside = 0;
                     in >> outside;
-                    if (outside == 1)
+                    if (outside == 1 && lcsStartDoorExit(rdram))
+                    {
+                        // The game's own exit is under way (lcsDoorExitFrame).
+                    }
+                    else if (outside == 1)
                     {
                         const uint32_t zero = 0u;
                         std::memcpy(rdram + 0x003D9E08u, &zero, 4);
