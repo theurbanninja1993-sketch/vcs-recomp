@@ -7115,8 +7115,26 @@ namespace
             uint32_t on = 0u;
             if (space >= 0x00100000u && flagAt != 0u && flagAt < 0x20000u && space + flagAt + 4u <= PS2_RAM_SIZE)
                 on = vcsRead32(rdram, space + flagAt);
-            if (on != 0u && s_wasOn == 0u && ped != 0u)
+            // Not a mission: the flag set briefly by the game itself around a
+            // load (VCS sets it while the player wakes in the safehouse - the
+            // screen came up on the first steps after loading, owner run). A
+            // start within 10 s of a new player (load), or a "mission" that
+            // ends within 5 s, is not offered.
+            static uint32_t s_seenPed = 0;
+            static uint64_t s_pedSince = 0, s_startedAt = 0;
+            if (ped != s_seenPed)
             {
+                s_seenPed = ped;
+                s_pedSince = tick;
+            }
+            if (on != 0u && s_wasOn == 0u && ped != 0u && tick - s_pedSince < 600u)
+            {
+                s_haveMarker = false;
+                std::cerr << "[retry] vsync " << tick << ": flag set just after a load - not a mission start" << std::endl;
+            }
+            else if (on != 0u && s_wasOn == 0u && ped != 0u)
+            {
+                s_startedAt = tick;
                 const uint32_t veh = g.playerVehicle(rdram);
                 std::memcpy(s_marker, rdram + (veh != 0u ? veh : ped) + 0x30u, 12);
                 s_haveMarker = true;
@@ -7125,7 +7143,12 @@ namespace
                 std::cerr << "[retry] mission started at " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2]
                           << std::endl;
             }
-            if (on == 0u && s_wasOn != 0u && s_haveMarker)
+            if (on == 0u && s_wasOn != 0u && s_haveMarker && tick - s_startedAt < 300u)
+            {
+                s_haveMarker = false;
+                std::cerr << "[retry] vsync " << tick << ": ended within 5 s of starting - not offered" << std::endl;
+            }
+            else if (on == 0u && s_wasOn != 0u && s_haveMarker)
             {
                 s_promptAt = tick + 180u; // after "MISSION FAILED" / a pass's own message
                 s_promptPed = ped;
