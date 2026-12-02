@@ -94,7 +94,7 @@ copy_assets() {
         [ -n "$set_file" ] && cp "$set_file" "$dest/achievements.toml"
     fi
 
-    for item in prompts music mods custom_logo.png weapon_icons name_font.png name_font.txt vu1_programs.so vu1_programs.dll; do
+    for item in prompts music mods custom_logo.png weapon_icons retry name_font.png name_font.txt vu1_programs.so vu1_programs.dll; do
         [ -e "$src/$item" ] && cp -rL "$src/$item" "$dest/" || true
     done
     mkdir -p "$dest/mods"
