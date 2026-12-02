@@ -555,6 +555,15 @@ if [ "$FROM" -le 6 ] && [ "$TO" -ge 6 ]; then
             run cp -r "$GAME_DIR/weapon_icons" "$PS2RECOMP/build-win/ps2xRuntime/weapon_icons"
         fi
     fi
+    # The mission retry screen's art (games/<id>/retry), beside the runner too.
+    if [ -d "$GAME_DIR/retry" ]; then
+        run rm -rf "$PS2RECOMP/build/ps2xRuntime/retry"
+        run cp -r "$GAME_DIR/retry" "$PS2RECOMP/build/ps2xRuntime/retry"
+        if [ -d "$PS2RECOMP/build-win/ps2xRuntime" ]; then
+            run rm -rf "$PS2RECOMP/build-win/ps2xRuntime/retry"
+            run cp -r "$GAME_DIR/retry" "$PS2RECOMP/build-win/ps2xRuntime/retry"
+        fi
+    fi
     # The wheels' name font (games/<id>/name_font.png + .txt), beside the runner.
     for f in name_font.png name_font.txt; do
         if [ -f "$GAME_DIR/$f" ]; then

@@ -46,12 +46,36 @@ interpreted, about ten times slower). Compile them with:
 
     ps2x_build --optimize
 
+Mission retry screen art
+------------------------
+The "Mission Failed! Retry...?" screen's background picture, its two buttons
+and its lettering were made with an AI image generator. If you would rather
+not see AI art, replace or remove them; the screen works either way.
+
+They are in the retry folder beside the game program
+(src/build/ps2xRuntime/retry). A folder named retry in the settings folder,
+if you make one, is used instead and is not touched when the port is rebuilt.
+
+  retry_background.jpg        the picture behind everything (any size; it is
+                              scaled to cover the window, cropping the edges)
+  retry_button_cancel.png     the left box; a PNG with transparency
+  retry_button_confirm.png    the right box (the labels are drawn over them)
+  retry_font.png, retry_font.txt   the lettering (a glyph sheet and its table)
+
+Replace any of them with your own files under the same names. To have no art
+at all, delete the retry folder: the screen is then plain - black, with
+simple boxes and the overlay's own font. Mission retry itself can be turned
+off in F2 > Gameplay Enhancements > Missions.
+
 Credits
 -------
 Button-prompt art: AL2009man's Gamepad Prompt Asset Pack and Controller Asset
 Pack (MIT) - https://github.com/AL2009man/Gamepad-Prompt-Asset-Pack and
 https://github.com/AL2009man/Controller-Asset-Pack. The licence travels with the
 packs in src/games/@ID@/prompts/LICENSE-AL2009man.txt.
+
+The mission retry screen art is AI-generated (see "Mission retry screen art"
+above for how to replace it).
 
 The port was written with AI coding assistants under human direction, and every
 change was built and run before it was kept.
