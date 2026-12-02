@@ -93,7 +93,12 @@ public:
 
     // The left stick the game last read (keyboard WASD, gamepad, script)
     // is pushed: the player is being moved.
-    bool movingInput() const { return m_movingInput.load(std::memory_order_relaxed); }
+    bool movingInput() const
+    {
+        // PS2X_FAKE_MOVING (scripted tests): always moving.
+        static const bool s_fake = std::getenv("PS2X_FAKE_MOVING") != nullptr;
+        return s_fake || m_movingInput.load(std::memory_order_relaxed);
+    }
     void setMovingInput(bool moving) { m_movingInput.store(moving, std::memory_order_relaxed); }
 
     using VehicleProbe = bool (*)(const uint8_t *rdram);

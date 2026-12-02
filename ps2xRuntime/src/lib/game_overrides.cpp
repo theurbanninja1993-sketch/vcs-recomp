@@ -1457,7 +1457,16 @@ namespace
             // flips the wanted heading and skids. Heading = beta + 90 deg.
             float after[2];
             std::memcpy(after, rdram + cam + 0x78u, 8);
-            const float turn = std::remainder(after[1] - before[1], 6.2831853f);
+            // The player turns by the mouse's turn (-yaw, what the camera was
+            // asked to do), not by the camera's measured change: an update in
+            // which the camera swings by itself (re-centring behind a sprinting
+            // player, a wall) added that swing to the heading too, and Vic
+            // turned round and ran at the camera (owner, W + Shift + mouse).
+            const float measured = std::remainder(after[1] - before[1], 6.2831853f);
+            const float turn = -yaw;
+            if (std::fabs(measured - turn) > 0.5f)
+                std::fprintf(stderr, "[mouselook] camera swung %.2f rad on its own (mouse %.2f): not applied to the player\n",
+                             measured, turn);
             uint32_t ped = 0;
             std::memcpy(&ped, rdram + cam + 0x70u, 4);
             if (std::isfinite(turn) && turn != 0.0f && ped >= 0x00100000u && ped + 0x8E8u <= PS2_RAM_SIZE)
