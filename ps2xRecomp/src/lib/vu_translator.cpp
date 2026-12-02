@@ -270,6 +270,11 @@ namespace ps2recomp
                         "{{ __m128 fs = ctx->vu0_vf[{}]; "
                         "__m128 ft = _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {}); "
                         "ft = _mm_andnot_ps(_mm_castsi128_ps(_mm_set1_epi32(0x80000000)), ft); " // |w|
+                        // A point a game has just clipped onto a plane must not read
+                        // as beyond it: the PS2 rounds toward zero, this rounds to
+                        // nearest, and LCS's line clipper then dropped every clipped
+                        // rain streak. Tolerance of one part in 10^5 of |w|.
+                        "ft = _mm_mul_ps(ft, _mm_set1_ps(1.00001f)); "
                         "__m128 neg_ft = _mm_xor_ps(ft, _mm_castsi128_ps(_mm_set1_epi32(0x80000000))); "
                         "__m128 gt = _mm_cmpgt_ps(fs, ft); "
                         "__m128 lt = _mm_cmplt_ps(fs, neg_ft); "

@@ -2758,7 +2758,8 @@ void main()
                 const float len = std::sqrt(dx * dx + dy * dy);
                 // PS2X_GS_LINE_LOG=<n> (research): the first n long lines (>
                 // 150 GS pixels), as the GS was given them.
-                if (static const char *s_ll = std::getenv("PS2X_GS_LINE_LOG"); s_ll != nullptr && len > 150.0f)
+                if (static const char *s_ll = std::getenv("PS2X_GS_LINE_LOG"); s_ll != nullptr &&
+                    len > (std::getenv("PS2X_GS_LINE_MIN") ? float(std::atof(std::getenv("PS2X_GS_LINE_MIN"))) : 150.0f))
                 {
                     static std::atomic<int> s_left{std::atoi(s_ll)};
                     if (s_left.fetch_sub(1) > 0)
