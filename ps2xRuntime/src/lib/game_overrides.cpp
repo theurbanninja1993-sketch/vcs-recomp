@@ -2386,8 +2386,20 @@ namespace
         return std::clamp(ps2HostSettings().drawDistance, 0.5f, 4.0f);
     }
 
+    void vcsMissionRetryFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // below (shared retry)
+
     void vcsSetFarClip(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        {
+            // Once per frame (this hook can run more often): mission retry.
+            static uint64_t s_lastTick = ~0ull;
+            const uint64_t tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+            if (tick != s_lastTick)
+            {
+                s_lastTick = tick;
+                vcsMissionRetryFrame(rdram, ctx, runtime);
+            }
+        }
         const uint32_t camera = getRegU32(ctx, 4);
         if (camera != 0u && camera == g_vcsFov.camera && std::isfinite(ctx->f[12]) && ctx->f[12] > 0.0f)
         {
@@ -7052,12 +7064,233 @@ namespace
     // The retry screen's pause (lcsAutosaveFrame): the speed it replaced, put
     // back from the window thread when the choice is made.
     std::atomic<bool> g_lcsRetryFrozen{false};
+    uint32_t g_retryUserPause = 0x003D9CB4u; // the game's, set when frozen
     void lcsRetryUnfreeze(int)
     {
         if (!g_lcsRetryFrozen.exchange(false))
             return;
         if (uint8_t *rdram = g_lcsRdram.load(std::memory_order_acquire); rdram != nullptr)
-            rdram[0x003D9CB4u] = 0u; // CTimer::EndUserPause (0x2B50C8)
+            rdram[g_retryUserPause] = 0u; // CTimer::EndUserPause (LCS 0x2B50C8)
+    }
+
+    // Mission retry, shared by the games: their addresses (RetryGame).
+    struct RetryGame
+    {
+        uint32_t scriptSpacePtr;    // the pointer to the script variables
+        uint32_t missionFlagOffset; // the word holding the "on a mission" variable's offset
+        uint32_t passKey;           // the last passed mission's name key (8 chars)
+        uint32_t playerInfo, playerIndex; // CWorld::Players (0x190 each), the index byte
+        uint32_t userPause;         // the timer's user pause (the pause menu's)
+        uint32_t soundFn, soundObj; // front-end sound: soundFn(soundObj, id, 0)
+        uint32_t soundIds[4];       // 0, move, confirm, cancel
+        std::vector<uint32_t> cutsceneFlags; // bytes set during cutscenes
+        uint32_t (*playerPed)(const uint8_t *);
+        uint32_t (*playerVehicle)(const uint8_t *);
+    };
+    void missionRetryFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const RetryGame &g)
+    {
+        // Mission retry (owner request; GTA III autosave mod / Definitive
+        // Edition idea). "On a mission": the script variable whose offset the
+        // game keeps at 0x3D9C10 (script space *0x3CF0F4). Where the player
+        // stood when it turned on is the mission's start marker. When it turns
+        // off without a pass (the passed-mission key 0x3D9F18 unchanged), a
+        // prompt offers to put the player back on that marker - the game then
+        // starts the mission itself, cutscene and all. Shown a few seconds
+        // later, and again after a respawn (wasted / busted), so a respawn
+        // does not undo the move.
+        if (ps2HostSettings().missionRetry)
+        {
+            static uint32_t s_wasOn = 0;
+            static float s_marker[3] = {0.0f, 0.0f, 0.0f};
+            static bool s_haveMarker = false;
+            static std::string s_keyAtStart;
+            static uint64_t s_promptAt = 0, s_promptUntil = 0;
+            static uint32_t s_promptPed = 0;
+            const uint64_t tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+            const uint32_t space = vcsRead32(rdram, g.scriptSpacePtr);
+            const uint32_t flagAt = vcsRead32(rdram, g.missionFlagOffset);
+            const uint32_t ped = g.playerPed(rdram);
+            const std::string key(reinterpret_cast<const char *>(rdram + g.passKey),
+                                  strnlen(reinterpret_cast<const char *>(rdram + g.passKey), 8));
+            uint32_t on = 0u;
+            if (space >= 0x00100000u && flagAt != 0u && flagAt < 0x20000u && space + flagAt + 4u <= PS2_RAM_SIZE)
+                on = vcsRead32(rdram, space + flagAt);
+            if (on != 0u && s_wasOn == 0u && ped != 0u)
+            {
+                const uint32_t veh = g.playerVehicle(rdram);
+                std::memcpy(s_marker, rdram + (veh != 0u ? veh : ped) + 0x30u, 12);
+                s_haveMarker = true;
+                s_keyAtStart = key;
+                s_promptAt = s_promptUntil = 0;
+                std::cerr << "[retry] mission started at " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2]
+                          << std::endl;
+            }
+            if (on == 0u && s_wasOn != 0u && s_haveMarker)
+            {
+                s_promptAt = tick + 180u; // after "MISSION FAILED" / a pass's own message
+                s_promptPed = ped;
+            }
+            s_wasOn = on;
+            if (s_promptAt != 0u && ped != s_promptPed)
+            {
+                s_promptAt = tick + 180u; // respawned: ask once the new player is up
+                s_promptPed = ped;
+                s_promptUntil = 0;
+            }
+            // PS2X_RETRY_SCREEN_TEST=<vsync> (scripted): open the screen then.
+            if (static const char *s_rt = std::getenv("PS2X_RETRY_SCREEN_TEST"); s_rt != nullptr)
+            {
+                static bool s_done = false;
+                if (!s_done && tick >= std::strtoull(s_rt, nullptr, 10))
+                {
+                    s_done = true;
+                    s_promptUntil = 1u;
+                    ps2RetryScreenOpen();
+                }
+            }
+            // The player's state (player info 0x408E40 + index (0x3D9BC8) *
+            // 0x190, byte +0xE8; 0 = playing, else wasted / busted - the game's
+            // own "Player state is not PLAYING" check reads it). Asked, and
+            // moved, only once it has been 0 for a second: a move during the
+            // death sequence was undone by the hospital respawn (owner run).
+            static uint32_t s_playingFor = 0;
+            static bool s_moveDue = false;
+            {
+                // And no cutscene or scripted sequence (the first-time hospital
+                // tutorial after a wasted ran with the mission's own intro when
+                // moved during it - owner run): bytes that read 1 during an
+                // in-engine cutscene and 0 in every gameplay dump. Not yet known
+                // which one each sequence uses, so all of them, logged while
+                // they hold the retry, and given up on after 30 s.
+                // (0x4083CD, seen in the cutscene and the hospital tutorial,
+                // also stays set after an ordinary respawn with control back,
+                // so it is not used: whether the player can move is judged
+                // by the player moving - below.)
+                const std::vector<uint32_t> &kCutsceneFlags = g.cutsceneFlags;
+                static uint32_t s_heldFor = 0, s_heldLogged = 0;
+                uint32_t held = 0u;
+                for (uint32_t i = 0; i < kCutsceneFlags.size() && i < 31u; ++i)
+                    if (rdram[kCutsceneFlags[i]] != 0u)
+                        held |= 1u << i;
+                const bool waiting = s_moveDue || s_promptAt != 0u;
+                s_heldFor = held != 0u && waiting ? s_heldFor + 1u : 0u;
+                if (held != 0u && waiting && held != s_heldLogged)
+                {
+                    s_heldLogged = held;
+                    std::cerr << "[retry] vsync " << runtime->memory().gs().vsyncTick.load() << ": waiting for a cutscene to end (flags "
+                              << held << ")" << std::endl;
+                }
+                if (held == 0u && s_heldLogged != 0u && waiting)
+                    std::cerr << "[retry] vsync " << runtime->memory().gs().vsyncTick.load() << ": cutscene flags clear" << std::endl;
+                if (held == 0u)
+                    s_heldLogged = 0u;
+                const uint32_t info = g.playerInfo + uint32_t(rdram[g.playerIndex]) * 0x190u;
+                const bool free = held == 0u || s_heldFor > 480u; // 8 s: the byte can stay set after a respawn with control back (owner run)
+                s_playingFor = rdram[info + 0xE8u] == 0u && free ? s_playingFor + 1u : 0u;
+            }
+            if (s_moveDue && s_playingFor >= 120u && ped != 0u)
+            {
+                s_moveDue = false;
+                const uint32_t veh = g.playerVehicle(rdram);
+                std::memcpy(rdram + (veh != 0u ? veh : ped) + 0x30u, s_marker, 12);
+                std::cerr << "[retry] back to " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2] << std::endl;
+            }
+            // In control: the player has moved a metre since settling (no
+            // tutorial or scripted hold then - those keep the player still,
+            // and moving the player during one let its own "control on" land
+            // in the mission's intro, owner run).
+            static float s_settledAt[3] = {0.0f, 0.0f, 0.0f};
+            static bool s_inControl = false;
+            if (s_playingFor < 120u || ped == 0u)
+                s_inControl = false;
+            else
+            {
+                float q[3];
+                const uint32_t veh = g.playerVehicle(rdram);
+                std::memcpy(q, rdram + (veh != 0u ? veh : ped) + 0x30u, 12);
+                if (s_playingFor == 120u)
+                    std::memcpy(s_settledAt, q, 12);
+                const float dx = q[0] - s_settledAt[0], dy = q[1] - s_settledAt[1];
+                // No time limit: the busted tutorial holds the player still for
+                // longer than 10 s, and a timeout opened the screen during it
+                // (owner run).
+                if (!s_inControl && dx * dx + dy * dy > 1.0f)
+                {
+                    s_inControl = true;
+                    if (s_promptAt != 0u || s_moveDue)
+                        std::cerr << "[retry] vsync " << tick << ": in control (moved)" << std::endl;
+                }
+            }
+            if (s_promptAt != 0u && tick >= s_promptAt && s_promptUntil == 0u && s_inControl)
+            {
+                if (key != s_keyAtStart || on != 0u || ped == 0u)
+                    s_promptAt = 0; // passed (or a new mission already): nothing to retry
+                else
+                {
+                    s_promptUntil = 1u; // the screen is up
+                    ps2RetryScreenOpen();
+                    std::cerr << "[retry] vsync " << tick << ": mission failed: offering a retry" << std::endl;
+                }
+            }
+            // While the screen is up the world stands still: the timer's user
+            // pause (0x3D9CB4, CTimer::StartUserPause 0x2B50B8 sets it - the
+            // pause menu's own pause, under which its menu sounds still play;
+            // slowing the game speed instead also stopped the sounds). Ended
+            // by the screen itself the moment a choice is made
+            // (lcsRetryUnfreeze): the game can be in a loading wait behind
+            // the screen, where this frame code does not run (owner run
+            // 2026-12-01: stuck on "Loading...").
+            if (ps2RetryScreenIsOpen())
+            {
+                if (!g_lcsRetryFrozen.exchange(true))
+                    { g_retryUserPause = g.userPause; ps2RetryScreenSetCloseHook(&lcsRetryUnfreeze); }
+                rdram[g.userPause] = 1u;
+            }
+            // The screen's sounds, as the game's own menu sounds (the pause
+            // menu calls 0x2A2120(audio 0x3D99E0, id, 0) with ids 0xC3-0xC5).
+            for (int sound; (sound = ps2RetryScreenTakeSound()) != 0;)
+            {
+                const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
+                lcsCallGuest(rdram, ctx, runtime, g.soundFn, sp, {g.soundObj, g.soundIds[sound & 3], 0u});
+            }
+            if (s_promptUntil != 0u)
+            {
+                const int choice = ps2RetryScreenTakeChoice();
+                if (choice > 0)
+                {
+                    s_moveDue = true; // once playing (above), not mid respawn
+                    std::cerr << "[retry] vsync " << tick << ": confirm" << std::endl;
+                    s_promptAt = s_promptUntil = 0;
+                }
+                else if (choice < 0)
+                {
+                    std::cerr << "[retry] cancel" << std::endl;
+                    s_promptAt = s_promptUntil = 0;
+                }
+            }
+        }
+    }
+
+    uint32_t lcsPlayerVehicleConst(const uint8_t *rdram) { return lcsPlayerVehicle(const_cast<uint8_t *>(rdram)); }
+    uint32_t lcsPlayerPedConst(const uint8_t *rdram) { return lcsPlayerPed(rdram); }
+    const RetryGame kLcsRetry{0x003CF0F4u, 0x003D9C10u, 0x003D9F18u, 0x00408E40u, 0x003D9BC8u, 0x003D9CB4u,
+                              0x002A2120u, 0x003D99E0u, {0u, 0xC3u, 0xC4u, 0xC5u},
+                              {0x003D8BDCu, 0x003D9DC0u, 0x003DA010u, 0x003D5AC0u}, &lcsPlayerPedConst, &lcsPlayerVehicleConst};
+
+    // VCS: the same retry with VCS's addresses - script variables *0x48741C,
+    // "on a mission" offset at 0x4CD3D4 (owner F8 dumps, on a mission / after
+    // a failure), passed-mission key 0x4CD1C0 ("JER_A03" in a save after
+    // Conduct Unbecoming), players 0x4E4910 / index 0x4CD128, user pause
+    // 0x4CD2AC, front-end sound 0x2FA808(0x520D60, id, 0) with the menu's
+    // 0xC4..0xC6 (owner check), cutscene flag 0x6F4D14.
+    uint32_t vcsPlayerVehicleFn(const uint8_t *rdram) { return findPlayerVehicle(rdram); }
+    const RetryGame kVcsRetry{0x0048741Cu, 0x004CD3D4u, 0x004CD1C0u, 0x004E4910u, 0x004CD128u, 0x004CD2ACu,
+                              0x002FA808u, 0x00520D60u, {0u, 0xC4u, 0xC5u, 0xC6u}, {0x006F4D14u}, &vcsPlayerPed,
+                              &vcsPlayerVehicleFn};
+    void vcsMissionRetryFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_lcsRdram.store(rdram, std::memory_order_release); // for the screen's unpause hook
+        missionRetryFrame(rdram, ctx, runtime, kVcsRetry);
     }
 
     void lcsAutosaveFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -7211,187 +7444,7 @@ namespace
                 at = end + 1;
             }
         }
-        // Mission retry (owner request; GTA III autosave mod / Definitive
-        // Edition idea). "On a mission": the script variable whose offset the
-        // game keeps at 0x3D9C10 (script space *0x3CF0F4). Where the player
-        // stood when it turned on is the mission's start marker. When it turns
-        // off without a pass (the passed-mission key 0x3D9F18 unchanged), a
-        // prompt offers to put the player back on that marker - the game then
-        // starts the mission itself, cutscene and all. Shown a few seconds
-        // later, and again after a respawn (wasted / busted), so a respawn
-        // does not undo the move.
-        if (ps2HostSettings().missionRetry)
-        {
-            static uint32_t s_wasOn = 0;
-            static float s_marker[3] = {0.0f, 0.0f, 0.0f};
-            static bool s_haveMarker = false;
-            static std::string s_keyAtStart;
-            static uint64_t s_promptAt = 0, s_promptUntil = 0;
-            static uint32_t s_promptPed = 0;
-            const uint64_t tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
-            const uint32_t space = vcsRead32(rdram, 0x003CF0F4u);
-            const uint32_t flagAt = vcsRead32(rdram, 0x003D9C10u);
-            const uint32_t ped = lcsPlayerPed(rdram);
-            const std::string key(reinterpret_cast<const char *>(rdram + 0x003D9F18u),
-                                  strnlen(reinterpret_cast<const char *>(rdram + 0x003D9F18u), 8));
-            uint32_t on = 0u;
-            if (space >= 0x00100000u && flagAt != 0u && flagAt < 0x20000u && space + flagAt + 4u <= PS2_RAM_SIZE)
-                on = vcsRead32(rdram, space + flagAt);
-            if (on != 0u && s_wasOn == 0u && ped != 0u)
-            {
-                const uint32_t veh = lcsPlayerVehicle(rdram);
-                std::memcpy(s_marker, rdram + (veh != 0u ? veh : ped) + 0x30u, 12);
-                s_haveMarker = true;
-                s_keyAtStart = key;
-                s_promptAt = s_promptUntil = 0;
-                std::cerr << "[retry] mission started at " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2]
-                          << std::endl;
-            }
-            if (on == 0u && s_wasOn != 0u && s_haveMarker)
-            {
-                s_promptAt = tick + 180u; // after "MISSION FAILED" / a pass's own message
-                s_promptPed = ped;
-            }
-            s_wasOn = on;
-            if (s_promptAt != 0u && ped != s_promptPed)
-            {
-                s_promptAt = tick + 180u; // respawned: ask once the new player is up
-                s_promptPed = ped;
-                s_promptUntil = 0;
-            }
-            // PS2X_RETRY_SCREEN_TEST=<vsync> (scripted): open the screen then.
-            if (static const char *s_rt = std::getenv("PS2X_RETRY_SCREEN_TEST"); s_rt != nullptr)
-            {
-                static bool s_done = false;
-                if (!s_done && tick >= std::strtoull(s_rt, nullptr, 10))
-                {
-                    s_done = true;
-                    s_promptUntil = 1u;
-                    ps2RetryScreenOpen();
-                }
-            }
-            // The player's state (player info 0x408E40 + index (0x3D9BC8) *
-            // 0x190, byte +0xE8; 0 = playing, else wasted / busted - the game's
-            // own "Player state is not PLAYING" check reads it). Asked, and
-            // moved, only once it has been 0 for a second: a move during the
-            // death sequence was undone by the hospital respawn (owner run).
-            static uint32_t s_playingFor = 0;
-            static bool s_moveDue = false;
-            {
-                // And no cutscene or scripted sequence (the first-time hospital
-                // tutorial after a wasted ran with the mission's own intro when
-                // moved during it - owner run): bytes that read 1 during an
-                // in-engine cutscene and 0 in every gameplay dump. Not yet known
-                // which one each sequence uses, so all of them, logged while
-                // they hold the retry, and given up on after 30 s.
-                // (0x4083CD, seen in the cutscene and the hospital tutorial,
-                // also stays set after an ordinary respawn with control back,
-                // so it is not used: whether the player can move is judged
-                // by the player moving - below.)
-                static const uint32_t kCutsceneFlags[4] = {0x003D8BDCu, 0x003D9DC0u, 0x003DA010u, 0x003D5AC0u};
-                static uint32_t s_heldFor = 0, s_heldLogged = 0;
-                uint32_t held = 0u;
-                for (uint32_t i = 0; i < 4; ++i)
-                    if (rdram[kCutsceneFlags[i]] != 0u)
-                        held |= 1u << i;
-                const bool waiting = s_moveDue || s_promptAt != 0u;
-                s_heldFor = held != 0u && waiting ? s_heldFor + 1u : 0u;
-                if (held != 0u && waiting && held != s_heldLogged)
-                {
-                    s_heldLogged = held;
-                    std::cerr << "[retry] vsync " << runtime->memory().gs().vsyncTick.load() << ": waiting for a cutscene to end (flags "
-                              << held << ")" << std::endl;
-                }
-                if (held == 0u && s_heldLogged != 0u && waiting)
-                    std::cerr << "[retry] vsync " << runtime->memory().gs().vsyncTick.load() << ": cutscene flags clear" << std::endl;
-                if (held == 0u)
-                    s_heldLogged = 0u;
-                const uint32_t info = 0x00408E40u + uint32_t(rdram[0x003D9BC8u]) * 0x190u;
-                const bool free = held == 0u || s_heldFor > 480u; // 8 s: the byte can stay set after a respawn with control back (owner run)
-                s_playingFor = rdram[info + 0xE8u] == 0u && free ? s_playingFor + 1u : 0u;
-            }
-            if (s_moveDue && s_playingFor >= 120u && ped != 0u)
-            {
-                s_moveDue = false;
-                const uint32_t veh = lcsPlayerVehicle(rdram);
-                std::memcpy(rdram + (veh != 0u ? veh : ped) + 0x30u, s_marker, 12);
-                std::cerr << "[retry] back to " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2] << std::endl;
-            }
-            // In control: the player has moved a metre since settling (no
-            // tutorial or scripted hold then - those keep the player still,
-            // and moving the player during one let its own "control on" land
-            // in the mission's intro, owner run).
-            static float s_settledAt[3] = {0.0f, 0.0f, 0.0f};
-            static bool s_inControl = false;
-            if (s_playingFor < 120u || ped == 0u)
-                s_inControl = false;
-            else
-            {
-                float q[3];
-                const uint32_t veh = lcsPlayerVehicle(rdram);
-                std::memcpy(q, rdram + (veh != 0u ? veh : ped) + 0x30u, 12);
-                if (s_playingFor == 120u)
-                    std::memcpy(s_settledAt, q, 12);
-                const float dx = q[0] - s_settledAt[0], dy = q[1] - s_settledAt[1];
-                // No time limit: the busted tutorial holds the player still for
-                // longer than 10 s, and a timeout opened the screen during it
-                // (owner run).
-                if (!s_inControl && dx * dx + dy * dy > 1.0f)
-                {
-                    s_inControl = true;
-                    if (s_promptAt != 0u || s_moveDue)
-                        std::cerr << "[retry] vsync " << tick << ": in control (moved)" << std::endl;
-                }
-            }
-            if (s_promptAt != 0u && tick >= s_promptAt && s_promptUntil == 0u && s_inControl)
-            {
-                if (key != s_keyAtStart || on != 0u || ped == 0u)
-                    s_promptAt = 0; // passed (or a new mission already): nothing to retry
-                else
-                {
-                    s_promptUntil = 1u; // the screen is up
-                    ps2RetryScreenOpen();
-                    std::cerr << "[retry] vsync " << tick << ": mission failed: offering a retry" << std::endl;
-                }
-            }
-            // While the screen is up the world stands still: the timer's user
-            // pause (0x3D9CB4, CTimer::StartUserPause 0x2B50B8 sets it - the
-            // pause menu's own pause, under which its menu sounds still play;
-            // slowing the game speed instead also stopped the sounds). Ended
-            // by the screen itself the moment a choice is made
-            // (lcsRetryUnfreeze): the game can be in a loading wait behind
-            // the screen, where this frame code does not run (owner run
-            // 2026-12-01: stuck on "Loading...").
-            if (ps2RetryScreenIsOpen())
-            {
-                if (!g_lcsRetryFrozen.exchange(true))
-                    ps2RetryScreenSetCloseHook(&lcsRetryUnfreeze);
-                rdram[0x003D9CB4u] = 1u;
-            }
-            // The screen's sounds, as the game's own menu sounds (the pause
-            // menu calls 0x2A2120(audio 0x3D99E0, id, 0) with ids 0xC3-0xC5).
-            for (int sound; (sound = ps2RetryScreenTakeSound()) != 0;)
-            {
-                static const uint32_t kIds[4] = {0u, 0xC3u, 0xC4u, 0xC5u}; // move, confirm, cancel
-                const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
-                lcsCallGuest(rdram, ctx, runtime, 0x002A2120u, sp, {0x003D99E0u, kIds[sound & 3], 0u});
-            }
-            if (s_promptUntil != 0u)
-            {
-                const int choice = ps2RetryScreenTakeChoice();
-                if (choice > 0)
-                {
-                    s_moveDue = true; // once playing (above), not mid respawn
-                    std::cerr << "[retry] vsync " << tick << ": confirm" << std::endl;
-                    s_promptAt = s_promptUntil = 0;
-                }
-                else if (choice < 0)
-                {
-                    std::cerr << "[retry] cancel" << std::endl;
-                    s_promptAt = s_promptUntil = 0;
-                }
-            }
-        }
+        missionRetryFrame(rdram, ctx, runtime, kLcsRetry);
         // A mission pass: the game records the passed mission's name key at
         // 0x3D9F18 (the save files are named after it). Loading a save sets it
         // too, but a load also makes a new player ped - so a change with the
