@@ -123,6 +123,7 @@ namespace
     // Runtime "Radio Off": when set, submitStream queues nothing, so the audio
     // device outputs silence for the game's own audio.
     std::atomic<bool> g_outputMuted{false};
+    std::atomic<bool> g_transitionMute{false};
 
     // The emulator produces audio per emulated frame, so a game running at 57
     // instead of 60 fps feeds the ring ~5% slower than real time: it drains and
@@ -188,6 +189,21 @@ namespace
             s_cleanCallbacks = 0;
             s_target = std::max(StreamRing::kFrames / 8u, s_target - kTargetStep);
         }
+        // The transition mute: a gain ramped toward 0 or 1 (~30 ms), no clicks.
+        {
+            static float s_gain = 1.0f;
+            const float target = g_transitionMute.load(std::memory_order_relaxed) ? 0.0f : 1.0f;
+            if (s_gain != 1.0f || target != 1.0f)
+            {
+                const float step = 1.0f / 1440.0f;
+                for (size_t i = 0; i < produced; ++i)
+                {
+                    s_gain = target > s_gain ? std::min(target, s_gain + step) : std::max(target, s_gain - step);
+                    out[i * 2u] = static_cast<int16_t>(out[i * 2u] * s_gain);
+                    out[i * 2u + 1u] = static_cast<int16_t>(out[i * 2u + 1u] * s_gain);
+                }
+            }
+        }
         std::memset(out + produced * 2u, 0, (frames - produced) * 2u * sizeof(int16_t));
 
         const size_t consumed = static_cast<size_t>(s_readPos);
@@ -200,6 +216,11 @@ namespace
 void ps2AudioSetOutputMuted(bool muted)
 {
     g_outputMuted.store(muted, std::memory_order_relaxed);
+}
+
+void ps2AudioSetTransitionMute(bool muted)
+{
+    g_transitionMute.store(muted, std::memory_order_relaxed);
 }
 
 bool ps2AudioOutputMuted()

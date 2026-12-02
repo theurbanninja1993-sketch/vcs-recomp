@@ -190,8 +190,36 @@ int ps2RetryScreenTakeSound()
     return s;
 }
 
+namespace
+{
+    std::atomic<bool> g_curtainUp{false};
+    double g_curtainFadeFrom = -1.0;
+}
+
+void ps2CurtainSet(bool up) { g_curtainUp.store(up); }
+
+static void drawCurtain()
+{
+    const double now = GetTime();
+    float alpha = 0.0f;
+    if (g_curtainUp.load())
+    {
+        alpha = 1.0f;
+        g_curtainFadeFrom = now;
+    }
+    else if (g_curtainFadeFrom >= 0.0)
+    {
+        alpha = 1.0f - static_cast<float>((now - g_curtainFadeFrom) / 0.5);
+        if (alpha <= 0.0f)
+            g_curtainFadeFrom = -1.0;
+    }
+    if (alpha > 0.0f)
+        DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Color{0, 0, 0, static_cast<unsigned char>(255.0f * std::min(alpha, 1.0f))});
+}
+
 void ps2RetryScreenDraw()
 {
+    drawCurtain();
     if (!g_open.load())
     {
         g_justOpened = true;

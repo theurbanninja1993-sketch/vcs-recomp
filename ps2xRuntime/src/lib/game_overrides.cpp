@@ -6877,7 +6877,7 @@ namespace
         }
         return s_doors;
     }
-    int g_lcsDoorExitState = 0; // 0 none, 1 waiting for the exit, 2 settling outside
+    int g_lcsDoorExitState = 0; // 0 none, 1 waiting for the exit, 2 settling outside, 3 back, settling
     float g_lcsDoorTarget[3] = {0.0f, 0.0f, 0.0f};
     uint32_t g_lcsDoorFrames = 0;
     bool lcsStartDoorExit(uint8_t *rdram)
@@ -6893,6 +6893,8 @@ namespace
                 std::memcpy(rdram + ped + 0x30u, d.at, 12);
                 g_lcsDoorExitState = 1;
                 g_lcsDoorFrames = 0;
+                ps2CurtainSet(true); // the trip through the door is not shown,
+                ps2AudioSetTransitionMute(true); // nor heard (traffic, the landing grunt)
                 std::cerr << "[autosave] leaving the safehouse (area " << area << ") through its door, then back to "
                           << g_lcsDoorTarget[0] << ", " << g_lcsDoorTarget[1] << ", " << g_lcsDoorTarget[2] << std::endl;
                 return true;
@@ -6946,12 +6948,21 @@ namespace
             std::memcpy(rdram + ped + 0x30u, g_lcsDoorTarget, 12);
             g_lcsDoorExitState = 0;
             std::cerr << "[autosave] the door did not open: area reset by hand" << std::endl;
+            ps2CurtainSet(false);
+            ps2AudioSetTransitionMute(false);
         }
         else if (g_lcsDoorExitState == 2 && g_lcsDoorFrames > 90u)
         {
             std::memcpy(rdram + ped + 0x30u, g_lcsDoorTarget, 12);
-            g_lcsDoorExitState = 0;
+            g_lcsDoorExitState = 3;
+            g_lcsDoorFrames = 0;
             std::cerr << "[autosave] out of the safehouse; back where the autosave was made" << std::endl;
+        }
+        else if (g_lcsDoorExitState == 3 && g_lcsDoorFrames > 60u)
+        {
+            g_lcsDoorExitState = 0; // a second for the camera and the streets to settle, then the fade in
+            ps2CurtainSet(false);
+            ps2AudioSetTransitionMute(false);
         }
     }
 

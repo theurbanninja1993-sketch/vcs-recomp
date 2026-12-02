@@ -21,3 +21,6 @@ void ps2RetryScreenSetCloseHook(Ps2RetryCloseHook hook);
 // 3 cancel, 0 none - played by the game override with the game's own menu
 // sounds.
 int ps2RetryScreenTakeSound();
+// A black curtain over the picture (any thread): up at once, and faded out
+// over half a second when lowered - hides a game override's scene changes.
+void ps2CurtainSet(bool up);
