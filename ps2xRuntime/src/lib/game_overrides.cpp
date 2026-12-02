@@ -6931,6 +6931,31 @@ namespace
             }
         }
         s_lastArea = area;
+        // While the door exit runs behind the curtain, the game runs at 3x
+        // (game speed 0x3D9CE4, as the wheels set it) - its fade and move take
+        // a third of the time; put back for the settle afterwards.
+        {
+            static bool s_fast = false;
+            static float s_speed = 1.0f;
+            const bool want = g_lcsDoorExitState == 1;
+            if (want && !s_fast)
+            {
+                std::memcpy(&s_speed, rdram + 0x003D9CE4u, 4);
+                if (!std::isfinite(s_speed) || s_speed <= 0.0f || s_speed > 4.0f)
+                    s_speed = 1.0f;
+                s_fast = true;
+            }
+            if (want)
+            {
+                const float fast = 3.0f;
+                std::memcpy(rdram + 0x003D9CE4u, &fast, 4);
+            }
+            else if (s_fast)
+            {
+                std::memcpy(rdram + 0x003D9CE4u, &s_speed, 4);
+                s_fast = false;
+            }
+        }
         if (g_lcsDoorExitState == 0 || ped == 0u)
             return;
         ++g_lcsDoorFrames;
@@ -6951,14 +6976,14 @@ namespace
             ps2CurtainSet(false);
             ps2AudioSetTransitionMute(false);
         }
-        else if (g_lcsDoorExitState == 2 && g_lcsDoorFrames > 90u)
+        else if (g_lcsDoorExitState == 2 && g_lcsDoorFrames > 30u)
         {
             std::memcpy(rdram + ped + 0x30u, g_lcsDoorTarget, 12);
             g_lcsDoorExitState = 3;
             g_lcsDoorFrames = 0;
             std::cerr << "[autosave] out of the safehouse; back where the autosave was made" << std::endl;
         }
-        else if (g_lcsDoorExitState == 3 && g_lcsDoorFrames > 60u)
+        else if (g_lcsDoorExitState == 3 && g_lcsDoorFrames > 30u)
         {
             g_lcsDoorExitState = 0; // a second for the camera and the streets to settle, then the fade in
             ps2CurtainSet(false);
