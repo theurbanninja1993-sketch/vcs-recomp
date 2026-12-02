@@ -1160,8 +1160,31 @@ void VU1Interpreter::finishXgkick()
     m_xgkick.active = false;
 }
 
+namespace
+{
+    uint32_t g_vu1LastStartPc = 0; // research: which program kicked (PS2X_VU_LINE_LOG)
+}
+
 void VU1Interpreter::startXgkick(uint32_t qwordAddress)
 {
+    // PS2X_VU_LINE_LOG=<n> (research): the first n kicks whose first GIF tag
+    // sets PRIM to a point / line / line strip, with the program's start and
+    // the XGKICK's address.
+    if (static const char *s_vl = std::getenv("PS2X_VU_LINE_LOG"); s_vl != nullptr && m_unit == Unit::VU1 && m_activeVuData &&
+        m_activeVuDataSize >= 16u)
+    {
+        static int s_left = std::atoi(s_vl);
+        uint64_t lo = 0;
+        std::memcpy(&lo, m_activeVuData + (qwordAddress * 16u) % m_activeVuDataSize, 8);
+        const uint32_t type = static_cast<uint32_t>((lo >> 47) & 7u);
+        if (((lo >> 46) & 1u) != 0u && type <= 2u && s_left > 0)
+        {
+            --s_left;
+            std::fprintf(stderr, "[vuline] start 0x%04x pc 0x%04x prim 0x%03x nloop %u nreg %u addr 0x%04x\n", g_vu1LastStartPc,
+                         m_state.pc, unsigned((lo >> 47) & 0x7FFu), unsigned(lo & 0x7FFFu), unsigned((lo >> 60) & 0xFu),
+                         qwordAddress);
+        }
+    }
     if (m_unit != Unit::VU1 || !m_activeVuData || m_activeVuDataSize < 16u)
         return;
 
@@ -1855,6 +1878,7 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
 {
     resetScheduler();
     m_state.pc = startPC & microAddressMask();
+    g_vu1LastStartPc = startPC & microAddressMask();
     m_state.ebit = false;
     m_state.haltAfterDelaySlot = false;
     m_state.stoppedByD = false;

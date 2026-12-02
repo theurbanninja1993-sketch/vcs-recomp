@@ -1,3 +1,5 @@
+#include <atomic>
+extern int g_gifCurrentPath;
 #include <map>
 #include "runtime/gs/gpu/gs_gpu_renderer.h"
 #include "runtime/gs/gs_thread_sampler.h"
@@ -2754,6 +2756,20 @@ void main()
                 const GSVertex &a = vertices[0], &b = vertices[1];
                 const float dx = b.x - a.x, dy = b.y - a.y;
                 const float len = std::sqrt(dx * dx + dy * dy);
+                // PS2X_GS_LINE_LOG=<n> (research): the first n long lines (>
+                // 150 GS pixels), as the GS was given them.
+                if (static const char *s_ll = std::getenv("PS2X_GS_LINE_LOG"); s_ll != nullptr && len > 150.0f)
+                {
+                    static std::atomic<int> s_left{std::atoi(s_ll)};
+                    if (s_left.fetch_sub(1) > 0)
+                        std::fprintf(stderr,
+                                     "[gsline] path %d type %d iip %d tme %d abe %d fge %d ctxt %d tbp %u | a %.1f,%.1f z %.0f rgba "
+                                     "%u,%u,%u,%u q %.3f st %.3f,%.3f | b %.1f,%.1f z %.0f rgba %u,%u,%u,%u q %.3f st %.3f,%.3f "
+                                     "| ofs %u,%u\n",
+                                     g_gifCurrentPath, int(type), state.prim.iip, state.prim.tme, state.prim.abe, state.prim.fge, state.prim.ctxt,
+                                     unsigned(ctx.tex0.tbp0), a.x, a.y, a.z, a.r, a.g, a.b, a.a, a.q, a.s, a.t, b.x, b.y, b.z,
+                                     b.r, b.g, b.b, b.a, b.q, b.s, b.t, unsigned(ctx.xyoffset.ofx), unsigned(ctx.xyoffset.ofy));
+                }
                 if (!(len > 0.0f))
                     return;
                 const float nx = -dy / len * 0.5f, ny = dx / len * 0.5f; // half a pixel each side
