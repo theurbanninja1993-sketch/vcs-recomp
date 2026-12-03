@@ -283,6 +283,7 @@ namespace gsgpu
         // frame; returns its framebuffer (0 if the target cannot have one).
         GLuint ensureTargetMask(GL &gl, Target &target);
         // Draws the pending batch into the target's overlay mask.
+        void drawAlphaBatch(GLint first, const std::vector<Vertex> &vertices);
         void drawOverlayMask(GL &gl, Target &target);
         // Draws the pending batch into the destination's overlay mask, sampling
         // the source's mask: a screen-space copy of one target into another

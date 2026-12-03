@@ -112,6 +112,7 @@ struct PS2HostSettings
     };
     FrameRate frameRate = FrameRate::Native;
     int internalScale = 1;       // GPU renderer resolution multiplier (1 = native 640x448; 0 = Auto, from the window height)
+    bool fixTreeTransparency = false;
     bool flickerFilter = false;  // the game's interlace flicker filter (a vertical blur)
     // The game's motion blur (VCS accumulates previous frames into a pair of
     // 256x256 buffers and blends the result over the display). Off skips the

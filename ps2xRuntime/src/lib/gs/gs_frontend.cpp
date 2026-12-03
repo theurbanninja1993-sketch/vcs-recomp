@@ -664,6 +664,7 @@ void GS::refreshDisplaySnapshot()
 }
 
 std::atomic<bool> g_gsFlickerFilter{true};
+std::atomic<bool> g_gsFixTreeTransparency{false};
 bool (*g_gsCameraSampler)(Ps2CameraState &out) = nullptr;
 
 // PS2X_FLIP_SEQ=1: one character per event, in order - P camera processed,

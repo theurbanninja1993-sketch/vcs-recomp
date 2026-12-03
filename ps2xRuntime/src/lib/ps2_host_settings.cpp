@@ -333,6 +333,8 @@ void ps2HostSettingsLoad()
             s.mouseSensitivity = std::clamp(std::strtof(v, nullptr), 0.05f, 20.0f);
         else if (key == "internal_scale")
             s.internalScale = std::clamp(std::atoi(v), 0, 4); // 0 = Auto
+        else if (key == "fix_tree_transparency")
+            s.fixTreeTransparency = std::atoi(v) != 0;
         else if (key == "flicker_filter")
             s.flickerFilter = std::atoi(v) != 0;
         else if (key == "vsync")
@@ -645,6 +647,7 @@ void ps2HostSettingsApplyRenderer()
     if (!(s_first && s_envScale))
         g_gsGpuScaleRequest.store(static_cast<uint32_t>(ps2HostSettingsEffectiveScale()), std::memory_order_relaxed);
     s_first = false;
+    g_gsFixTreeTransparency.store(g_settings.fixTreeTransparency, std::memory_order_relaxed);
     g_gsFlickerFilter.store(g_settings.flickerFilter, std::memory_order_relaxed);
     // PS2X_FRAME_RATE overrides it from the environment, like the other settings
     // that are worth A/B-ing from a launcher.
@@ -740,6 +743,7 @@ void ps2HostSettingsSave()
         << "internal_scale=" << s.internalScale << "\n"
         << "vsync=" << (s.vsync ? 1 : 0) << "\n"
         << "pnach_cheats=" << (s.pnachCheats ? 1 : 0) << "\n"
+        << "fix_tree_transparency=" << (s.fixTreeTransparency ? 1 : 0) << "\n"
         << "flicker_filter=" << (s.flickerFilter ? 1 : 0) << "\n"
         << "vsync=" << (s.vsync ? 1 : 0) << "\n"
         << "frame_rate=" << static_cast<int>(s.frameRate) << "\n"

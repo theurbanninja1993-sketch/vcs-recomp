@@ -48,6 +48,7 @@ struct GSDebugSnapshot
 // only one circuit (sharper). Set from the host settings.
 
 extern std::atomic<bool> g_gsFlickerFilter;
+extern std::atomic<bool> g_gsFixTreeTransparency;
 
 enum
 class GSDebugEventKind : uint8_t

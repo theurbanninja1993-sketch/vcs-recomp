@@ -2907,6 +2907,8 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                     ImGui::TextDisabled("now %dx (%d lines)", scale, 448 * scale);
                 }
                 ImGui::TextDisabled("Higher looks sharper but needs a faster graphics card.");
+                changed |= ImGui::Checkbox("Fix tree transparency (experimental)", &settings.fixTreeTransparency);
+                ImGui::TextDisabled("May reduce performance on some hardware.");
                 ImGui::EndDisabled();
                 if (!gpu)
                     ImGui::TextDisabled("Unavailable: the GPU renderer could not start (see the log).");

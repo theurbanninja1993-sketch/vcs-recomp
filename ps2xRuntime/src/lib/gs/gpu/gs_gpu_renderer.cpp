@@ -1,4 +1,5 @@
 #include <atomic>
+#include "runtime/gs/gs_frontend.h"
 extern int g_gifCurrentPath;
 #include <map>
 #include "runtime/gs/gpu/gs_gpu_renderer.h"
@@ -540,6 +541,7 @@ noperspective in float v_fog;
 layout(location = 0, index = 0) out vec4 o_color;
 layout(location = 0, index = 1) out vec4 o_factor;
 layout(binding = 1) uniform sampler2D u_target;
+uniform int u_alphaPass; // 0 all, 1 alpha pass, 2 alpha fail
 layout(binding = 3) uniform sampler2D u_rtTex;
 layout(binding = 4) uniform sampler2D u_replTex;
 // u_replace: the texture is a replacement image (texels with GS-scale alpha).
@@ -718,7 +720,8 @@ void main()
         }
         // AFAIL: 0 KEEP; FB_ONLY / RGB_ONLY still write colour (Z write is
         // not per-fragment controllable here); ZB_ONLY drops colour.
-        if (!pass && (u_afail == 0 || u_afail == 2))
+        if ((u_alphaPass == 1 && !pass) || (u_alphaPass == 2 && pass) ||
+            (!pass && (u_afail == 0 || u_afail == 2)))
             discard;
     }
 
@@ -2408,6 +2411,89 @@ void main()
         gl.glDrawArrays(GL_TRIANGLES, m_firstVertex, static_cast<GLsizei>(m_vertices.size()));
     }
 
+    void Renderer::drawAlphaBatch(GLint first, const std::vector<Vertex> &vertices)
+    {
+        auto &gl = m_context.gl;
+        const uint64_t test = m_keyState.context.test;
+        const unsigned comparison = (test >> 1) & 7u;
+        const GLsizei count = static_cast<GLsizei>(vertices.size());
+        if (!g_gsFixTreeTransparency.load(std::memory_order_relaxed) ||
+            (test & 1u) == 0u || ((test >> 12) & 3u) != 1u || comparison == 1u ||
+            !m_glState.depthTest || m_glState.depthMask != GL_TRUE)
+        {
+            gl.glDrawArrays(GL_TRIANGLES, first, count);
+            return;
+        }
+
+        if (comparison == 0u) // Every fragment fails.
+        {
+            setDepthMask(GL_FALSE);
+            gl.glDrawArrays(GL_TRIANGLES, first, count);
+            setDepthMask(GL_TRUE);
+            return;
+        }
+
+        const GLint alphaPass = uniform(m_draw, "u_alphaPass");
+        // The Stories foliage state uses source-alpha blending and a high
+        // cutoff for depth writes. Draw the solid fragments first, then blend
+        // the translucent fragments against that depth. Intersecting foliage
+        // can blend differently from primitive order. Keep the ordered path
+        // for other states and for render comparisons.
+        static const bool orderedAlphaFail = std::getenv("PS2X_GS_ORDERED_ALPHA_FAIL") != nullptr;
+        const bool foliageState = m_keyState.prim.tme && m_keyState.prim.abe &&
+                                  (m_keyState.context.alpha & 0xffu) == 0x44u &&
+                                  m_glState.depthFunc == GL_GEQUAL && (test & (1u << 14)) == 0u &&
+                                  comparison == 5u && ((test >> 4) & 255u) == 120u &&
+                                  (!m_textureSourceTarget || m_textureSourceTarget != m_drawColor);
+        if (foliageState && !orderedAlphaFail)
+        {
+            gl.glProgramUniform1i(m_draw.id, alphaPass, 1);
+            gl.glDrawArrays(GL_TRIANGLES, first, count);
+            setDepthMask(GL_FALSE);
+            gl.glProgramUniform1i(m_draw.id, alphaPass, 2);
+            gl.glDrawArrays(GL_TRIANGLES, first, count);
+            gl.glProgramUniform1i(m_draw.id, alphaPass, 0);
+            setDepthMask(GL_TRUE);
+            return;
+        }
+
+        // Non-overlapping triangles can share the two passes. End the group
+        // before any potential overlap to preserve framebuffer and depth order.
+        struct Bounds
+        {
+            float left, right, top, bottom;
+        };
+        const auto boundsAt = [&](GLsizei i)
+        {
+            const Vertex &a = vertices[i], &b = vertices[i + 1], &c = vertices[i + 2];
+            return Bounds{std::min({a.x, b.x, c.x}), std::max({a.x, b.x, c.x}),
+                          std::min({a.y, b.y, c.y}), std::max({a.y, b.y, c.y})};
+        };
+        for (GLsizei begin = 0; begin < count;)
+        {
+            auto bounds = boundsAt(begin);
+            GLsizei end = begin + 3;
+            for (; end < count; end += 3)
+            {
+                const auto next = boundsAt(end);
+                if (!(next.right < bounds.left || next.left > bounds.right ||
+                      next.bottom < bounds.top || next.top > bounds.bottom))
+                    break;
+                bounds = {std::min(bounds.left, next.left), std::max(bounds.right, next.right),
+                          std::min(bounds.top, next.top), std::max(bounds.bottom, next.bottom)};
+            }
+            setDepthMask(GL_TRUE);
+            gl.glProgramUniform1i(m_draw.id, alphaPass, 1);
+            gl.glDrawArrays(GL_TRIANGLES, first + begin, end - begin);
+            setDepthMask(GL_FALSE);
+            gl.glProgramUniform1i(m_draw.id, alphaPass, 2);
+            gl.glDrawArrays(GL_TRIANGLES, first + begin, end - begin);
+            begin = end;
+        }
+        gl.glProgramUniform1i(m_draw.id, alphaPass, 0);
+        setDepthMask(GL_TRUE);
+    }
+
     void Renderer::flushBatch()
     {
         const Ps2SamplerPhase samplerPhase{"flushBatch"};
@@ -2661,7 +2747,7 @@ void main()
             m_firstVertex = 0;
         }
         gpuMark(GpuWork::Draw);
-        gl.glDrawArrays(GL_TRIANGLES, m_firstVertex, static_cast<GLsizei>(m_vertices.size()));
+        drawAlphaBatch(m_firstVertex, m_vertices);
         // The in-between frame's copy of this batch, while the GL state is
         // still the draw's (the overlay mask passes below change the program,
         // colour mask and blending).
@@ -6185,7 +6271,7 @@ namespace gsgpu
             gl.glNamedBufferSubData(m_vbo, 0, static_cast<GLsizeiptr>(bytes), m_shadowVertices.data());
             gl.glVertexArrayVertexBuffer(m_vao, 0, m_vbo, 0, sizeof(Vertex));
         }
-        gl.glDrawArrays(GL_TRIANGLES, first, static_cast<GLsizei>(m_shadowVertices.size()));
+        drawAlphaBatch(first, m_shadowVertices);
         ++m_lsShadowDraws;
     }
 
