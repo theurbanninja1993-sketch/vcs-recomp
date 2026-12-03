@@ -444,39 +444,34 @@ namespace
         }
     }
 
-    // Whether the player is driving: the player ped (found through one of a
-    // few static pointers, validated by the back-pointer) points to its vehicle
-    // at +0x480, and the vehicle points back to its driver at +0x384.
-    // The player's vehicle, or 0. Found through a few static ped pointers and
-    // validated by the vehicle's back-pointer to its driver.
+    // The player's ped: CWorld::Players[CWorld::PlayerInFocus].m_pPed
+    // (FindPlayerPed 0x24A430: 0x4E4910 + index byte 0x4CD128 * 0x190).
+    uint32_t vcsPlayerPed(const uint8_t *rdram)
+    {
+        const uint32_t index = rdram[0x004CD128u];
+        uint32_t ped = 0;
+        std::memcpy(&ped, rdram + 0x004E4910u + index * 0x190u, 4);
+        return (ped >= 0x00100000u && ped <= PS2_RAM_SIZE - 0x900u) ? ped : 0u;
+    }
+
+    // Only the focused player's driver seat selects the driving bindings.
+    // Other cached ped pointers can refer to NPC drivers while Vic sprints.
     uint32_t findPlayerVehicle(const uint8_t *rdram)
     {
-        auto read32 = [rdram](uint32_t address) -> uint32_t
-        {
-            uint32_t value = 0;
-            if (address >= 0x00100000u && address + 4u <= PS2_RAM_SIZE)
-                std::memcpy(&value, rdram + address, 4);
-            return value;
-        };
-        static constexpr uint32_t kPlayerPedPointers[] = {0x004E4910u, 0x00517834u, 0x006F4820u, 0x00744AC8u};
-        for (const uint32_t pointer : kPlayerPedPointers)
-        {
-            const uint32_t ped = read32(pointer);
-            if (ped == 0u)
-                continue;
-            const uint32_t vehicle = read32(ped + 0x480u);
-            if (vehicle != 0u && read32(vehicle + 0x384u) == ped)
-                return vehicle;
-        }
-        return 0u;
+        const uint32_t ped = vcsPlayerPed(rdram);
+        if (ped == 0u)
+            return 0u;
+        uint32_t vehicle, driver;
+        std::memcpy(&vehicle, rdram + ped + 0x480u, sizeof(vehicle));
+        if (vehicle < 0x00100000u || vehicle > PS2_RAM_SIZE - 0x388u)
+            return 0u;
+        std::memcpy(&driver, rdram + vehicle + 0x384u, sizeof(driver));
+        return driver == ped ? vehicle : 0u;
     }
 
     bool vcsPlayerInVehicle(const uint8_t *rdram)
     {
-        const uint32_t vehicle = findPlayerVehicle(rdram);
-        if (vehicle == 0u)
-            return false;
-        return true;
+        return findPlayerVehicle(rdram) != 0u;
     }
 
     // Whether the game's pause menu / map is open. 0x004CD2AC is the pause
@@ -510,16 +505,6 @@ namespace
         uint32_t value = 0;
         std::memcpy(&value, rdram + s_flag, 4);
         return value != 0u;
-    }
-
-    // The player's ped: CWorld::Players[CWorld::PlayerInFocus].m_pPed
-    // (FindPlayerPed 0x24A430: 0x4E4910 + index byte 0x4CD128 * 0x190).
-    uint32_t vcsPlayerPed(const uint8_t *rdram)
-    {
-        const uint32_t index = rdram[0x004CD128u];
-        uint32_t ped = 0;
-        std::memcpy(&ped, rdram + 0x004E4910u + index * 0x190u, 4);
-        return (ped >= 0x00100000u && ped + 0x900u <= PS2_RAM_SIZE) ? ped : 0u;
     }
 
     // Free aim applies on foot with a gun. The current weapon slot is the
@@ -7082,6 +7067,91 @@ namespace
             rdram[g_retryUserPause] = 0u; // CTimer::EndUserPause (LCS 0x2B50C8)
     }
 
+    // The stock model request may call into texture and animation streaming
+    // before it links the weapon model into the queue.
+    std::vector<uint32_t> g_lcsRetryModelRequests;
+    uint32_t g_lcsRetryRequestTail = 0;
+    uint32_t g_lcsRetryLoadTail = 0;
+
+    struct RetryWeapons
+    {
+        uint32_t slots, equipped, typeLimit;
+        uint32_t infoFn, requestFn, grantFn, equipFn;
+        uint32_t modelReadyFn, modelTablePtr, requestSource, loadRequestedFn;
+    };
+
+    struct RetryWeaponSlot
+    {
+        uint32_t type, clip, total;
+    };
+
+    struct RetryInventory
+    {
+        std::array<RetryWeaponSlot, 10> slots{};
+        uint8_t equipped = 0;
+    };
+
+    bool retryWeaponModelsReady(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const RetryWeapons &game,
+                                const RetryInventory &inventory, bool request = true)
+    {
+        const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
+        bool ready = true;
+        for (const auto &slot : inventory.slots)
+        {
+            if (slot.type == 0u || slot.type >= game.typeLimit)
+                continue;
+            const uint32_t info = lcsCallGuest(rdram, ctx, runtime, game.infoFn, sp, {slot.type});
+            if (info < 0x00100000u || info > PS2_RAM_SIZE - 0x68u)
+                return false;
+            for (uint32_t offset : {0x60u, 0x64u})
+            {
+                const uint32_t model = vcsRead32(rdram, info + offset);
+                if (model == UINT32_MAX)
+                    continue;
+                if (game.modelReadyFn != 0u)
+                {
+                    if (lcsCallGuest(rdram, ctx, runtime, game.modelReadyFn, sp, {model}) != 0u)
+                        continue;
+                    lcsCallGuest(rdram, ctx, runtime, game.requestFn, sp, {model, 4u, game.requestSource});
+                }
+                else
+                {
+                    const uint64_t state = uint64_t(vcsRead32(rdram, game.modelTablePtr)) + uint64_t(model) * 0x14u + 0xCu;
+                    if (state >= PS2_RAM_SIZE)
+                        return false;
+                    if (rdram[state] == 1u)
+                        continue;
+                    if (request)
+                        g_lcsRetryModelRequests.push_back(model);
+                }
+                ready = false;
+            }
+        }
+        return ready;
+    }
+
+    void retryRestoreWeapons(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const RetryWeapons &game,
+                             const RetryInventory &inventory, uint32_t ped)
+    {
+        const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
+        const uint32_t equipped = inventory.equipped < inventory.slots.size() ? inventory.equipped : 0u;
+        for (uint32_t i = 0; i < inventory.slots.size(); ++i)
+        {
+            const auto &slot = inventory.slots[i];
+            if (slot.type == 0u || slot.type >= game.typeLimit)
+                continue;
+            const uint32_t address = ped + game.slots + i * 0x1Cu;
+            if (vcsRead32(rdram, address) != slot.type)
+                lcsCallGuest(rdram, ctx, runtime, game.grantFn, sp, {ped, slot.type, slot.total, 1u});
+            if (vcsRead32(rdram, address) == slot.type)
+            {
+                std::memcpy(rdram + address + 8u, &slot.clip, sizeof(slot.clip));
+                std::memcpy(rdram + address + 0xCu, &slot.total, sizeof(slot.total));
+            }
+        }
+        lcsCallGuest(rdram, ctx, runtime, game.equipFn, sp, {ped, equipped});
+    }
+
     // Mission retry, shared by the games: their addresses (RetryGame).
     struct RetryGame
     {
@@ -7089,12 +7159,16 @@ namespace
         uint32_t missionFlagOffset; // the word holding the "on a mission" variable's offset
         uint32_t passKey;           // the last passed mission's name key (8 chars)
         uint32_t playerInfo, playerIndex; // CWorld::Players (0x190 each), the index byte
+        uint32_t playerStateOffset; // 0 = playing, 1 = wasted, 2 = busted
         uint32_t userPause;         // the timer's user pause (the pause menu's)
         uint32_t soundFn, soundObj; // front-end sound: soundFn(soundObj, id, 0)
         uint32_t soundIds[4];       // 0, move, confirm, cancel
         std::vector<uint32_t> cutsceneFlags; // bytes set during cutscenes
         uint32_t (*playerPed)(const uint8_t *);
         uint32_t (*playerVehicle)(const uint8_t *);
+        bool (*controlsEnabled)(const uint8_t *);
+        RetryWeapons weapons;
+        uint32_t inVehicleFn; // optional native ped state check
     };
     void missionRetryFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const RetryGame &g)
     {
@@ -7115,10 +7189,28 @@ namespace
             static std::string s_keyAtStart;
             static uint64_t s_promptAt = 0, s_promptUntil = 0;
             static uint32_t s_promptPed = 0;
+            static RetryInventory s_inventory;
+            static bool s_lostInventory = false;
+            static uint64_t s_weaponDeadline = 0;
+            static bool s_shortMission = false;
             const uint64_t tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
             const uint32_t space = vcsRead32(rdram, g.scriptSpacePtr);
             const uint32_t flagAt = vcsRead32(rdram, g.missionFlagOffset);
             const uint32_t ped = g.playerPed(rdram);
+            const uint32_t info = g.playerInfo + uint32_t(rdram[g.playerIndex]) * 0x190u;
+            const uint8_t playerState = rdram[info + g.playerStateOffset];
+            const auto currentVehicle = [&]() -> uint32_t
+            {
+                if (g.inVehicleFn == 0u)
+                    return g.playerVehicle(rdram);
+                if (ped == 0u)
+                    return 0;
+                const uint32_t vehicle = g.playerVehicle(rdram);
+                if (vehicle == 0u)
+                    return 0;
+                const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
+                return lcsCallGuest(rdram, ctx, runtime, g.inVehicleFn, sp, {ped}) ? vehicle : 0u;
+            };
             const std::string key(reinterpret_cast<const char *>(rdram + g.passKey),
                                   strnlen(reinterpret_cast<const char *>(rdram + g.passKey), 8));
             uint32_t on = 0u;
@@ -7144,7 +7236,16 @@ namespace
             else if (on != 0u && s_wasOn == 0u && ped != 0u)
             {
                 s_startedAt = tick;
-                const uint32_t veh = g.playerVehicle(rdram);
+                s_lostInventory = false;
+                s_weaponDeadline = 0;
+                s_inventory.equipped = rdram[ped + g.weapons.equipped];
+                for (uint32_t i = 0; i < s_inventory.slots.size(); ++i)
+                {
+                    const uint32_t address = ped + g.weapons.slots + i * 0x1Cu;
+                    s_inventory.slots[i] = {vcsRead32(rdram, address), vcsRead32(rdram, address + 8u),
+                                            vcsRead32(rdram, address + 0xCu)};
+                }
+                const uint32_t veh = currentVehicle();
                 std::memcpy(s_marker, rdram + (veh != 0u ? veh : ped) + 0x30u, 12);
                 s_haveMarker = true;
                 s_keyAtStart = key;
@@ -7152,16 +7253,19 @@ namespace
                 std::cerr << "[retry] mission started at " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2]
                           << std::endl;
             }
-            if (on == 0u && s_wasOn != 0u && s_haveMarker && tick - s_startedAt < 300u)
+            if (s_haveMarker && (on != 0u || s_wasOn != 0u || s_promptAt != 0u) &&
+                (playerState == 1u || playerState == 2u))
+                s_lostInventory = true;
+            if (on == 0u && s_wasOn != 0u && s_haveMarker)
             {
-                s_haveMarker = false;
-                std::cerr << "[retry] vsync " << tick << ": ended within 5 s of starting - not offered" << std::endl;
-            }
-            else if (on == 0u && s_wasOn != 0u && s_haveMarker)
-            {
+                // Death/arrest can be registered just after the script flag falls.
+                s_shortMission = tick - s_startedAt < 300u;
                 s_promptAt = tick + 180u; // after "MISSION FAILED" / a pass's own message
                 s_promptPed = ped;
             }
+            if (on != s_wasOn)
+                std::cerr << "[retry] vsync " << tick << ": on-mission flag " << s_wasOn << " -> " << on
+                          << (s_haveMarker ? " (marker kept)" : "") << std::endl;
             s_wasOn = on;
             if (s_promptAt != 0u && ped != s_promptPed)
             {
@@ -7180,11 +7284,8 @@ namespace
                     ps2RetryScreenOpen();
                 }
             }
-            // The player's state (player info 0x408E40 + index (0x3D9BC8) *
-            // 0x190, byte +0xE8; 0 = playing, else wasted / busted - the game's
-            // own "Player state is not PLAYING" check reads it). Asked, and
-            // moved, only once it has been 0 for a second: a move during the
-            // death sequence was undone by the hospital respawn (owner run).
+            // Wait for the game's respawn state to return to playing before
+            // offering a retry or moving the player.
             static uint32_t s_playingFor = 0;
             static bool s_moveDue = false;
             {
@@ -7216,29 +7317,112 @@ namespace
                     std::cerr << "[retry] vsync " << runtime->memory().gs().vsyncTick.load() << ": cutscene flags clear" << std::endl;
                 if (held == 0u)
                     s_heldLogged = 0u;
-                const uint32_t info = g.playerInfo + uint32_t(rdram[g.playerIndex]) * 0x190u;
-                const bool free = held == 0u || s_heldFor > 480u; // 8 s: the byte can stay set after a respawn with control back (owner run)
-                s_playingFor = rdram[info + 0xE8u] == 0u && free ? s_playingFor + 1u : 0u;
+                const bool controls = g.controlsEnabled == nullptr || g.controlsEnabled(rdram);
+                const bool free = controls && (held == 0u || s_heldFor > 480u); // 8 s: the byte can stay set after a respawn with control back (owner run)
+                s_playingFor = playerState == 0u && free ? s_playingFor + 1u : 0u;
+            }
+            // The marker starts the mission only on foot (owner: retried on a
+            // moving bike, the mission did not start). In a vehicle, the
+            // game's own exit is pressed (Triangle) behind the curtain until
+            // the player is on foot, then the move; the curtain lifts after.
+            static bool s_waitForManualExit = false;
+            static uint64_t s_exitDeadline = 0, s_nextExitPress = 0, s_curtainUntil = 0;
+            if (s_moveDue && s_exitDeadline != 0u && tick >= s_exitDeadline)
+            {
+                s_moveDue = false;
+                s_exitDeadline = 0;
+                s_curtainUntil = tick;
+                // Give the player another choice after they get out manually.
+                s_promptAt = tick + 180u;
+                s_promptPed = ped;
+                s_waitForManualExit = true;
+                std::cerr << "[retry] vsync " << tick << ": vehicle exit timed out" << std::endl;
             }
             if (s_moveDue && s_playingFor >= 120u && ped != 0u)
             {
-                s_moveDue = false;
-                const uint32_t veh = g.playerVehicle(rdram);
-                std::memcpy(rdram + (veh != 0u ? veh : ped) + 0x30u, s_marker, 12);
-                std::cerr << "[retry] back to " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2] << std::endl;
+                if (currentVehicle() != 0u)
+                {
+                    if (s_exitDeadline == 0u)
+                    {
+                        s_exitDeadline = tick + 300u;
+                        s_nextExitPress = tick;
+                        ps2CurtainSet(true);
+                        ps2AudioSetTransitionMute(true);
+                        std::cerr << "[retry] vsync " << tick << ": in a vehicle - getting out first" << std::endl;
+                    }
+                    if (tick >= s_nextExitPress)
+                    {
+                        ps2PadInjectGamePress(12, 6); // Triangle: exit the vehicle
+                        s_nextExitPress = tick + 20u;
+                    }
+                }
+                else
+                {
+                    if (s_exitDeadline != 0u)
+                        s_curtainUntil = tick + 45u;
+                    s_exitDeadline = 0;
+
+                    const bool startWeaponLoad = s_lostInventory && s_weaponDeadline == 0u;
+                    if (startWeaponLoad)
+                        s_weaponDeadline = tick + 300u;
+                    // LCS weapon cheats request priority models and drain the
+                    // queue before granting weapons. Check residency again
+                    // after that native load. VCS keeps asynchronous requests.
+                    const auto &weapons = g.weapons;
+                    const bool modelsReady = !s_lostInventory ||
+                        retryWeaponModelsReady(rdram, ctx, runtime, weapons, s_inventory,
+                                               startWeaponLoad || weapons.loadRequestedFn == 0u);
+                    if (!modelsReady && startWeaponLoad && weapons.loadRequestedFn != 0u)
+                    {
+                        g_lcsRetryRequestTail = weapons.requestFn;
+                        g_lcsRetryLoadTail = weapons.loadRequestedFn;
+                    }
+                    if (!modelsReady)
+                    {
+                        if (tick >= s_weaponDeadline)
+                        {
+                            g_lcsRetryModelRequests.clear();
+                            g_lcsRetryRequestTail = g_lcsRetryLoadTail = 0u;
+                            s_moveDue = false;
+                            s_weaponDeadline = 0;
+                            s_promptAt = tick + 180u;
+                            s_promptPed = ped;
+                            std::cerr << "[retry] vsync " << tick << ": waiting for weapon models timed out" << std::endl;
+                        }
+                    }
+                    else
+                    {
+                        if (s_lostInventory)
+                        {
+                            retryRestoreWeapons(rdram, ctx, runtime, g.weapons, s_inventory, ped);
+                            std::cerr << "[retry] restored mission-start weapons" << std::endl;
+                        }
+                        s_moveDue = false;
+                        s_weaponDeadline = 0;
+                        std::memcpy(rdram + ped + 0x30u, s_marker, 12);
+                        std::cerr << "[retry] back on foot to " << s_marker[0] << ", " << s_marker[1] << ", " << s_marker[2]
+                                  << std::endl;
+                    }
+                }
             }
-            // In control: the player has moved a metre since settling (no
-            // tutorial or scripted hold then - those keep the player still,
-            // and moving the player during one let its own "control on" land
-            // in the mission's intro, owner run).
+            if (s_curtainUntil != 0u && tick >= s_curtainUntil)
+            {
+                s_curtainUntil = 0;
+                ps2CurtainSet(false);
+                ps2AudioSetTransitionMute(false);
+            }
+            // VCS uses the native pad lock. LCS retains the movement check
+            // to wait out its first-time respawn tutorials.
             static float s_settledAt[3] = {0.0f, 0.0f, 0.0f};
             static bool s_inControl = false;
             if (s_playingFor < 120u || ped == 0u)
                 s_inControl = false;
+            else if (g.controlsEnabled != nullptr)
+                s_inControl = true;
             else
             {
                 float q[3];
-                const uint32_t veh = g.playerVehicle(rdram);
+                const uint32_t veh = currentVehicle();
                 std::memcpy(q, rdram + (veh != 0u ? veh : ped) + 0x30u, 12);
                 if (s_playingFor == 120u)
                     std::memcpy(s_settledAt, q, 12);
@@ -7253,9 +7437,22 @@ namespace
                         std::cerr << "[retry] vsync " << tick << ": in control (moved)" << std::endl;
                 }
             }
-            if (s_promptAt != 0u && tick >= s_promptAt && s_promptUntil == 0u && s_inControl)
+            if (s_promptAt != 0u && tick >= s_promptAt && s_promptUntil == 0u && !s_inControl && tick % 300u == 0u)
             {
-                if (key != s_keyAtStart || on != 0u || ped == 0u)
+                uint32_t held = 0u;
+                for (uint32_t i = 0; i < g.cutsceneFlags.size() && i < 31u; ++i)
+                    if (rdram[g.cutsceneFlags[i]] != 0u)
+                        held |= 1u << i;
+                std::cerr << "[retry] vsync " << tick << ": waiting to ask - player state " << int(playerState)
+                          << ", cutscene flags " << held << ", settled " << s_playingFor << " frames, ped " << (ped != 0u)
+                          << std::endl;
+            }
+            if (s_waitForManualExit && currentVehicle() == 0u)
+                s_waitForManualExit = false;
+            if (s_promptAt != 0u && tick >= s_promptAt && s_promptUntil == 0u && s_inControl &&
+                !s_waitForManualExit)
+            {
+                if (key != s_keyAtStart || on != 0u || ped == 0u || (s_shortMission && !s_lostInventory))
                     s_promptAt = 0; // passed (or a new mission already): nothing to retry
                 else
                 {
@@ -7305,9 +7502,11 @@ namespace
 
     uint32_t lcsPlayerVehicleConst(const uint8_t *rdram) { return lcsPlayerVehicle(const_cast<uint8_t *>(rdram)); }
     uint32_t lcsPlayerPedConst(const uint8_t *rdram) { return lcsPlayerPed(rdram); }
-    const RetryGame kLcsRetry{0x003CF0F4u, 0x003D9C10u, 0x003D9F18u, 0x00408E40u, 0x003D9BC8u, 0x003D9CB4u,
+    const RetryGame kLcsRetry{0x003CF0F4u, 0x003D9C10u, 0x003D9F18u, 0x00408E40u, 0x003D9BC8u, 0xE8u, 0x003D9CB4u,
                               0x002A2120u, 0x003D99E0u, {0u, 0xC3u, 0xC4u, 0xC5u},
-                              {0x003D8BDCu, 0x003D9DC0u, 0x003DA010u, 0x003D5AC0u}, &lcsPlayerPedConst, &lcsPlayerVehicleConst};
+                              {0x003D8BDCu, 0x003D9DC0u, 0x003DA010u, 0x003D5AC0u}, &lcsPlayerPedConst, &lcsPlayerVehicleConst, nullptr,
+                              {0x594u, 0x6B8u, 37u, 0x34F2F0u, 0x18B400u, 0x1E1180u, 0x1E13A0u,
+                               0u, 0x003D0CC8u, 0u, 0x18F648u}, 0u};
 
     // VCS: the same retry with VCS's addresses - script variables *0x48741C,
     // "on a mission" offset at 0x4CD3D4 (owner F8 dumps, on a mission / after
@@ -7315,10 +7514,27 @@ namespace
     // Conduct Unbecoming), players 0x4E4910 / index 0x4CD128, user pause
     // 0x4CD2AC, front-end sound 0x2FA808(0x520D60, id, 0) with the menu's
     // 0xC4..0xC6 (owner check), cutscene flag 0x6F4D14.
-    uint32_t vcsPlayerVehicleFn(const uint8_t *rdram) { return findPlayerVehicle(rdram); }
-    const RetryGame kVcsRetry{0x0048741Cu, 0x004CD3D4u, 0x004CD1C0u, 0x004E4910u, 0x004CD128u, 0x004CD2ACu,
+    uint32_t vcsPlayerVehicleFn(const uint8_t *rdram)
+    {
+        // Retry needs to wait for the ped to leave any seat. The native
+        // state check rejects pointers that survive a vehicle exit.
+        const uint32_t ped = vcsPlayerPed(rdram);
+        const uint32_t vehicle = ped != 0u ? vcsRead32(rdram, ped + 0x480u) : 0u;
+        return vehicle >= 0x00100000u && vehicle <= PS2_RAM_SIZE - 0x3Cu ? vehicle : 0u;
+    }
+    bool vcsRetryControlsEnabled(const uint8_t *rdram)
+    {
+        // CPad::GetPad (0x2852A8), DisablePlayerControls (0x285E08).
+        const uint32_t pad = 0x005147A8u + uint32_t(rdram[0x004CD128u]) * 0xD4u;
+        uint16_t disabled;
+        std::memcpy(&disabled, rdram + pad + 0x96u, sizeof(disabled));
+        return disabled == 0u;
+    }
+    const RetryGame kVcsRetry{0x0048741Cu, 0x004CD3D4u, 0x004CD1C0u, 0x004E4910u, 0x004CD128u, 0xE0u, 0x004CD2ACu,
                               0x002FA808u, 0x00520D60u, {0u, 0xC4u, 0xC5u, 0xC6u}, {0x006F4D14u}, &vcsPlayerPed,
-                              &vcsPlayerVehicleFn};
+                              &vcsPlayerVehicleFn, &vcsRetryControlsEnabled,
+                              {0x578u, 0x789u, 48u, 0x407120u, 0x3CB900u, 0x1FFE90u, 0x200168u,
+                               0x3CBA78u, 0u, 0x004ABBD8u, 0u}, 0x219D50u};
     void vcsMissionRetryFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         g_lcsRdram.store(rdram, std::memory_order_release); // for the screen's unpause hook
@@ -7819,7 +8035,35 @@ namespace
         }
         g_lcsOrigSetFarClip(rdram, ctx, runtime);
         if (getRegU32(ctx, 31) == 0x001F5DE0u)
+        {
+            if (!g_lcsRetryModelRequests.empty())
+            {
+                const uint32_t model = g_lcsRetryModelRequests.back();
+                g_lcsRetryModelRequests.pop_back();
+                if (const auto request = runtime->lookupFunction(g_lcsRetryRequestTail))
+                {
+                    SET_GPR_U32(ctx, 4, model);
+                    SET_GPR_U32(ctx, 5, 1u);
+                    ctx->pc = g_lcsRetryRequestTail;
+                    request(rdram, ctx, runtime);
+                    return;
+                }
+            }
+            if (const uint32_t load = std::exchange(g_lcsRetryLoadTail, 0u); load != 0u)
+            {
+                if (const auto loader = runtime->lookupFunction(load))
+                {
+                    // Yield through the guest scheduler during disc I/O.
+                    // The loader returns directly to the SetFarClip caller.
+                    SET_GPR_U32(ctx, 4, 0u);
+                    ctx->pc = load;
+                    std::cerr << "[retry] loading requested weapon models on the guest thread" << std::endl;
+                    loader(rdram, ctx, runtime);
+                    return;
+                }
+            }
             lcsAutosaveTail(rdram, ctx, runtime);
+        }
     }
 
     void applyGtaLcsUs(PS2Runtime &runtime)

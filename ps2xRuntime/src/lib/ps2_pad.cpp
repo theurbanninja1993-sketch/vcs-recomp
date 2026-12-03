@@ -71,10 +71,16 @@ static std::atomic<int> g_mapTargetPulse{0};
 // Presses a game override asks for (ps2PadInjectPress): frames left per PS2
 // button bit (Select .. Square), sent while the game's menus are up.
 static std::atomic<int> g_injectFrames[16];
+static std::atomic<int> g_gameInjectFrames[16]; // presses during play (game overrides)
 void ps2PadInjectPress(int ps2ButtonBit, int frames)
 {
     if (ps2ButtonBit >= 0 && ps2ButtonBit < 16)
         g_injectFrames[ps2ButtonBit].store(frames, std::memory_order_relaxed);
+}
+void ps2PadInjectGamePress(int ps2ButtonBit, int frames)
+{
+    if (ps2ButtonBit >= 0 && ps2ButtonBit < 16)
+        g_gameInjectFrames[ps2ButtonBit].store(frames, std::memory_order_relaxed);
 }
 static std::atomic<bool> g_menuCursorShown{false};
 static std::atomic<float> g_menuCursorX{0.0f}, g_menuCursorY{0.0f};
@@ -1193,6 +1199,22 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         // only (their own row of bindings), and the gameplay bindings do not
         // leak into the menus.
         const bool inMenu = context == ps2controls::Menus;
+        // Consume held Pause and Back bindings when the context changes.
+        // A single press must not become a different command after opening
+        // or closing the menu, even when both actions share a binding.
+        auto heldInContext = [&](int action, bool &wasDown, bool &allowed, bool contextChanged)
+        {
+            const bool down = held(action);
+            allowed = down && (!wasDown || (allowed && !contextChanged));
+            wasDown = down;
+            return allowed;
+        };
+        static bool s_pauseDown = false, s_backDown = false;
+        static bool s_pauseAllowed = false, s_backAllowed = false, s_previousMenu = false;
+        const bool contextChanged = inMenu != s_previousMenu;
+        s_previousMenu = inMenu;
+        const bool pause = heldInContext(pc::Pause, s_pauseDown, s_pauseAllowed, contextChanged);
+        const bool back = heldInContext(pc::MenuBack, s_backDown, s_backAllowed, contextChanged);
         if (inMenu)
         {
             if (held(pc::MenuUp))
@@ -1205,14 +1227,14 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                 press(Right);
             if (held(pc::MenuAccept))
                 press(Cross);
-            if (held(pc::MenuBack))
+            if (back)
                 press(Triangle);
             if (held(pc::MapTarget))
                 press(Square); // the map's Target On/Off
         }
         // Esc: in the game's menus it is Back (out of a page, then out of the
         // menu), elsewhere it opens the pause menu.
-        if (held(pc::Pause))
+        if (pause)
             press(inMenu ? Triangle : Start);
         // Cutscene skip: Cross, but only while a cutscene plays (when the
         // probe is wired), so it cannot fire during normal gameplay.
@@ -1254,6 +1276,12 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                     g_injectFrames[bit].fetch_sub(1, std::memory_order_relaxed);
                     press(bit);
                 }
+        for (int bit = 0; bit < 16; ++bit)
+            if (g_gameInjectFrames[bit].load(std::memory_order_relaxed) > 0)
+            {
+                g_gameInjectFrames[bit].fetch_sub(1, std::memory_order_relaxed);
+                press(bit);
+            }
         if (inMenu)
         {
             int zoom = m_wheelSteps.exchange(0, std::memory_order_relaxed);
