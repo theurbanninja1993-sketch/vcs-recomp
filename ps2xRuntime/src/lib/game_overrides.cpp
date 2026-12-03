@@ -2381,6 +2381,8 @@ namespace
     }
 
     void vcsMissionRetryFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // below (shared retry)
+    void vcsAutosaveTail(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+    void vcsInstallAutosave(PS2Runtime &runtime);
 
     void vcsSetFarClip(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -2402,6 +2404,7 @@ namespace
             ctx->f[12] = g_vcsGameFarClip * g_vcsAppliedDrawDistance;
         }
         g_vcsOrigSetFarClip(rdram, ctx, runtime);
+        vcsAutosaveTail(rdram, ctx, runtime);
     }
 
     // Draw distance (detail part): CCam::Process (0x294540) ends with the
@@ -2875,6 +2878,7 @@ namespace
     void applyGtaVcsUs(PS2Runtime &runtime)
     {
         gpsInstallHooks(runtime, true);
+        vcsInstallAutosave(runtime);
         {
             const auto handler = runtime.lookupFunction(0x00370300u);
             if (handler != &vcsVBlankCounter60)
@@ -7539,6 +7543,281 @@ namespace
     {
         g_lcsRdram.store(rdram, std::memory_order_release); // for the screen's unpause hook
         missionRetryFrame(rdram, ctx, runtime, kVcsRetry);
+    }
+
+    // The US game prepares card 0 from 0x1081C8 and saves from 0x1081DC.
+    // Both operations can wait on the guest scheduler, so run them as guest
+    // tail calls on successive frames.
+    constexpr uint32_t kVcsSaveStorage = 0x00510480u;
+    constexpr uint32_t kVcsSaveFlag = 0x0048A664u;
+    // Native save header 0x3ACA14 reads the current area. Viceport's
+    // safehouse changes from area 2 to 0 at the end of its door transition.
+    constexpr uint32_t kVcsCurrentArea = 0x00489F7Cu;
+    constexpr uint32_t kVcsPrepareSave = 0x00276BF0u;
+    constexpr uint32_t kVcsWriteSave = 0x002778A8u;
+    constexpr uint32_t kVcsSaveName = 0x003ADFF8u;
+    constexpr uint32_t kVcsSaveClock = 0x0024D5B8u;
+    constexpr uint32_t kVcsResumeFlagOffset = 0x10u;
+    constexpr uint32_t kVcsRegisterMissionPassed = 0x00184D18u;
+    constexpr uintmax_t kVcsSaveSize = 98304u;
+    enum class VcsSaveStage { Idle, Prepared, Writing };
+    VcsSaveStage g_vcsSaveStage = VcsSaveStage::Idle;
+    PS2Runtime::RecompiledFunction g_vcsOriginalSave = nullptr;
+    PS2Runtime::RecompiledFunction g_vcsOriginalSaveName = nullptr;
+    PS2Runtime::RecompiledFunction g_vcsOriginalSaveClock = nullptr;
+    PS2Runtime::RecompiledFunction g_vcsOriginalMissionPassed = nullptr;
+    uint32_t g_vcsResumeFlagAt = 0;
+    uint32_t g_vcsResumeFlagBefore = 0;
+    uint64_t g_vcsSaveAt = 0;
+    uint32_t g_vcsSavePed = 0;
+    uint32_t g_vcsSaveStack = 0;
+    bool g_vcsAutosaveAvailable = false;
+
+    std::filesystem::path vcsSaveDirectory()
+    {
+        return PS2Runtime::getIoPaths().mcRoot / "BASLUS-21590GTA40001";
+    }
+
+    bool vcsProtectAutosaveSlot()
+    {
+        namespace fs = std::filesystem;
+        const auto dir = vcsSaveDirectory();
+        const auto save = dir / "1 Autosave";
+        const auto backup = dir.parent_path() / ".vcs-autosave.previous";
+        std::error_code ec;
+        if (!fs::exists(dir, ec))
+            return !ec;
+        if (fs::file_size(backup, ec) == kVcsSaveSize && fs::file_size(save, ec) != kVcsSaveSize)
+        {
+            if (!fs::copy_file(backup, save, fs::copy_options::overwrite_existing, ec))
+                return false;
+        }
+        ec.clear();
+        fs::path manual;
+        std::array<bool, 11> used{};
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+        {
+            const auto name = it->path().filename().string();
+            for (int slot = 1; slot <= 10; ++slot)
+            {
+                if (name.rfind(std::to_string(slot) + " ", 0) != 0)
+                    continue;
+                used[slot] = true;
+                if (slot == 1 && name != "1 Autosave")
+                {
+                    if (!manual.empty())
+                        return false;
+                    manual = it->path();
+                }
+                break;
+            }
+        }
+        if (ec)
+            return false;
+        if (!manual.empty())
+        {
+            const auto freeSlot = std::find(used.begin() + 2, used.end(), false);
+            if (freeSlot == used.end())
+                return false;
+            const auto destination = dir / (std::to_string(freeSlot - used.begin()) + manual.filename().string().substr(1));
+            for (unsigned suffix = 0; suffix < 100; ++suffix)
+            {
+                const auto backups = ps2ConfigDirectory() / "save_backups" / "vcs" / std::to_string(suffix);
+                fs::create_directories(backups, ec);
+                if (ec)
+                    return false;
+                if (fs::copy_file(manual, backups / manual.filename(), ec))
+                {
+                    fs::rename(manual, destination, ec);
+                    if (!ec)
+                        std::cerr << "[vcs:autosave] manual slot moved to " << destination.filename() << std::endl;
+                    break;
+                }
+                if (ec != std::errc::file_exists)
+                    return false;
+                ec.clear();
+            }
+            if (fs::exists(manual, ec) || ec)
+                return false;
+        }
+        if (!fs::exists(save, ec))
+            return !ec;
+        return fs::file_size(save, ec) == kVcsSaveSize &&
+               fs::copy_file(save, backup, fs::copy_options::overwrite_existing, ec);
+    }
+
+    void vcsAutosaveName(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (g_vcsSaveStage == VcsSaveStage::Writing && getRegU32(ctx, 31) == 0x002778E0u)
+        {
+            std::memcpy(rdram + 0x0070F058u, "1 Autosave", sizeof("1 Autosave"));
+            ctx->pc = getRegU32(ctx, 31);
+            return;
+        }
+        g_vcsOriginalSaveName(rdram, ctx, runtime);
+    }
+
+    void vcsAutosaveClock(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // A manual save advances time even when autosave is enabled.
+        if (g_vcsSaveStage == VcsSaveStage::Writing && getRegU32(ctx, 31) == 0x003ADF78u)
+        {
+            ctx->pc = getRegU32(ctx, 31);
+            return;
+        }
+        g_vcsOriginalSaveClock(rdram, ctx, runtime);
+    }
+
+    void vcsSaveWithSlotGuard(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (g_vcsAutosaveAvailable && ps2HostSettings().autosave &&
+            g_vcsSaveStage != VcsSaveStage::Writing && getRegU32(ctx, 5) == 0u)
+        {
+            // Reject before the game removes the current slot file.
+            const uint32_t failed = 0x18u;
+            std::memcpy(rdram + kVcsSaveStorage + 0x54u, &failed, sizeof(failed));
+            ps2ShowNotice("AUTOSAVE SLOT", "Slot 1 is for autosaves. Please save to slots 2-10.");
+            ctx->pc = getRegU32(ctx, 31);
+            return;
+        }
+        g_vcsOriginalSave(rdram, ctx, runtime);
+    }
+
+    void vcsAutosaveMissionPassed(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // This script opcode records the mission name and increments the
+        // pass counter. The load path restores those fields separately.
+        if (g_vcsAutosaveAvailable && ps2HostSettings().autosave)
+        {
+            g_vcsSavePed = vcsPlayerPed(rdram);
+            g_vcsSaveAt = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed) + 240u;
+            std::cerr << "[vcs:autosave] mission passed, queued slot 1" << std::endl;
+        }
+        g_vcsOriginalMissionPassed(rdram, ctx, runtime);
+    }
+
+    void vcsInstallAutosave(PS2Runtime &runtime)
+    {
+        g_vcsOriginalSave = runtime.lookupFunction(kVcsWriteSave);
+        g_vcsOriginalSaveName = runtime.lookupFunction(kVcsSaveName);
+        g_vcsOriginalSaveClock = runtime.lookupFunction(kVcsSaveClock);
+        g_vcsOriginalMissionPassed = runtime.lookupFunction(kVcsRegisterMissionPassed);
+        g_vcsAutosaveAvailable = g_vcsOriginalSave && g_vcsOriginalSaveName && g_vcsOriginalSaveClock &&
+                                 g_vcsOriginalMissionPassed && runtime.lookupFunction(kVcsPrepareSave) &&
+                                 runtime.replaceFunction(kVcsWriteSave, &vcsSaveWithSlotGuard) &&
+                                 runtime.replaceFunction(kVcsSaveName, &vcsAutosaveName) &&
+                                 runtime.replaceFunction(kVcsSaveClock, &vcsAutosaveClock) &&
+                                 runtime.replaceFunction(kVcsRegisterMissionPassed, &vcsAutosaveMissionPassed);
+        std::cerr << "[vcs:autosave] " << (g_vcsAutosaveAvailable ? "installed" : "native entry points unavailable")
+                  << std::endl;
+    }
+
+    void vcsAutosaveTail(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (!g_vcsAutosaveAvailable)
+            return;
+        const uint32_t returnPc = getRegU32(ctx, 31);
+        if (returnPc != 0x0029DB84u && returnPc != 0x0029F8C0u && returnPc != 0x0021EBB8u)
+            return;
+        const uint32_t stack = getRegU32(ctx, 29);
+        const uint64_t tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+        static uint64_t s_lastTick = ~0ull;
+        if (tick == s_lastTick || (g_vcsSaveStage != VcsSaveStage::Idle && stack != g_vcsSaveStack))
+            return;
+        s_lastTick = tick;
+        if (g_vcsSaveStage == VcsSaveStage::Writing)
+        {
+            const uint32_t zero = 0;
+            std::memcpy(rdram + kVcsSaveFlag, &zero, sizeof(zero));
+            std::memcpy(rdram + g_vcsResumeFlagAt, &g_vcsResumeFlagBefore, sizeof(g_vcsResumeFlagBefore));
+            g_vcsSaveStage = VcsSaveStage::Idle;
+            const auto dir = vcsSaveDirectory();
+            const auto save = dir / "1 Autosave";
+            const auto backup = dir.parent_path() / ".vcs-autosave.previous";
+            std::error_code ec;
+            const bool saved = vcsRead32(rdram, kVcsSaveStorage + 0x54u) == 0x1Bu &&
+                               std::filesystem::file_size(save, ec) == kVcsSaveSize;
+            if (!saved && std::filesystem::file_size(backup, ec) == kVcsSaveSize)
+                std::filesystem::copy_file(backup, save, std::filesystem::copy_options::overwrite_existing, ec);
+            std::cerr << "[vcs:autosave] " << (saved ? "saved slot 1" : "save failed") << " at "
+                      << unsigned(rdram[0x004CD148u]) << ":" << unsigned(rdram[0x004CD149u]) << std::endl;
+            if (saved)
+                ps2ShowNotice("AUTOSAVE", "Saved to slot 1.");
+            return;
+        }
+
+        static uint64_t s_safeSince = 0;
+        const uint32_t ped = vcsPlayerPed(rdram);
+        if (!ps2HostSettings().autosave || ped == 0u || ped != g_vcsSavePed)
+            g_vcsSaveAt = 0;
+        if (static const char *test = std::getenv("PS2X_AUTOSAVE_TEST"); test && ps2HostSettings().autosave && ped)
+        {
+            static bool triggered = false;
+            if (!triggered && tick >= std::strtoull(test, nullptr, 10))
+            {
+                triggered = true;
+                g_vcsSavePed = ped;
+                g_vcsSaveAt = tick;
+            }
+        }
+        const uint32_t scripts = vcsRead32(rdram, kVcsRetry.scriptSpacePtr);
+        const uint32_t flag = vcsRead32(rdram, kVcsRetry.missionFlagOffset);
+        const bool scriptsReady = scripts >= 0x00100000u &&
+                                  scripts <= PS2_RAM_SIZE - kVcsResumeFlagOffset - sizeof(uint32_t) &&
+                                  flag <= PS2_RAM_SIZE - scripts - sizeof(uint32_t);
+        const bool hasControl = ped && scriptsReady && vcsRead32(rdram, scripts + flag) == 0u &&
+                                !vcsPauseMenuOpen(rdram) && !vcsInCutscene(rdram) &&
+                                vcsRetryControlsEnabled(rdram) &&
+                                rdram[kVcsRetry.playerInfo + uint32_t(rdram[kVcsRetry.playerIndex]) * 0x190u +
+                                      kVcsRetry.playerStateOffset] == 0u;
+        const bool safe = ps2HostSettings().autosave && hasControl &&
+                          vcsRead32(rdram, kVcsCurrentArea) == 0u;
+        // Keep the queue pending until the mission and any door or cutscene
+        // transition have given the player control for a continuous interval.
+        if (!safe)
+            s_safeSince = 0;
+        else if (s_safeSince == 0u)
+            s_safeSince = tick;
+        if (g_vcsSaveStage == VcsSaveStage::Prepared)
+        {
+            if (!safe || ped != g_vcsSavePed)
+            {
+                g_vcsSaveStage = VcsSaveStage::Idle;
+                return;
+            }
+            const uint32_t one = 1u;
+            // Manual saves carry this script resume flag. An exterior save
+            // without it runs the opening mission on reload, even when its
+            // progress data and checksum are valid. Set it only while saving.
+            g_vcsResumeFlagAt = scripts + kVcsResumeFlagOffset;
+            g_vcsResumeFlagBefore = vcsRead32(rdram, g_vcsResumeFlagAt);
+            std::memcpy(rdram + g_vcsResumeFlagAt, &one, sizeof(one));
+            std::memcpy(rdram + kVcsSaveFlag, &one, sizeof(one));
+            g_vcsSaveAt = 0;
+            g_vcsSaveStage = VcsSaveStage::Writing;
+            SET_GPR_U32(ctx, 4, kVcsSaveStorage);
+            SET_GPR_U32(ctx, 5, 0u);
+            ctx->pc = kVcsWriteSave;
+            g_vcsOriginalSave(rdram, ctx, runtime);
+            return;
+        }
+        if (!safe || tick - s_safeSince < 30u || !g_vcsSaveAt || tick < g_vcsSaveAt)
+            return;
+        if (!vcsProtectAutosaveSlot())
+        {
+            g_vcsSaveAt = 0;
+            std::cerr << "[vcs:autosave] could not reserve slot 1 safely" << std::endl;
+            ps2ShowNotice("AUTOSAVE", "Could not reserve slot 1. Your saves were kept.");
+            return;
+        }
+        g_vcsSaveStack = stack;
+        g_vcsSaveStage = VcsSaveStage::Prepared;
+        SET_GPR_U32(ctx, 4, kVcsSaveStorage);
+        SET_GPR_U32(ctx, 5, 0u);
+        ctx->pc = kVcsPrepareSave;
+        std::cerr << "[vcs:autosave] vsync " << tick << ": preparing slot 1 outdoors at "
+                  << unsigned(rdram[0x004CD148u]) << ":" << unsigned(rdram[0x004CD149u]) << std::endl;
+        runtime->lookupFunction(kVcsPrepareSave)(rdram, ctx, runtime);
     }
 
     void lcsAutosaveFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

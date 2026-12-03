@@ -3277,9 +3277,9 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
 
                 ImGui::SeparatorText("Saving");
                 changed |= ImGui::Checkbox("Autosave after missions", &settings.autosave);
-                ImGui::TextDisabled("Saves to slot 1 (\"Autosave\") a few seconds after each mission passed; slot 1 is\n"
-                                    "then for autosaves only. A save of yours already in slot 1 is moved to the\n"
-                                    "first free slot (and backed up). Off: slot 1 is a normal slot again.");
+                ImGui::TextDisabled("Saves to slot 1 (\"Autosave\") after the mission ends and you regain control.\n"
+                                    "Existing slot 1 saves are backed up and moved to the first free slot.\n"
+                                    "Off: slot 1 is a normal slot again.");
                 ImGui::SeparatorText("Missions");
                 changed |= ImGui::Checkbox("Mission retry", &settings.missionRetry);
                 ImGui::TextDisabled("When a mission fails (also wasted / busted), a screen asks whether to retry it.\n"
