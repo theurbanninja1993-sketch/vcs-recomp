@@ -7409,11 +7409,17 @@ namespace
                   << std::endl;
     }
 
+    // A manual save happened (the mission retry forgets its marker: the save
+    // icon's script holds the on-mission flag while its menu is up).
+    std::atomic<bool> g_lcsManualSaveSeen{false};
     bool lcsCardWriteGuard(const std::string &guestPath)
     {
         if (!g_lcsAutosaveSaving.load())
+        {
+            g_lcsManualSaveSeen.store(true);
             if (const uint8_t *rd = g_lcsRdram.load(std::memory_order_acquire); rd != nullptr)
                 lcsRememberSafehouse(rd, "manual save");
+        }
         const size_t slash = guestPath.find_last_of('/');
         const std::string name = slash == std::string::npos ? guestPath : guestPath.substr(slash + 1);
         // With autosave off, slot 1 is an ordinary slot again (the base game);
@@ -7921,8 +7927,17 @@ namespace
             const bool passed = vcs && s_lastPassSerial != g_vcsRetryPassSerial;
             if (vcs)
                 s_lastPassSerial = g_vcsRetryPassSerial;
-            const bool saveMenu = vcs && g_vcsRetrySaveMenuTick != 0u &&
-                                  tick - g_vcsRetrySaveMenuTick <= 1u;
+            // LCS: the safehouse save icon's script sets the on-mission flag
+            // and clears it after its menu (owner repro 2026-12-05: retry
+            // offered after a save). Its screens (frontend screen word
+            // 0x634B98: Save Game? 42, slot list 44, Save? 45) or a manual
+            // save write mean it was the save menu.
+            const uint32_t lcsScreen = vcs ? 0u : vcsRead32(rdram, 0x00634B98u);
+            const bool lcsSaveMenu = !vcs && ((rdram[g.userPause] != 0u &&
+                                               (lcsScreen == 42u || lcsScreen == 44u || lcsScreen == 45u)) ||
+                                              g_lcsManualSaveSeen.exchange(false));
+            const bool saveMenu = lcsSaveMenu || (vcs && g_vcsRetrySaveMenuTick != 0u &&
+                                                  tick - g_vcsRetrySaveMenuTick <= 1u);
             if (passed || saveMenu)
             {
                 if (s_haveMarker)
