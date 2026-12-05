@@ -48,6 +48,17 @@ falls back to the CPU.
 
 ## Step 2 - Vulkan renders the game, the OpenGL window shows it
 
+**Progress:** 2.1 scaffolding done 2026-12-05 - `gsvk::Context`
+(`include/runtime/gs/vk/vk_context.h`, `src/lib/gs/vk/vk_context.cpp`):
+volk-loaded instance (validation with `PS2X_VK_VALIDATION=1`), device choice
+(discrete > integrated > CPU, `PS2X_VK_DEVICE=<n>` overrides; needs 1.2 +
+timeline semaphores + synchronization2), one graphics+compute queue,
+command pool, timeline-semaphore one-shot submits, memory-type lookup, and
+`gsvk::selfTest()` (off-screen clear + readback, pixel check) run by
+`PS2X_VK_PROBE=1`. Build: CMake option `PS2X_VULKAN` (ON), Vulkan-Headers
+and volk 1.4.304 fetched pinned; defines `PS2X_HAS_VULKAN`. Next: 2.2 the
+GLSL uber shader to SPIR-V at build time.
+
 The host window, F2 menu, wheels, retry screen and host-side interpolation
 are raylib / rlgl / OpenGL. Step 2 keeps all of that and replaces only the
 GS rendering:

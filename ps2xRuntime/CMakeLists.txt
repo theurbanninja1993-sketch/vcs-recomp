@@ -470,6 +470,7 @@ add_library(ps2_runtime STATIC
     src/lib/gs/gs_gpu_backend.cpp
     src/lib/gs/gs_thread_sampler.cpp
     src/lib/gs/gpu/gl_context.cpp
+    src/lib/gs/vk/vk_context.cpp
     src/lib/gs/gpu/gs_gpu_renderer.cpp
     src/lib/gs/gs_texture_replacements.cpp
     src/lib/ps2_iop_host.cpp
@@ -732,6 +733,45 @@ if(NOT xxhash_POPULATED)
     FetchContent_Populate(xxhash)
 endif()
 target_include_directories(ps2_runtime PRIVATE "${xxhash_SOURCE_DIR}")
+
+# Vulkan GS renderer (docs/vulkan-renderer-plan.md). Headers and the volk
+# loader are fetched (pinned), so no Vulkan SDK is needed to build; Vulkan is
+# loaded at run time, so a machine without a driver still runs (OpenGL).
+option(PS2X_VULKAN "Build the Vulkan GS renderer code" ON)
+if(PS2X_VULKAN AND NOT PS2X_IS_ANDROID AND NOT PLATFORM_VITA)
+    FetchContent_Declare(
+        vulkan_headers
+        URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.304.tar.gz
+        URL_HASH SHA256=5e1a06b3f27e7581b55d1dea176fd97ee0a2f299406db2f437c1d2f297ceba5b
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_Declare(
+        volk
+        URL https://github.com/zeux/volk/archive/refs/tags/1.4.304.tar.gz
+        URL_HASH SHA256=ab3d4a8ccaeb32652259cdd008399504a41792675b0421d90b67729ee274746f
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_GetProperties(vulkan_headers)
+    if(NOT vulkan_headers_POPULATED)
+        FetchContent_Populate(vulkan_headers)
+    endif()
+    FetchContent_GetProperties(volk)
+    if(NOT volk_POPULATED)
+        FetchContent_Populate(volk)
+    endif()
+    add_library(ps2x_volk STATIC "${volk_SOURCE_DIR}/volk.c")
+    target_include_directories(ps2x_volk PUBLIC "${volk_SOURCE_DIR}" "${vulkan_headers_SOURCE_DIR}/include")
+    target_compile_definitions(ps2x_volk PUBLIC VK_NO_PROTOTYPES)
+    if(WIN32)
+        target_compile_definitions(ps2x_volk PUBLIC VK_USE_PLATFORM_WIN32_KHR)
+    endif()
+    set_target_properties(ps2x_volk PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(UNIX)
+        target_link_libraries(ps2x_volk PUBLIC ${CMAKE_DL_LIBS})
+    endif()
+    target_link_libraries(ps2_runtime PUBLIC ps2x_volk)
+    target_compile_definitions(ps2_runtime PUBLIC PS2X_HAS_VULKAN=1)
+endif()
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
 if(PS2X_ACHIEVEMENTS)

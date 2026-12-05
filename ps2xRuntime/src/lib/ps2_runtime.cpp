@@ -1,3 +1,4 @@
+#include "runtime/gs/vk/vk_context.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_retry_screen.h"
 #include "runtime/ps2_log_capture.h"
@@ -1412,6 +1413,10 @@ bool PS2Runtime::initialize(const char *title)
         // PS2X_HIDDEN_WINDOW keeps headless test runs off the desktop.
         SetConfigFlags(FLAG_WINDOW_RESIZABLE | (std::getenv("PS2X_HIDDEN_WINDOW") ? FLAG_WINDOW_HIDDEN : 0));
         ps2HostSettingsLoad(); // window mode/size applied by the first presented frame
+        // Vulkan renderer scaffolding (docs/vulkan-renderer-plan.md): a device
+        // and an off-screen clear + readback, logged as one [vk] line.
+        if (std::getenv("PS2X_VK_PROBE") != nullptr)
+            gsvk::selfTest();
         ps2SetPreferredGamepad(ps2HostSettings().controllerName);
         ps2ModsRefresh();
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);

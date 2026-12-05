@@ -1,0 +1,70 @@
+#pragma once
+
+// Vulkan device for the GS renderer (docs/vulkan-renderer-plan.md, step 2).
+// Off-screen: no surface and no swapchain - the host window stays OpenGL and
+// is handed finished frames. Vulkan is loaded at run time (volk), so a machine
+// without a Vulkan driver still starts and keeps the OpenGL renderer.
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#if defined(PS2X_HAS_VULKAN)
+#include <volk.h>
+#endif
+
+namespace gsvk
+{
+#if defined(PS2X_HAS_VULKAN)
+    class Context
+    {
+    public:
+        // Null (with the reason in `error`) when Vulkan cannot be used here.
+        static std::unique_ptr<Context> create(std::string &error);
+        ~Context();
+        Context(const Context &) = delete;
+        Context &operator=(const Context &) = delete;
+
+        VkInstance instance() const { return m_instance; }
+        VkPhysicalDevice physicalDevice() const { return m_physical; }
+        VkDevice device() const { return m_device; }
+        VkQueue queue() const { return m_queue; }
+        uint32_t queueFamily() const { return m_queueFamily; }
+        const std::string &deviceName() const { return m_deviceName; }
+        uint32_t apiVersion() const { return m_apiVersion; }
+
+        // Memory type with the given bits and properties; UINT32_MAX if none.
+        uint32_t findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags properties) const;
+
+        // One-shot work for setup and tests: record into the returned buffer,
+        // then submitAndWait runs it and waits (timeline semaphore).
+        VkCommandBuffer beginOneShot();
+        bool submitAndWait(VkCommandBuffer commands);
+
+    private:
+        Context() = default;
+        bool init(std::string &error);
+
+        VkInstance m_instance = VK_NULL_HANDLE;
+        VkDebugUtilsMessengerEXT m_messenger = VK_NULL_HANDLE;
+        VkPhysicalDevice m_physical = VK_NULL_HANDLE;
+        VkDevice m_device = VK_NULL_HANDLE;
+        VkQueue m_queue = VK_NULL_HANDLE;
+        uint32_t m_queueFamily = 0;
+        VkCommandPool m_pool = VK_NULL_HANDLE;
+        VkSemaphore m_timeline = VK_NULL_HANDLE;
+        uint64_t m_timelineValue = 0;
+        VkPhysicalDeviceMemoryProperties m_memory{};
+        std::string m_deviceName;
+        uint32_t m_apiVersion = 0;
+    };
+#endif
+
+    // Whether this build has the Vulkan renderer code at all.
+    bool compiledIn();
+
+    // Creates a context, clears an off-screen image on the GPU, copies it back
+    // and checks the pixels. Prints one "[vk] ..." line with the result.
+    // PS2X_VK_PROBE=1 runs it at startup; tools can call it directly.
+    bool selfTest();
+}
