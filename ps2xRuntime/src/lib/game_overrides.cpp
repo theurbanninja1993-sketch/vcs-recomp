@@ -5736,6 +5736,7 @@ namespace
     std::atomic<int64_t> g_vcsMenuUpdateAtMs{0};
     std::atomic<int64_t> g_vcsCardUiAtMs{0};
     void vcsMenuPadFallback(const uint8_t *rdram, float x, float y, bool click);
+    bool vcsMenuSmallPage(const uint8_t *rdram);
 
     bool vcsMenuMouseHook(float dx, float dy, bool click)
     {
@@ -5779,7 +5780,8 @@ namespace
             ps2PadInjectPress(12, 4); // native Back
             return true;
         }
-        if (!master && (lcsNowMs() - g_vcsMenuUpdateAtMs.load() > 100 || lcsNowMs() - g_vcsCardUiAtMs.load() < 400))
+        if (!master && (lcsNowMs() - g_vcsMenuUpdateAtMs.load() > 100 ||
+                        (lcsNowMs() - g_vcsCardUiAtMs.load() < 400 && vcsMenuSmallPage(rdram))))
         {
             vcsMenuPadFallback(rdram, x * (480.0f / 640.0f), y * (272.0f / 448.0f), click);
             return true;
@@ -5901,6 +5903,27 @@ namespace
             s_clickUntil = 0;
             s_nextPress = now + 250;
         }
+    }
+
+    // A question page (two choices, like "Are you sure?"): under the card UI
+    // only these need the pad (the slot lists highlight directly, at once).
+    bool vcsMenuSmallPage(const uint8_t *rdram)
+    {
+        const uint32_t page = vcsMenuPage(rdram, false);
+        if (!vcsMenuAddress(page, 0x40u))
+            return false;
+        const uint32_t begin = vcsRead32(rdram, page + 0x2Cu);
+        const uint32_t end = vcsRead32(rdram, page + 0x30u);
+        if (end <= begin || end - begin > 256u || !vcsMenuAddress(begin, end - begin))
+            return false;
+        int choices = 0;
+        for (uint32_t entry = begin; entry < end; entry += 4u)
+        {
+            const uint32_t item = vcsRead32(rdram, entry);
+            if (vcsMenuAddress(item, 0xD4u) && vcsMenuHasAction(rdram, item, VcsMenuTrigger::Select))
+                ++choices;
+        }
+        return choices <= 2;
     }
 
     void vcsMenuTrigger(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp,
