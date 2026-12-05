@@ -5431,8 +5431,78 @@ namespace
         {1, 193, 239, 382, 407}, {2, 239, 305, 382, 407}, {3, 305, 363, 382, 407}, {4, 363, 427, 382, 407},
         {5, 197, 287, 407, 432}, {6, 287, 347, 407, 432}, {7, 347, 427, 407, 432}};
     float g_lcsCursorX = 320.0f, g_lcsCursorY = 224.0f;
-    int g_lcsTargetTab = 0;
-    int64_t g_lcsNextNavMs = 0;
+    // The frontend's current screen (word 0x634B98). Each tab's own page:
+    // Map 7, Brief 2, Game 1, Stats 0, Controls 3, Audio 4, Display 5
+    // (indexed by tab). Measured from RAM dumps and frames (2026-12-04).
+    constexpr uint32_t kLcsTabScreen[8] = {~0u, 7u, 2u, 1u, 0u, 3u, 4u, 5u};
+    // The row under the cursor on a tab's option page (row centres and half
+    // heights measured from the pages, game screen units); rows from
+    // crossFrom on open with Cross, the others step their value (Right).
+    int lcsPageRowAt(uint32_t tab, float x, float y, int &crossFrom)
+    {
+        struct Rows { float y0, step, half; int count, crossFrom; };
+        Rows r{};
+        switch (tab)
+        {
+        case 3u: r = {124.0f, 50.0f, 20.0f, 3, 0}; break;   // Load / New / Delete
+        case 5u: r = {58.5f, 24.5f, 12.0f, 4, 4}; break;    // Controls
+        case 6u: r = {76.0f, 33.5f, 16.0f, 2, 3}; break;    // Audio: two volumes, station below
+        case 7u: r = {76.0f, 33.0f, 16.0f, 6, 5}; break;    // Display: Screen Position opens
+        default: return -1;
+        }
+        crossFrom = r.crossFrom;
+        if (x <= 100.0f || x >= 540.0f)
+            return -1;
+        int row = -1;
+        for (int i = 0; i < r.count; ++i)
+            if (std::fabs(y - (r.y0 + r.step * static_cast<float>(i))) <= r.half)
+                row = i;
+        if (tab == 6u && std::fabs(y - 174.0f) <= 16.0f)
+            row = 2; // Radio Station, set apart from the volumes
+        return row;
+    }
+    // The row under the cursor on the save screens (game screen units,
+    // measured from frames 2026-12-04; the row word counts the screen's
+    // entries, heading included). Lists: Load 58 and Delete 59 (row 0 the
+    // heading, slots 1-8, Cancel 9) and the safehouse's Save 44 (slots 0-7,
+    // Cancel 8): slot k at 124.6 + 24.9 k, Cancel at 339.7. Questions (row 0
+    // the question): Load? 28 No 257 / Yes 299 (two-line question); Delete?
+    // 29, Save? 42 (Save Game / Cancel), Overwrite? 45 at 273.5 / 298.5.
+    // Other screens are not known (known = false).
+    int lcsDialogRowAt(uint32_t screen, float x, float y, bool &known)
+    {
+        known = true;
+        const auto near = [y](float centre, float half) { return std::fabs(y - centre) <= half; };
+        const bool inX = x > 100.0f && x < 540.0f;
+        switch (screen)
+        {
+        case 44u:
+        case 58u:
+        case 59u:
+        {
+            const int first = screen == 44u ? 0 : 1;
+            if (!inX)
+                return -1;
+            for (int k = 0; k < 8; ++k)
+                if (near(124.6f + 24.9f * static_cast<float>(k), 12.4f))
+                    return first + k;
+            return near(339.7f, 12.0f) ? first + 8 : -1;
+        }
+        case 28u:
+            return !inX ? -1 : near(257.0f, 14.0f) ? 1 : near(299.0f, 14.0f) ? 2 : -1;
+        case 29u:
+        case 42u:
+        case 45u:
+            return !inX ? -1 : near(273.5f, 12.4f) ? 1 : near(298.5f, 12.4f) ? 2 : -1;
+        default:
+            known = false;
+            return -1;
+        }
+    }
+    // (After the Cross that entered the page is released: a held Cross
+    // presses nothing new.)
+    struct LcsPendingRow { int tab = 0, row = -1; int64_t fromMs = 0, untilMs = 0; };
+    LcsPendingRow g_lcsPendingRow;
     bool lcsMapMouseHook(float dx, float dy, bool click)
     {
         const uint8_t *rdram = g_lcsRdram.load(std::memory_order_acquire);
@@ -5445,7 +5515,7 @@ namespace
         if (rdram == nullptr || tab < 1u || tab > 7u)
         {
             ps2PadSetMenuCursor(false, 0.0f, 0.0f);
-            g_lcsTargetTab = 0;
+            g_lcsPendingRow = {};
             return false;
         }
         const bool interactive = tab == 1u && rdram[0x00634BC4u] != 0u;
@@ -5464,40 +5534,66 @@ namespace
         g_lcsCursorX = std::clamp(g_lcsCursorX + dx, 0.0f, 639.0f);
         g_lcsCursorY = std::clamp(g_lcsCursorY + dy, 0.0f, 447.0f);
         ps2PadSetMenuCursor(true, g_lcsCursorX, g_lcsCursorY);
+        const bool rightClick = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
+        const bool moved = dx != 0.0f || dy != 0.0f || click;
+        uint8_t *const ram = const_cast<uint8_t *>(rdram);
+        const auto selectRow = [&](int row)
+        {
+            const uint32_t want = static_cast<uint32_t>(row);
+            if (vcsRead32(rdram, 0x00634B9Cu) != want)
+                std::memcpy(ram + 0x00634B9Cu, &want, 4);
+        };
+        // Another screen over the tab's own page: the save and load lists
+        // and their questions, or a message. Hovering a row selects it and a
+        // click chooses it (Cross); elsewhere a click is Cross on what is
+        // selected (messages: OK). Right click is Back everywhere.
+        const uint32_t screen = vcsRead32(rdram, 0x00634B98u);
+        if (screen != kLcsTabScreen[tab])
+        {
+            if (rightClick)
+            {
+                ps2PadInjectPress(12, 4);
+                return true;
+            }
+            bool known = false;
+            const int row = lcsDialogRowAt(screen, g_lcsCursorX, g_lcsCursorY, known);
+            if (row >= 0 && moved)
+                selectRow(row);
+            if (click && (row >= 0 || !known))
+                ps2PadInjectPress(14, 4);
+            return true;
+        }
+        const bool inPage = rdram[0x00634BC4u] != 0u;
         // Inside an option page (0x634BC4 set; Game, Controls, Audio, Display):
         // hovering a row selects it (the row word 0x634B9C), a click changes
         // its value (Right) or opens it (Cross: Game's list, Screen Position),
-        // the wheel steps the value (Right / Left). Row centres and half
-        // heights measured from the pages (game screen units).
-        if (rdram[0x00634BC4u] != 0u && tab != 1u)
+        // the wheel steps the value (Right / Left).
+        if (inPage && tab != 1u)
         {
-            struct Rows { float y0, step, half; int count, crossFrom; };
-            Rows r{};
-            switch (tab)
+            if (rightClick)
             {
-            case 3u: r = {124.0f, 50.0f, 20.0f, 3, 0}; break;   // Load / New / Delete
-            case 5u: r = {58.5f, 24.5f, 12.0f, 4, 4}; break;    // Controls
-            case 6u: r = {76.0f, 33.5f, 16.0f, 2, 3}; break;    // Audio: two volumes, station below
-            case 7u: r = {76.0f, 33.0f, 16.0f, 6, 5}; break;    // Display: Screen Position opens
-            default: break;
+                ps2PadInjectPress(12, 4); // Back to the tabs
+                return true;
             }
-            int row = -1;
-            if (r.count > 0 && g_lcsCursorX > 100.0f && g_lcsCursorX < 540.0f)
+            int crossFrom = 0;
+            int row = lcsPageRowAt(tab, g_lcsCursorX, g_lcsCursorY, crossFrom);
+            bool act = click;
+            // A click on this row in the tab's preview opened the page: do it.
+            const int64_t nowMs = lcsNowMs();
+            if (g_lcsPendingRow.tab == static_cast<int>(tab) && nowMs >= g_lcsPendingRow.fromMs &&
+                nowMs < g_lcsPendingRow.untilMs)
             {
-                for (int i = 0; i < r.count; ++i)
-                    if (std::fabs(g_lcsCursorY - (r.y0 + r.step * static_cast<float>(i))) <= r.half)
-                        row = i;
-                if (tab == 6u && std::fabs(g_lcsCursorY - 174.0f) <= 16.0f)
-                    row = 2; // Radio Station, set apart from the volumes
+                row = g_lcsPendingRow.row;
+                act = true;
+                g_lcsPendingRow = {};
             }
             if (row >= 0)
             {
-                const uint32_t want = static_cast<uint32_t>(row);
-                if ((dx != 0.0f || dy != 0.0f || click) && vcsRead32(rdram, 0x00634B9Cu) != want)
-                    std::memcpy(const_cast<uint8_t *>(rdram) + 0x00634B9Cu, &want, 4);
+                if (moved || act)
+                    selectRow(row);
                 const float wheel = GetMouseWheelMove();
-                if (click)
-                    ps2PadInjectPress(row >= r.crossFrom ? 14 : 5, 4); // Cross, or Right
+                if (act)
+                    ps2PadInjectPress(row >= crossFrom ? 14 : 5, 4); // Cross, or Right
                 else if (wheel > 0.0f)
                     ps2PadInjectPress(5, 4);
                 else if (wheel < 0.0f)
@@ -5505,25 +5601,48 @@ namespace
             }
             return true; // the page: no tab clicks, no Enter-anywhere
         }
+        // The tabs: hovering one shows its page, a click on it enters the
+        // page; a click on a row of the shown page enters it and uses that
+        // row (as VCS). Right click is Back (closes the menu).
+        if (rightClick && !inPage)
+        {
+            ps2PadInjectPress(12, 4);
+            return true;
+        }
         int hoveredTab = 0;
         for (const LcsTabBox &b : kLcsTabs)
             if (g_lcsCursorX >= b.x0 && g_lcsCursorX < b.x1 && g_lcsCursorY >= b.y0 && g_lcsCursorY < b.y1)
                 hoveredTab = b.tab;
-        const int requestedTab = hoveredTab;
-        if (requestedTab != 0)
+        if (hoveredTab != 0)
         {
-            if (static_cast<int>(tab) != requestedTab)
+            if (static_cast<int>(tab) != hoveredTab)
             {
-                const uint32_t want = static_cast<uint32_t>(requestedTab);
-                std::memcpy(const_cast<uint8_t *>(rdram) + 0x00634610u, &want, 4);
+                const uint32_t want = static_cast<uint32_t>(hoveredTab);
+                std::memcpy(ram + 0x00634610u, &want, 4);
             }
             else if (click)
                 ps2PadInjectPress(14, 4);
             return true;
         }
         if (click && g_lcsCursorY < 370.0f)
+        {
+            int crossFrom = 0;
+            const int row = tab != 1u ? lcsPageRowAt(tab, g_lcsCursorX, g_lcsCursorY, crossFrom) : -1;
+            if (row >= 0)
+                g_lcsPendingRow = {static_cast<int>(tab), row, lcsNowMs() + 150, lcsNowMs() + 800};
             ps2PadInjectPress(14, 4);
+        }
         return true;
+    }
+    // The pause menu takes the mouse as soon as it opens (as VCS), so the
+    // cursor shows without a first click (which would also act on the menu).
+    bool lcsMenuWantsCapture()
+    {
+        const uint8_t *rdram = g_lcsRdram.load(std::memory_order_acquire);
+        if (rdram == nullptr || rdram[0x003D9CB4u] == 0u || ps2RetryScreenIsOpen())
+            return false;
+        const uint32_t tab = vcsRead32(rdram, 0x00634610u);
+        return tab >= 1u && tab <= 7u;
     }
     void lcsMapFrame(uint8_t *rdram)
     {
@@ -5608,6 +5727,16 @@ namespace
     std::mutex g_vcsMenuPointerMutex;
     VcsMenuPointer g_vcsMenuPointer;
 
+    // When the menu update last ran (vcsMenuUpdate), and when the save/load
+    // UI last polled the card (vcsPrepareSaveCard). While the card UI runs
+    // (the safehouse Save Game screens), guest calls from the menu update
+    // broke its "Are you sure?" page (2026-12-05: the game thread jumped to
+    // 0x2EB on hover); there, and wherever the update does not run, the
+    // mouse drives the page with native pad presses only.
+    std::atomic<int64_t> g_vcsMenuUpdateAtMs{0};
+    std::atomic<int64_t> g_vcsCardUiAtMs{0};
+    void vcsMenuPadFallback(const uint8_t *rdram, float x, float y, bool click);
+
     bool vcsMenuMouseHook(float dx, float dy, bool click)
     {
         const uint8_t *rdram = g_vcsRdram.load(std::memory_order_acquire);
@@ -5623,6 +5752,8 @@ namespace
         const bool rightClick = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
         const float wheel = GetMouseWheelMove();
         const bool master = vcsRead32(rdram, kVcsFrontendManager + 0x28u) != 0u;
+        if (static const bool s_trace = std::getenv("PS2X_VCS_MENU_TRACE") != nullptr; s_trace && (click || rightClick))
+            std::cerr << "[menu] mouse click at " << x << "," << y << " (before this motion) master " << master << std::endl;
         const uint32_t mapPage = g_vcsMapPage.load();
         if (!master && mapPage == vcsMenuPage(rdram, false) && mapPage != 0u &&
             lcsNowMs() - g_vcsMapDrawnAtMs.load() < 150)
@@ -5646,6 +5777,11 @@ namespace
         if (rightClick || (click && x < 100.0f && y >= 374.0f && y < 408.0f))
         {
             ps2PadInjectPress(12, 4); // native Back
+            return true;
+        }
+        if (!master && (lcsNowMs() - g_vcsMenuUpdateAtMs.load() > 100 || lcsNowMs() - g_vcsCardUiAtMs.load() < 400))
+        {
+            vcsMenuPadFallback(rdram, x * (480.0f / 640.0f), y * (272.0f / 448.0f), click);
             return true;
         }
         if (dx != 0.0f || dy != 0.0f || click || wheel != 0.0f)
@@ -5712,6 +5848,61 @@ namespace
         return match;
     }
 
+    // Without the menu update (window thread, reads only): the native pad
+    // moves the highlight to the item under the cursor (Up / Down in the
+    // page's item order, one press at a time) and a click presses Cross once
+    // the clicked item is highlighted.
+    void vcsMenuPadFallback(const uint8_t *rdram, float x, float y, bool click)
+    {
+        static int64_t s_nextPress = 0, s_clickUntil = 0;
+        static uint32_t s_clickItem = 0;
+        const int64_t now = lcsNowMs();
+        const uint32_t page = vcsMenuPage(rdram, false);
+        if (!vcsMenuAddress(page, 0x40u))
+            return;
+        const uint32_t hovered = vcsMenuItemAt(rdram, page, false, x, y);
+        if (click && hovered != 0u)
+        {
+            s_clickItem = hovered;
+            s_clickUntil = now + 2500; // a long list: one press per step
+        }
+        const uint32_t target = now < s_clickUntil ? s_clickItem : hovered;
+        if (target == 0u || now < s_nextPress)
+            return;
+        const uint32_t selected = vcsRead32(rdram, page + 0x3Cu);
+        if (static const bool s_trace = std::getenv("PS2X_VCS_MENU_TRACE") != nullptr;
+            s_trace && (selected != target || now < s_clickUntil))
+            std::cerr << "[menu] pad fallback page 0x" << std::hex << page << " selected 0x" << selected << " target 0x"
+                      << target << std::dec << (now < s_clickUntil ? " (click)" : "") << std::endl;
+        if (selected != target)
+        {
+            const uint32_t begin = vcsRead32(rdram, page + 0x2Cu);
+            const uint32_t end = vcsRead32(rdram, page + 0x30u);
+            if (end <= begin || end - begin > 256u || !vcsMenuAddress(begin, end - begin))
+                return;
+            int selectedAt = -1, targetAt = -1;
+            for (uint32_t entry = begin, i = 0; entry < end; entry += 4u, ++i)
+            {
+                const uint32_t item = vcsRead32(rdram, entry);
+                if (item == selected)
+                    selectedAt = static_cast<int>(i);
+                if (item == target)
+                    targetAt = static_cast<int>(i);
+            }
+            if (selectedAt < 0 || targetAt < 0)
+                return;
+            ps2PadInjectPress(targetAt > selectedAt ? 6 : 4, 3); // native Down / Up
+            s_nextPress = now + 100;
+            return;
+        }
+        if (now < s_clickUntil)
+        {
+            ps2PadInjectPress(14, 4); // native Cross
+            s_clickUntil = 0;
+            s_nextPress = now + 250;
+        }
+    }
+
     void vcsMenuTrigger(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp,
                         uint32_t item, VcsMenuTrigger event)
     {
@@ -5737,6 +5928,7 @@ namespace
 
     void vcsMenuUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        g_vcsMenuUpdateAtMs.store(lcsNowMs());
         VcsMenuPointer pointer;
         {
             std::lock_guard lock(g_vcsMenuPointerMutex);
@@ -5746,6 +5938,17 @@ namespace
         const uint32_t manager = getRegU32(ctx, 4);
         const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
         g_vcsOrigMenuUpdate(rdram, ctx, runtime);
+        // PS2X_VCS_MENU_TRACE=1: each mouse action against the native menu.
+        static const bool s_trace = std::getenv("PS2X_VCS_MENU_TRACE") != nullptr;
+        if (s_trace && pointer.moved && (pointer.click || pointer.wheel != 0))
+        {
+            const bool m = vcsRead32(rdram, kVcsFrontendManager + 0x28u) != 0u;
+            const uint32_t pg = vcsMenuPage(rdram, m);
+            std::cerr << "[menu] at " << pointer.x << "," << pointer.y << " manager 0x" << std::hex << manager
+                      << " master " << m << " page 0x" << pg << " item 0x" << vcsMenuItemAt(rdram, pg, m, pointer.x, pointer.y)
+                      << " busy 0x" << vcsRead32(rdram, kVcsFrontendManager + 0x68u) << std::dec << " paused "
+                      << vcsPauseMenuOpen(rdram) << std::endl;
+        }
         if (!pointer.moved || manager != kVcsFrontendManager || !vcsPauseMenuOpen(rdram) ||
             ps2RetryScreenIsOpen() || vcsRead32(rdram, manager + 0x68u) != 0u)
             return;
@@ -5789,9 +5992,13 @@ namespace
             return;
         if (pointer.click)
         {
-            const auto event = vcsMenuHasAction(rdram, item, VcsMenuTrigger::Select) ?
-                VcsMenuTrigger::Select : VcsMenuTrigger::Right;
-            vcsMenuTrigger(rdram, ctx, runtime, sp, item, event);
+            // Select is the native Cross on the highlighted item: some pages
+            // (the safehouse Save Game screen and its slot list) act on the
+            // pad in their own update and ignore the item's Select action.
+            if (vcsMenuHasAction(rdram, item, VcsMenuTrigger::Select))
+                ps2PadInjectPress(14, 4);
+            else
+                vcsMenuTrigger(rdram, ctx, runtime, sp, item, VcsMenuTrigger::Right);
         }
         else if (pointer.wheel != 0)
         {
@@ -8163,7 +8370,10 @@ namespace
         // mission flag. The autosave tail calls the original directly.
         const uint32_t caller = getRegU32(ctx, 31);
         if (caller >= 0x001074A8u && caller < 0x00108DC0u)
+        {
             g_vcsRetrySaveMenuTick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+            g_vcsCardUiAtMs.store(lcsNowMs());
+        }
         g_vcsOriginalPrepareSave(rdram, ctx, runtime);
     }
 
@@ -8982,7 +9192,7 @@ namespace
             ps2CheatsRegister(kLcsCheats, static_cast<int>(sizeof(kLcsCheats) / sizeof(kLcsCheats[0])));
             ps2RadioWheelRegister(wheel);
             ps2_stubs::setMemoryCardWriteGuard(&lcsCardWriteGuard);
-            ps2SetMapMouseHook(&lcsMapMouseHook);
+            ps2SetMapMouseHook(&lcsMapMouseHook, &lcsMenuWantsCapture);
             // Weapon wheel: dark segments in the wheel's tint, icons in one
             // colour: the DE's tan (owner choice).
             {
