@@ -6113,6 +6113,43 @@ namespace
             }
         }
         g_vcsOrigMapUpdate(rdram, ctx, runtime);
+        // The map scroll speed setting (as LCS, lcsMapFrame): the game's own
+        // key / stick movement since the last frame - the crosshair, and the
+        // map under it at the edge - multiplied. Only while a direction is
+        // held and the zoom is unchanged (zooming moves the origin too).
+        static MapView s_prev{};
+        static int64_t s_prevAt = 0;
+        if (!focused)
+        {
+            s_prevAt = 0;
+            return;
+        }
+        MapView now_{};
+        std::memcpy(&now_, rdram + page + kViewOffset, sizeof(now_));
+        const float speed = std::clamp(ps2HostSettings().mapScrollSpeed, 1.0f, 8.0f);
+        const float halfWidth = static_cast<float>(vcsRead32(rdram, page + 0x18u)) * 0.5f;
+        const float halfHeight = static_cast<float>(vcsRead32(rdram, page + 0x1Cu)) * 0.5f;
+        if (static const bool s_t = std::getenv("PS2X_MAP_SCROLL_TRACE") != nullptr; s_t && ps2PadDirectionHeld())
+            std::cerr << "[map scroll] speed " << speed << " prevAge " << (now - s_prevAt) << " scale " << s_prev.scale << "->"
+                      << now_.scale << " cursor " << s_prev.cursorX << "->" << now_.cursorX << " origin " << s_prev.originX
+                      << "->" << now_.originX << std::endl;
+        if (speed > 1.0f && ps2PadDirectionHeld() && s_prevAt != 0 && now - s_prevAt < 200 &&
+            now_.scale == s_prev.scale && std::isfinite(now_.scale) && halfWidth > 24.0f && halfHeight > 24.0f)
+        {
+            const auto boost = [speed](float value, float was)
+            {
+                const float step = value - was;
+                return std::isfinite(step) && std::fabs(step) < 30.0f ? value + step * (speed - 1.0f) : value;
+            };
+            now_.cursorX = std::clamp(boost(now_.cursorX, s_prev.cursorX), 16.0f - halfWidth, halfWidth - 16.0f);
+            now_.cursorY = std::clamp(boost(now_.cursorY, s_prev.cursorY), 16.0f - halfHeight, halfHeight - 16.0f);
+            const float anchorX = halfWidth + now_.cursorX, anchorY = halfHeight + now_.cursorY;
+            now_.originX = std::clamp(boost(now_.originX, s_prev.originX), anchorX - now_.scale, anchorX + now_.scale);
+            now_.originY = std::clamp(boost(now_.originY, s_prev.originY), anchorY - now_.scale, anchorY + now_.scale);
+            std::memcpy(rdram + page + kViewOffset, &now_, sizeof(now_));
+        }
+        s_prev = now_;
+        s_prevAt = now;
     }
 
     void vcsClearReachedMapTarget(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t radar)
