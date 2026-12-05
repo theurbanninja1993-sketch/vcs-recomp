@@ -97,6 +97,7 @@ def compile_stage(stage, source, workdir, name):
         # which would make them push constants).
         "--set-default-uniform-block", "LooseUniforms", "0", str(DEFAULT_BLOCK_BINDING),
         "--auto-map-locations",
+        "-q",  # reflection: the LooseUniforms member offsets
         "-o", out, path,
     ]
     result = subprocess.run(cmd, capture_output=True, text=True)
@@ -109,7 +110,25 @@ def compile_stage(stage, source, workdir, name):
         return None
     with open(out, "rb") as f:
         data = f.read()
-    return [int.from_bytes(data[i:i + 4], "little") for i in range(0, len(data), 4)]
+    words = [int.from_bytes(data[i:i + 4], "little") for i in range(0, len(data), 4)]
+    return words, loose_layout(result.stdout)
+
+
+def loose_layout(reflection):
+    """(block size, [(member, offset)]) of LooseUniforms from glslang -q output."""
+    block_index, size = None, 0
+    for line in reflection.splitlines():
+        m = re.match(r"LooseUniforms: .*?size (\d+), index (\d+),", line)
+        if m:
+            size, block_index = int(m.group(1)), m.group(2)
+    members = []
+    if block_index is not None:
+        section = reflection.split("Uniform block reflection:")[0]
+        for line in section.splitlines():
+            m = re.match(r"(\w+): offset (\d+), .*?index (\d+),", line)
+            if m and m.group(3) == block_index:
+                members.append((m.group(1), int(m.group(2))))
+    return size, sorted(members, key=lambda x: x[1])
 
 
 def render(compiled):
@@ -119,8 +138,11 @@ def render(compiled):
         "",
     ]
     table = []
+    loose = []
     for program, stages in compiled.items():
-        for stage, words in stages:
+        for stage, words, (block_size, members) in stages:
+            for member, offset in members:
+                loose.append(f'    {{"{program}", "{stage}", "{member}", {offset}u, {block_size}u}},')
             symbol = f"k_{program}_{stage}"
             lines.append(f"static const uint32_t {symbol}[] = {{")
             for i in range(0, len(words), 8):
@@ -128,6 +150,8 @@ def render(compiled):
             lines.append("};")
             table.append(f'    {{"{program}", "{stage}", {symbol}, sizeof({symbol}) / sizeof(uint32_t)}},')
     lines += ["", "static const ShaderBlob kShaderBlobs[] = {"] + table + ["};", ""]
+    lines += ["// LooseUniforms (binding 7): program, stage, member, byte offset, block size.",
+              "static const LooseUniform kLooseUniforms[] = {"] + loose + ["};", ""]
     return "\n".join(lines)
 
 
@@ -143,11 +167,11 @@ def main():
         for name, stages in programs(strings).items():
             compiled[name] = []
             for stage, source in stages:
-                words = compile_stage(stage, source, workdir, name)
-                if words is None:
+                compiled_stage = compile_stage(stage, source, workdir, name)
+                if compiled_stage is None:
                     failed = True
                     continue
-                compiled[name].append((stage, words))
+                compiled[name].append((stage,) + compiled_stage)
     if failed:
         sys.exit("shader compilation failed")
     text = render(compiled)

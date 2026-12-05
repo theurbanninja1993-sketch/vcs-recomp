@@ -462,9 +462,7 @@ namespace
 GSCpuBackend::GSCpuBackend()
 {
     using namespace GSMem;
-    static std::once_flag lookupTablesOnce;
-    std::call_once(lookupTablesOnce, []()
-                   { InitLookupTables(); });
+    EnsureLookupTables();
     for (size_t i = 0; i < kPsmHandlerCount; ++i)
     {
         switch (i)

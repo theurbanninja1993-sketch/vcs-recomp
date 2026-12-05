@@ -128,3 +128,14 @@ Shared runtime code for both games: claim files in
 `docs/lcs-windows-perf-handoff.md` before editing; OpenCode (project
 lead) runs the tests. Generated code and game data are untouched by this
 work.
+
+### Progress: 2.3 (2026-12-05)
+
+- `gsswizzle::buildSwizzleTables()` moved to `gs_swizzle_tables.{h,cpp}` (shared by GL and Vulkan). `GSMem::EnsureLookupTables()` makes sure GSMem's tables exist before it reads them (the CPU backend used a private `call_once` for this).
+- `gen_vk_shaders.py` also writes `kLooseUniforms[]`: each loose uniform's offset in the binding-7 block, taken from glslang's reflection.
+- `gsvk::GsMemory` (`vk_memory.{h,cpp}`) holds the 4 MB VRAM, the swizzle tables, a 64-slot CLUT pool, staging and uniforms as buffers. It runs `hostToLocal`, `localToLocal` and `clutLoad` as compute pipelines.
+- `memoryTest` (runs with `PS2X_VK_PROBE=1`) does the same work on Vulkan and on `GSCpuBackend`, then compares the bytes:
+  - 13 uploads, one per pixel format, each split into two parts;
+  - 5 copies: plain, mirrored, format and overlapping;
+  - 5 CLUT loads: CT32/CT16/CT16S, CSM1/CSM2, 4- and 8-bit.
+- Result on the RX 9070 XT (RADV), with validation on: `[vk] memory: 23 transfers and CLUT loads match the CPU renderer`. The OpenGL renderer's run was unaffected.

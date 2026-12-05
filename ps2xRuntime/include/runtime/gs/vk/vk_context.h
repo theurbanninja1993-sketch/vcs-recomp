@@ -65,6 +65,12 @@ namespace gsvk
     // Creates (and frees) a shader module for every program stage of
     // vk_shaders.inc; returns how many the driver accepted, naming the others.
     uint32_t loadAllShaders(Context &vk, std::string &failed);
+
+    // The renderer's SPIR-V (vk_shaders.inc, from tools/gen_vk_shaders.py):
+    // a program stage ("vert", "frag", "comp") by program name, and a loose
+    // GL uniform's byte offset in the LooseUniforms block (binding 7).
+    bool findShader(const char *program, const char *stage, const uint32_t *&words, size_t &count);
+    bool findLooseUniform(const char *program, const char *member, uint32_t &offset, uint32_t &blockBytes);
 #endif
 
     // Whether this build has the Vulkan renderer code at all.

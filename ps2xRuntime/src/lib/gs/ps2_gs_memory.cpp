@@ -1,3 +1,4 @@
+#include <mutex>
 #include <array>
 
 #include "runtime/gs/ps2_gs_memory.h"
@@ -200,6 +201,12 @@ namespace GSMem
     static Z16SPageLookupTable PageTableZ16S{ };
     static P8PageLookupTable   PageTableP8{ };
     static P4PageLookupTable   PageTableP4{ };
+
+    void EnsureLookupTables()
+    {
+        static std::once_flag once;
+        std::call_once(once, []() { InitLookupTables(); });
+    }
 
     void InitLookupTables()
     {

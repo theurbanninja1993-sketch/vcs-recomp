@@ -1,4 +1,5 @@
 #include "runtime/gs/vk/vk_context.h"
+#include "runtime/gs/vk/vk_memory.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -27,7 +28,39 @@ namespace gsvk
             const uint32_t *words;
             size_t count;
         };
+        struct LooseUniform
+        {
+            const char *program;
+            const char *stage;
+            const char *member;
+            uint32_t offset;
+            uint32_t blockBytes;
+        };
 #include "vk_shaders.inc"
+    }
+
+    bool findShader(const char *program, const char *stage, const uint32_t *&words, size_t &count)
+    {
+        for (const ShaderBlob &blob : kShaderBlobs)
+            if (std::strcmp(blob.program, program) == 0 && std::strcmp(blob.stage, stage) == 0)
+            {
+                words = blob.words;
+                count = blob.count;
+                return true;
+            }
+        return false;
+    }
+
+    bool findLooseUniform(const char *program, const char *member, uint32_t &offset, uint32_t &blockBytes)
+    {
+        for (const LooseUniform &u : kLooseUniforms)
+            if (std::strcmp(u.program, program) == 0 && std::strcmp(u.member, member) == 0)
+            {
+                offset = u.offset;
+                blockBytes = u.blockBytes;
+                return true;
+            }
+        return false;
     }
 
     uint32_t loadAllShaders(Context &vk, std::string &failed)
@@ -490,7 +523,11 @@ namespace gsvk
         std::cerr << "[vk] shader modules: " << shaders << "/" << shaderTotal << " loaded"
                   << (failedShaders.empty() ? "" : " (failed: " + failedShaders + ")") << std::endl;
 
-        const bool passed = ok && wrong == 0 && shaders == shaderTotal;
+        // 2.3: GS local memory, the transfer programs and CLUT loads,
+        // checked against the CPU renderer.
+        const bool memory = memoryTest(*vk);
+
+        const bool passed = ok && wrong == 0 && shaders == shaderTotal && memory;
         std::cerr << "[vk] " << vk->deviceName() << " (Vulkan " << VK_API_VERSION_MAJOR(vk->apiVersion()) << "."
                   << VK_API_VERSION_MINOR(vk->apiVersion()) << "." << VK_API_VERSION_PATCH(vk->apiVersion())
                   << "): off-screen clear and readback "

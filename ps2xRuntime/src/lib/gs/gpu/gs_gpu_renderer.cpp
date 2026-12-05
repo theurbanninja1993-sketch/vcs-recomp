@@ -8,6 +8,7 @@ extern int g_gifCurrentPath;
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/gs/gs_swizzle_tables.h"
 #include "runtime/ps2_camera.h"
 #include "runtime/ps2_host_settings.h" // smoothFiltering: the shared display texture's filter
 
@@ -238,23 +239,6 @@ namespace gsgpu
         constexpr uint8_t PSM_T8 = 0x13, PSM_T4 = 0x14, PSM_T8H = 0x1B, PSM_T4HL = 0x24, PSM_T4HH = 0x2C;
         constexpr uint8_t PSM_Z32 = 0x30, PSM_Z24 = 0x31, PSM_Z16 = 0x32, PSM_Z16S = 0x3A;
 
-        // Swizzle tables uploaded to the GPU, one per page layout: pixel index
-        // within a page for (x, y) at block 0 (base blocks add whole blocks).
-        struct SwizzleClass
-        {
-            uint32_t width, height, offset;
-        };
-        constexpr SwizzleClass kSwizzleClasses[8] = {
-            {64u, 32u, 0u},      // C32 (also C24, T8H, T4HL, T4HH)
-            {64u, 32u, 2048u},   // Z32 (also Z24)
-            {64u, 64u, 4096u},   // C16
-            {64u, 64u, 8192u},   // C16S
-            {64u, 64u, 12288u},  // Z16
-            {64u, 64u, 16384u},  // Z16S
-            {128u, 64u, 20480u}, // T8
-            {128u, 128u, 28672u} // T4
-        };
-        constexpr uint32_t kSwizzleEntries = 28672u + 16384u;
 
         struct PageShape
         {
@@ -308,57 +292,6 @@ namespace gsgpu
             end = static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(begin) + bytes, kLocalMemoryBytes));
         }
 
-        // Builds the swizzle tables by reading a page of memory whose pixel
-        // units hold their own index, so they match GSMem exactly.
-        std::vector<uint32_t> buildSwizzleTables()
-        {
-            std::vector<uint32_t> tables(kSwizzleEntries, 0u);
-            std::vector<uint8_t> memory(GSMem::MEMORY_SIZE, 0u);
-            using Reader = uint32_t (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t);
-            struct Probe
-            {
-                Reader read;
-                uint32_t unitBits;
-            };
-            const Probe probes[8] = {{GSMem::ReadCT32, 32u}, {GSMem::ReadZ32, 32u}, {GSMem::ReadCT16, 16u},
-                                     {GSMem::ReadCT16S, 16u}, {GSMem::ReadZ16, 16u}, {GSMem::ReadZ16S, 16u},
-                                     {GSMem::ReadP8, 8u}, {GSMem::ReadP4, 4u}};
-            for (uint32_t cls = 0; cls < 8u; ++cls)
-            {
-                const SwizzleClass &shape = kSwizzleClasses[cls];
-                const uint32_t units = shape.width * shape.height;
-                const uint32_t bw = shape.width / 64u;
-                // Each pass stores `unitBits` bits of every unit's index.
-                const uint32_t bitsNeeded = 32u - static_cast<uint32_t>(__builtin_clz(units - 1u));
-                for (uint32_t shift = 0; shift < bitsNeeded; shift += probes[cls].unitBits)
-                {
-                    for (uint32_t unit = 0; unit < units; ++unit)
-                    {
-                        const uint32_t part = (unit >> shift) & ((probes[cls].unitBits == 32u) ? 0xFFFFFFFFu : ((1u << probes[cls].unitBits) - 1u));
-                        const uint32_t bit = unit * probes[cls].unitBits;
-                        if (probes[cls].unitBits == 32u)
-                            std::memcpy(&memory[bit / 8u], &part, 4u);
-                        else if (probes[cls].unitBits == 16u)
-                        {
-                            const uint16_t v = static_cast<uint16_t>(part);
-                            std::memcpy(&memory[bit / 8u], &v, 2u);
-                        }
-                        else if (probes[cls].unitBits == 8u)
-                            memory[bit / 8u] = static_cast<uint8_t>(part);
-                        else
-                            memory[bit / 8u] = static_cast<uint8_t>((memory[bit / 8u] & ~(0xFu << (bit % 8u))) |
-                                                                    (part << (bit % 8u)));
-                    }
-                    for (uint32_t y = 0; y < shape.height; ++y)
-                        for (uint32_t x = 0; x < shape.width; ++x)
-                        {
-                            const uint32_t value = probes[cls].read(memory.data(), 0u, bw, x, y);
-                            tables[shape.offset + y * shape.width + x] |= value << shift;
-                        }
-                }
-            }
-            return tables;
-        }
 
         // ------------------------------------------------------------ shaders
 
@@ -1427,7 +1360,7 @@ void main()
 
         gl.glCreateBuffers(1, &m_vramBuffer);
         gl.glNamedBufferStorage(m_vramBuffer, kLocalMemoryBytes, nullptr, GL_DYNAMIC_STORAGE_BIT);
-        const std::vector<uint32_t> swizzle = buildSwizzleTables();
+        const std::vector<uint32_t> swizzle = gsswizzle::buildSwizzleTables();
         gl.glCreateBuffers(1, &m_swizzleBuffer);
         gl.glNamedBufferStorage(m_swizzleBuffer, static_cast<GLsizeiptr>(swizzle.size() * sizeof(uint32_t)), swizzle.data(), 0);
         // The palette pool: kClutSlots palettes of 512 entries (see m_clutSlots).

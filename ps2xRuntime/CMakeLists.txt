@@ -471,6 +471,8 @@ add_library(ps2_runtime STATIC
     src/lib/gs/gs_thread_sampler.cpp
     src/lib/gs/gpu/gl_context.cpp
     src/lib/gs/vk/vk_context.cpp
+    src/lib/gs/vk/vk_memory.cpp
+    src/lib/gs/gs_swizzle_tables.cpp
     src/lib/gs/gpu/gs_gpu_renderer.cpp
     src/lib/gs/gs_texture_replacements.cpp
     src/lib/ps2_iop_host.cpp

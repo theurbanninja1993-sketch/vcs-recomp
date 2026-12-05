@@ -539,6 +539,9 @@ namespace GSMem
 	}
 
 	void InitLookupTables();
+	// InitLookupTables exactly once, from any thread: every user of the
+	// Read/Write functions calls this first (they read the tables).
+	void EnsureLookupTables();
 
     // Shares swizzle, VRAM wrapping, and lane extraction with the direct reads.
     u32 ReadTexture(TexturePageCache& cache, const u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y);
