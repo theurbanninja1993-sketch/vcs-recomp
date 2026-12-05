@@ -1,0 +1,102 @@
+# Renderer APIs: OpenGL, Vulkan, DirectX
+
+Owner's goal (2026-12-05): let the player choose the graphics API -
+OpenGL, Vulkan, and DirectX on Windows - for performance on more machines
+and because more options are better. Vulkan first, DirectX after.
+
+Expectations: on Linux with a good driver, OpenGL is already fast enough
+(the game holds 60 fps on the owner's desktop), so Vulkan there is choice
+and future-proofing. The likely gains are on Windows with AMD / Intel
+drivers and on low-end hardware, where OpenGL drivers are weakest. Every
+new backend is measured against OpenGL before it is called faster.
+
+## Where a renderer plugs in
+
+The GS frontend (`src/lib/gs/gs_frontend.cpp`) decodes the game's graphics
+commands and hands drawing to a `GSRasterBackend`
+(`include/runtime/gs/gs_backend.h`): batches of primitives, CLUT loads,
+image transfers, VRAM reads and writes, flushes, and `Present`, which
+returns a `PresentationFrame` for the host window. Backends today:
+
+| Backend | File | Notes |
+| --- | --- | --- |
+| CPU | `gs_cpu_backend.cpp` (+ threaded banding) | bit-exact reference, slow, no upscale or texture replacement |
+| OpenGL | `gs/gpu/gs_gpu_renderer.cpp` (~8.5k lines) | GL 4.5+, own render thread, shares the window's GL context |
+
+Vulkan and DirectX are new backends in the same slot. They reuse the
+frontend, the PS2 local-memory model and the GS rules the OpenGL renderer
+already implements (blend `(A-B)*C>>7`, swizzled formats, DATE, FBMSK,
+texture replacement, upscaling).
+
+**The interface leaks OpenGL** in frame interpolation: `SynthesizeFrame`
+and `LatestSynthesis` return GL texture names that the host draws. Before a
+second GPU API can plug in, that becomes an API-neutral handle (or the
+host-side interpolation moves behind the backend). `LatestSynthesisPixels`
+already exists as the fallback route.
+
+## Step 1 - renderer setting (done, 2026-12-05)
+
+F2 > Display > Renderer, settings key `renderer` (`opengl` | `cpu`),
+applied at the next start (the backend is made once). The choice is read
+straight from the settings file (`ps2HostSettingsRendererChoice`) because
+the GS backend is created before the settings are loaded.
+`PS2X_GS_GPU=0/1` still overrides for test runs. Each new backend adds one
+value (`vulkan`, `d3d11`) and one combo entry; an entry is only offered
+where the backend exists (DirectX only on Windows), and an unavailable
+choice falls back to OpenGL with a log line, as the OpenGL backend already
+falls back to the CPU.
+
+## Step 2 - Vulkan renders the game, the OpenGL window shows it
+
+The host window, F2 menu, wheels, retry screen and host-side interpolation
+are raylib / rlgl / OpenGL. Step 2 keeps all of that and replaces only the
+GS rendering:
+
+1. **Scaffolding:** Vulkan instance and device without a surface
+   (off-screen), one queue, command buffers per frame, a staging ring for
+   uploads, timeline semaphores. Loader via volk (no link-time Vulkan
+   dependency, so a missing driver falls back cleanly).
+2. **Shaders:** the GL renderer's GLSL uber shader is compiled to SPIR-V at
+   build time (glslang). One source of truth; GLSL-only constructs get
+   `#ifdef VULKAN` paths.
+3. **Local memory and targets:** the same model as the GL renderer - PS2
+   VRAM as a storage buffer / images, render targets per frame buffer,
+   upscaled by the internal scale.
+4. **Present, first version:** read the DISPLAY back into the existing
+   `PresentationFrame` (the path the GL backend uses at native scale).
+   Works everywhere, costs a copy.
+5. **Present, final version:** share the image with the GL window without a
+   copy - `VK_KHR_external_memory` + `GL_EXT_memory_object` (fd on Linux,
+   Win32 handle on Windows) with shared semaphores. Fallback: step 4.
+6. **Interpolation:** after the interface change above.
+
+Verification at each stage: `PS2X_GS_CAPTURE` records a game's GS stream
+and `tools/gs_replay` replays it; Vulkan frames are compared with OpenGL's
+(and the CPU's for exactness) before any game run. Then bounded boot runs
+in both games, then performance against OpenGL on the owner's desktop and
+the Windows laptop.
+
+Old estimate (VCS handoff item 7): 3-6 weeks of focused work for this
+step; the GL renderer has grown since, so expect the upper end.
+
+## Step 3 - DirectX (Windows)
+
+D3D11 first (widest support, simplest; also good under Wine via DXVK),
+D3D12 only if measurements call for it. Same structure as step 2: the
+SPIR-V is translated to HLSL with SPIRV-Cross, present by DXGI shared
+handle into GL (`WGL_NV_DX_interop2`) or by readback. Build-gated to
+Windows.
+
+## Step 4 (optional) - a Vulkan / DirectX window
+
+Only if steps 2-3 show the GL window itself costs time: moving the window,
+ImGui (F2), the wheels, the retry screen and interpolation to the chosen
+API. raylib is GL-only, so this means its own window layer. Not planned
+until measured.
+
+## Coordination
+
+Shared runtime code for both games: claim files in
+`docs/lcs-windows-perf-handoff.md` before editing; OpenCode (project
+lead) runs the tests. Generated code and game data are untouched by this
+work.

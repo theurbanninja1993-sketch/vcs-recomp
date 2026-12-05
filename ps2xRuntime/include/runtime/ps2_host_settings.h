@@ -113,6 +113,16 @@ struct PS2HostSettings
     FrameRate frameRate = FrameRate::Native;
     int internalScale = 1;       // GPU renderer resolution multiplier (1 = native 640x448; 0 = Auto, from the window height)
     bool fixTreeTransparency = false;
+    // Which renderer draws the game (takes effect at the next start): OpenGL,
+    // or the CPU rasterizer (exact, slow, no texture replacement or upscale).
+    // Vulkan joins as a third choice when its backend exists. PS2X_GS_GPU=0/1
+    // still overrides for test runs.
+    enum class Renderer
+    {
+        OpenGL = 0,
+        Cpu = 1
+    };
+    Renderer renderer = Renderer::OpenGL;
     bool flickerFilter = false;  // the game's interlace flicker filter (a vertical blur)
     // The game's motion blur (VCS accumulates previous frames into a pair of
     // 256x256 buffers and blends the result over the display). Off skips the
@@ -227,6 +237,9 @@ PS2HostSettings &ps2HostSettings();
 void ps2HostSettingsLoad();
 void ps2HostSettingsSave();
 std::string ps2HostSettingsPath();
+// The renderer chosen in the settings file, read directly: the GS backend is
+// created before the settings are loaded.
+PS2HostSettings::Renderer ps2HostSettingsRendererChoice();
 
 // Window thread, once per frame: applies display mode / window size changes
 // (made in the menu or by loading) to the host window.

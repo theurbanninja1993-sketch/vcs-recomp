@@ -2882,13 +2882,31 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 ImGui::TextDisabled("on high refresh rate displays (120 Hz and above).");
 
                 const bool gpu = ps2HostSettingsGpuRenderer();
+                {
+                    // The renderer is chosen at start (the GS backend is made
+                    // once), so a change here waits for the next launch.
+                    static const char *kRenderers[] = {"OpenGL", "CPU (software, exact; slow)"};
+                    int renderer = static_cast<int>(settings.renderer);
+                    if (ImGui::Combo("Renderer", &renderer, kRenderers, IM_ARRAYSIZE(kRenderers)))
+                    {
+                        settings.renderer = static_cast<PS2HostSettings::Renderer>(renderer);
+                        changed = true;
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("OpenGL draws the game on your graphics card: fast, upscaling, texture packs.\n"
+                                          "CPU draws it on the processor, exactly as the PS2 did, but much slower and\n"
+                                          "without upscaling or texture replacement. Applies the next time the game starts.");
+                    const bool wantGpu = settings.renderer != PS2HostSettings::Renderer::Cpu;
+                    if (wantGpu != gpu)
+                        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Restart the game to switch renderer.");
+                }
                 // Which renderer is actually running, and what it got. On
                 // Windows there is no console to print it to, and the CPU
                 // rasterizer silently lacks texture replacement and scaling.
                 if (gpu)
-                    ImGui::TextDisabled("Renderer: GPU (%s)", ps2HostSettingsGpuInfo().c_str());
+                    ImGui::TextDisabled("Running: OpenGL (%s)", ps2HostSettingsGpuInfo().c_str());
                 else
-                    ImGui::TextDisabled("Renderer: CPU rasterizer (no texture replacement, no internal resolution).");
+                    ImGui::TextDisabled("Running: CPU rasterizer (no texture replacement, no internal resolution).");
                 ImGui::BeginDisabled(!gpu);
                 // In display terms: the PS2 draws 448 lines, so each step is a
                 // multiple of that. Auto picks from the window height.

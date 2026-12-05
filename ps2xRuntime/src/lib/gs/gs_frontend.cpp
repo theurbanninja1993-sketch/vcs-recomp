@@ -4,6 +4,7 @@
 #include "runtime/gs/gs_gpu_backend.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_host_settings.h"
 #include <atomic>
 #include <algorithm>
 #include <cmath>
@@ -125,13 +126,17 @@ namespace
         // port, so make it explicit and opt out with PS2X_GS_GPU=0.
         // PS2X_GS_GPU=1 still forces the GPU renderer. If the GL 4.5 context
         // cannot be created, GSGpuBackend falls back to its own CPU path.
+        // The player picks it in F2 > Display > Renderer (settings key
+        // "renderer", applied at start); PS2X_GS_GPU=0/1 overrides that for
+        // test runs.
         const char *gpuEnv = std::getenv("PS2X_GS_GPU");
-        const bool optOut = gpuEnv != nullptr && (std::string(gpuEnv) == "0" || std::string(gpuEnv) == "off");
-        if (!optOut)
+        bool useCpu = ps2HostSettingsRendererChoice() == PS2HostSettings::Renderer::Cpu;
+        if (gpuEnv != nullptr && *gpuEnv != '\0')
+            useCpu = std::string(gpuEnv) == "0" || std::string(gpuEnv) == "off";
+        if (!useCpu)
             return std::make_unique<GSGpuBackend>();
-        std::cerr << "[gs] CPU rasterizer (PS2X_GS_GPU=0): texture replacement and the internal resolution "
-                     "setting are unavailable"
-                  << std::endl;
+        std::cerr << "[gs] CPU rasterizer (" << (gpuEnv != nullptr && *gpuEnv != '\0' ? "PS2X_GS_GPU=0" : "renderer=cpu")
+                  << "): texture replacement and the internal resolution setting are unavailable" << std::endl;
         // PS2X_GS_THREADS picks the number of banded rasterizer workers.
         // ~60% of hardware threads leaves room for the EE and VIF1/VU1 threads;
         // more workers oversubscribe and starve VU1 (20-thread i7: 12 best,

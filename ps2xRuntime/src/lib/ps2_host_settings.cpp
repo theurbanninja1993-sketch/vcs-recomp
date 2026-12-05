@@ -298,6 +298,19 @@ PS2HostSettings &ps2HostSettings()
     return g_settings;
 }
 
+namespace
+{
+    PS2HostSettings::Renderer rendererFromName(const std::string &name)
+    {
+        return name == "cpu" ? PS2HostSettings::Renderer::Cpu : PS2HostSettings::Renderer::OpenGL;
+    }
+
+    const char *rendererName(PS2HostSettings::Renderer renderer)
+    {
+        return renderer == PS2HostSettings::Renderer::Cpu ? "cpu" : "opengl";
+    }
+}
+
 std::string ps2HostSettingsPath()
 {
     // ps2ConfigDirectory() is the user config folder, or the build's own folder
@@ -335,6 +348,8 @@ void ps2HostSettingsLoad()
             s.internalScale = std::clamp(std::atoi(v), 0, 4); // 0 = Auto
         else if (key == "fix_tree_transparency")
             s.fixTreeTransparency = std::atoi(v) != 0;
+        else if (key == "renderer")
+            s.renderer = rendererFromName(value);
         else if (key == "flicker_filter")
             s.flickerFilter = std::atoi(v) != 0;
         else if (key == "vsync")
@@ -691,6 +706,24 @@ std::string ps2HostSettingsGpuInfo()
     return g_gsGpuInfo;
 }
 
+PS2HostSettings::Renderer ps2HostSettingsRendererChoice()
+{
+    std::ifstream in(ps2HostSettingsPath());
+    std::string line;
+    PS2HostSettings::Renderer choice = PS2HostSettings::Renderer::OpenGL;
+    while (std::getline(in, line))
+    {
+        if (line.rfind("renderer=", 0) == 0)
+        {
+            std::string value = line.substr(9);
+            while (!value.empty() && (value.back() == '\r' || value.back() == ' '))
+                value.pop_back();
+            choice = rendererFromName(value);
+        }
+    }
+    return choice;
+}
+
 bool ps2HostSettingsGpuRenderer()
 {
     // The renderer actually running. The GPU backend reports its own state and
@@ -746,6 +779,7 @@ void ps2HostSettingsSave()
         << "vsync=" << (s.vsync ? 1 : 0) << "\n"
         << "pnach_cheats=" << (s.pnachCheats ? 1 : 0) << "\n"
         << "fix_tree_transparency=" << (s.fixTreeTransparency ? 1 : 0) << "\n"
+        << "renderer=" << rendererName(s.renderer) << "\n"
         << "flicker_filter=" << (s.flickerFilter ? 1 : 0) << "\n"
         << "vsync=" << (s.vsync ? 1 : 0) << "\n"
         << "frame_rate=" << static_cast<int>(s.frameRate) << "\n"
