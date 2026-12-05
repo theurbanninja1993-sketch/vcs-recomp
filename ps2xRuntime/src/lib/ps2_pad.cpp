@@ -66,7 +66,13 @@ static std::atomic<float> g_radioWheelMouseX{0.0f}, g_radioWheelMouseY{0.0f};
 std::atomic<int> g_ps2PadMarks{0};
 int ps2PadTakeMarks() { return g_ps2PadMarks.exchange(0); }
 Ps2MapMouseHook g_ps2MapMouseHook = nullptr;
-void ps2SetMapMouseHook(Ps2MapMouseHook hook) { g_ps2MapMouseHook = hook; }
+bool (*g_ps2MapWantsCapture)() = nullptr;
+void ps2SetMapMouseHook(Ps2MapMouseHook hook, bool (*wantsCapture)())
+{
+    g_ps2MapMouseHook = hook;
+    g_ps2MapWantsCapture = wantsCapture;
+}
+void ps2SetMapMouseHook(Ps2MapMouseHook hook) { ps2SetMapMouseHook(hook, nullptr); }
 static std::atomic<int> g_mapTargetPulse{0};
 // Presses a game override asks for (ps2PadInjectPress): frames left per PS2
 // button bit (Select .. Square), sent while the game's menus are up.
@@ -1284,8 +1290,14 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             }
         if (inMenu)
         {
+            const bool mapOwnsWheel = g_ps2MapWantsCapture && g_ps2MapWantsCapture();
             int zoom = m_wheelSteps.exchange(0, std::memory_order_relaxed);
-            if (zoom == 0)
+            if (mapOwnsWheel)
+            {
+                zoom = 0;
+                m_menuZoomPulse = 0;
+            }
+            if (zoom == 0 && !mapOwnsWheel)
             {
                 // The wheel is also read by the mouse-look path when the mouse
                 // is captured; either source gives at most one step per frame.
@@ -1624,6 +1636,26 @@ void PSPadBackend::updateHostInput()
     s_settingsWasOpen = settingsOpenNow;
     const bool mouseLookMode =
         ps2HostSettings().displayMode != PS2HostSettings::DisplayMode::Windowed;
+    static bool s_mapOwnsCapture = false;
+    static bool s_mapCaptureReleased = false;
+    static bool s_recaptureAfterMap = false;
+    const bool mapWantsCapture = !settingsOpenNow && g_ps2MapWantsCapture && g_ps2MapWantsCapture();
+    const bool inGameMenu = m_menuProbe && m_menuRdram && m_menuProbe(m_menuRdram);
+    if (mapWantsCapture)
+        s_recaptureAfterMap = true;
+    const bool resumeCapture = s_recaptureAfterMap && !inGameMenu && !settingsOpenNow;
+    if (resumeCapture && captured)
+        s_recaptureAfterMap = false;
+    if (!mapWantsCapture)
+    {
+        if (s_mapOwnsCapture && captured && !resumeCapture)
+        {
+            EnableCursor();
+            captured = false;
+        }
+        s_mapOwnsCapture = false;
+        s_mapCaptureReleased = false;
+    }
 
     if (settingsOpenNow)
     {
@@ -1647,20 +1679,28 @@ void PSPadBackend::updateHostInput()
     if (settingsJustClosed)
         s_wantCapture = true;
 
+    const bool clickToCapture = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
     if (!captured && IsWindowFocused() &&
-        (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || (s_wantCapture && mouseLookMode)))
+        (clickToCapture || resumeCapture || (s_wantCapture && mouseLookMode) ||
+         (mapWantsCapture && !s_mapCaptureReleased)))
     {
         DisableCursor();
         GetMouseDelta(); // swallow motion made while the cursor was free
         captured = true;
+        s_mapOwnsCapture = mapWantsCapture;
+        if (resumeCapture)
+            s_recaptureAfterMap = false;
         s_wantCapture = false;
     }
     else if (captured && (releaseMousePressed() || !IsWindowFocused()))
     {
         EnableCursor();
         captured = false;
+        s_mapOwnsCapture = false;
+        s_mapCaptureReleased = mapWantsCapture && IsWindowFocused();
         s_wantCapture = false;
-    }    m_mouseCaptured.store(captured, std::memory_order_relaxed);
+    }
+    m_mouseCaptured.store(captured, std::memory_order_relaxed);
     if (!captured)
         return;
     // raylib's DisableCursor() also re-centres the cursor on every call, which

@@ -165,6 +165,7 @@ private:
 // and it took them (a click then presses the map's target button, Square).
 using Ps2MapMouseHook = bool (*)(float dx, float dy, bool click);
 void ps2SetMapMouseHook(Ps2MapMouseHook hook);
+void ps2SetMapMouseHook(Ps2MapMouseHook hook, bool (*wantsCapture)());
 // Whether the game's D-pad or left stick is being pushed (last pad read).
 bool ps2PadDirectionHeld();
 // A game override's request to press a PS2 button (bit: Select 0 .. Square

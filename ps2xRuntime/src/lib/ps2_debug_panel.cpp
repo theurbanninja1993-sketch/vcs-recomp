@@ -1,6 +1,7 @@
 #include <atomic>
 #include "ps2_debug_panel.h"
 #include "ps2_runtime.h"
+#include "game_overrides.h"
 #include "ps2_runtime_macros.h"
 #include "ps2_log.h"
 #include "runtime/ps2_cheats.h"
@@ -2955,15 +2956,22 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 ImGui::SeparatorText("View");
                 // No FOV slider: the game has its own swappable FOVs (the
                 // in-game options), and overriding them here only fought them.
-                changed |= ImGui::SliderFloat("Draw distance", &settings.drawDistance, 1.0f, 3.0f, "%.1fx");
+                changed |= ImGui::SliderFloat("Draw distance", &settings.drawDistance, 1.0f, 6.0f, "%.1fx");
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Reset##draw"))
                 {
                     settings.drawDistance = 1.0f;
                     changed = true;
                 }
-                ImGui::TextDisabled("Keeps buildings and objects detailed farther away. High values make the\n"
-                                    "game stream more of the city than the PS2 was built for.");
+                ImGui::TextDisabled("Keeps buildings and objects detailed farther away.\n"
+                                    "Above 3x is experimental and can reduce performance.");
+                if (ps2_game_overrides::supportsHighDetailModels())
+                {
+                    changed |= ImGui::Checkbox("Prefer high-detail models (experimental)", &settings.preferHighDetailModels);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Uses the most detailed loaded variant of eligible world models.\n"
+                                          "Can increase GPU load.");
+                }
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }

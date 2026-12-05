@@ -357,7 +357,9 @@ void ps2HostSettingsLoad()
         else if (key == "field_of_view")
             (void)v; // field_of_view: removed (the game has its own FOV options)
         else if (key == "draw_distance")
-            s.drawDistance = std::clamp(std::strtof(v, nullptr), 0.5f, 4.0f);
+            s.drawDistance = std::clamp(std::strtof(v, nullptr), 0.5f, 6.0f);
+        else if (key == "prefer_high_detail_models")
+            s.preferHighDetailModels = std::atoi(v) != 0;
         else if (key == "mouse_turns_player")
             s.mouseTurnsPlayer = std::atoi(v) != 0;
         else if (key == "free_aim")
@@ -751,6 +753,7 @@ void ps2HostSettingsSave()
         << "motion_blur_strength=" << s.motionBlurStrength << "\n"
 
         << "draw_distance=" << s.drawDistance << "\n"
+        << "prefer_high_detail_models=" << (s.preferHighDetailModels ? 1 : 0) << "\n"
         << "mouse_sensitivity=" << s.mouseSensitivity << "\n"
         << "mouse_invert_y=" << (s.mouseInvertY ? 1 : 0) << "\n"
         << "mouse_turns_player=" << (s.mouseTurnsPlayer ? 1 : 0) << "\n"

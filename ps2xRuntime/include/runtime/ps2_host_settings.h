@@ -131,6 +131,7 @@ struct PS2HostSettings
     // 0.5 is a half-frame shutter, 1.0 a full one.
     float motionBlurStrength = 0.5f;
     float drawDistance = 1.0f;  // multiplier on view / detail distances (1 = original)
+    bool preferHighDetailModels = false;
     float mouseSensitivity = 1.0f;
     bool mouseInvertY = false;
     bool mouseTurnsPlayer = true; // on foot, mouse turns also turn a moving player (no skid stops)

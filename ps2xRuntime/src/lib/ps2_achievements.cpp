@@ -593,15 +593,16 @@ namespace
     std::mutex g_noticeMutex;
     std::string g_noticeHeading, g_noticeBody;
     double g_noticeUntil = 0.0, g_noticeSeconds = 0.0;
-    bool g_noticeNew = false;
+    bool g_noticeNew = false, g_noticeBottomRight = false;
 }
 
-void ps2ShowNotice(const std::string &heading, const std::string &body, double seconds)
+void ps2ShowNotice(const std::string &heading, const std::string &body, double seconds, bool bottomRight)
 {
     std::lock_guard<std::mutex> lock(g_noticeMutex);
     g_noticeHeading = heading;
     g_noticeBody = body;
     g_noticeSeconds = seconds;
+    g_noticeBottomRight = bottomRight;
     g_noticeNew = true; // timed from its first draw (GetTime is the window thread's)
 }
 
@@ -609,6 +610,7 @@ static void drawNotice()
 {
     std::string heading, body;
     double until = 0.0, seconds = 0.0;
+    bool bottomRight = false;
     {
         std::lock_guard<std::mutex> lock(g_noticeMutex);
         if (g_noticeNew)
@@ -620,6 +622,7 @@ static void drawNotice()
         body = g_noticeBody;
         until = g_noticeUntil;
         seconds = g_noticeSeconds;
+        bottomRight = g_noticeBottomRight;
     }
     const double left = until - GetTime();
     if (left <= 0.0 || body.empty())
@@ -628,8 +631,9 @@ static void drawNotice()
     const int headingWidth = MeasureText(heading.c_str(), 18);
     const int bodyWidth = MeasureText(body.c_str(), 24);
     const int boxWidth = std::max(headingWidth, bodyWidth) + 48;
-    const int x = (GetScreenWidth() - boxWidth) / 2;
-    const int y = GetScreenHeight() / 2 - 39;
+    constexpr int margin = 16;
+    const int x = bottomRight ? std::max(0, GetScreenWidth() - boxWidth - margin) : (GetScreenWidth() - boxWidth) / 2;
+    const int y = bottomRight ? GetScreenHeight() - 78 - margin : GetScreenHeight() / 2 - 39;
     DrawRectangleRounded(Rectangle{static_cast<float>(x), static_cast<float>(y), static_cast<float>(boxWidth), 78.0f},
                          0.18f, 6, Color{12, 14, 20, static_cast<unsigned char>(230 * alpha)});
     DrawText(heading.c_str(), x + (boxWidth - headingWidth) / 2, y + 12, 18,

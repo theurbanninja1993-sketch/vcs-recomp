@@ -2377,7 +2377,7 @@ namespace
 
     float vcsDrawDistanceSetting()
     {
-        return std::clamp(ps2HostSettings().drawDistance, 0.5f, 4.0f);
+        return std::clamp(ps2HostSettings().drawDistance, 0.5f, 6.0f);
     }
 
     void vcsMissionRetryFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // below (shared retry)
@@ -2425,6 +2425,93 @@ namespace
         std::memcpy(rdram + kLodMultiplier, &value, sizeof(value));
         g_vcsLodWritten = value;
     }
+
+    // The simple-model selectors serve world visibility and the distance-fade
+    // path. VCS reads a second camera multiplier at 0x6F4CAC. Its native
+    // camera also uses that field, so scale it only inside these leaf calls.
+    template<uint32_t Address, bool Vcs, bool SelectAtomic>
+    struct StoriesWorldLod
+    {
+        static inline PS2Runtime::RecompiledFunction original = nullptr;
+
+        static void selectMostDetailed(uint8_t *rdram, R5900Context *ctx, uint32_t info)
+        {
+            constexpr uint32_t atomicsOffset = Vcs ? 0x28u : 0x24u;
+            constexpr uint32_t countOffset = Vcs ? 0x38u : 0x34u;
+            constexpr uint32_t flagsOffset = countOffset + 2u;
+            const uint32_t selected = getRegU32(ctx, 2);
+            if (selected == 0u || info < 0x00100000u || info > PS2_RAM_SIZE - flagsOffset - 2u)
+                return;
+
+            uint16_t flags = 0;
+            uint32_t atomics = 0;
+            std::memcpy(&flags, rdram + info + flagsOffset, sizeof(flags));
+            std::memcpy(&atomics, rdram + info + atomicsOffset, sizeof(atomics));
+            const uint32_t count = rdram[info + countOffset];
+            const uint32_t split = flags & 3u;
+            const uint32_t first = (flags & 8u) != 0u ? split : 0u;
+            const uint32_t end = first == 0u && split != 0u ? split : count;
+            if (count > 3u || end > count || first + 1u >= end ||
+                atomics < 0x00100000u || atomics > PS2_RAM_SIZE - count * sizeof(uint32_t))
+                return;
+
+            // Keep the original visibility result and model group. Choose the
+            // first available atomic in distance order inside that group.
+            for (uint32_t i = first; i < end; ++i)
+            {
+                uint32_t atomic = 0;
+                std::memcpy(&atomic, rdram + atomics + i * sizeof(atomic), sizeof(atomic));
+                if (atomic == 0u)
+                    continue;
+                if (atomic != selected)
+                {
+                    SET_GPR_U32(ctx, 2, atomic);
+                    static const bool trace = std::getenv("PS2X_WORLD_LOD_TRACE") != nullptr;
+                    static unsigned logged = 0;
+                    if (trace && logged < 8u)
+                    {
+                        ++logged;
+                        std::cerr << "[world-lod] preferred detailed atomic for model info 0x"
+                                  << std::hex << info << std::dec << std::endl;
+                    }
+                }
+                return;
+            }
+        }
+
+        static void run(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t info = getRegU32(ctx, 4);
+            if constexpr (Vcs)
+            {
+                constexpr uint32_t multiplierAddress = 0x006F4CACu;
+                const float scale = vcsDrawDistanceSetting();
+                if (scale != 1.0f)
+                {
+                    float native = 0.0f;
+                    std::memcpy(&native, rdram + multiplierAddress, sizeof(native));
+                    const float scaled = native * scale;
+                    std::memcpy(rdram + multiplierAddress, &scaled, sizeof(scaled));
+                    original(rdram, ctx, runtime);
+                    std::memcpy(rdram + multiplierAddress, &native, sizeof(native));
+                }
+                else
+                    original(rdram, ctx, runtime);
+            }
+            else
+                original(rdram, ctx, runtime);
+
+            if constexpr (SelectAtomic)
+                if (ps2HostSettings().preferHighDetailModels)
+                    selectMostDetailed(rdram, ctx, info);
+        }
+
+        static void install(PS2Runtime &runtime)
+        {
+            if ((original = runtime.lookupFunction(Address)))
+                runtime.replaceFunction(Address, &run);
+        }
+    };
 
     // RwFrameUpdateObjects; CCamera::Process calls it (returning to
     // 0x37AE5C) right after copying TheCamera's matrix into the RenderWare
@@ -2900,6 +2987,10 @@ namespace
             runtime.replaceFunction(0x0018F2D8u, &vcsSetViewWindow);
         if ((g_vcsOrigSetFarClip = runtime.lookupFunction(0x0018F400u)))
             runtime.replaceFunction(0x0018F400u, &vcsSetFarClip);
+        // Keep distance scaling, but use native atomic selection after the VCS driving stalls.
+        StoriesWorldLod<0x003A52F8u, true, false>::install(runtime);
+        StoriesWorldLod<0x003A5380u, true, false>::install(runtime);
+        StoriesWorldLod<0x003A53E0u, true, false>::install(runtime);
         if ((g_vcsOrigLineOfSight = runtime.lookupFunction(0x001908C0u)))
             runtime.replaceFunction(0x001908C0u, &vcsLineOfSightHook);
         runtime.padBackend().setFreeAimProbe(&vcsFreeAimWeapon, runtime.memory().getRDRAM());
@@ -3164,6 +3255,11 @@ namespace ps2_game_overrides
         vcsPublishCamera(rdram, g_vcsViewWindowX, g_vcsViewWindowY);
     }
 
+    bool supportsHighDetailModels()
+    {
+        return g_lcsCamera;
+    }
+
     bool readCamera(const uint8_t *rdram, Ps2CameraState &out)
     {
         if (g_lcsCamera)
@@ -3330,17 +3426,18 @@ namespace
             // vehicle at +0x480 when 0x219D50 says they are in one: read
             // here as a vehicle pointer there), objects 0x471818 with
             // *(0x487AA4); position at entity+0x30.
-            if (g_gpsRouteMarker)
-                return false; // VCS's map target is not mapped yet
+            constexpr uint8_t kPlayerTargetSprite = 0x10u;
+            constexpr uint32_t kBlipTableEnd = 0x280u + 75u * 0x30u;
             uint32_t radar = 0;
             std::memcpy(&radar, rdram + 0x0048F548u, 4);
-            if (radar == 0u || radar >= PS2_RAM_SIZE - 0x1000u)
+            if (radar == 0u || radar > PS2_RAM_SIZE - kBlipTableEnd)
                 return false;
             const uint8_t *v = rdram + radar + 0x280u + static_cast<uint32_t>(i) * 0x30u;
             uint64_t flags = 0;
             std::memcpy(&flags, v + 0x20, 8);
             const uint32_t display = static_cast<uint32_t>(flags >> 5) & 7u;
-            if ((flags & 4u) == 0u || (flags & 1u) != 0u || (display != 2u && display != 3u) || v[0x29] != 0u)
+            const uint8_t sprite = g_gpsRouteMarker ? kPlayerTargetSprite : 0u;
+            if ((flags & 4u) == 0u || (flags & 1u) != 0u || (display != 2u && display != 3u) || v[0x29] != sprite)
                 return false;
             uint32_t type = 0, handle = 0;
             std::memcpy(&type, v + 4, 4);
@@ -3350,7 +3447,7 @@ namespace
                 std::memcpy(out, v + 0x10, 12);
                 return std::isfinite(out[0]) && std::isfinite(out[1]);
             }
-            if (type < 1u || type > 3u)
+            if (g_gpsRouteMarker || type < 1u || type > 3u)
                 return false;
             static const uint32_t kPool[4] = {0, 0x00487A98u, 0x00487A94u, 0x00487AA4u};
             static const uint32_t kGetAt[4] = {0, 0x004717D0u, 0x00471788u, 0x00471818u};
@@ -5408,33 +5505,24 @@ namespace
             }
             return true; // the page: no tab clicks, no Enter-anywhere
         }
-        if (click)
+        int hoveredTab = 0;
+        for (const LcsTabBox &b : kLcsTabs)
+            if (g_lcsCursorX >= b.x0 && g_lcsCursorX < b.x1 && g_lcsCursorY >= b.y0 && g_lcsCursorY < b.y1)
+                hoveredTab = b.tab;
+        const int requestedTab = hoveredTab;
+        if (requestedTab != 0)
         {
-            bool onTab = false;
-            for (const LcsTabBox &b : kLcsTabs)
-                if (g_lcsCursorX >= b.x0 && g_lcsCursorX < b.x1 && g_lcsCursorY >= b.y0 && g_lcsCursorY < b.y1)
-                {
-                    g_lcsTargetTab = b.tab;
-                    onTab = true;
-                }
-            // A click on the page (not the tab bar) enters it, as Enter does:
-            // the map's interactive mode, Game's list, Audio's / Display's rows.
-            if (!onTab && g_lcsCursorY < 370.0f)
-                ps2PadInjectPress(14, 4);
-        }
-        // A clicked tab: selected at once (the game's tab word), then entered
-        // as Enter would (Cross) once the menu shows it.
-        if (g_lcsTargetTab != 0)
-        {
-            if (static_cast<int>(tab) != g_lcsTargetTab)
+            if (static_cast<int>(tab) != requestedTab)
             {
-                const uint32_t want = static_cast<uint32_t>(g_lcsTargetTab);
+                const uint32_t want = static_cast<uint32_t>(requestedTab);
                 std::memcpy(const_cast<uint8_t *>(rdram) + 0x00634610u, &want, 4);
-                g_lcsNextNavMs = lcsNowMs() + 80;
             }
-            else
-                g_lcsTargetTab = 0; // shown; a click on the page enters it
+            else if (click)
+                ps2PadInjectPress(14, 4);
+            return true;
         }
+        if (click && g_lcsCursorY < 370.0f)
+            ps2PadInjectPress(14, 4);
         return true;
     }
     void lcsMapFrame(uint8_t *rdram)
@@ -5476,6 +5564,366 @@ namespace
         s_lastAt = now;
     }
 
+    constexpr uint32_t kVcsMapMenu = 0x0048F3D0u;
+    constexpr uint32_t kVcsMapTargetHandle = 0x24u;
+    std::atomic<int64_t> g_vcsMapDrawnAtMs{0};
+    std::atomic<float> g_vcsMapMouseX{0.0f}, g_vcsMapMouseY{0.0f};
+    std::atomic<float> g_vcsMapWheel{0.0f};
+    std::atomic<uint32_t> g_vcsMapPage{0};
+    std::atomic<bool> g_vcsMapToggleLegend{false};
+    PS2Runtime::RecompiledFunction g_vcsOrigMapUpdate = nullptr;
+    PS2Runtime::RecompiledFunction g_vcsOrigMenuUpdate = nullptr;
+
+    // The native menu manager owns the master page and the current child index.
+    constexpr uint32_t kVcsFrontendManager = 0x00729480u;
+    bool vcsMenuAddress(uint32_t address, uint32_t size)
+    {
+        return address >= 0x00100000u && address <= PS2_RAM_SIZE - size && (address & 3u) == 0;
+    }
+
+    uint32_t vcsMenuPage(const uint8_t *rdram, bool master)
+    {
+        if (master)
+            return vcsRead32(rdram, kVcsFrontendManager);
+        const uint32_t begin = vcsRead32(rdram, kVcsFrontendManager + 4u);
+        const uint32_t end = vcsRead32(rdram, kVcsFrontendManager + 8u);
+        const uint32_t offset = 4u * rdram[kVcsFrontendManager + 0x24u];
+        if (!vcsMenuAddress(begin, offset + 4u) || end <= begin || offset >= end - begin)
+            return 0;
+        return vcsRead32(rdram, begin + offset);
+    }
+
+    bool vcsMenuWantsCapture()
+    {
+        return vcsPauseMenuOpen(g_vcsRdram.load(std::memory_order_acquire)) && !ps2RetryScreenIsOpen();
+    }
+
+    struct VcsMenuPointer
+    {
+        float x = 0.0f, y = 0.0f;
+        bool click = false;
+        int wheel = 0;
+        bool moved = false;
+    };
+    std::mutex g_vcsMenuPointerMutex;
+    VcsMenuPointer g_vcsMenuPointer;
+
+    bool vcsMenuMouseHook(float dx, float dy, bool click)
+    {
+        const uint8_t *rdram = g_vcsRdram.load(std::memory_order_acquire);
+        static float x = 320.0f, y = 224.0f;
+        if (!vcsMenuWantsCapture())
+        {
+            ps2PadSetMenuCursor(false, 0.0f, 0.0f);
+            std::lock_guard lock(g_vcsMenuPointerMutex);
+            g_vcsMenuPointer = {};
+            return false;
+        }
+
+        const bool rightClick = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
+        const float wheel = GetMouseWheelMove();
+        const bool master = vcsRead32(rdram, kVcsFrontendManager + 0x28u) != 0u;
+        const uint32_t mapPage = g_vcsMapPage.load();
+        if (!master && mapPage == vcsMenuPage(rdram, false) && mapPage != 0u &&
+            lcsNowMs() - g_vcsMapDrawnAtMs.load() < 150)
+        {
+            ps2PadSetMenuCursor(false, 0.0f, 0.0f);
+            // The input hook emits 448-line units. VCS uses a 272-line display.
+            constexpr float kMapUnits = 272.0f / 448.0f;
+            g_vcsMapMouseX.fetch_add(dx * kMapUnits);
+            g_vcsMapMouseY.fetch_add(dy * kMapUnits);
+            g_vcsMapWheel.fetch_add(wheel);
+            if (rightClick)
+                g_vcsMapToggleLegend.store(true);
+            if (click)
+                ps2PadInjectPress(15, 4); // native Target On/Off
+            return true;
+        }
+
+        x = std::clamp(x + dx, 0.0f, 639.0f);
+        y = std::clamp(y + dy, 0.0f, 447.0f);
+        ps2PadSetMenuCursor(true, x, y);
+        if (rightClick || (click && x < 100.0f && y >= 374.0f && y < 408.0f))
+        {
+            ps2PadInjectPress(12, 4); // native Back
+            return true;
+        }
+        if (dx != 0.0f || dy != 0.0f || click || wheel != 0.0f)
+        {
+            std::lock_guard lock(g_vcsMenuPointerMutex);
+            g_vcsMenuPointer.x = x * (480.0f / 640.0f);
+            g_vcsMenuPointer.y = y * (272.0f / 448.0f);
+            g_vcsMenuPointer.moved = true;
+            g_vcsMenuPointer.click |= click;
+            if (wheel != 0.0f)
+                g_vcsMenuPointer.wheel = wheel > 0.0f ? 1 : -1;
+        }
+        return true;
+    }
+
+    enum class VcsMenuTrigger : uint32_t { Left, Right, Up, Down, Select, Back, Highlight };
+
+    bool vcsMenuHasAction(const uint8_t *rdram, uint32_t item, VcsMenuTrigger trigger)
+    {
+        // The native item keeps one action vector per trigger at +0x6C.
+        const uint32_t actions = item + 0x6Cu + 16u * static_cast<uint32_t>(trigger);
+        return vcsRead32(rdram, actions + 4u) > vcsRead32(rdram, actions);
+    }
+
+    uint32_t vcsMenuItemAt(const uint8_t *rdram, uint32_t page, bool master, float x, float y)
+    {
+        if (!vcsMenuAddress(page, 0x40u))
+            return 0;
+        const uint32_t begin = vcsRead32(rdram, page + 0x2Cu);
+        const uint32_t end = vcsRead32(rdram, page + 0x30u);
+        if (end <= begin || end - begin > 256u || (end - begin) % 4u != 0u ||
+            !vcsMenuAddress(begin, end - begin))
+            return 0;
+        uint32_t match = 0;
+        float bestDistance = 100.0f;
+        for (uint32_t entry = begin; entry < end; entry += 4u)
+        {
+            const uint32_t item = vcsRead32(rdram, entry);
+            if (!vcsMenuAddress(item, 0xD4u) || vcsRead32(rdram, item + 0x24u) == 0u)
+                continue;
+            const bool selectable = vcsMenuHasAction(rdram, item, VcsMenuTrigger::Select);
+            const bool adjusts = vcsMenuHasAction(rdram, item, VcsMenuTrigger::Left) ||
+                                 vcsMenuHasAction(rdram, item, VcsMenuTrigger::Right);
+            const bool hasHighlight = vcsMenuHasAction(rdram, item, VcsMenuTrigger::Highlight);
+            if (!selectable && !adjusts && !hasHighlight)
+                continue;
+            const float left = static_cast<float>(static_cast<int32_t>(vcsRead32(rdram, item + 0x10u)));
+            const float top = static_cast<float>(static_cast<int32_t>(vcsRead32(rdram, item + 0x14u)));
+            const float width = static_cast<float>(vcsRead32(rdram, item + 0x18u));
+            // Tab rectangles in the original layout overlap. Use their text
+            // positions. Setting labels extend to the left of their values.
+            const bool slot = !master && hasHighlight && left < 100.0f && width >= 300.0f;
+            const float x0 = master ? left - 3.0f : adjusts ? left - 150.0f : left;
+            const float x1 = master ? left + (left == 146.0f ? 69.0f : 51.0f) : left + width;
+            const float centerY = slot ? top + 8.0f : top + 7.0f;
+            const float toleranceY = slot ? 9.0f : 10.0f;
+            const float distance = std::fabs(y - centerY);
+            if (x >= x0 && x <= x1 && distance <= toleranceY && distance < bestDistance)
+            {
+                match = item;
+                bestDistance = distance;
+            }
+        }
+        return match;
+    }
+
+    void vcsMenuTrigger(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp,
+                        uint32_t item, VcsMenuTrigger event)
+    {
+        if (!vcsMenuAddress(item, 0xD4u) || !vcsMenuHasAction(rdram, item, event))
+            return;
+        const uint32_t vtable = vcsRead32(rdram, item + 0x28u);
+        if (vcsMenuAddress(vtable, 0x40u))
+            lcsCallGuest(rdram, ctx, runtime, vcsRead32(rdram, vtable + 0x3Cu), sp,
+                         {item, static_cast<uint32_t>(event)});
+    }
+
+    bool vcsMenuHighlight(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp,
+                          uint32_t page, uint32_t item)
+    {
+        if (vcsRead32(rdram, page + 0x3Cu) == item)
+            return true;
+        // The item's first member is its native name object (no allocation).
+        if (lcsCallGuest(rdram, ctx, runtime, 0x003CE1F8u, sp, {page, item}) == 0u)
+            return false;
+        vcsMenuTrigger(rdram, ctx, runtime, sp, item, VcsMenuTrigger::Highlight);
+        return true;
+    }
+
+    void vcsMenuUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        VcsMenuPointer pointer;
+        {
+            std::lock_guard lock(g_vcsMenuPointerMutex);
+            pointer = std::exchange(g_vcsMenuPointer, {});
+        }
+        // Let native pad navigation finish before processing a mouse action.
+        const uint32_t manager = getRegU32(ctx, 4);
+        const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
+        g_vcsOrigMenuUpdate(rdram, ctx, runtime);
+        if (!pointer.moved || manager != kVcsFrontendManager || !vcsPauseMenuOpen(rdram) ||
+            ps2RetryScreenIsOpen() || vcsRead32(rdram, manager + 0x68u) != 0u)
+            return;
+
+        const bool master = vcsRead32(rdram, manager + 0x28u) != 0u;
+        uint32_t page = vcsMenuPage(rdram, master);
+        if (!vcsMenuAddress(page, 0x40u))
+            return;
+
+        uint32_t item = vcsMenuItemAt(rdram, page, master, pointer.x, pointer.y);
+        if (master)
+        {
+            if (item != 0u)
+            {
+                if (!vcsMenuHighlight(rdram, ctx, runtime, sp, page, item))
+                    return;
+                const uint32_t activePage = vcsMenuPage(rdram, false);
+                if (!pointer.click || vcsRead32(rdram, manager + 0x28u) != 0u || activePage == page)
+                    return;
+                uint32_t pageItem = vcsMenuItemAt(rdram, activePage, false, pointer.x, pointer.y);
+                if (pageItem != 0u)
+                {
+                    if (vcsMenuHighlight(rdram, ctx, runtime, sp, activePage, pageItem))
+                        vcsMenuTrigger(rdram, ctx, runtime, sp, pageItem, VcsMenuTrigger::Select);
+                }
+                else
+                    vcsMenuTrigger(rdram, ctx, runtime, sp, item, VcsMenuTrigger::Select);
+                return;
+            }
+            if (pointer.y >= 219.0f || !pointer.click)
+                return;
+            const uint32_t activePage = vcsMenuPage(rdram, false);
+            item = vcsMenuItemAt(rdram, activePage, false, pointer.x, pointer.y);
+            vcsMenuTrigger(rdram, ctx, runtime, sp, vcsRead32(rdram, page + 0x3Cu), VcsMenuTrigger::Select);
+            if (item == 0u || vcsRead32(rdram, manager + 0x28u) != 0u || activePage != vcsMenuPage(rdram, false))
+                return;
+            page = activePage;
+        }
+
+        if (item == 0u || !vcsMenuHighlight(rdram, ctx, runtime, sp, page, item))
+            return;
+        if (pointer.click)
+        {
+            const auto event = vcsMenuHasAction(rdram, item, VcsMenuTrigger::Select) ?
+                VcsMenuTrigger::Select : VcsMenuTrigger::Right;
+            vcsMenuTrigger(rdram, ctx, runtime, sp, item, event);
+        }
+        else if (pointer.wheel != 0)
+        {
+            const auto event = pointer.wheel > 0 ? VcsMenuTrigger::Right : VcsMenuTrigger::Left;
+            vcsMenuTrigger(rdram, ctx, runtime, sp, item, event);
+        }
+    }
+
+    void vcsMapUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        struct MapView
+        {
+            float originX, originY;
+            uint32_t entryTime;
+            float scale, cursorX, cursorY, panStep, zoomStep, minScale, maxScale;
+        };
+        static_assert(sizeof(MapView) == 0x28);
+        constexpr uint32_t kViewOffset = 0xE4u;
+        const uint32_t page = getRegU32(ctx, 4);
+        const int64_t now = lcsNowMs();
+        const int64_t last = g_vcsMapDrawnAtMs.exchange(vcsPauseMenuOpen(rdram) ? now : 0);
+        const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
+        const bool focused = vcsPauseMenuOpen(rdram) && page >= 0x00100000u &&
+                             page <= PS2_RAM_SIZE - kViewOffset - sizeof(MapView) &&
+                             lcsCallGuest(rdram, ctx, runtime, 0x004109A0u, sp, {page}) != 0u;
+        // 0x4109A0 identifies the focused page through its selected item.
+        if (focused)
+            g_vcsMapPage.store(vcsMenuPage(rdram, false));
+        const float dx = g_vcsMapMouseX.exchange(0.0f), dy = g_vcsMapMouseY.exchange(0.0f);
+        const float wheel = g_vcsMapWheel.exchange(0.0f);
+        const bool toggleLegend = g_vcsMapToggleLegend.exchange(false);
+        static float zoomGoal = 0.0f;
+        static float lastScale = 0.0f;
+        if (!focused || now - last >= 150)
+            zoomGoal = 0.0f;
+        if (focused)
+        {
+            if (toggleLegend)
+            {
+                const uint32_t menu = vcsRead32(rdram, kVcsMapMenu);
+                if (menu >= 0x00100000u && menu <= PS2_RAM_SIZE - 0x1Cu)
+                {
+                    const uint32_t legend = vcsRead32(rdram, menu + 0x14u) ^ 1u;
+                    constexpr uint32_t clearHelp = 0u;
+                    std::memcpy(rdram + menu + 0x14u, &legend, 4);
+                    std::memcpy(rdram + menu + 0x18u, &clearHelp, 4);
+                }
+            }
+            MapView view{};
+            std::memcpy(&view, rdram + page + kViewOffset, sizeof(view));
+            const float halfWidth = static_cast<float>(vcsRead32(rdram, page + 0x18u)) * 0.5f;
+            const float halfHeight = static_cast<float>(vcsRead32(rdram, page + 0x1Cu)) * 0.5f;
+            // Let the native opening animation finish before applying input.
+            const uint32_t gameTime = vcsRead32(rdram, 0x00488280u);
+            if ((view.entryTime == 0u || gameTime - view.entryTime >= 1200u) && std::isfinite(view.scale) && view.minScale > 0.0f &&
+                view.minScale <= view.maxScale && view.scale >= view.minScale && view.scale <= view.maxScale &&
+                halfWidth > 24.0f && halfHeight > 24.0f)
+            {
+                if (std::isfinite(dx) && std::isfinite(dy))
+                {
+                    view.cursorX = std::clamp(view.cursorX + dx, 16.0f - halfWidth, halfWidth - 16.0f);
+                    view.cursorY = std::clamp(view.cursorY + dy, 16.0f - halfHeight, halfHeight - 16.0f);
+                }
+                if (view.scale != lastScale || zoomGoal == 0.0f)
+                    zoomGoal = view.scale;
+                if (std::isfinite(wheel) && wheel != 0.0f)
+                    zoomGoal = std::clamp(zoomGoal * std::pow(1.15f, std::clamp(wheel, -8.0f, 8.0f)),
+                                          view.minScale, view.maxScale);
+                const float dt = static_cast<float>(std::clamp<int64_t>(now - last, 1, 50)) * 0.001f;
+                const float next = std::fabs(zoomGoal - view.scale) < 0.15f ? zoomGoal :
+                                   std::lerp(view.scale, zoomGoal, 1.0f - std::exp(-18.0f * dt));
+                const float anchorX = halfWidth + view.cursorX;
+                const float anchorY = halfHeight + view.cursorY;
+                const float ratio = next / view.scale;
+                view.originX = anchorX + (view.originX - anchorX) * ratio;
+                view.originY = anchorY + (view.originY - anchorY) * ratio;
+                view.scale = next;
+                // Near an edge, pan the map underneath the stationary crosshair.
+                const auto edge = [](float cursor, float half)
+                {
+                    return std::copysign(std::clamp((std::fabs(cursor) - (half - 36.0f)) / 20.0f, 0.0f, 1.0f), cursor);
+                };
+                view.originX = std::clamp(view.originX - edge(view.cursorX, halfWidth) * 180.0f * dt,
+                                          anchorX - next, anchorX + next);
+                view.originY = std::clamp(view.originY - edge(view.cursorY, halfHeight) * 180.0f * dt,
+                                          anchorY - next, anchorY + next);
+                std::memcpy(rdram + page + kViewOffset, &view, sizeof(view));
+                lastScale = next;
+            }
+        }
+        g_vcsOrigMapUpdate(rdram, ctx, runtime);
+    }
+
+    void vcsClearReachedMapTarget(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t radar)
+    {
+        if (!ps2HostSettings().mapTargetAutoClear || vcsPauseMenuOpen(rdram) || vcsInCutscene(rdram) ||
+            radar != vcsRead32(rdram, 0x0048F548u) || radar < 0x00100000u || radar > PS2_RAM_SIZE - 0x1090u)
+            return;
+        const uint32_t menu = vcsRead32(rdram, kVcsMapMenu);
+        if (menu < 0x00100000u || menu > PS2_RAM_SIZE - 0x28u)
+            return;
+        const uint32_t handle = vcsRead32(rdram, menu + kVcsMapTargetHandle);
+        const uint32_t index = handle & 0xFFFFu;
+        if (handle == 0u || index >= 75u)
+            return;
+        const uint32_t blip = radar + 0x280u + index * 0x30u;
+        uint16_t generation;
+        std::memcpy(&generation, rdram + blip + 0x2Au, sizeof(generation));
+        if (generation != handle >> 16 || rdram[blip + 0x29u] != 0x10u ||
+            (rdram[blip + 0x20u] & 5u) != 4u || vcsRead32(rdram, blip + 4u) != 4u)
+            return;
+        if (vcsPlayerPed(rdram) == 0u)
+            return;
+        const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
+        // Native player entity: the occupied vehicle, or the ped on foot.
+        const uint32_t playerEntity = lcsCallGuest(rdram, ctx, runtime, 0x0024A350u, sp, {});
+        if (playerEntity < 0x00100000u || playerEntity > PS2_RAM_SIZE - 0x38u)
+            return;
+        float player[2], target[2];
+        std::memcpy(player, rdram + playerEntity + 0x30u, sizeof(player));
+        std::memcpy(target, rdram + blip + 0x10u, sizeof(target));
+        if (!(std::hypot(player[0] - target[0], player[1] - target[1]) < 15.0f))
+            return;
+        lcsCallGuest(rdram, ctx, runtime, 0x001153B0u, sp, {radar, handle});
+        if ((rdram[blip + 0x20u] & 4u) == 0u)
+        {
+            const uint32_t cleared = 0u;
+            std::memcpy(rdram + menu + kVcsMapTargetHandle, &cleared, sizeof(cleared));
+            std::cerr << "[gps] VCS map target reached: cleared" << std::endl;
+        }
+    }
+
     // Both routes each radar frame, merged into one overlay: the mission line
     // (its colour) and the map-target line (points2, color2); the host draws
     // them side by side where they share the road.
@@ -5492,7 +5940,9 @@ namespace
                           << std::dec << std::endl;
         }
         g_lcsOrigRadarDraw(rdram, ctx, runtime);
-        if (!g_gps->vcs && rdram[0x00634760u] != 0u)
+        if (g_gps->vcs)
+            vcsClearReachedMapTarget(rdram, ctx, runtime, radarObj);
+        else if (rdram[0x00634760u] != 0u)
             lcsMapFrame(rdram);
         // The map target clears itself on arrival (newer GTAs): the pause
         // map's own clear - while "a target is placed" ($gp+0x1CD8 =
@@ -7001,7 +7451,7 @@ namespace
         }
     }
 
-    void lcsRenameAutosaveFile()
+    bool lcsRenameAutosaveFile()
     {
         const std::filesystem::path dir = PS2Runtime::getIoPaths().mcRoot / "BASLUS-21423GTA30001";
         std::error_code ec;
@@ -7013,11 +7463,12 @@ namespace
                 written = e.path();
         }
         if (written.empty())
-            return;
+            return false;
         std::filesystem::remove(dir / "1: Autosave", ec);
         std::filesystem::rename(written, dir / "1: Autosave", ec);
         std::cerr << "[autosave] saved to slot 1 (" << written.filename().string() << " -> 1: Autosave)"
                   << (ec ? " rename failed" : "") << std::endl;
+        return !ec;
     }
 
     // Before the first autosave: a player's own save already in slot 1 (any
@@ -7157,6 +7608,9 @@ namespace
     }
 
     // Mission retry, shared by the games: their addresses (RetryGame).
+    uint64_t g_vcsRetrySaveMenuTick = 0;
+    unsigned g_vcsRetryPassSerial = 0;
+
     struct RetryGame
     {
         uint32_t scriptSpacePtr;    // the pointer to the script variables
@@ -7231,6 +7685,21 @@ namespace
             {
                 s_seenPed = ped;
                 s_pedSince = tick;
+            }
+            static unsigned s_lastPassSerial = 0;
+            const bool vcs = g.playerPed == &vcsPlayerPed;
+            const bool passed = vcs && s_lastPassSerial != g_vcsRetryPassSerial;
+            if (vcs)
+                s_lastPassSerial = g_vcsRetryPassSerial;
+            const bool saveMenu = vcs && g_vcsRetrySaveMenuTick != 0u &&
+                                  tick - g_vcsRetrySaveMenuTick <= 1u;
+            if (passed || saveMenu)
+            {
+                if (s_haveMarker)
+                    std::cerr << "[retry] discarded marker after " << (passed ? "mission pass" : "save menu activity") << std::endl;
+                s_haveMarker = false;
+                s_promptAt = 0;
+                s_wasOn = on;
             }
             if (on != 0u && s_wasOn == 0u && ped != 0u && tick - s_pedSince < 600u)
             {
@@ -7558,11 +8027,16 @@ namespace
     constexpr uint32_t kVcsSaveName = 0x003ADFF8u;
     constexpr uint32_t kVcsSaveClock = 0x0024D5B8u;
     constexpr uint32_t kVcsResumeFlagOffset = 0x10u;
+    constexpr uint32_t kVcsLoadScriptGlobals = 0x0025A348u;
+    constexpr uint32_t kVcsSpawnPositionOffset = 0x2B8u;
+    constexpr uint32_t kVcsRecordedPositionOffset = 0xAA4u;
     constexpr uint32_t kVcsRegisterMissionPassed = 0x00184D18u;
     constexpr uintmax_t kVcsSaveSize = 98304u;
     enum class VcsSaveStage { Idle, Prepared, Writing };
     VcsSaveStage g_vcsSaveStage = VcsSaveStage::Idle;
     PS2Runtime::RecompiledFunction g_vcsOriginalSave = nullptr;
+    PS2Runtime::RecompiledFunction g_vcsOriginalPrepareSave = nullptr;
+    PS2Runtime::RecompiledFunction g_vcsOriginalLoadScriptGlobals = nullptr;
     PS2Runtime::RecompiledFunction g_vcsOriginalSaveName = nullptr;
     PS2Runtime::RecompiledFunction g_vcsOriginalSaveClock = nullptr;
     PS2Runtime::RecompiledFunction g_vcsOriginalMissionPassed = nullptr;
@@ -7683,8 +8157,19 @@ namespace
         g_vcsOriginalSave(rdram, ctx, runtime);
     }
 
+    void vcsPrepareSaveCard(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // The save/load UI polls the card while its script holds the
+        // mission flag. The autosave tail calls the original directly.
+        const uint32_t caller = getRegU32(ctx, 31);
+        if (caller >= 0x001074A8u && caller < 0x00108DC0u)
+            g_vcsRetrySaveMenuTick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+        g_vcsOriginalPrepareSave(rdram, ctx, runtime);
+    }
+
     void vcsAutosaveMissionPassed(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        ++g_vcsRetryPassSerial;
         // This script opcode records the mission name and increments the
         // pass counter. The load path restores those fields separately.
         if (g_vcsAutosaveAvailable && ps2HostSettings().autosave)
@@ -7696,14 +8181,49 @@ namespace
         g_vcsOriginalMissionPassed(rdram, ctx, runtime);
     }
 
+    void vcsLoadAutosavePosition(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        constexpr uint32_t kScriptHeaderBytes = 12u;
+        constexpr uint32_t kScriptTag = 0x00524353u; // SCR
+        const uint32_t block = getRegU32(ctx, 4);
+        if (getRegU32(ctx, 31) == 0x003ADC10u && block >= 0x00100000u &&
+            block <= PS2_RAM_SIZE - kScriptHeaderBytes && vcsRead32(rdram, block) == kScriptTag &&
+            ps2_stubs::memoryCardLastRead().ends_with("/BASLUS-21590GTA40001/1 Autosave"))
+        {
+            const uint32_t globals = block + kScriptHeaderBytes;
+            const uint32_t size = vcsRead32(rdram, block + 8u);
+            std::array<float, 3> position{};
+            if (size >= kVcsRecordedPositionOffset + sizeof(position) && size <= PS2_RAM_SIZE - globals)
+            {
+                std::memcpy(position.data(), rdram + globals + kVcsRecordedPositionOffset, sizeof(position));
+                if (position != std::array<float, 3>{} &&
+                    std::all_of(position.begin(), position.end(), [](float v) { return std::isfinite(v); }))
+                {
+                    // The save has passed its checksum check. Correct the
+                    // in-memory spawn before the script loader can yield.
+                    std::memcpy(rdram + globals + kVcsSpawnPositionOffset, position.data(), sizeof(position));
+                    std::cerr << "[vcs:autosave] loading at " << position[0] << ", " << position[1] << ", " << position[2]
+                              << std::endl;
+                }
+            }
+        }
+        g_vcsOriginalLoadScriptGlobals(rdram, ctx, runtime);
+    }
+
     void vcsInstallAutosave(PS2Runtime &runtime)
     {
+        g_vcsOriginalLoadScriptGlobals = runtime.lookupFunction(kVcsLoadScriptGlobals);
+        if (g_vcsOriginalLoadScriptGlobals)
+            runtime.replaceFunction(kVcsLoadScriptGlobals, &vcsLoadAutosavePosition);
         g_vcsOriginalSave = runtime.lookupFunction(kVcsWriteSave);
+        g_vcsOriginalPrepareSave = runtime.lookupFunction(kVcsPrepareSave);
+        if (g_vcsOriginalPrepareSave)
+            runtime.replaceFunction(kVcsPrepareSave, &vcsPrepareSaveCard);
         g_vcsOriginalSaveName = runtime.lookupFunction(kVcsSaveName);
         g_vcsOriginalSaveClock = runtime.lookupFunction(kVcsSaveClock);
         g_vcsOriginalMissionPassed = runtime.lookupFunction(kVcsRegisterMissionPassed);
         g_vcsAutosaveAvailable = g_vcsOriginalSave && g_vcsOriginalSaveName && g_vcsOriginalSaveClock &&
-                                 g_vcsOriginalMissionPassed && runtime.lookupFunction(kVcsPrepareSave) &&
+                                 g_vcsOriginalMissionPassed && g_vcsOriginalPrepareSave &&
                                  runtime.replaceFunction(kVcsWriteSave, &vcsSaveWithSlotGuard) &&
                                  runtime.replaceFunction(kVcsSaveName, &vcsAutosaveName) &&
                                  runtime.replaceFunction(kVcsSaveClock, &vcsAutosaveClock) &&
@@ -7742,7 +8262,7 @@ namespace
             std::cerr << "[vcs:autosave] " << (saved ? "saved slot 1" : "save failed") << " at "
                       << unsigned(rdram[0x004CD148u]) << ":" << unsigned(rdram[0x004CD149u]) << std::endl;
             if (saved)
-                ps2ShowNotice("AUTOSAVE", "Saved to slot 1.");
+                ps2ShowNotice("AUTOSAVE", "Saved to slot 1.", 5.0, true);
             return;
         }
 
@@ -7817,7 +8337,7 @@ namespace
         ctx->pc = kVcsPrepareSave;
         std::cerr << "[vcs:autosave] vsync " << tick << ": preparing slot 1 outdoors at "
                   << unsigned(rdram[0x004CD148u]) << ":" << unsigned(rdram[0x004CD149u]) << std::endl;
-        runtime->lookupFunction(kVcsPrepareSave)(rdram, ctx, runtime);
+        g_vcsOriginalPrepareSave(rdram, ctx, runtime);
     }
 
     void lcsAutosaveFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -7867,7 +8387,8 @@ namespace
                 {
                     g_lcsAutosaveRenamePending = false;
                     s_lastSize = 0;
-                    lcsRenameAutosaveFile();
+                    if (lcsRenameAutosaveFile())
+                        ps2ShowNotice("AUTOSAVE", "Saved to slot 1.", 5.0, true);
                     g_lcsAutosaveSaving.store(false);
                     // The "saving" flag set before the save: the menu clears it
                     // right after (0x339714); it was left set here.
@@ -8223,7 +8744,7 @@ namespace
 
     float lcsDrawDistanceSetting()
     {
-        return std::clamp(ps2HostSettings().drawDistance, 0.5f, 4.0f);
+        return std::clamp(ps2HostSettings().drawDistance, 0.5f, 6.0f);
     }
 
     // Perf recording (PS2X_PERF_LOG or F2 > Debug): each game frame that took
@@ -8589,6 +9110,8 @@ namespace
         // Draw distance and the per-frame radio work (see lcsSetFarClip).
         if ((g_lcsOrigSetFarClip = runtime.lookupFunction(0x001006A0u)))
             runtime.replaceFunction(0x001006A0u, &lcsSetFarClip);
+        StoriesWorldLod<0x002E9258u, false, true>::install(runtime);
+        StoriesWorldLod<0x002E9340u, false, true>::install(runtime);
         // Mouse-look port probe: identify the callers of candidate engine hooks.
         lcsInstallCallerTrace(runtime);
         // Alloc/InitIopHeap already use HLE bindings in the active LCS config.
@@ -8628,6 +9151,19 @@ namespace
     void gpsInstallHooks(PS2Runtime &runtime, bool vcs)
     {
         g_gps = vcs ? &kGpsVcs : &kGpsLcs;
+        if (vcs)
+        {
+            const auto map = runtime.lookupFunction(0x0026BE00u);
+            if (map != &vcsMapUpdate)
+                g_vcsOrigMapUpdate = map;
+            const auto menu = runtime.lookupFunction(0x003B5138u);
+            if (menu != &vcsMenuUpdate)
+                g_vcsOrigMenuUpdate = menu;
+            if (g_vcsOrigMapUpdate && g_vcsOrigMenuUpdate &&
+                runtime.replaceFunction(0x0026BE00u, &vcsMapUpdate) &&
+                runtime.replaceFunction(0x003B5138u, &vcsMenuUpdate))
+                ps2SetMapMouseHook(&vcsMenuMouseHook, &vcsMenuWantsCapture);
+        }
         const uint32_t radarDraw = vcs ? 0x00113418u : 0x00117C08u, hudDraw = vcs ? 0x00321500u : 0x0023F438u;
         const auto draw = runtime.lookupFunction(radarDraw);
         if (draw != &lcsRadarDrawGps)
