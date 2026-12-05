@@ -139,3 +139,33 @@ work.
   - 5 copies: plain, mirrored, format and overlapping;
   - 5 CLUT loads: CT32/CT16/CT16S, CSM1/CSM2, 4- and 8-bit.
 - Result on the RX 9070 XT (RADV), with validation on: `[vk] memory: 23 transfers and CLUT loads match the CPU renderer`. The OpenGL renderer's run was unaffected.
+
+### Progress: 2.4 (2026-12-05)
+
+- `gsvk::GsDraw` (`vk_draw.{h,cpp}`) adds the draw path on Vulkan:
+  - render targets: RGBA8 colour and D32F depth images at the internal scale, kept in `GENERAL` layout;
+  - `loadColor` / `loadDepth`, which copy local memory into a target;
+  - the `resolve` compute pass, which writes a target back to local memory;
+  - the draw program, using the GL vertex layout, dual-source blending (`ONE`, `SRC1_COLOR`; add, subtract or reverse subtract) and depth NEVER / ALWAYS / GEQUAL / GREATER;
+  - one pipeline per fixed-function state, rendered with dynamic rendering.
+- A draw that reads its own target (DATE, or blending with the destination alpha) samples a copy taken just before the draw. GL instead samples the target after a texture barrier; both read the same values.
+- `describeDraw` and `appendPrimitive` mirror the GL renderer's `applyDrawState` and `appendPrimitiveTo`, minus the target bookkeeping. Keep them in step until the backend shares one copy.
+- The device now also needs `dynamicRendering`, `dualSrcBlend` and `fragmentStoresAndAtomics`.
+- Generator fix: glslang's `--shift-texture-binding` does not move combined samplers that already have an explicit binding. `to_vulkan` now renumbers them to 16 + the GL unit (the draw program's `u_target` 17, `u_rtTex` 19, `u_replTex` 20; resolve's `u_source` 16).
+- `drawTest` (runs with `PS2X_VK_PROBE=1`) draws 15 GS states with Vulkan, with the headless OpenGL renderer (`GSGpuBackend`) and with the CPU renderer, all from the same memory, then compares the frame, the Z buffer and the rest of memory. The states:
+  - flat and Gouraud triangles, sprites;
+  - alpha blending, subtract with FIX, blending with the destination alpha;
+  - a T8 texture through the CLUT, a perspective bilinear CT32 texture;
+  - depth test and write, interpolated Z;
+  - alpha test, fog, frame mask, DATE, XY offset and FBA.
+- Result on the RX 9070 XT (RADV), with validation on: **15/15 identical to OpenGL** (every byte of memory). 4/15 are also identical to the CPU renderer. The rest differ from the CPU in the same places for both GPU renderers, so they come from the GL renderer's existing design, not from the port:
+  - off by 1–2 in places, from float interpolation of colour, Z and fog;
+  - pixels that flip at the alpha-test edge;
+  - destination-alpha blending when Ad > 128 (the shader takes |1 - Ad/128| and clamps the destination factor at 1);
+  - a few texel edges on a scaled sprite.
+- Next, 2.5: the Vulkan backend proper (`GSRasterBackend`):
+  - target tracking as in the GL renderer: dirty and stale rows, aliasing, render-target textures;
+  - batching work into a per-frame command buffer instead of a wait per pass;
+  - readback presentation (plan item 4);
+  - `renderer=vulkan` in the settings;
+  - then GS-capture replays and game runs compared with OpenGL.

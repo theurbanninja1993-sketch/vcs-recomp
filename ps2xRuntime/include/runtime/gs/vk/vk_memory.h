@@ -31,6 +31,10 @@ namespace gsvk
         GsMemory &operator=(const GsMemory &) = delete;
 
         bool ok() const { return m_ok; }
+        // The storage buffers, for the draw passes (bindings 8, 9, 10).
+        VkBuffer vram() const { return m_vram.buffer; }
+        VkBuffer swizzle() const { return m_swizzle.buffer; }
+        VkBuffer clutPool() const { return m_clut.buffer; }
         const std::string &error() const { return m_error; }
 
         // Whole-memory access, for setup and checks.

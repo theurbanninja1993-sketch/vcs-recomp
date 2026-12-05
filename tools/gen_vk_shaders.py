@@ -9,7 +9,8 @@ glslangValidator in its relaxed Vulkan mode (-R: loose uniforms are gathered
 into a default uniform block at binding 7, so the GL source
 compiles unchanged). OpenGL
 numbers buffers, uniform blocks and textures separately; Vulkan has one
-numbering per set, so the kinds are shifted apart:
+numbering per set, so the kinds are moved apart (buffers by glslang's
+--shift-*-binding, samplers by to_vulkan, which glslang's shift misses):
 
     uniform blocks  0..7     (the relaxed default block takes the next free)
     storage buffers 8..15    (GL SSBO binding n -> 8 + n)
@@ -77,6 +78,10 @@ def to_vulkan(source):
     # is bound with glBindTextureUnit(0, ...)); Vulkan needs it spelled out.
     source = re.sub(r"(?m)^(\s*)uniform\s+(sampler\w+)\s+(\w+)\s*;",
                     r"\1layout(binding = 0) uniform \2 \3;", source)
+    # glslang's --shift-texture-binding leaves combined image samplers with
+    # an explicit binding where they are: move them to 16 + GL unit here.
+    source = re.sub(r"layout\(binding\s*=\s*(\d+)\)(\s*uniform\s+sampler)",
+                    lambda m: f"layout(binding = {TEXTURE_BASE + int(m.group(1))}){m.group(2)}", source)
     source = re.sub(r"\bgl_InstanceID\b", "gl_InstanceIndex", source)
     return source
 
@@ -90,8 +95,6 @@ def compile_stage(stage, source, workdir, name):
         "glslangValidator", "-V", "-R", "--target-env", "vulkan1.2", "-S", stage,
         "--shift-ubo-binding", str(UBO_BASE),
         "--shift-ssbo-binding", str(SSBO_BASE),
-        "--shift-texture-binding", str(TEXTURE_BASE),
-        "--shift-sampler-binding", str(TEXTURE_BASE),
         # Loose GL uniforms (u_alphaPass, u_buffer, ...) are gathered into one
         # uniform block at binding 7 (this glslang lacks --set-block-backing,
         # which would make them push constants).

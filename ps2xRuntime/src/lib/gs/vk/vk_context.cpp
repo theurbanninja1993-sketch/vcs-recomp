@@ -1,4 +1,5 @@
 #include "runtime/gs/vk/vk_context.h"
+#include "runtime/gs/vk/vk_draw.h"
 #include "runtime/gs/vk/vk_memory.h"
 
 #include <cstdlib>
@@ -210,6 +211,9 @@ namespace gsvk
 
             VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
             VkPhysicalDeviceSynchronization2Features sync2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
+            VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
+            sync2.pNext = &dynamicRendering;
             f12.pNext = &sync2;
             VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             features.pNext = &f12;
@@ -225,11 +229,13 @@ namespace gsvk
                     (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
                     family = static_cast<int>(q);
 
+            // The draw program blends with a second fragment output (dual
+            // source), and passes render without render pass objects.
             const bool usable = props.apiVersion >= kMinApi && f12.timelineSemaphore && sync2.synchronization2 &&
-                                family >= 0;
+                                dynamicRendering.dynamicRendering && features.features.dualSrcBlend && family >= 0;
             std::cerr << "[vk] device " << i << ": " << props.deviceName << " (Vulkan "
                       << VK_API_VERSION_MAJOR(props.apiVersion) << "." << VK_API_VERSION_MINOR(props.apiVersion)
-                      << ")" << (usable ? "" : " - not usable (needs 1.2, timeline semaphores, synchronization2)")
+                      << ")" << (usable ? "" : " - not usable (needs 1.2, timeline semaphores, synchronization2, dynamic rendering, dual-source blending)")
                       << std::endl;
             if (!usable)
                 continue;
@@ -260,6 +266,9 @@ namespace gsvk
         f12.timelineSemaphore = VK_TRUE;
         VkPhysicalDeviceSynchronization2Features sync2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
         sync2.synchronization2 = VK_TRUE;
+        VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
+        dynamicRendering.dynamicRendering = VK_TRUE;
+        sync2.pNext = &dynamicRendering;
         f12.pNext = &sync2;
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         features.pNext = &f12;
@@ -271,12 +280,20 @@ namespace gsvk
             vkGetPhysicalDeviceFeatures(m_physical, &supported);
             m_float64 = supported.shaderFloat64 == VK_TRUE;
             features.features.shaderFloat64 = supported.shaderFloat64;
+            features.features.dualSrcBlend = VK_TRUE;
+            // The shared VRAM declaration is writable (the transfer programs
+            // write it), so the fragment programs that only read it still
+            // need this.
+            features.features.fragmentStoresAndAtomics = supported.fragmentStoresAndAtomics;
         }
 
         // synchronization2 is core in 1.3; on a 1.2 device it is the extension.
         std::vector<const char *> deviceExtensions;
         if (m_apiVersion < VK_API_VERSION_1_3)
+        {
             deviceExtensions.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+            deviceExtensions.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+        }
 
         VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         deviceInfo.pNext = &features;
@@ -294,9 +311,14 @@ namespace gsvk
         // other name.
         if (vkCmdPipelineBarrier2 == nullptr)
             vkCmdPipelineBarrier2 = vkCmdPipelineBarrier2KHR;
-        if (vkCmdPipelineBarrier2 == nullptr)
+        if (vkCmdBeginRendering == nullptr)
         {
-            error = "synchronization2 functions missing";
+            vkCmdBeginRendering = vkCmdBeginRenderingKHR;
+            vkCmdEndRendering = vkCmdEndRenderingKHR;
+        }
+        if (vkCmdPipelineBarrier2 == nullptr || vkCmdBeginRendering == nullptr)
+        {
+            error = "synchronization2 or dynamic rendering functions missing";
             return false;
         }
         vkGetDeviceQueue(m_device, m_queueFamily, 0, &m_queue);
@@ -526,8 +548,10 @@ namespace gsvk
         // 2.3: GS local memory, the transfer programs and CLUT loads,
         // checked against the CPU renderer.
         const bool memory = memoryTest(*vk);
+        // 2.4: the draw program and the target passes, against the CPU renderer.
+        const bool drawn = drawTest(*vk);
 
-        const bool passed = ok && wrong == 0 && shaders == shaderTotal && memory;
+        const bool passed = ok && wrong == 0 && shaders == shaderTotal && memory && drawn;
         std::cerr << "[vk] " << vk->deviceName() << " (Vulkan " << VK_API_VERSION_MAJOR(vk->apiVersion()) << "."
                   << VK_API_VERSION_MINOR(vk->apiVersion()) << "." << VK_API_VERSION_PATCH(vk->apiVersion())
                   << "): off-screen clear and readback "
