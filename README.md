@@ -17,10 +17,10 @@ before it was kept. The numbers in `docs/vcs-handoff.md` are measurements from
 real runs, and the things that did not work are written down there with the
 reason they were set aside.
 
-AI was also used for one piece of artwork: the Custom Soundtracks logo on the
-radio wheel (`games/vcs/custom_logo.png` in the combined repo) was generated
-with Google Gemini, then cut out and resized for the wheel. Replace that file
-beside the game to use a different logo.
+AI was also used for some pieces of artwork: the Custom Soundtracks logo on the
+radio wheel (`games/vcs/custom_logo.png` in the combined repo), the retry screen backgrounds, 
+and the modern weapon art were generated with Google Gemini, then cut out and resized for the wheels. 
+Replace those files to use different art.
 
 This is here, near the top, on purpose: some people would rather not use
 software made this way, and that is a fair position to hold. If it is yours, no
