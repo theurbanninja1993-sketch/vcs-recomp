@@ -32,6 +32,8 @@ namespace gsvk
         uint32_t queueFamily() const { return m_queueFamily; }
         const std::string &deviceName() const { return m_deviceName; }
         uint32_t apiVersion() const { return m_apiVersion; }
+        // shaderFloat64 enabled (the depth programs use doubles).
+        bool float64() const { return m_float64; }
 
         // Memory type with the given bits and properties; UINT32_MAX if none.
         uint32_t findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags properties) const;
@@ -57,7 +59,12 @@ namespace gsvk
         VkPhysicalDeviceMemoryProperties m_memory{};
         std::string m_deviceName;
         uint32_t m_apiVersion = 0;
+        bool m_float64 = false;
     };
+
+    // Creates (and frees) a shader module for every program stage of
+    // vk_shaders.inc; returns how many the driver accepted, naming the others.
+    uint32_t loadAllShaders(Context &vk, std::string &failed);
 #endif
 
     // Whether this build has the Vulkan renderer code at all.

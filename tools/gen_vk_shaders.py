@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Compiles the GS renderer's GLSL to SPIR-V for the Vulkan backend.
+
+The OpenGL renderer (ps2xRuntime/src/lib/gs/gpu/gs_gpu_renderer.cpp) is the
+single source of the shaders: they live there as raw strings and are put
+together in Renderer::initGpuObjects. This script reads those strings,
+assembles the same programs the same way, and compiles every stage with
+glslangValidator in its relaxed Vulkan mode (-R: loose uniforms are gathered
+into a default uniform block at binding 7, so the GL source
+compiles unchanged). OpenGL
+numbers buffers, uniform blocks and textures separately; Vulkan has one
+numbering per set, so the kinds are shifted apart:
+
+    uniform blocks  0..7     (the relaxed default block takes the next free)
+    storage buffers 8..15    (GL SSBO binding n -> 8 + n)
+    textures       16..31    (GL sampler binding n -> 16 + n)
+
+Output: ps2xRuntime/src/lib/gs/vk/vk_shaders.inc, SPIR-V words as C arrays and
+a table of programs. It is committed, so building the game needs no shader
+compiler; run this after changing a shader in the GL renderer:
+
+    python3 tools/gen_vk_shaders.py           # regenerate
+    python3 tools/gen_vk_shaders.py --check   # fail if the .inc is stale
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SOURCE = os.path.join(ROOT, "ps2xRuntime/src/lib/gs/gpu/gs_gpu_renderer.cpp")
+OUTPUT = os.path.join(ROOT, "ps2xRuntime/src/lib/gs/vk/vk_shaders.inc")
+
+UBO_BASE, SSBO_BASE, TEXTURE_BASE = 0, 8, 16
+DEFAULT_BLOCK_BINDING = 7
+
+
+def raw_strings(text):
+    """name -> contents of every `const char *kName = R"(...)";` in the file."""
+    found = {}
+    for match in re.finditer(r'const char \*(k\w+)\s*=\s*R"\((.*?)\)";', text, re.S):
+        found[match.group(1)] = match.group(2)
+    return found
+
+
+def programs(s):
+    """The programs of Renderer::initGpuObjects: name -> [(stage, source)]."""
+    header = "#version 450 core\n" + s["kVramGlsl"]
+    plain = "uniform vec2 u_targetSize;\n"
+    if plain not in s["kVertexShader"]:
+        sys.exit("kVertexShader changed: update programs() to match initGpuObjects")
+    draw_vertex = s["kVertexShader"].replace(plain, s["kDrawParamsGlsl"], 1)
+    full = s["kFullscreenVertexShader"]
+    return {
+        "draw": [("vert", draw_vertex), ("frag", header + s["kDrawParamsGlsl"] + s["kFragmentShader"])],
+        "loadColor": [("vert", full), ("frag", header + s["kLoadColorShader"])],
+        "loadDepth": [("vert", full), ("frag", header + s["kLoadDepthShader"])],
+        "resolve": [("comp", header + s["kResolveShader"])],
+        "hostToLocal": [("comp", header + s["kHostToLocalShader"])],
+        "localToLocal": [("comp", header + s["kLocalToLocalShader"])],
+        "clutLoad": [("comp", header + s["kClutLoadShader"])],
+        "compose": [("vert", full), ("frag", s["kComposeShader"])],
+        "mask": [("vert", s["kVertexShader"]), ("frag", s["kMaskFragmentShader"])],
+        "maskCopy": [("vert", s["kVertexShader"]), ("frag", s["kMaskCopyFragmentShader"])],
+        "blur": [("vert", full), ("frag", s["kBlurShader"])],
+        "synth": [("vert", full), ("frag", s["kSynthShader"])],
+        "maskSnap": [("vert", full), ("frag", s["kMaskSnapShader"])],
+    }
+
+
+def to_vulkan(source):
+    """The few GL-only spellings Vulkan GLSL names differently."""
+    source = re.sub(r"\bgl_VertexID\b", "gl_VertexIndex", source)
+    # A GL sampler without a binding reads texture unit 0 (kMaskCopyFragmentShader
+    # is bound with glBindTextureUnit(0, ...)); Vulkan needs it spelled out.
+    source = re.sub(r"(?m)^(\s*)uniform\s+(sampler\w+)\s+(\w+)\s*;",
+                    r"\1layout(binding = 0) uniform \2 \3;", source)
+    source = re.sub(r"\bgl_InstanceID\b", "gl_InstanceIndex", source)
+    return source
+
+
+def compile_stage(stage, source, workdir, name):
+    path = os.path.join(workdir, f"{name}.{stage}")
+    out = path + ".spv"
+    with open(path, "w") as f:
+        f.write(to_vulkan(source))
+    cmd = [
+        "glslangValidator", "-V", "-R", "--target-env", "vulkan1.2", "-S", stage,
+        "--shift-ubo-binding", str(UBO_BASE),
+        "--shift-ssbo-binding", str(SSBO_BASE),
+        "--shift-texture-binding", str(TEXTURE_BASE),
+        "--shift-sampler-binding", str(TEXTURE_BASE),
+        # Loose GL uniforms (u_alphaPass, u_buffer, ...) are gathered into one
+        # uniform block at binding 7 (this glslang lacks --set-block-backing,
+        # which would make them push constants).
+        "--set-default-uniform-block", "LooseUniforms", "0", str(DEFAULT_BLOCK_BINDING),
+        "--auto-map-locations",
+        "-o", out, path,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        sys.stderr.write(f"--- {name} ({stage}) failed:\n{result.stdout}{result.stderr}")
+        return None
+    validate = subprocess.run(["spirv-val", "--target-env", "vulkan1.2", out], capture_output=True, text=True)
+    if validate.returncode != 0:
+        sys.stderr.write(f"--- {name} ({stage}) spirv-val:\n{validate.stdout}{validate.stderr}")
+        return None
+    with open(out, "rb") as f:
+        data = f.read()
+    return [int.from_bytes(data[i:i + 4], "little") for i in range(0, len(data), 4)]
+
+
+def render(compiled):
+    lines = [
+        "// Generated by tools/gen_vk_shaders.py from gs_gpu_renderer.cpp. Do not edit.",
+        "// SPIR-V of the GS renderer's programs for the Vulkan backend.",
+        "",
+    ]
+    table = []
+    for program, stages in compiled.items():
+        for stage, words in stages:
+            symbol = f"k_{program}_{stage}"
+            lines.append(f"static const uint32_t {symbol}[] = {{")
+            for i in range(0, len(words), 8):
+                lines.append("    " + ", ".join(f"0x{w:08x}u" for w in words[i:i + 8]) + ",")
+            lines.append("};")
+            table.append(f'    {{"{program}", "{stage}", {symbol}, sizeof({symbol}) / sizeof(uint32_t)}},')
+    lines += ["", "static const ShaderBlob kShaderBlobs[] = {"] + table + ["};", ""]
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true", help="fail if the committed output is out of date")
+    args = parser.parse_args()
+    with open(SOURCE) as f:
+        strings = raw_strings(f.read())
+    compiled = {}
+    failed = False
+    with tempfile.TemporaryDirectory() as workdir:
+        for name, stages in programs(strings).items():
+            compiled[name] = []
+            for stage, source in stages:
+                words = compile_stage(stage, source, workdir, name)
+                if words is None:
+                    failed = True
+                    continue
+                compiled[name].append((stage, words))
+    if failed:
+        sys.exit("shader compilation failed")
+    text = render(compiled)
+    if args.check:
+        current = open(OUTPUT).read() if os.path.exists(OUTPUT) else ""
+        if current != text:
+            sys.exit(f"{os.path.relpath(OUTPUT, ROOT)} is out of date: run tools/gen_vk_shaders.py")
+        print("Vulkan shaders up to date")
+        return
+    with open(OUTPUT, "w") as f:
+        f.write(text)
+    count = sum(len(v) for v in compiled.values())
+    print(f"wrote {os.path.relpath(OUTPUT, ROOT)}: {len(compiled)} programs, {count} stages")
+
+
+if __name__ == "__main__":
+    main()

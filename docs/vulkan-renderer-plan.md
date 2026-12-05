@@ -59,6 +59,23 @@ command pool, timeline-semaphore one-shot submits, memory-type lookup, and
 and volk 1.4.304 fetched pinned; defines `PS2X_HAS_VULKAN`. Next: 2.2 the
 GLSL uber shader to SPIR-V at build time.
 
+2.2 shaders done 2026-12-05 - `tools/gen_vk_shaders.py` reads the GL
+renderer's shader strings from `gs_gpu_renderer.cpp`, assembles the same 13
+programs as `Renderer::initGpuObjects` (22 stages) and compiles them with
+`glslangValidator -V -R` (relaxed Vulkan rules), validated by `spirv-val`,
+into the committed `src/lib/gs/vk/vk_shaders.inc` (`--check` fails when it
+is stale; regenerate after any GL shader change). The GL source is not
+changed. Vulkan binding layout (set 0): uniform blocks 0-7 (`DrawParams` 0,
+the gathered loose uniforms `LooseUniforms` 7), storage buffers 8 + GL
+binding (VRAM 8, swizzle 9, CLUT 10), textures 16 + GL unit; binding-less GL
+samplers get unit 0. The self-test creates a module for every stage
+(22/22 on RADV, no validation messages). Notes for the next steps:
+`loadDepth` and `resolve` use doubles (`shaderFloat64`, enabled when the
+device has it; devices without need a float path), and the draw program's
+dual-source blending (`index = 1` output) needs the `dualSrcBlend` feature.
+Next: 2.3 VRAM, swizzle and CLUT buffers plus the compute programs
+(hostToLocal, localToLocal, clutLoad), checked against the CPU backend.
+
 The host window, F2 menu, wheels, retry screen and host-side interpolation
 are raylib / rlgl / OpenGL. Step 2 keeps all of that and replaces only the
 GS rendering:

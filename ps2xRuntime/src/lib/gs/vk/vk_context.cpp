@@ -20,6 +20,40 @@ namespace gsvk
 
     namespace
     {
+        struct ShaderBlob
+        {
+            const char *program;
+            const char *stage;
+            const uint32_t *words;
+            size_t count;
+        };
+#include "vk_shaders.inc"
+    }
+
+    uint32_t loadAllShaders(Context &vk, std::string &failed)
+    {
+        uint32_t loaded = 0;
+        for (const ShaderBlob &blob : kShaderBlobs)
+        {
+            VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            info.codeSize = blob.count * sizeof(uint32_t);
+            info.pCode = blob.words;
+            VkShaderModule module = VK_NULL_HANDLE;
+            if (vkCreateShaderModule(vk.device(), &info, nullptr, &module) == VK_SUCCESS)
+            {
+                ++loaded;
+                vkDestroyShaderModule(vk.device(), module, nullptr);
+            }
+            else
+            {
+                failed += std::string(failed.empty() ? "" : ", ") + blob.program + "." + blob.stage;
+            }
+        }
+        return loaded;
+    }
+
+    namespace
+    {
         // The renderer needs timeline semaphores and synchronization2 (core
         // in 1.3); 1.2 devices are accepted when they expose them.
         constexpr uint32_t kMinApi = VK_API_VERSION_1_2;
@@ -196,6 +230,15 @@ namespace gsvk
         f12.pNext = &sync2;
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         features.pNext = &f12;
+        // 64-bit floats: loadDepth and resolve convert 32-bit GS depth exactly
+        // through doubles. Enabled where the device has them; devices without
+        // (some integrated GPUs) will need a float path for those two.
+        {
+            VkPhysicalDeviceFeatures supported{};
+            vkGetPhysicalDeviceFeatures(m_physical, &supported);
+            m_float64 = supported.shaderFloat64 == VK_TRUE;
+            features.features.shaderFloat64 = supported.shaderFloat64;
+        }
 
         // synchronization2 is core in 1.3; on a 1.2 device it is the extension.
         std::vector<const char *> deviceExtensions;
@@ -440,7 +483,14 @@ namespace gsvk
         if (imageMemory != VK_NULL_HANDLE)
             vkFreeMemory(device, imageMemory, nullptr);
 
-        const bool passed = ok && wrong == 0;
+        // The renderer's programs (tools/gen_vk_shaders.py), as shader modules.
+        std::string failedShaders;
+        const uint32_t shaders = loadAllShaders(*vk, failedShaders);
+        const uint32_t shaderTotal = static_cast<uint32_t>(sizeof(kShaderBlobs) / sizeof(kShaderBlobs[0]));
+        std::cerr << "[vk] shader modules: " << shaders << "/" << shaderTotal << " loaded"
+                  << (failedShaders.empty() ? "" : " (failed: " + failedShaders + ")") << std::endl;
+
+        const bool passed = ok && wrong == 0 && shaders == shaderTotal;
         std::cerr << "[vk] " << vk->deviceName() << " (Vulkan " << VK_API_VERSION_MAJOR(vk->apiVersion()) << "."
                   << VK_API_VERSION_MINOR(vk->apiVersion()) << "." << VK_API_VERSION_PATCH(vk->apiVersion())
                   << "): off-screen clear and readback "
