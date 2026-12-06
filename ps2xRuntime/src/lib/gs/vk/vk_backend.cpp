@@ -108,12 +108,15 @@ namespace gsvk
         ~Backend() override
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_checked != 0u)
+                std::fprintf(stderr, "[gs:vk:check] %llu target checks\n", (unsigned long long)m_checked);
             m_gpu.reset(); // before the device goes
         }
 
         void Initialize(uint8_t *vram, uint32_t vramSize) override
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            flushUpload();
             m_vram = vram;
             m_cpu.Initialize(vram, vramSize);
             if (m_vram)
@@ -124,6 +127,7 @@ namespace gsvk
         void Reset() override
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            flushUpload();
             flushBatch();
             m_cpu.Reset();
             m_currentClutSlot = 0u;
@@ -146,18 +150,21 @@ namespace gsvk
         void Submit(const GSPrimitiveBatch &batch) override
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            flushUpload();
             submitPrimitive(batch.state, batch.vertices.data(), batch.vertexCount);
         }
 
         void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            flushUpload();
             loadClut(tex0, texclut);
         }
 
         void BeginTransfer(const GSTransferCommand &command) override
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            flushUpload();
             beginTransfer(command);
         }
 
@@ -177,14 +184,18 @@ namespace gsvk
             if (reason == GSSyncReason::Finish || reason == GSSyncReason::Presentation)
                 return;
             std::lock_guard<std::mutex> lock(m_mutex);
+            flushUpload();
             readbackVram();
         }
 
         PresentationFrame Present(const GSPresentationRequest &request) override
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            flushUpload();
             const auto t0 = std::chrono::steady_clock::now();
             readbackVram();
+            if (static const bool s_check = std::getenv("PS2X_VK_CHECK") != nullptr; s_check)
+                checkTargets();
             const auto t1 = std::chrono::steady_clock::now();
             m_cpu.Sync(GSSyncReason::Presentation);
             m_cpu.TextureFlush();
@@ -198,6 +209,7 @@ namespace gsvk
         bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            flushUpload();
             readbackVram();
             const bool cleared = m_cpu.ClearFramebuffer(context, rgba);
             uploadFromMirror(0u, kLocalMemoryBytes);
@@ -207,6 +219,7 @@ namespace gsvk
         uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            flushUpload();
             return m_cpu.ConsumeLocalToHostBytes(dst, maxBytes);
         }
 
@@ -214,6 +227,7 @@ namespace gsvk
         {
             auto *self = const_cast<Backend *>(this);
             std::lock_guard<std::mutex> lock(self->m_mutex);
+            self->flushUpload();
             self->readbackVram();
             self->m_cpu.TextureFlush();
             return self->m_cpu.ReadVram(psm, base, bw, x, y);
@@ -222,6 +236,7 @@ namespace gsvk
         void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            flushUpload();
             readbackVram();
             m_cpu.WriteVram(psm, base, bw, x, y, value);
             uploadFromMirror(0u, kLocalMemoryBytes);
@@ -231,6 +246,7 @@ namespace gsvk
         {
             auto *self = const_cast<Backend *>(this);
             std::lock_guard<std::mutex> lock(self->m_mutex);
+            self->flushUpload();
             self->readbackVram();
             self->m_cpu.SnapshotVram(out);
         }
@@ -239,6 +255,7 @@ namespace gsvk
         {
             auto *self = const_cast<Backend *>(this);
             std::lock_guard<std::mutex> lock(self->m_mutex);
+            self->flushUpload();
             if (m_cpuTransfer)
                 return self->m_cpu.GetTransferSnapshot();
             return m_transferState;
@@ -811,16 +828,29 @@ namespace gsvk
                 return;
             const uint32_t streamBytes = bits == 4u ? (pixels + 1u) / 2u : pixels * (bits / 8u);
             flushBatch();
-            const auto &buf = m_transfer.bitbltbuf;
-            m_gpu->hostToLocal(buf.dbp, buf.dbw, buf.dpsm, m_transfer.trxpos.dsax, m_transfer.trxpos.dsay,
-                               m_transfer.trxreg.rrw, m_transferState.copiedPixels, pixels, data, streamBytes);
-            m_mirrorStale = true;
-            ++m_statTransfers;
-            uint32_t begin = 0, end = 0;
-            bufferRange(buf.dbp, buf.dbw, static_cast<uint32_t>(m_transfer.trxpos.dsay) + m_transfer.trxreg.rrh,
-                        buf.dpsm, begin, end);
-            vramWroteRange(begin, end);
+            // The game sends a transfer in many small packets: they collect
+            // here and go to the GPU as one pass (flushUpload) before anything
+            // else happens. A 4-bit packet of an odd pixel count ends the
+            // transfer, so the stream stays byte-aligned.
+            if (m_pendingPixels == 0u)
+            {
+                m_pendingFirst = m_transferState.copiedPixels;
+                const auto &buf = m_transfer.bitbltbuf;
+                uint32_t begin = 0, end = 0;
+                bufferRange(buf.dbp, buf.dbw,
+                            static_cast<uint32_t>(m_transfer.trxpos.dsay) + m_transfer.trxreg.rrh, buf.dpsm, begin,
+                            end);
+                // Drawn rows there go to memory before the upload covers them.
+                resolveRange(begin, end);
+                vramWroteRange(begin, end);
+                m_pendingBegin = begin;
+                m_pendingEnd = end;
+            }
+            m_pending.insert(m_pending.end(), data, data + streamBytes);
+            m_pendingPixels += pixels;
             m_transferState.copiedPixels += pixels;
+            if (m_pending.size() >= kPendingLimit)
+                flushUpload();
             if (m_transferState.copiedPixels >= m_transferState.totalPixels)
             {
                 m_transferState.direction = 3u;
@@ -832,6 +862,79 @@ namespace gsvk
                 m_transferState.x = m_transfer.trxpos.dsax + (m_transferState.copiedPixels % rrw);
                 m_transferState.y = m_transfer.trxpos.dsay + (m_transferState.copiedPixels / rrw);
             }
+        }
+
+        void flushUpload()
+        {
+            if (m_pendingPixels == 0u)
+                return;
+            const auto &buf = m_transfer.bitbltbuf;
+            m_gpu->hostToLocal(buf.dbp, buf.dbw, buf.dpsm, m_transfer.trxpos.dsax, m_transfer.trxpos.dsay,
+                               m_transfer.trxreg.rrw, m_pendingFirst, m_pendingPixels, m_pending.data(),
+                               m_pending.size());
+            m_mirrorStale = true;
+            ++m_statTransfers;
+            // Anything that went stale since (a target that grew over it) is
+            // marked again: the data is in memory only now.
+            vramWroteRange(m_pendingBegin, m_pendingEnd);
+            m_pending.clear();
+            m_pendingPixels = 0u;
+        }
+
+        // PS2X_VK_CHECK (debug): a colour target with nothing drawn and
+        // nothing stale must hold what memory holds - resolving it changes
+        // no byte. A difference means the row tracking lost a write.
+        void checkTargets()
+        {
+            static uint64_t s_calls = 0;
+            static const uint64_t s_every = std::max(1, std::atoi(std::getenv("PS2X_VK_CHECK")));
+            if (++s_calls % s_every != 0u || !m_vram)
+                return;
+            std::vector<uint8_t> before(kLocalMemoryBytes), after(kLocalMemoryBytes);
+            if (!m_gpu->downloadVram(before.data()))
+                return;
+            for (auto &t : m_targets)
+            {
+                if (t->depth || t->usedRows == 0u || t->gpu == nullptr || t->gpuDirty())
+                    continue;
+                // Rows that are not stale.
+                std::vector<std::pair<uint32_t, uint32_t>> rows;
+                if (!t->stale())
+                    rows.push_back({0u, t->usedRows - 1u});
+                else
+                {
+                    if (t->staleY0 > 0u)
+                        rows.push_back({0u, t->staleY0 - 1u});
+                    if (t->staleY1 + 1u < t->usedRows)
+                        rows.push_back({t->staleY1 + 1u, t->usedRows - 1u});
+                }
+                for (const auto &r : rows)
+                {
+                    m_gpu->resolveRows(*t->gpu, t->block, t->bw, t->psm, r.first, r.second - r.first + 1u);
+                    if (!m_gpu->downloadVram(after.data()))
+                        return;
+                    uint32_t diff = 0, first = ~0u;
+                    for (uint32_t i = 0; i < kLocalMemoryBytes; ++i)
+                        if (before[i] != after[i])
+                        {
+                            ++diff;
+                            first = std::min(first, i);
+                        }
+                    if (diff != 0u)
+                    {
+                        std::fprintf(stderr,
+                                     "[gs:vk:check] present %llu: target block %u bw %u psm 0x%02x %ux%u rows %u-%u "
+                                     "(used %u, stale %d %u-%u) differs from memory in %u bytes from 0x%x\n",
+                                     (unsigned long long)s_calls, t->block, t->bw, t->psm, t->width, t->height,
+                                     r.first, r.second, t->usedRows, t->stale() ? 1 : 0, t->staleY0, t->staleY1, diff,
+                                     first);
+                        m_gpu->uploadVram(0u, kLocalMemoryBytes, before.data());
+                    }
+                }
+            }
+            m_gpu->flush();
+            for (auto &t : m_targets)
+                m_checked += (!t->depth && t->usedRows != 0u && !t->gpuDirty()) ? 1u : 0u;
         }
 
         // ------------------------------------------------------- reporting
@@ -856,12 +959,13 @@ namespace gsvk
             const GsGpu::Stats gpu = m_gpu->takeStats();
             std::fprintf(stderr,
                          "[gs:vk] 300 frames: %llu draws, %llu loads, %llu resolves, %llu transfers, %llu CLUT loads, "
-                         "%llu readbacks, %llu submits, %llu passes; per frame %.2f ms GPU+readback, %.2f ms CPU compose, "
+                         "%llu readbacks, %llu submits, %llu passes, %llu barriers, %llu render passes; per frame %.2f ms GPU+readback, %.2f ms CPU compose, "
                          "%zu targets\n",
                          (unsigned long long)m_statDraws, (unsigned long long)m_statLoads,
                          (unsigned long long)m_statResolves, (unsigned long long)m_statTransfers,
                          (unsigned long long)m_statCluts, (unsigned long long)m_statReadbacks,
-                         (unsigned long long)gpu.flushes, (unsigned long long)gpu.passes, m_readbackMs / 300.0,
+                         (unsigned long long)gpu.flushes, (unsigned long long)gpu.passes,
+                         (unsigned long long)gpu.barriers, (unsigned long long)gpu.renderPasses, m_readbackMs / 300.0,
                          m_composeMs / 300.0, m_targets.size());
             m_statDraws = m_statLoads = m_statResolves = m_statTransfers = m_statCluts = m_statReadbacks = 0;
             m_readbackMs = m_composeMs = 0.0;
@@ -885,11 +989,15 @@ namespace gsvk
         uint32_t m_currentClutSlot = 0, m_clutNextSlot = 1;
         uint32_t m_clutCbp[2] = {};
 
+        static constexpr size_t kPendingLimit = 2u * 1024u * 1024u;
+        std::vector<uint8_t> m_pending;
+        uint32_t m_pendingFirst = 0, m_pendingPixels = 0, m_pendingBegin = 0, m_pendingEnd = 0;
         GSTransferCommand m_transfer;
         GSTransferSnapshot m_transferState;
         bool m_cpuTransfer = false;
 
         bool m_failureReported = false;
+        uint64_t m_checked = 0;
         uint64_t m_presents = 0;
         uint64_t m_statDraws = 0, m_statLoads = 0, m_statResolves = 0, m_statTransfers = 0, m_statCluts = 0,
                  m_statReadbacks = 0;

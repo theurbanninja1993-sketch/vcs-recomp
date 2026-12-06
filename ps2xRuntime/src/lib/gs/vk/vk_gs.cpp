@@ -18,6 +18,37 @@ namespace gsvk
         constexpr uint8_t PSM_CT24 = 0x01, PSM_CT32 = 0x00;
     }
 
+    void vramRange(uint32_t block, uint32_t bw, uint32_t height, uint32_t psm, uint32_t &begin, uint32_t &end)
+    {
+        uint32_t pageW = 64u, pageH = 32u;
+        switch (psm)
+        {
+        case 0x02: case 0x0A: case 0x32: case 0x3A:
+            pageW = 64u; pageH = 64u; break;
+        case 0x13:
+            pageW = 128u; pageH = 64u; break;
+        case 0x14:
+            pageW = 128u; pageH = 128u; break;
+        default:
+            break;
+        }
+        constexpr uint32_t kPage = 8192u;
+        const uint32_t strideWidth = std::max<uint32_t>(bw, 1u) * 64u;
+        const uint32_t pagesWide = (strideWidth + pageW - 1u) / pageW;
+        // One page row of slack: x past the stride runs into the next row.
+        const uint32_t pagesHigh = (std::max<uint32_t>(height, 1u) + pageH - 1u) / pageH + 1u;
+        const uint32_t baseBytes = (block & 0x3FFFu) * 256u;
+        begin = baseBytes & ~(kPage - 1u);
+        const uint32_t misalign = (baseBytes & (kPage - 1u)) != 0u ? kPage : 0u;
+        const uint64_t bytes = uint64_t(pagesWide) * pagesHigh * kPage + misalign;
+        end = static_cast<uint32_t>(std::min<uint64_t>(uint64_t(begin) + bytes, GsGpu::kVramBytes));
+        if (uint64_t(begin) + bytes > GsGpu::kVramBytes) // addresses wrap to the start: all of it
+        {
+            begin = 0u;
+            end = GsGpu::kVramBytes;
+        }
+    }
+
 
     DrawSetup describeDraw(const GSDrawState &state, uint32_t targetWidth, uint32_t targetHeight, uint32_t clutSlot)
     {
@@ -105,6 +136,28 @@ namespace gsvk
         params.flags3[3] = 0; // textures from local memory (render-target sources: the backend)
         params.flags3[2] = 0; // no replacement images yet
         params.clut[0] = static_cast<int32_t>(clutSlot * 512u);
+        setup.clutSlot = clutSlot;
+        if (state.prim.tme)
+        {
+            setup.textured = true;
+            const uint32_t psm = ctx.tex0.psm;
+            setup.indexed = psm == 0x13u || psm == 0x14u || psm == 0x1Bu || psm == 0x24u || psm == 0x2Cu;
+            // Region clamp/repeat can reach past the texture's own size.
+            const uint64_t clamp = ctx.clamp;
+            const uint32_t wms = static_cast<uint32_t>(clamp & 3u);
+            const uint32_t wmt = static_cast<uint32_t>((clamp >> 2) & 3u);
+            uint32_t cols = std::max<uint32_t>(state.textureWidth, 1u);
+            uint32_t rows = std::max<uint32_t>(state.textureHeight, 1u);
+            if (wms >= 2u)
+                cols = std::max<uint32_t>(cols, static_cast<uint32_t>((clamp >> 24) & 0x3FFu) + 1u);
+            if (wmt >= 2u)
+                rows = std::max<uint32_t>(rows, static_cast<uint32_t>((clamp >> 34) & 0x3FFu) + 1u);
+            setup.texBp = ctx.tex0.tbp0;
+            setup.texBw = std::max<uint32_t>(ctx.tex0.tbw, 1u);
+            setup.texPsm = psm;
+            setup.texW = cols;
+            setup.texH = rows;
+        }
 
         setup.scissor[0] = std::max<int32_t>(0, ctx.scissor.x0);
         setup.scissor[1] = std::max<int32_t>(0, ctx.scissor.y0);
@@ -202,7 +255,7 @@ namespace gsvk
         constexpr uint32_t kBindDrawParams = 0, kBindLoose = 7, kBindVram = 8, kBindSwizzle = 9, kBindClut = 10,
                            kBindStaging = 11;
         constexpr uint32_t kBindSource = 16, kBindTarget = 17, kBindRtTex = 19, kBindReplTex = 20;
-        constexpr VkDeviceSize kUniformRingBytes = 4u << 20, kVertexRingBytes = 32u << 20,
+        constexpr VkDeviceSize kUniformRingBytes = 16u << 20, kVertexRingBytes = 32u << 20,
                                kStagingRingBytes = 16u << 20;
 
         uint32_t streamBits(uint32_t psm)
@@ -329,7 +382,7 @@ namespace gsvk
     GsGpu::~GsGpu()
     {
         VkDevice device = m_vk.device();
-        if (m_commands != VK_NULL_HANDLE)
+        if (m_commands != VK_NULL_HANDLE || !m_inFlight.empty())
             flush();
         vkDeviceWaitIdle(device);
         for (auto &entry : m_drawPipelines)
@@ -706,19 +759,180 @@ namespace gsvk
 
     void GsGpu::barrier()
     {
+        endRendering();
         // Every pass reads what the one before wrote (local memory, targets,
-        // the CLUT pool), and may overwrite what it read. Coarse, but in
-        // order like the GL renderer's glMemoryBarrier calls.
+        // the CLUT pool), and may overwrite what it read: in order like the GL
+        // renderer's glMemoryBarrier calls. Only the stages and accesses the
+        // passes use (no host, no ALL_COMMANDS), which lets the driver skip
+        // cache flushes it would do for MEMORY_WRITE -> MEMORY_READ.
+        constexpr VkPipelineStageFlags2 kStages =
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_2_COPY_BIT;
         VkMemoryBarrier2 memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-        memory.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        memory.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-        memory.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        memory.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        memory.srcStageMask = kStages;
+        memory.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        memory.dstStageMask = kStages;
+        memory.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                               VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
+                               VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_UNIFORM_READ_BIT;
         VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         dep.memoryBarrierCount = 1;
         dep.pMemoryBarriers = &memory;
         vkCmdPipelineBarrier2(commands(), &dep);
+        ++m_stats.barriers;
+        m_pendingReads.clear();
+        m_pendingWrites.clear();
+    }
+
+    void GsGpu::endRendering()
+    {
+        if (!m_rendering)
+            return;
+        vkCmdEndRendering(m_commands);
+        m_rendering = false;
+        m_openColor = m_openDepth = nullptr;
+    }
+
+    bool GsGpu::conflicts(const Span *reads, size_t readCount, const Span *writes, size_t writeCount,
+                          const Span *ignore, size_t ignoreCount) const
+    {
+        auto overlaps = [](const Span &a, const Span &b) { return a.begin < b.end && b.begin < a.end; };
+        auto ignored = [&](const Span &a)
+        {
+            for (size_t i = 0; i < ignoreCount; ++i)
+                if (a.begin == ignore[i].begin && a.end == ignore[i].end)
+                    return true;
+            return false;
+        };
+        for (size_t i = 0; i < readCount; ++i)
+            if (!ignored(reads[i]))
+                for (const Span &w : m_pendingWrites)
+                    if (overlaps(reads[i], w))
+                        return true;
+        for (size_t i = 0; i < writeCount; ++i)
+        {
+            if (ignored(writes[i]))
+                continue;
+            for (const Span &w : m_pendingWrites)
+                if (overlaps(writes[i], w))
+                    return true;
+            for (const Span &r : m_pendingReads)
+                if (overlaps(writes[i], r))
+                    return true;
+        }
+        return false;
+    }
+
+    void GsGpu::record(const Span *reads, size_t readCount, const Span *writes, size_t writeCount)
+    {
+        m_pendingReads.insert(m_pendingReads.end(), reads, reads + readCount);
+        m_pendingWrites.insert(m_pendingWrites.end(), writes, writes + writeCount);
         ++m_stats.passes;
+    }
+
+    void GsGpu::rectSpans(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                          std::vector<Span> &out)
+    {
+        // The 256-byte blocks a rectangle covers, merged; a big rectangle is
+        // taken by whole page rows instead (exact enough, and cheap).
+        uint32_t bw_ = 8u, bh = 8u;
+        switch (psm)
+        {
+        case 0x02: case 0x0A: case 0x32: case 0x3A:
+            bw_ = 16u; bh = 8u; break;
+        case 0x13:
+            bw_ = 16u; bh = 16u; break;
+        case 0x14:
+            bw_ = 32u; bh = 16u; break;
+        default:
+            break;
+        }
+        if (w == 0u || h == 0u)
+            return;
+        const uint32_t cx0 = x / bw_, cx1 = (x + w - 1u) / bw_, cy0 = y / bh, cy1 = (y + h - 1u) / bh;
+        const uint64_t cells = uint64_t(cx1 - cx0 + 1u) * (cy1 - cy0 + 1u);
+        if (cells > 128u)
+        {
+            uint32_t begin = 0, end = 0;
+            vramRange(bp, bw, y + h, psm, begin, end);
+            // From the page row of y, not the buffer's first row.
+            uint32_t pageH = 32u, pageW = 64u;
+            switch (psm)
+            {
+            case 0x02: case 0x0A: case 0x32: case 0x3A: pageH = 64u; break;
+            case 0x13: pageW = 128u; pageH = 64u; break;
+            case 0x14: pageW = 128u; pageH = 128u; break;
+            default: break;
+            }
+            const uint32_t pagesWide = (std::max<uint32_t>(bw, 1u) * 64u + pageW - 1u) / pageW;
+            const uint64_t skip = uint64_t(y / pageH) * pagesWide * 8192u;
+            if (end == kVramBytes && begin == 0u)
+                out.push_back(vramSpan(0, kVramBytes));
+            else
+                out.push_back(vramSpan(static_cast<uint32_t>(std::min<uint64_t>(begin + skip, end)), end));
+            return;
+        }
+        const size_t first = out.size();
+        for (uint32_t cy = cy0; cy <= cy1; ++cy)
+            for (uint32_t cx = cx0; cx <= cx1; ++cx)
+            {
+                const uint32_t a = GSMem::PixelByteAddress(psm, bp, std::max<uint32_t>(bw, 1u), cx * bw_, cy * bh) &
+                                   (kVramBytes - 1u) & ~255u;
+                out.push_back(vramSpan(a, a + 256u));
+            }
+        std::sort(out.begin() + first, out.end(), [](const Span &a, const Span &b) { return a.begin < b.begin; });
+        size_t k = first;
+        for (size_t i = first + 1; i < out.size(); ++i)
+        {
+            if (out[i].begin <= out[k].end)
+                out[k].end = std::max(out[k].end, out[i].end);
+            else
+                out[++k] = out[i];
+        }
+        out.resize(k + 1);
+    }
+
+    void GsGpu::beginPass(const std::vector<Span> &reads, const std::vector<Span> &writes)
+    {
+        maybeSubmit();
+        commands();
+        endRendering();
+        if (m_pendingReads.size() + m_pendingWrites.size() > 512u ||
+            conflicts(reads.data(), reads.size(), writes.data(), writes.size(), nullptr, 0))
+            barrier();
+        record(reads.data(), reads.size(), writes.data(), writes.size());
+    }
+
+    void GsGpu::beginPass(std::initializer_list<Span> reads, std::initializer_list<Span> writes)
+    {
+        maybeSubmit();
+        commands();
+        endRendering();
+        // A long run of independent passes: the lists stay short.
+        if (m_pendingReads.size() + m_pendingWrites.size() > 512u ||
+            conflicts(reads.begin(), reads.size(), writes.begin(), writes.size(), nullptr, 0))
+            barrier();
+        record(reads.begin(), reads.size(), writes.begin(), writes.size());
+    }
+
+    void GsGpu::hostBarrier()
+    {
+        // A copy into the readback buffer, visible to the host after the wait.
+        VkMemoryBarrier2 memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        memory.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        memory.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        memory.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        memory.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &memory;
+        vkCmdPipelineBarrier2(commands(), &dep);
     }
 
     void GsGpu::makeRoom(VkDeviceSize vertices, VkDeviceSize uniforms, VkDeviceSize staging)
@@ -778,13 +992,41 @@ namespace gsvk
         vkCmdBindDescriptorSets(cmd, point, m_layout, 0, 1, &set, 3, offsets);
     }
 
-    bool GsGpu::flush()
+    void GsGpu::submit()
     {
         if (m_commands == VK_NULL_HANDLE)
-            return m_error.empty();
+            return;
+        endRendering();
+        m_pendingReads.clear();
+        m_pendingWrites.clear();
         VkCommandBuffer cmd = m_commands;
         m_commands = VK_NULL_HANDLE;
-        const bool submitted = m_vk.submitAndWait(cmd);
+        m_passesInBuffer = 0;
+        const uint64_t value = m_vk.submit(cmd);
+        m_inFlight.push_back(cmd);
+        if (value == 0u)
+            fail("submit");
+        else
+            m_lastSubmit = value;
+    }
+
+    void GsGpu::maybeSubmit()
+    {
+        // A few hundred passes per submission: the GPU starts on them while
+        // the game is still drawing the frame.
+        if (m_commands != VK_NULL_HANDLE && ++m_passesInBuffer >= 256u)
+            submit();
+    }
+
+    bool GsGpu::flush()
+    {
+        if (m_commands == VK_NULL_HANDLE && m_inFlight.empty())
+            return m_error.empty();
+        submit();
+        const bool submitted = m_lastSubmit == 0u || m_vk.waitFor(m_lastSubmit);
+        for (VkCommandBuffer cmd : m_inFlight)
+            m_vk.freeCommands(cmd);
+        m_inFlight.clear();
         m_uniforms.used = m_vertices.used = m_staging.used = 0;
         ++m_stats.flushes;
         if (!submitted)
@@ -801,15 +1043,16 @@ namespace gsvk
         const VkDeviceSize staged = alloc(m_staging, bytes, 16, bytes);
         std::memcpy(static_cast<uint8_t *>(m_staging.buffer.mapped) + staged, data, bytes);
         const VkBufferCopy region{staged, offset, bytes};
+        beginPass({}, {vramSpan(offset, offset + bytes)});
         vkCmdCopyBuffer(commands(), m_staging.buffer.buffer, m_vram.buffer, 1, &region);
-        barrier();
     }
 
     bool GsGpu::downloadVram(uint8_t *out)
     {
         const VkBufferCopy region{0, 0, kVramBytes};
+        beginPass({vramSpan(0, kVramBytes)}, {});
         vkCmdCopyBuffer(commands(), m_vram.buffer, m_readback.buffer, 1, &region);
-        barrier();
+        hostBarrier();
         if (!flush())
             return false;
         std::memcpy(out, m_readback.mapped, kVramBytes);
@@ -820,8 +1063,9 @@ namespace gsvk
     {
         const VkDeviceSize bytes = 512u * sizeof(uint32_t);
         const VkBufferCopy region{VkDeviceSize(slot) * bytes, 0, bytes};
+        beginPass({clutSpan(slot)}, {});
         vkCmdCopyBuffer(commands(), m_clut.buffer, m_readback.buffer, 1, &region);
-        barrier();
+        hostBarrier();
         if (!flush())
             return false;
         const uint32_t *words = static_cast<const uint32_t *>(m_readback.mapped);
@@ -853,9 +1097,13 @@ namespace gsvk
         setLoose(loose, "hostToLocal", "u_dest", dest, sizeof(dest));
         setLoose(loose, "hostToLocal", "u_pos", pos, sizeof(pos));
         setLoose(loose, "hostToLocal", "u_bits", &bits, sizeof(bits));
+        const uint32_t rrwSafe = std::max<uint32_t>(rrw, 1u);
+        const uint32_t row0 = first / rrwSafe, row1 = (first + pixels - 1u) / rrwSafe;
+        m_spans.clear();
+        rectSpans(dbp, dbw, dpsm, dsax, dsay + row0, rrwSafe, row1 - row0 + 1u, m_spans);
+        beginPass(std::vector<Span>{}, m_spans);
         bind(VK_PIPELINE_BIND_POINT_COMPUTE, m_hostToLocal, m_baseSet, 0, loose.offset, staged);
         vkCmdDispatch(commands(), (pixels + 63u) / 64u, 1u, 1u);
-        barrier();
     }
 
     void GsGpu::localToLocal(uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t ssax, uint32_t ssay, uint32_t dbp,
@@ -874,9 +1122,12 @@ namespace gsvk
         setLoose(loose, "localToLocal", "u_dest", dest, sizeof(dest));
         setLoose(loose, "localToLocal", "u_rect", rect, sizeof(rect));
         setLoose(loose, "localToLocal", "u_mode", mode, sizeof(mode));
+        std::vector<Span> src, dst;
+        rectSpans(sbp, sbw, spsm, ssax, ssay, rrw, rrh, src);
+        rectSpans(dbp, dbw, dpsm, dsax, dsay, rrw, rrh, dst);
+        beginPass(src, dst);
         bind(VK_PIPELINE_BIND_POINT_COMPUTE, m_localToLocal, m_baseSet, 0, loose.offset, 0);
         vkCmdDispatch(commands(), overlap ? 1u : (rrw * rrh + 63u) / 64u, 1u, 1u);
-        barrier();
     }
 
     void GsGpu::copyClutSlot(uint32_t from, uint32_t to)
@@ -885,8 +1136,8 @@ namespace gsvk
             return;
         const VkDeviceSize bytes = 512u * sizeof(uint32_t);
         const VkBufferCopy region{VkDeviceSize(from) * bytes, VkDeviceSize(to) * bytes, bytes};
+        beginPass({clutSpan(from)}, {clutSpan(to)});
         vkCmdCopyBuffer(commands(), m_clut.buffer, m_clut.buffer, 1, &region);
-        barrier();
     }
 
     void GsGpu::clutLoad(uint32_t cpsm, uint32_t cbp, uint32_t csm, uint32_t csa, uint32_t cbw, uint32_t cou,
@@ -900,14 +1151,20 @@ namespace gsvk
         setLoose(loose, "clutLoad", "u_clut", clut, sizeof(clut));
         setLoose(loose, "clutLoad", "u_clut2", clut2, sizeof(clut2));
         setLoose(loose, "clutLoad", "u_clutBase", &base, sizeof(base));
+        std::vector<Span> src;
+        if (csm == 0u)
+            rectSpans(cbp, 1u, cpsm, 0u, 0u, fourBit ? 8u : 16u, fourBit ? 2u : 16u, src);
+        else
+            rectSpans(cbp, cbw, cpsm, cou * 16u, cov, fourBit ? 16u : 256u, 1u, src);
+        beginPass(src, std::vector<Span>{clutSpan(slot)});
         bind(VK_PIPELINE_BIND_POINT_COMPUTE, m_clutLoad, m_baseSet, 0, loose.offset, 0);
         vkCmdDispatch(commands(), 1u, 1u, 1u);
-        barrier();
     }
 
     GsGpu::Target *GsGpu::makeTarget(bool depth, uint32_t width, uint32_t height)
     {
         auto target = std::make_unique<Target>();
+        target->id = static_cast<uint32_t>(m_targets.size());
         target->depth = depth;
         target->width = width;
         target->height = height;
@@ -949,6 +1206,9 @@ namespace gsvk
         const uint32_t scale = 1u;
         setLoose(loose, program, "u_buffer", buffer, sizeof(buffer));
         setLoose(loose, program, "u_scale", &scale, sizeof(scale));
+        std::vector<Span> memory;
+        rectSpans(block, bw, psm, 0u, y0, target.width, rows, memory);
+        beginPass(memory, std::vector<Span>{targetSpan(target)});
         VkCommandBuffer cmd = commands();
         VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         attachment.imageView = target.view;
@@ -973,7 +1233,6 @@ namespace gsvk
         vkCmdSetScissor(cmd, 0, 1, &scissor);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
-        barrier();
     }
 
     void GsGpu::resolveRows(Target &target, uint32_t block, uint32_t bw, uint32_t psm, uint32_t y0, uint32_t rows)
@@ -989,9 +1248,11 @@ namespace gsvk
         setLoose(loose, "resolve", "u_buffer", buffer, sizeof(buffer));
         setLoose(loose, "resolve", "u_rows", range, sizeof(range));
         setLoose(loose, "resolve", "u_scale", &scale, sizeof(scale));
+        std::vector<Span> memory;
+        rectSpans(block, bw, psm, 0u, y0, target.width, rows, memory);
+        beginPass(std::vector<Span>{targetSpan(target)}, memory);
         bind(VK_PIPELINE_BIND_POINT_COMPUTE, m_resolve, target.resolveSet, 0, loose.offset, 0);
         vkCmdDispatch(commands(), (target.width + 63u) / 64u, (rows + 3u) / 4u, 1u);
-        barrier();
     }
 
     void GsGpu::draw(Target &color, Target *depth, const DrawSetup &setup, const Vertex *vertices, size_t count)
@@ -1034,46 +1295,91 @@ namespace gsvk
         const int32_t alphaPass = 0;
         setLoose(loose, "draw", "u_alphaPass", &alphaPass, sizeof(alphaPass));
 
+        maybeSubmit();
         VkCommandBuffer cmd = commands();
+        Target *depthTarget = setup.useDepth ? depth : nullptr;
         if (setup.readsTarget)
         {
             // GL samples the bound target after a texture barrier; here the
             // draw samples a copy taken just before it (the same values).
+            beginPass({targetSpan(color)}, {feedbackSpan(color)});
             VkImageCopy region{};
             region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             region.dstSubresource = region.srcSubresource;
             region.srcOffset = region.dstOffset = {x0, y0, 0};
             region.extent = {static_cast<uint32_t>(x1 - x0 + 1), static_cast<uint32_t>(y1 - y0 + 1), 1};
+            cmd = commands(); // beginPass may have submitted the last one
             vkCmdCopyImage(cmd, color.image, VK_IMAGE_LAYOUT_GENERAL, color.feedback, VK_IMAGE_LAYOUT_GENERAL, 1,
                            &region);
-            barrier();
         }
-        VkRenderingAttachmentInfo colorAttachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-        colorAttachment.imageView = color.view;
-        colorAttachment.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        VkRenderingAttachmentInfo depthAttachment = colorAttachment;
-        const VkRect2D area{{x0, y0}, {static_cast<uint32_t>(x1 - x0 + 1), static_cast<uint32_t>(y1 - y0 + 1)}};
-        VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
-        rendering.renderArea = area;
-        rendering.layerCount = 1;
-        rendering.colorAttachmentCount = 1;
-        rendering.pColorAttachments = &colorAttachment;
-        if (setup.useDepth)
+        // What the draw touches. Its own attachments may be written again
+        // inside one render pass (primitive order keeps blending and depth in
+        // sequence); anything else written since the last barrier needs one.
+        std::vector<Span> &readList = m_spans;
+        readList.clear();
+        Span writes[2];
+        size_t writeCount = 0;
+        readList.push_back(targetSpan(color));
+        writes[writeCount++] = targetSpan(color);
+        if (depthTarget)
         {
-            depthAttachment.imageView = depth->view;
-            rendering.pDepthAttachment = &depthAttachment;
+            readList.push_back(targetSpan(*depthTarget));
+            writes[writeCount++] = targetSpan(*depthTarget);
         }
-        vkCmdBeginRendering(cmd, &rendering);
+        if (setup.indexed)
+            readList.push_back(clutSpan(setup.clutSlot));
+        if (setup.readsTarget)
+            readList.push_back(feedbackSpan(color));
+        if (setup.textured)
+            rectSpans(setup.texBp, setup.texBw, setup.texPsm, 0u, 0u, setup.texW, setup.texH, readList);
+        const Span *reads = readList.data();
+        const size_t readCount = readList.size();
+        const bool sameTargets = m_rendering && m_openColor == &color && m_openDepth == depthTarget;
+        const bool conflict = conflicts(reads, readCount, writes, writeCount, writes, sameTargets ? writeCount : 0);
+        if (!sameTargets || conflict)
+        {
+            endRendering();
+            if (conflict || m_pendingReads.size() + m_pendingWrites.size() > 512u ||
+                this->conflicts(reads, readCount, writes, writeCount, nullptr, 0))
+                barrier();
+            // The whole target (both attachments) as the render area; each
+            // draw scissors itself.
+            uint32_t areaW = color.width, areaH = color.height;
+            if (depthTarget)
+            {
+                areaW = std::min(areaW, depthTarget->width);
+                areaH = std::min(areaH, depthTarget->height);
+            }
+            VkRenderingAttachmentInfo colorAttachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            colorAttachment.imageView = color.view;
+            colorAttachment.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingAttachmentInfo depthAttachment = colorAttachment;
+            VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            rendering.renderArea = {{0, 0}, {areaW, areaH}};
+            rendering.layerCount = 1;
+            rendering.colorAttachmentCount = 1;
+            rendering.pColorAttachments = &colorAttachment;
+            if (depthTarget)
+            {
+                depthAttachment.imageView = depthTarget->view;
+                rendering.pDepthAttachment = &depthAttachment;
+            }
+            vkCmdBeginRendering(cmd, &rendering);
+            m_rendering = true;
+            m_openColor = &color;
+            m_openDepth = depthTarget;
+            ++m_stats.renderPasses;
+            const VkViewport viewport{0.0f, 0.0f, float(color.width), float(color.height), 0.0f, 1.0f};
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+        }
+        record(reads, readCount, writes, writeCount);
+        const VkRect2D area{{x0, y0}, {static_cast<uint32_t>(x1 - x0 + 1), static_cast<uint32_t>(y1 - y0 + 1)}};
         bind(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline, color.drawSet, paramsOffset, loose.offset, 0);
-        const VkViewport viewport{0.0f, 0.0f, float(color.width), float(color.height), 0.0f, 1.0f};
-        vkCmdSetViewport(cmd, 0, 1, &viewport);
         vkCmdSetScissor(cmd, 0, 1, &area);
         vkCmdBindVertexBuffers(cmd, 0, 1, &m_vertices.buffer.buffer, &vertexOffset);
         vkCmdDraw(cmd, static_cast<uint32_t>(count), 1, 0, 0);
-        vkCmdEndRendering(cmd);
-        barrier();
         ++m_stats.draws;
         m_stats.vertices += count;
     }

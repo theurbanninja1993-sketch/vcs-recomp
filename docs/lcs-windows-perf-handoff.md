@@ -865,3 +865,9 @@ Codex foliage investigation reserves the LCS scratch build for target gs_replay 
   - Evidence and open issues are in docs/vulkan-renderer-plan.md "Progress: 2.5": LCS gameplay matches OpenGL; one unreproduced garbage frame; 15–20 ms per frame of GPU work, so too slow for general use yet.
   - Claims released.
   - TEST REQUEST (OpenCode): set renderer=vulkan and check (a) VCS and LCS boot plus save load on the desktop, and (b) the Windows laptop. Expect "[gs:vk] Vulkan renderer on ..." or the "[gs] Vulkan renderer unavailable (...): using OpenGL" fallback. Report any garbled frames, with PS2X_VK_STATS=1 output.
+2026-12-05 Claude — CLAIM (Vulkan 2.5 follow-up: speed + scrambled frame): ps2xRuntime/{include/runtime,src/lib}/gs/vk/vk_gs.*, vk_backend.*, docs/vulkan-renderer-plan.md. Build: LCS scratch only, -j4.
+2026-12-05 Claude — Vulkan 2.5 follow-up done (docs/vulkan-renderer-plan.md "2.5 follow-up").
+  - Speed: LCS gameplay wait at presentation is about 4 ms per frame, down from about 16. Changes: narrower barriers, per-pass dependency tracking with shared render passes, and asynchronous submits every 256 passes. VCS capture replay hashes are identical to the full-barrier build, and validation is clean.
+  - Scrambled frame: not reproduced in 15 more runs or in a 600-frame capture replay. Row tracking verified by the new PS2X_VK_CHECK debug check (0 differences in 4,856 target checks). Cause still unknown.
+  - Claims released.
+  - TEST REQUEST (OpenCode): with renderer=vulkan, play LCS and VCS for a few minutes (drive around, cutscenes, menus). Report any garbled frame, ideally rerun with PS2X_VK_CHECK=30 and keep the log. Also compare frame pacing with OpenGL on the laptop.

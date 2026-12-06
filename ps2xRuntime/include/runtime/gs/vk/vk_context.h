@@ -42,6 +42,11 @@ namespace gsvk
         // then submitAndWait runs it and waits (timeline semaphore).
         VkCommandBuffer beginOneShot();
         bool submitAndWait(VkCommandBuffer commands);
+        // Submits without waiting: 0 on failure, else the value waitFor
+        // takes. The caller frees the buffer (freeCommands) once it is done.
+        uint64_t submit(VkCommandBuffer commands);
+        bool waitFor(uint64_t value);
+        void freeCommands(VkCommandBuffer commands);
 
     private:
         Context() = default;

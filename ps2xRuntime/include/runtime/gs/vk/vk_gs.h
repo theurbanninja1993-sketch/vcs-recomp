@@ -18,6 +18,7 @@
 #include "runtime/gs/vk/vk_context.h"
 
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <string>
@@ -75,7 +76,16 @@ namespace gsvk
         bool useDepth = false;
         bool readsTarget = false; // DATE or Ad blending: sample the target
         int32_t scissor[4] = {};  // x0, y0, x1, y1 in GS pixels, inclusive, clipped to the target
+        // What the draw reads from local memory and the CLUT pool, for
+        // ordering it against other passes.
+        bool textured = false, indexed = false;
+        uint32_t texBp = 0, texBw = 0, texPsm = 0, texW = 0, texH = 0; // the texture's rectangle
+        uint32_t clutSlot = 0;
     };
+
+    // Bytes of local memory a buffer of `height` rows covers: whole pages from
+    // its base page (the GL renderer's bufferRange).
+    void vramRange(uint32_t block, uint32_t bw, uint32_t height, uint32_t psm, uint32_t &begin, uint32_t &end);
     DrawSetup describeDraw(const GSDrawState &state, uint32_t targetWidth, uint32_t targetHeight, uint32_t clutSlot);
 
     // A primitive's vertices as the GL renderer builds them (sprites become two
@@ -93,6 +103,7 @@ namespace gsvk
         struct Target
         {
             bool depth = false;
+            uint32_t id = 0;
             uint32_t width = 0, height = 0; // pixels (scale 1)
             VkImage image = VK_NULL_HANDLE;
             VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -141,11 +152,14 @@ namespace gsvk
 
         // Runs everything recorded and waits for it.
         bool flush();
+        // Sends what is recorded so far to the GPU without waiting, so it
+        // works while the game records the rest of the frame.
+        void submit();
         bool recording() const { return m_commands != VK_NULL_HANDLE; }
 
         struct Stats
         {
-            uint64_t flushes = 0, passes = 0, draws = 0, vertices = 0;
+            uint64_t flushes = 0, passes = 0, barriers = 0, renderPasses = 0, draws = 0, vertices = 0;
         };
         Stats takeStats()
         {
@@ -184,7 +198,40 @@ namespace gsvk
 
         // The command buffer being recorded (begun on first use).
         VkCommandBuffer commands();
+        // Ordering. Each pass names what it reads and writes (local memory
+        // bytes, CLUT slots, target images, in one address space); a barrier
+        // goes in only when it touches something an earlier pass since the
+        // last barrier wrote, or writes something one read. Draws to the same
+        // targets share one render pass while nothing else intervenes.
+        struct Span
+        {
+            uint64_t begin, end;
+        };
+        static constexpr uint64_t kClutSpace = 1ull << 32, kTargetSpace = 2ull << 32;
+        static Span vramSpan(uint32_t begin, uint32_t end) { return {begin, end}; }
+        static Span clutSpan(uint32_t slot) { return {kClutSpace + slot * 2048ull, kClutSpace + (slot + 1ull) * 2048ull}; }
+        static Span targetSpan(const Target &t) { return {kTargetSpace + t.id * 2ull, kTargetSpace + t.id * 2ull + 1u}; }
+        static Span feedbackSpan(const Target &t) { return {kTargetSpace + t.id * 2ull + 1u, kTargetSpace + t.id * 2ull + 2u}; }
+        // Ends an open render pass; puts in a barrier if the pass conflicts.
+        void beginPass(std::initializer_list<Span> reads, std::initializer_list<Span> writes);
+        void beginPass(const std::vector<Span> &reads, const std::vector<Span> &writes);
+        // The local-memory bytes of a rectangle of a buffer, appended to out.
+        static void rectSpans(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                              std::vector<Span> &out);
+        std::vector<Span> m_spans;
+        bool conflicts(const Span *reads, size_t readCount, const Span *writes, size_t writeCount,
+                       const Span *ignore, size_t ignoreCount) const;
+        void record(const Span *reads, size_t readCount, const Span *writes, size_t writeCount);
+        void endRendering();
         void barrier();
+        void hostBarrier();
+        std::vector<Span> m_pendingReads, m_pendingWrites;
+        std::vector<VkCommandBuffer> m_inFlight;
+        uint64_t m_lastSubmit = 0;
+        uint32_t m_passesInBuffer = 0;
+        void maybeSubmit();
+        Target *m_openColor = nullptr, *m_openDepth = nullptr;
+        bool m_rendering = false;
         // Ring space; flushes (when the ring is full) before returning it.
         // `reserve` bytes from the offset must fit (a descriptor's range).
         void makeRoom(VkDeviceSize vertices, VkDeviceSize uniforms, VkDeviceSize staging);

@@ -185,3 +185,39 @@ work.
 - Open issues:
   - **Performance:** in gameplay, GPU work plus readback takes 15–20 ms per frame (around 2000 passes per frame, each followed by a full barrier), against about 1 ms in the intro. Next steps: drop barriers between independent draws to the same target, merge passes, and present without the readback (item 4b).
   - **One garbage frame:** in one of four gameplay runs, `g2vulkan` frame 2400 showed a garbled full-screen picture with a correct HUD. It did not reproduce in three denser runs. Suspect a stale-row or ordering case around the area-name banner; not yet found.
+
+### Progress: 2.5 follow-up (2026-12-05) — speed, and the scrambled frame
+
+**Speed.** LCS gameplay right after a save load, measured as the wait at presentation (`PS2X_VK_STATS`): **about 16 ms down to about 4 ms per frame** (under 1 ms when the CPU is busier, for example with validation on). Changes, each measured on its own:
+- **Narrower barriers:** only the stages and accesses the passes use, with no `ALL_COMMANDS` or `MEMORY_*`. The readback copy gets its own host barrier. 16 → 11.5 ms.
+- **Upload packets collected:** packets of one host→local transfer collect in the backend and go to the GPU as one pass. In LCS each transfer is already a single packet, so this changed nothing here.
+- **Dependency tracking (`GsGpu::beginPass`):** each pass names what it reads and writes:
+  - local memory as exact 256-byte blocks, from `GSMem::PixelByteAddress`, falling back to page rows for large rectangles;
+  - CLUT slots;
+  - target images.
+
+  A barrier goes in only on a real conflict. Consecutive draws to the same targets share one render pass, so primitive order keeps blending and depth in sequence. Barriers per frame roughly halved (1,060k passes per 300 frames: 865k → 470k barriers), but the time only went from 11.2 to 10.3 ms.
+- **Asynchronous submission:** every 256 passes the command buffer is submitted without waiting, so the GPU works while the game records the rest of the frame. The rings are linear per frame and reset only at the waiting flush. This was the big one: 10.3 → about 4 ms.
+- The uniform ring went from 4 to 16 MB.
+- **Checks:**
+  - Self-tests are unchanged.
+  - Validation is clean in gameplay.
+  - The final VRAM hashes of the three VCS GS-capture replays are identical to the full-barrier build, so the tracker misses no dependency there.
+  - Game frame rate (`PS2X_PERF_LOG`): 60 game fps on both renderers. Vulkan still repeats a frame on two vsyncs more often than OpenGL (66–79 vs 8–17 per window).
+  - Next for speed: present on the GPU instead of reading back 4 MB and composing on the CPU (item 4b).
+
+**The scrambled frame (`g2vulkan` frame 2400): not reproduced, cause not found.**
+- What it showed: a 4-bit HUD/font texture magnified with bilinear filtering over the whole scene, under the game's brown colour grade, with a correct HUD on top. It looks like the game's full-screen colour-correction pass (which reads the frame back as an indexed texture) sampled memory that did not yet hold the frame.
+- Ruled out:
+  - **Stream-dependent bug:** a 600-frame LCS capture of the same scene (`PS2X_GS_CAPTURE`, presented frames 1500–2100, through the banner) replays with Vulkan without it.
+  - **Row-tracking errors:** a new debug check, `PS2X_VK_CHECK=<every N presents>`, resolves every clean, non-stale colour target into memory and reports any byte that changes. It found 0 differences in 4,856 target checks over the LCS capture and the three VCS captures, and none in a gameplay run.
+  - **GPU ordering:** the replay hashes are unchanged, and the bad frame was produced by the earlier full-barrier build anyway.
+  - **Batching:** `GSDrawState` compares member-wise.
+- Reproduction attempts:
+  - 3 dense runs on the old build;
+  - 4 parallel runs on the new build, screenshots every 10 vsyncs;
+  - 8 runs with an artificial 11–20 ms presentation delay, 4 of them alongside an OpenGL run.
+
+  None showed it.
+- The failing run differed: one 300-frame window had twice the usual draws, transfers and CLUT loads (203k draws vs about 86k), next to the bad screenshot. It also ran alongside an OpenGL run on the same GPU.
+- If it shows up again: run with `PS2X_VK_CHECK=1` and `PS2X_GS_CAPTURE` around it, and keep both logs.

@@ -409,6 +409,36 @@ namespace gsvk
         return ok;
     }
 
+    uint64_t Context::submit(VkCommandBuffer commands)
+    {
+        vkEndCommandBuffer(commands);
+        const uint64_t signal = ++m_timelineValue;
+        VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        timeline.signalSemaphoreValueCount = 1;
+        timeline.pSignalSemaphoreValues = &signal;
+        VkSubmitInfo submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submitInfo.pNext = &timeline;
+        submitInfo.commandBufferCount = 1;
+        submitInfo.pCommandBuffers = &commands;
+        submitInfo.signalSemaphoreCount = 1;
+        submitInfo.pSignalSemaphores = &m_timeline;
+        return vkQueueSubmit(m_queue, 1, &submitInfo, VK_NULL_HANDLE) == VK_SUCCESS ? signal : 0u;
+    }
+
+    bool Context::waitFor(uint64_t value)
+    {
+        VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wait.semaphoreCount = 1;
+        wait.pSemaphores = &m_timeline;
+        wait.pValues = &value;
+        return vkWaitSemaphores(m_device, &wait, 5'000'000'000ull) == VK_SUCCESS;
+    }
+
+    void Context::freeCommands(VkCommandBuffer commands)
+    {
+        vkFreeCommandBuffers(m_device, m_pool, 1, &commands);
+    }
+
     bool selfTest()
     {
         std::string error;
