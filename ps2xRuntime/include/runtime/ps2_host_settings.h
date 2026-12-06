@@ -115,12 +115,14 @@ struct PS2HostSettings
     bool fixTreeTransparency = false;
     // Which renderer draws the game (takes effect at the next start): OpenGL,
     // or the CPU rasterizer (exact, slow, no texture replacement or upscale).
-    // Vulkan joins as a third choice when its backend exists. PS2X_GS_GPU=0/1
-    // still overrides for test runs.
+    // Vulkan is experimental (native resolution, no texture packs; falls
+    // back to OpenGL where it cannot start). PS2X_GS_RENDERER=opengl|vulkan|cpu
+    // and PS2X_GS_GPU=0/1 still override for test runs.
     enum class Renderer
     {
         OpenGL = 0,
-        Cpu = 1
+        Cpu = 1,
+        Vulkan = 2
     };
     Renderer renderer = Renderer::OpenGL;
     bool flickerFilter = false;  // the game's interlace flicker filter (a vertical blur)

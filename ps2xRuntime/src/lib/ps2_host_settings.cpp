@@ -302,12 +302,24 @@ namespace
 {
     PS2HostSettings::Renderer rendererFromName(const std::string &name)
     {
-        return name == "cpu" ? PS2HostSettings::Renderer::Cpu : PS2HostSettings::Renderer::OpenGL;
+        if (name == "cpu")
+            return PS2HostSettings::Renderer::Cpu;
+        if (name == "vulkan")
+            return PS2HostSettings::Renderer::Vulkan;
+        return PS2HostSettings::Renderer::OpenGL;
     }
 
     const char *rendererName(PS2HostSettings::Renderer renderer)
     {
-        return renderer == PS2HostSettings::Renderer::Cpu ? "cpu" : "opengl";
+        switch (renderer)
+        {
+        case PS2HostSettings::Renderer::Cpu:
+            return "cpu";
+        case PS2HostSettings::Renderer::Vulkan:
+            return "vulkan";
+        default:
+            return "opengl";
+        }
     }
 }
 

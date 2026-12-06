@@ -169,3 +169,19 @@ work.
   - readback presentation (plan item 4);
   - `renderer=vulkan` in the settings;
   - then GS-capture replays and game runs compared with OpenGL.
+
+### Progress: 2.5 (2026-12-05) — `renderer=vulkan`, experimental
+
+- What is in:
+  - `gsvk::GsGpu` (`vk_gs.{h,cpp}`) records every pass into one command buffer, with a barrier between passes. It submits once per frame, or earlier when a ring fills. This replaces `vk_memory`/`vk_draw`, and their self-tests moved to `vk_tests.cpp`.
+  - `vk_backend.cpp` ports the GL renderer's core: state batching, the target rows logic (dirty/stale rows and aliasing, unchanged), CLUT slots, transfers and the motion-blur skip.
+  - Presentation reads local memory back and composes the picture on the CPU (the GL renderer's reference path). Internal scale is 1, and texture packs are not supported.
+  - Settings: `renderer=vulkan`, F2 shows "Vulkan (experimental)", and `PS2X_GS_RENDERER=opengl|vulkan|cpu` overrides for tests. If Vulkan cannot start, the game logs it and uses OpenGL.
+- Evidence (RX 9070 XT, RADV, LCS scratch build):
+  - LCS boot plus save load: gameplay frames match OpenGL (runs `lcs-save-mouse/g2vulkan`, `g3vulkan`, `g4v1`, `g4v2`).
+  - VCS GS-capture replays (`gs_replay`, `PS2X_GS_RENDERER`):
+    - capture 1282: the final VRAM hash is identical to OpenGL.
+    - captures 1102 and 1869: the hashes differ. Where frames differ noticeably, the Vulkan frame matches the CPU renderer and the OpenGL dump shows an earlier camera position, for example 1869 frame 8: 164 pixels off the CPU renderer vs 244k for OpenGL.
+- Open issues:
+  - **Performance:** in gameplay, GPU work plus readback takes 15–20 ms per frame (around 2000 passes per frame, each followed by a full barrier), against about 1 ms in the intro. Next steps: drop barriers between independent draws to the same target, merge passes, and present without the readback (item 4b).
+  - **One garbage frame:** in one of four gameplay runs, `g2vulkan` frame 2400 showed a garbled full-screen picture with a correct HUD. It did not reproduce in three denser runs. Suspect a stale-row or ordering case around the area-name banner; not yet found.

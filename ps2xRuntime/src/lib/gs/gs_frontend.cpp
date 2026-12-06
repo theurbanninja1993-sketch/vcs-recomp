@@ -2,6 +2,7 @@
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_threaded_backend.h"
 #include "runtime/gs/gs_gpu_backend.h"
+#include "runtime/gs/vk/vk_backend.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_host_settings.h"
@@ -130,9 +131,25 @@ namespace
         // "renderer", applied at start); PS2X_GS_GPU=0/1 overrides that for
         // test runs.
         const char *gpuEnv = std::getenv("PS2X_GS_GPU");
-        bool useCpu = ps2HostSettingsRendererChoice() == PS2HostSettings::Renderer::Cpu;
+        PS2HostSettings::Renderer choice = ps2HostSettingsRendererChoice();
+        if (const char *env = std::getenv("PS2X_GS_RENDERER"); env != nullptr && *env != '\0')
+        {
+            const std::string name = env;
+            choice = name == "vulkan" ? PS2HostSettings::Renderer::Vulkan
+                     : name == "cpu"  ? PS2HostSettings::Renderer::Cpu
+                                      : PS2HostSettings::Renderer::OpenGL;
+        }
+        bool useCpu = choice == PS2HostSettings::Renderer::Cpu;
         if (gpuEnv != nullptr && *gpuEnv != '\0')
             useCpu = std::string(gpuEnv) == "0" || std::string(gpuEnv) == "off";
+        if (!useCpu && choice == PS2HostSettings::Renderer::Vulkan)
+        {
+            // Experimental: where Vulkan cannot start, OpenGL takes over.
+            std::string error;
+            if (auto vulkan = gsvk::makeBackend(error))
+                return vulkan;
+            std::cerr << "[gs] Vulkan renderer unavailable (" << error << "): using OpenGL" << std::endl;
+        }
         if (!useCpu)
             return std::make_unique<GSGpuBackend>();
         std::cerr << "[gs] CPU rasterizer (" << (gpuEnv != nullptr && *gpuEnv != '\0' ? "PS2X_GS_GPU=0" : "renderer=cpu")

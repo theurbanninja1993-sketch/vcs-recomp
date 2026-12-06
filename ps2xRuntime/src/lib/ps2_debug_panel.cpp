@@ -1,3 +1,4 @@
+#include "runtime/gs/vk/vk_backend.h"
 #include <atomic>
 #include "ps2_debug_panel.h"
 #include "ps2_runtime.h"
@@ -2885,7 +2886,8 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 {
                     // The renderer is chosen at start (the GS backend is made
                     // once), so a change here waits for the next launch.
-                    static const char *kRenderers[] = {"OpenGL", "CPU (software, exact; slow)"};
+                    static const char *kRenderers[] = {"OpenGL", "CPU (software, exact; slow)",
+                                                       "Vulkan (experimental)"};
                     int renderer = static_cast<int>(settings.renderer);
                     if (ImGui::Combo("Renderer", &renderer, kRenderers, IM_ARRAYSIZE(kRenderers)))
                     {
@@ -2895,15 +2897,23 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                     if (ImGui::IsItemHovered())
                         ImGui::SetTooltip("OpenGL draws the game on your graphics card: fast, upscaling, texture packs.\n"
                                           "CPU draws it on the processor, exactly as the PS2 did, but much slower and\n"
-                                          "without upscaling or texture replacement. Applies the next time the game starts.");
-                    const bool wantGpu = settings.renderer != PS2HostSettings::Renderer::Cpu;
-                    if (wantGpu != gpu)
+                                          "without upscaling or texture replacement.\n"
+                                          "Vulkan (experimental) draws on the graphics card through Vulkan, at native\n"
+                                          "resolution and without texture packs for now; if it cannot start, OpenGL is used.\n"
+                                          "Applies the next time the game starts.");
+                    const PS2HostSettings::Renderer running =
+                        g_gsVulkanActive.load(std::memory_order_relaxed) ? PS2HostSettings::Renderer::Vulkan
+                        : gpu                                            ? PS2HostSettings::Renderer::OpenGL
+                                                                         : PS2HostSettings::Renderer::Cpu;
+                    if (settings.renderer != running)
                         ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Restart the game to switch renderer.");
                 }
                 // Which renderer is actually running, and what it got. On
                 // Windows there is no console to print it to, and the CPU
                 // rasterizer silently lacks texture replacement and scaling.
-                if (gpu)
+                if (g_gsVulkanActive.load(std::memory_order_relaxed))
+                    ImGui::TextDisabled("Running: Vulkan (%s), native resolution.", g_gsVulkanInfo);
+                else if (gpu)
                     ImGui::TextDisabled("Running: OpenGL (%s)", ps2HostSettingsGpuInfo().c_str());
                 else
                     ImGui::TextDisabled("Running: CPU rasterizer (no texture replacement, no internal resolution).");
@@ -3640,7 +3650,9 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                     ImGui::SameLine();
                     ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "(no new frame for %.0f s)", ps2LogSecondsSinceFrame());
                 }
-                ImGui::Text("Renderer: %s", ps2HostSettingsGpuRenderer() ? "GPU" : "CPU (software)");
+                ImGui::Text("Renderer: %s", g_gsVulkanActive.load(std::memory_order_relaxed) ? "Vulkan (experimental)"
+                                            : ps2HostSettingsGpuRenderer()                   ? "GPU"
+                                                                                             : "CPU (software)");
                 ImGui::TextWrapped("GPU: %s", ps2HostSettingsGpuInfo().c_str());
                 ImGui::TextDisabled("This session's log: %s", ps2LogSessionPath().string().c_str());
 

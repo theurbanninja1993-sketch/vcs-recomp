@@ -1,6 +1,5 @@
 #include "runtime/gs/vk/vk_context.h"
-#include "runtime/gs/vk/vk_draw.h"
-#include "runtime/gs/vk/vk_memory.h"
+#include "runtime/gs/vk/vk_gs.h"
 
 #include <cstdlib>
 #include <cstring>
