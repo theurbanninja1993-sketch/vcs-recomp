@@ -203,7 +203,16 @@ namespace gsvk
             // buffers the GPU drew; otherwise (movies, some cutscenes) from
             // local memory on the CPU, as the GL renderer does.
             PresentationFrame frame;
+            m_composeWhy = "ok";
             const bool composed = composeOnGpu(request, frame);
+            if (m_composeWhy != m_composeWhyReported)
+            {
+                // Which presentation path runs, when it changes: the CPU one
+                // is native resolution whatever the setting.
+                m_composeWhyReported = m_composeWhy;
+                std::cerr << "[gs:vk] present: " << (composed ? "GPU compose" : "CPU compose (native resolution): ")
+                          << (composed ? "" : m_composeWhy) << std::endl;
+            }
             const auto t1 = std::chrono::steady_clock::now();
             if (!composed)
             {
@@ -679,18 +688,33 @@ namespace gsvk
             prepareTargetForDraw(color, drawY0, drawY1);
             if (depth)
                 prepareTargetForDraw(*depth, drawY0, drawY1);
-            // Textures are read from local memory: targets drawn over it go
-            // there first.
+            DrawSetup setup = describeDraw(state, color.width, color.height, m_keyClutSlot);
+            // Texture: a colour target holding it is sampled directly, which
+            // keeps an upscaled picture's detail through render-to-texture
+            // passes (LCS's colour filter copies the scene this way);
+            // otherwise it is read from local memory, where targets drawn
+            // over it go first.
+            Target *source = nullptr;
             if (state.prim.tme)
             {
-                uint32_t begin = 0, end = 0;
-                bufferRange(ctx.tex0.tbp0, ctx.tex0.tbw, state.textureHeight, ctx.tex0.psm, begin, end);
-                resolveRange(begin, end);
+                static const bool s_vramTextures = std::getenv("PS2X_GS_GPU_NO_RT_TEXTURE") != nullptr;
+                if (!s_vramTextures)
+                    source = textureSourceTarget(state, ctx, color, setup.readsTarget);
+                if (source != nullptr)
+                    setup.params.flags3[3] = static_cast<int32_t>(m_gpu->scale());
+                else
+                {
+                    uint32_t begin = 0, end = 0;
+                    bufferRange(ctx.tex0.tbp0, ctx.tex0.tbw, state.textureHeight, ctx.tex0.psm, begin, end);
+                    resolveRange(begin, end);
+                }
             }
-            const DrawSetup setup = describeDraw(state, color.width, color.height, m_keyClutSlot);
-            if (color.gpu != nullptr && (depth == nullptr || depth->gpu != nullptr))
+            if (color.gpu != nullptr && (depth == nullptr || depth->gpu != nullptr) &&
+                (source == nullptr || source->gpu != nullptr))
             {
-                m_gpu->draw(*color.gpu, depth ? depth->gpu : nullptr, setup, m_vertices.data(), m_vertices.size());
+                m_gpu->draw(*color.gpu, depth ? depth->gpu : nullptr, setup, m_vertices.data(), m_vertices.size(),
+                            source ? source->gpu : nullptr);
+                m_statRtTextures += source != nullptr ? 1u : 0u;
                 ++m_statDraws;
                 // Rows drawn: the scissor (clipped to the target) and the batch.
                 const int32_t y0 = std::max(setup.scissor[1], drawY0);
@@ -714,6 +738,65 @@ namespace gsvk
             m_haveKey = false;
             if (!m_gpu->ok())
                 reportFailure();
+        }
+
+        // The GL renderer's textureSourceTarget: a colour target at the
+        // texture's address, width and (16- or 32-bit) format, brought up to
+        // date for the rows the batch samples.
+        Target *textureSourceTarget(const GSDrawState &state, const GSContext &ctx, Target &color, bool readsTarget)
+        {
+            const uint32_t tpsm = ctx.tex0.psm;
+            const bool tex16 = tpsm == PSM_CT16 || tpsm == PSM_CT16S;
+            const bool tex32 = tpsm == PSM_CT32 || tpsm == PSM_CT24;
+            if (!tex16 && !tex32)
+                return nullptr; // palettized / Z reinterpretations read local memory
+            const uint32_t rows = state.textureHeight;
+            // The rows the batch samples, from its texture coordinates (texel
+            // v = t / q * height). Unknown (wrapping, region modes, q <= 0):
+            // the whole texture.
+            uint32_t needY0 = 0u, needY1 = rows - 1u;
+            {
+                const uint32_t wmt = static_cast<uint32_t>((ctx.clamp >> 2) & 3u);
+                const float texH = static_cast<float>(rows);
+                float vMin = 1e30f, vMax = -1e30f;
+                bool known = wmt <= 1u && !m_vertices.empty();
+                for (const Vertex &v : m_vertices)
+                {
+                    if (!(v.q > 0.0f))
+                    {
+                        known = false;
+                        break;
+                    }
+                    const float tv = v.t / v.q * texH;
+                    vMin = std::min(vMin, tv);
+                    vMax = std::max(vMax, tv);
+                }
+                if (known && wmt == 0u && (vMin < 0.0f || vMax > texH))
+                    known = false; // REPEAT only stays inside when the range does
+                if (known && vMin == vMin && vMax == vMax)
+                {
+                    // A texel either side for bilinear filtering.
+                    needY0 = static_cast<uint32_t>(std::clamp(std::floor(vMin) - 1.0f, 0.0f, texH - 1.0f));
+                    needY1 = static_cast<uint32_t>(std::clamp(std::ceil(vMax) + 1.0f, 0.0f, texH - 1.0f));
+                }
+            }
+            for (auto &candidate : m_targets)
+            {
+                Target &target = *candidate;
+                if (target.depth || target.block != ctx.tex0.tbp0 ||
+                    target.bw != std::max<uint32_t>(ctx.tex0.tbw, 1u) || target.usedRows == 0u)
+                    continue;
+                if (tex16 ? target.psm != tpsm : (target.psm != PSM_CT32 && target.psm != PSM_CT24))
+                    continue;
+                // A draw blending with its own target and sampling it as the
+                // texture would need two copies: local memory instead.
+                if (rows > target.height || (&target == &color && readsTarget))
+                    return nullptr;
+                growTarget(target, needY1 + 1u);
+                loadStaleRows(target, needY0, needY1);
+                return &target;
+            }
+            return nullptr;
         }
 
         // ------------------------------------------------------- CLUT
@@ -964,7 +1047,7 @@ namespace gsvk
             }();
             static const bool s_fieldBob = std::getenv("PS2X_FIELD_BOB") != nullptr;
             if ((s_cpuCompose && m_gpu->scale() == 1u) || s_fieldBob)
-                return false;
+                return (m_composeWhy = "disabled by environment"), false;
             flushBatch();
             auto circuit = [&](uint64_t dispfb, uint64_t display, GsGpu::Circuit &out, Target *&owner) -> bool
             {
@@ -979,7 +1062,7 @@ namespace gsvk
                 out.width = (dw + 1u) / (magh + 1u);
                 out.height = dh + 1u;
                 if (out.width < 64u || out.height < 64u || out.width > 640u || out.height > 512u)
-                    return false; // the CPU path substitutes defaults here
+                    return (m_composeWhy = "display size out of range"), false;
                 for (auto &candidate : m_targets)
                 {
                     Target &target = *candidate;
@@ -987,24 +1070,24 @@ namespace gsvk
                         is16Bit(target.psm) != is16Bit(psm) || target.gpu == nullptr)
                         continue;
                     if (out.x + out.width > target.width || out.y + out.height > target.usedRows)
-                        return false;
+                        return (m_composeWhy = "display extends past the drawn buffer"), false;
                     out.target = target.gpu;
                     owner = &target;
                     return true;
                 }
-                return false;
+                return (m_composeWhy = "display buffer not drawn by the GPU"), false;
             };
             const bool crt1 = (request.pmode & 1u) != 0u, crt2 = (request.pmode & 2u) != 0u;
             GsGpu::Circuit c1, c2;
             Target *t1 = nullptr, *t2 = nullptr;
             if ((crt1 && !circuit(request.dispfb1, request.display1, c1, t1)) ||
                 (crt2 && !circuit(request.dispfb2, request.display2, c2, t2)) || (!crt1 && !crt2))
-                return false;
+                return (!crt1 && !crt2 ? (m_composeWhy = "no display circuit") : m_composeWhy), false;
             // A game-specific display source substitution (GS frontend) is the
             // CPU path's.
             if (request.hasPreferredSource && !(crt1 && crt2) &&
                 request.preferredDestFbp == (crt1 ? t1 : t2)->block / 32u)
-                return false;
+                return (m_composeWhy = "preferred display source"), false;
             if (crt1)
                 loadStaleRows(*t1, c1.y, c1.y + c1.height - 1u);
             if (crt2)
@@ -1020,7 +1103,7 @@ namespace gsvk
                                 g_gsGpuPresentHeight.load(std::memory_order_relaxed), frame.pixels, width, height))
             {
                 reportFailure();
-                return false;
+                return (m_composeWhy = "GPU compose failed"), false;
             }
             frame.width = width;
             frame.height = height;
@@ -1067,16 +1150,17 @@ namespace gsvk
                 return;
             const GsGpu::Stats gpu = m_gpu->takeStats();
             std::fprintf(stderr,
-                         "[gs:vk] 300 frames: %llu draws, %llu loads, %llu resolves, %llu transfers, %llu CLUT loads, "
+                         "[gs:vk] 300 frames: %llu draws (%llu from targets), %llu loads, %llu resolves, %llu transfers, %llu CLUT loads, "
                          "%llu readbacks, %llu submits, %llu passes, %llu barriers, %llu render passes; per frame %.2f ms GPU+readback, %.2f ms CPU compose, "
                          "%zu targets\n",
-                         (unsigned long long)m_statDraws, (unsigned long long)m_statLoads,
+                         (unsigned long long)m_statDraws, (unsigned long long)m_statRtTextures,
+                         (unsigned long long)m_statLoads,
                          (unsigned long long)m_statResolves, (unsigned long long)m_statTransfers,
                          (unsigned long long)m_statCluts, (unsigned long long)m_statReadbacks,
                          (unsigned long long)gpu.flushes, (unsigned long long)gpu.passes,
                          (unsigned long long)gpu.barriers, (unsigned long long)gpu.renderPasses, m_readbackMs / 300.0,
                          m_composeMs / 300.0, m_targets.size());
-            m_statDraws = m_statLoads = m_statResolves = m_statTransfers = m_statCluts = m_statReadbacks = 0;
+            m_statDraws = m_statRtTextures = m_statLoads = m_statResolves = m_statTransfers = m_statCluts = m_statReadbacks = 0;
             m_readbackMs = m_composeMs = 0.0;
         }
 
@@ -1106,10 +1190,11 @@ namespace gsvk
         bool m_cpuTransfer = false;
 
         bool m_failureReported = false;
+        const char *m_composeWhy = "ok", *m_composeWhyReported = "";
         uint64_t m_checked = 0;
         uint64_t m_presents = 0;
         uint64_t m_statDraws = 0, m_statLoads = 0, m_statResolves = 0, m_statTransfers = 0, m_statCluts = 0,
-                 m_statReadbacks = 0;
+                 m_statReadbacks = 0, m_statRtTextures = 0;
         double m_readbackMs = 0.0, m_composeMs = 0.0;
     };
 

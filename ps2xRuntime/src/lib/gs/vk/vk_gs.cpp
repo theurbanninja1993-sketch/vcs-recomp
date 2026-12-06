@@ -648,7 +648,7 @@ namespace gsvk
         return pipeline;
     }
 
-    VkDescriptorSet GsGpu::makeSet(VkImageView source, VkImageView target, VkImageView overlay)
+    VkDescriptorSet GsGpu::makeSet(VkImageView source, VkImageView target, VkImageView overlay, VkImageView rtTex)
     {
         VkDescriptorSetAllocateInfo allocInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         allocInfo.descriptorPool = m_pool;
@@ -675,7 +675,8 @@ namespace gsvk
                                                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC};
         const VkDescriptorImageInfo images[] = {{m_sampler, source, VK_IMAGE_LAYOUT_GENERAL},
                                                 {m_sampler, target, VK_IMAGE_LAYOUT_GENERAL},
-                                                {m_sampler, m_dummyView, VK_IMAGE_LAYOUT_GENERAL},
+                                                {m_sampler, rtTex != VK_NULL_HANDLE ? rtTex : m_dummyView,
+                                                 VK_IMAGE_LAYOUT_GENERAL},
                                                 {m_sampler, m_dummyView, VK_IMAGE_LAYOUT_GENERAL},
                                                 {m_sampler, overlay != VK_NULL_HANDLE ? overlay : m_dummyView,
                                                  VK_IMAGE_LAYOUT_GENERAL}};
@@ -1261,8 +1262,16 @@ namespace gsvk
         vkCmdDispatch(commands(), (target.width + 63u) / 64u, (rows + 3u) / 4u, 1u);
     }
 
-    void GsGpu::draw(Target &color, Target *depth, const DrawSetup &setup, const Vertex *vertices, size_t count)
+    void GsGpu::draw(Target &color, Target *depth, const DrawSetup &setup, const Vertex *vertices, size_t count,
+                     Target *rtSource)
     {
+        if (rtSource != nullptr && (rtSource->depth || (rtSource == &color && setup.readsTarget)))
+        {
+            // Both would want the feedback copy for different rows; never
+            // produced by the backend (which falls back to local memory).
+            fail("draw samples its own target twice");
+            return;
+        }
         if (count == 0u)
             return;
         if (setup.useDepth && depth == nullptr)
@@ -1304,17 +1313,28 @@ namespace gsvk
         maybeSubmit();
         VkCommandBuffer cmd = commands();
         Target *depthTarget = setup.useDepth ? depth : nullptr;
-        if (setup.readsTarget)
+        const bool selfSource = rtSource == &color;
+        if (setup.readsTarget || selfSource)
         {
             // GL samples the bound target after a texture barrier; here the
-            // draw samples a copy taken just before it (the same values).
+            // draw samples a copy taken just before it (the same values). As
+            // a texture, anywhere in it: the whole target.
             beginPass({targetSpan(color)}, {feedbackSpan(color)});
             VkImageCopy region{};
             region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             region.dstSubresource = region.srcSubresource;
             const int32_t sc = static_cast<int32_t>(m_scale);
-            region.srcOffset = region.dstOffset = {x0 * sc, y0 * sc, 0};
-            region.extent = {static_cast<uint32_t>((x1 - x0 + 1) * sc), static_cast<uint32_t>((y1 - y0 + 1) * sc), 1};
+            if (selfSource)
+            {
+                region.srcOffset = region.dstOffset = {0, 0, 0};
+                region.extent = {color.width * m_scale, color.height * m_scale, 1};
+            }
+            else
+            {
+                region.srcOffset = region.dstOffset = {x0 * sc, y0 * sc, 0};
+                region.extent = {static_cast<uint32_t>((x1 - x0 + 1) * sc),
+                                 static_cast<uint32_t>((y1 - y0 + 1) * sc), 1};
+            }
             cmd = commands(); // beginPass may have submitted the last one
             vkCmdCopyImage(cmd, color.image, VK_IMAGE_LAYOUT_GENERAL, color.feedback, VK_IMAGE_LAYOUT_GENERAL, 1,
                            &region);
@@ -1335,9 +1355,11 @@ namespace gsvk
         }
         if (setup.indexed)
             readList.push_back(clutSpan(setup.clutSlot));
-        if (setup.readsTarget)
+        if (setup.readsTarget || selfSource)
             readList.push_back(feedbackSpan(color));
-        if (setup.textured)
+        if (rtSource != nullptr && !selfSource)
+            readList.push_back(targetSpan(*rtSource));
+        if (setup.textured && rtSource == nullptr)
             rectSpans(setup.texBp, setup.texBw, setup.texPsm, 0u, 0u, setup.texW, setup.texH, readList);
         const Span *reads = readList.data();
         const size_t readCount = readList.size();
@@ -1386,7 +1408,18 @@ namespace gsvk
         const int32_t sc = static_cast<int32_t>(m_scale);
         const VkRect2D area{{x0 * sc, y0 * sc},
                             {static_cast<uint32_t>((x1 - x0 + 1) * sc), static_cast<uint32_t>((y1 - y0 + 1) * sc)}};
-        bind(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline, color.drawSet, paramsOffset, loose.offset, 0);
+        VkDescriptorSet set = color.drawSet;
+        if (rtSource != nullptr)
+        {
+            const VkImageView rtView = selfSource ? color.feedbackView : rtSource->view;
+            VkDescriptorSet &cached = m_rtSets[{color.feedbackView, rtView}];
+            if (cached == VK_NULL_HANDLE)
+                cached = makeSet(m_dummyView, color.feedbackView, VK_NULL_HANDLE, rtView);
+            if (cached == VK_NULL_HANDLE)
+                return;
+            set = cached;
+        }
+        bind(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline, set, paramsOffset, loose.offset, 0);
         vkCmdSetScissor(cmd, 0, 1, &area);
         vkCmdBindVertexBuffers(cmd, 0, 1, &m_vertices.buffer.buffer, &vertexOffset);
         vkCmdDraw(cmd, static_cast<uint32_t>(count), 1, 0, 0);
@@ -1427,6 +1460,9 @@ namespace gsvk
         }
         for (auto &entry : m_composeSets)
             sets.push_back(entry.second);
+        for (auto &entry : m_rtSets)
+            sets.push_back(entry.second);
+        m_rtSets.clear();
         if (!sets.empty())
             vkFreeDescriptorSets(m_vk.device(), m_pool, static_cast<uint32_t>(sets.size()), sets.data());
         m_composeSets.clear();

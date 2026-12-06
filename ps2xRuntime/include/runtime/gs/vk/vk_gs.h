@@ -153,7 +153,11 @@ namespace gsvk
         // (block, bw, psm) in local memory.
         void loadRows(Target &target, uint32_t block, uint32_t bw, uint32_t psm, uint32_t y0, uint32_t rows);
         void resolveRows(Target &target, uint32_t block, uint32_t bw, uint32_t psm, uint32_t y0, uint32_t rows);
-        void draw(Target &color, Target *depth, const DrawSetup &setup, const Vertex *vertices, size_t count);
+        // rtSource: a colour target holding the texture, sampled at the internal
+        // resolution in place of local memory (setup.params.flags3[3] = the
+        // scale); the draw's own target is sampled through a copy.
+        void draw(Target &color, Target *depth, const DrawSetup &setup, const Vertex *vertices, size_t count,
+                  Target *rtSource = nullptr);
 
         // The display: one or two circuits (target, read origin and size in
         // GS pixels; c2 may be null) merged as the CRTC does - the GL
@@ -213,7 +217,10 @@ namespace gsvk
         VkPipeline graphicsPipeline(const char *program, const PipelineKey &key, bool colorAttachment,
                                     bool depthAttachment, bool vertexInput);
         VkPipeline drawPipeline(const PipelineKey &key);
-        VkDescriptorSet makeSet(VkImageView source, VkImageView target, VkImageView overlay = VK_NULL_HANDLE);
+        VkDescriptorSet makeSet(VkImageView source, VkImageView target, VkImageView overlay = VK_NULL_HANDLE,
+                                VkImageView rtTex = VK_NULL_HANDLE);
+        // Draw sets sampling a render target: (draw target's feedback, source).
+        std::map<std::pair<VkImageView, VkImageView>, VkDescriptorSet> m_rtSets;
 
         // The command buffer being recorded (begun on first use).
         VkCommandBuffer commands();

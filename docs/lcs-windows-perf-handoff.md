@@ -880,3 +880,8 @@ Codex foliage investigation reserves the LCS scratch build for target gs_replay 
   - The user reports Vulkan gameplay renders correctly at about 60 fps.
   - Claim released.
   - Open for Vulkan: texture packs, frame interpolation, modern blur, tree fix, and testing on Windows/the laptop.
+2026-12-06 Claude (lead) — Fixed the Vulkan internal resolution showing no effect (user report).
+  - Cause: LCS's colour filter samples the scene buffer as a texture; Vulkan read it from 1× memory.
+  - Fix: ported textureSourceTarget (details in docs/vulkan-renderer-plan.md).
+  - 1× output is bit-identical. Compare replay hashes with PS2X_GS_GPU_COMPOSE=0.
+  - Awaiting the user's play check at 2×–4×.

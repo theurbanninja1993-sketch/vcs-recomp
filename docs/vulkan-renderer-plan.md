@@ -237,3 +237,22 @@ The user played LCS on Vulkan: everything renders correctly, close to a locked 6
   - Switching 1× → 3× → 2× → 4× mid-game: clean, all frames correct.
   - VCS capture 1869 at 2× against OpenGL 2×: frames match within about 0.4% of pixels, apart from the frames where OpenGL's dump is a moment behind.
   - Replay frame numbering differs between backends: the CPU and GL backends hand pictures over asynchronously, so compare against neighbouring frames.
+
+### Fix: internal resolution had no visible effect in LCS (2026-12-06)
+
+- **User report:** the resolution setting did nothing on Vulkan; 4× and native screenshots showed the same stair-stepped edges.
+- **Cause:** LCS draws the scene into one buffer, then copies it to the display buffer with a full-screen textured pass (its colour filter). Vulkan read every texture from 1× local memory, so that pass reduced the scaled scene back to native resolution. Textures looked smoothed, but geometry edges stepped in `scale`-pixel blocks.
+- **Fix:** ported the GL renderer's `textureSourceTarget`.
+  - A 16- or 32-bit texture at a colour target's address, width and format is sampled from that target (binding 19, `u_rtScale = params.flags3[3]`), after `growTarget`/`loadStaleRows` for the rows the batch samples.
+  - The draw's own target is sampled through its feedback copy, of the whole target.
+  - A draw that both blends with its own target and samples it falls back to memory.
+  - The dependency tracker counts the source target as read.
+  - Descriptor sets are cached per (feedback view, source view) and freed on `resetTargets`.
+  - `PS2X_GS_GPU_NO_RT_TEXTURE=1` turns it off, as in GL.
+- **Evidence:**
+  - Self-tests pass with validation clean.
+  - LCS at 3×: validation clean, all frames correct; 3–8% of draws read a target.
+  - The LCS capture at 3× now has smooth 3× edges (crop compared).
+  - VCS captures at 1× with CPU presentation forced (`PS2X_GS_GPU_COMPOSE=0`) give the old hashes fc75083cd1e0d274 / 0c99a14d293175e5 / 34273eb1794be4f4, so 1× output is bit-identical.
+- **Testing note:** with GPU presentation, the replay's end-of-run VRAM hash differs (2a42a4a3…, b9dd4699…, b1a7e494…). Presentation no longer resolves every target to memory each frame, so the hash sees memory without the last frame's unresolved buffers. Compare hashes with `PS2X_GS_GPU_COMPOSE=0`.
+- **New log line:** `[gs:vk] present: ...` reports which presentation path runs and why, whenever it changes.
