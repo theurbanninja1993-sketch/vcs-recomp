@@ -254,7 +254,7 @@ namespace gsvk
         // 11), textures 16 + GL unit.
         constexpr uint32_t kBindDrawParams = 0, kBindLoose = 7, kBindVram = 8, kBindSwizzle = 9, kBindClut = 10,
                            kBindStaging = 11;
-        constexpr uint32_t kBindSource = 16, kBindTarget = 17, kBindRtTex = 19, kBindReplTex = 20;
+        constexpr uint32_t kBindSource = 16, kBindTarget = 17, kBindOverlay = 18, kBindRtTex = 19, kBindReplTex = 20;
         constexpr VkDeviceSize kUniformRingBytes = 16u << 20, kVertexRingBytes = 32u << 20,
                                kStagingRingBytes = 16u << 20;
 
@@ -310,6 +310,7 @@ namespace gsvk
             {kBindStaging, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1, all, nullptr},
             {kBindSource, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, all, nullptr},
             {kBindTarget, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, all, nullptr},
+            {kBindOverlay, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, all, nullptr},
             {kBindRtTex, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, all, nullptr},
             {kBindReplTex, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, all, nullptr},
         };
@@ -334,9 +335,10 @@ namespace gsvk
         const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2 * kSets},
                                               {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * kSets},
                                               {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, kSets},
-                                              {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * kSets}};
+                                              {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5 * kSets}};
         VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         poolInfo.maxSets = kSets;
+        poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
         poolInfo.poolSizeCount = static_cast<uint32_t>(std::size(sizes));
         poolInfo.pPoolSizes = sizes;
         if (vkCreateDescriptorPool(m_vk.device(), &poolInfo, nullptr, &m_pool) != VK_SUCCESS)
@@ -354,6 +356,7 @@ namespace gsvk
         m_resolve = computePipeline("resolve");
         PipelineKey loadColorKey;
         m_loadColor = graphicsPipeline("loadColor", loadColorKey, true, false, false);
+        m_compose = graphicsPipeline("compose", loadColorKey, true, false, false);
         PipelineKey loadDepthKey;
         loadDepthKey.depth = true;
         loadDepthKey.depthFunc = 1; // always
@@ -387,18 +390,14 @@ namespace gsvk
         vkDeviceWaitIdle(device);
         for (auto &entry : m_drawPipelines)
             vkDestroyPipeline(device, entry.second, nullptr);
-        for (VkPipeline p : {m_hostToLocal, m_localToLocal, m_clutLoad, m_loadColor, m_loadDepth, m_resolve})
+        for (VkPipeline p : {m_hostToLocal, m_localToLocal, m_clutLoad, m_loadColor, m_loadDepth, m_resolve, m_compose})
             if (p != VK_NULL_HANDLE)
                 vkDestroyPipeline(device, p, nullptr);
         for (auto &t : m_targets)
-        {
-            vkDestroyImageView(device, t->view, nullptr);
-            vkDestroyImage(device, t->image, nullptr);
-            vkFreeMemory(device, t->memory, nullptr);
-            vkDestroyImageView(device, t->feedbackView, nullptr);
-            vkDestroyImage(device, t->feedback, nullptr);
-            vkFreeMemory(device, t->feedbackMemory, nullptr);
-        }
+            destroyTarget(*t);
+        destroyImage(m_present);
+        destroyImage(m_presentSmall);
+        freeBuffer(m_presentReadback);
         vkDestroyImageView(device, m_dummyView, nullptr);
         vkDestroyImage(device, m_dummy, nullptr);
         vkFreeMemory(device, m_dummyMemory, nullptr);
@@ -649,7 +648,7 @@ namespace gsvk
         return pipeline;
     }
 
-    VkDescriptorSet GsGpu::makeSet(VkImageView source, VkImageView target)
+    VkDescriptorSet GsGpu::makeSet(VkImageView source, VkImageView target, VkImageView overlay)
     {
         VkDescriptorSetAllocateInfo allocInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         allocInfo.descriptorPool = m_pool;
@@ -677,10 +676,12 @@ namespace gsvk
         const VkDescriptorImageInfo images[] = {{m_sampler, source, VK_IMAGE_LAYOUT_GENERAL},
                                                 {m_sampler, target, VK_IMAGE_LAYOUT_GENERAL},
                                                 {m_sampler, m_dummyView, VK_IMAGE_LAYOUT_GENERAL},
-                                                {m_sampler, m_dummyView, VK_IMAGE_LAYOUT_GENERAL}};
-        const uint32_t imageBindings[] = {kBindSource, kBindTarget, kBindRtTex, kBindReplTex};
-        VkWriteDescriptorSet writes[10]{};
-        for (uint32_t i = 0; i < 10; ++i)
+                                                {m_sampler, m_dummyView, VK_IMAGE_LAYOUT_GENERAL},
+                                                {m_sampler, overlay != VK_NULL_HANDLE ? overlay : m_dummyView,
+                                                 VK_IMAGE_LAYOUT_GENERAL}};
+        const uint32_t imageBindings[] = {kBindSource, kBindTarget, kBindRtTex, kBindReplTex, kBindOverlay};
+        VkWriteDescriptorSet writes[11]{};
+        for (uint32_t i = 0; i < 11; ++i)
         {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = set;
@@ -698,7 +699,7 @@ namespace gsvk
                 writes[i].pImageInfo = &images[i - 6];
             }
         }
-        vkUpdateDescriptorSets(m_vk.device(), 10, writes, 0, nullptr);
+        vkUpdateDescriptorSets(m_vk.device(), 11, writes, 0, nullptr);
         return set;
     }
 
@@ -742,6 +743,9 @@ namespace gsvk
                 toGeneral(t->feedback, false);
         }
         m_newTargets.clear();
+        for (VkImage image : m_newImages)
+            toGeneral(image, false);
+        m_newImages.clear();
         // The previous submission's writes, visible to this one.
         VkMemoryBarrier2 memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         memory.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -1168,18 +1172,19 @@ namespace gsvk
         target->depth = depth;
         target->width = width;
         target->height = height;
+        const uint32_t iw = width * m_scale, ih = height * m_scale;
         if (depth)
         {
             if (!makeImage(kDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                           width, height, true, target->image, target->memory, target->view))
+                           iw, ih, true, target->image, target->memory, target->view))
                 return nullptr;
         }
         else if (!makeImage(kColorFormat,
                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                            width, height, false, target->image, target->memory, target->view) ||
-                 !makeImage(kColorFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, width,
-                            height, false, target->feedback, target->feedbackMemory, target->feedbackView))
+                            iw, ih, false, target->image, target->memory, target->view) ||
+                 !makeImage(kColorFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, iw,
+                            ih, false, target->feedback, target->feedbackMemory, target->feedbackView))
             return nullptr;
         target->resolveSet = makeSet(target->view, m_dummyView);
         target->drawSet = depth ? m_baseSet : makeSet(m_dummyView, target->feedbackView);
@@ -1203,7 +1208,7 @@ namespace gsvk
         makeRoom(0, kLooseRange + m_uboAlign, 0);
         const Loose loose = looseBlock(program);
         const uint32_t buffer[3] = {block, std::max<uint32_t>(bw, 1u), psm};
-        const uint32_t scale = 1u;
+        const uint32_t scale = m_scale;
         setLoose(loose, program, "u_buffer", buffer, sizeof(buffer));
         setLoose(loose, program, "u_scale", &scale, sizeof(scale));
         std::vector<Span> memory;
@@ -1216,7 +1221,8 @@ namespace gsvk
         attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; // the other rows stay
         attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
-        rendering.renderArea = {{0, static_cast<int32_t>(y0)}, {target.width, rows}};
+        const uint32_t s = m_scale;
+        rendering.renderArea = {{0, static_cast<int32_t>(y0 * s)}, {target.width * s, rows * s}};
         rendering.layerCount = 1;
         if (target.depth)
             rendering.pDepthAttachment = &attachment;
@@ -1227,8 +1233,8 @@ namespace gsvk
         }
         vkCmdBeginRendering(cmd, &rendering);
         bind(VK_PIPELINE_BIND_POINT_GRAPHICS, target.depth ? m_loadDepth : m_loadColor, m_baseSet, 0, loose.offset, 0);
-        const VkViewport viewport{0.0f, 0.0f, float(target.width), float(target.height), 0.0f, 1.0f};
-        const VkRect2D scissor{{0, static_cast<int32_t>(y0)}, {target.width, rows}};
+        const VkViewport viewport{0.0f, 0.0f, float(target.width * s), float(target.height * s), 0.0f, 1.0f};
+        const VkRect2D scissor{{0, static_cast<int32_t>(y0 * s)}, {target.width * s, rows * s}};
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
         vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -1244,7 +1250,7 @@ namespace gsvk
         const Loose loose = looseBlock("resolve");
         const uint32_t buffer[4] = {block, std::max<uint32_t>(bw, 1u), psm, target.depth ? 1u : 0u};
         const uint32_t range[3] = {y0, rows, target.width};
-        const uint32_t scale = 1u;
+        const uint32_t scale = m_scale;
         setLoose(loose, "resolve", "u_buffer", buffer, sizeof(buffer));
         setLoose(loose, "resolve", "u_rows", range, sizeof(range));
         setLoose(loose, "resolve", "u_scale", &scale, sizeof(scale));
@@ -1306,8 +1312,9 @@ namespace gsvk
             VkImageCopy region{};
             region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             region.dstSubresource = region.srcSubresource;
-            region.srcOffset = region.dstOffset = {x0, y0, 0};
-            region.extent = {static_cast<uint32_t>(x1 - x0 + 1), static_cast<uint32_t>(y1 - y0 + 1), 1};
+            const int32_t sc = static_cast<int32_t>(m_scale);
+            region.srcOffset = region.dstOffset = {x0 * sc, y0 * sc, 0};
+            region.extent = {static_cast<uint32_t>((x1 - x0 + 1) * sc), static_cast<uint32_t>((y1 - y0 + 1) * sc), 1};
             cmd = commands(); // beginPass may have submitted the last one
             vkCmdCopyImage(cmd, color.image, VK_IMAGE_LAYOUT_GENERAL, color.feedback, VK_IMAGE_LAYOUT_GENERAL, 1,
                            &region);
@@ -1357,7 +1364,7 @@ namespace gsvk
             colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             VkRenderingAttachmentInfo depthAttachment = colorAttachment;
             VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
-            rendering.renderArea = {{0, 0}, {areaW, areaH}};
+            rendering.renderArea = {{0, 0}, {areaW * m_scale, areaH * m_scale}};
             rendering.layerCount = 1;
             rendering.colorAttachmentCount = 1;
             rendering.pColorAttachments = &colorAttachment;
@@ -1371,17 +1378,210 @@ namespace gsvk
             m_openColor = &color;
             m_openDepth = depthTarget;
             ++m_stats.renderPasses;
-            const VkViewport viewport{0.0f, 0.0f, float(color.width), float(color.height), 0.0f, 1.0f};
+            const VkViewport viewport{0.0f, 0.0f, float(color.width * m_scale), float(color.height * m_scale), 0.0f,
+                                      1.0f};
             vkCmdSetViewport(cmd, 0, 1, &viewport);
         }
         record(reads, readCount, writes, writeCount);
-        const VkRect2D area{{x0, y0}, {static_cast<uint32_t>(x1 - x0 + 1), static_cast<uint32_t>(y1 - y0 + 1)}};
+        const int32_t sc = static_cast<int32_t>(m_scale);
+        const VkRect2D area{{x0 * sc, y0 * sc},
+                            {static_cast<uint32_t>((x1 - x0 + 1) * sc), static_cast<uint32_t>((y1 - y0 + 1) * sc)}};
         bind(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline, color.drawSet, paramsOffset, loose.offset, 0);
         vkCmdSetScissor(cmd, 0, 1, &area);
         vkCmdBindVertexBuffers(cmd, 0, 1, &m_vertices.buffer.buffer, &vertexOffset);
         vkCmdDraw(cmd, static_cast<uint32_t>(count), 1, 0, 0);
         ++m_stats.draws;
         m_stats.vertices += count;
+    }
+}
+
+
+namespace gsvk
+{
+    void GsGpu::destroyTarget(Target &t)
+    {
+        VkDevice device = m_vk.device();
+        vkDestroyImageView(device, t.view, nullptr);
+        vkDestroyImage(device, t.image, nullptr);
+        vkFreeMemory(device, t.memory, nullptr);
+        vkDestroyImageView(device, t.feedbackView, nullptr);
+        vkDestroyImage(device, t.feedback, nullptr);
+        vkFreeMemory(device, t.feedbackMemory, nullptr);
+        t.view = t.feedbackView = VK_NULL_HANDLE;
+        t.image = t.feedback = VK_NULL_HANDLE;
+        t.memory = t.feedbackMemory = VK_NULL_HANDLE;
+    }
+
+    void GsGpu::resetTargets()
+    {
+        flush();
+        vkDeviceWaitIdle(m_vk.device());
+        std::vector<VkDescriptorSet> sets;
+        for (auto &t : m_targets)
+        {
+            if (t->resolveSet != VK_NULL_HANDLE)
+                sets.push_back(t->resolveSet);
+            if (t->drawSet != VK_NULL_HANDLE && t->drawSet != m_baseSet)
+                sets.push_back(t->drawSet);
+            destroyTarget(*t);
+        }
+        for (auto &entry : m_composeSets)
+            sets.push_back(entry.second);
+        if (!sets.empty())
+            vkFreeDescriptorSets(m_vk.device(), m_pool, static_cast<uint32_t>(sets.size()), sets.data());
+        m_composeSets.clear();
+        m_targets.clear();
+        m_newTargets.clear();
+    }
+
+    bool GsGpu::ensureImage(Image &img, uint32_t width, uint32_t height, VkImageUsageFlags usage)
+    {
+        if (img.image != VK_NULL_HANDLE && img.width >= width && img.height >= height)
+            return true;
+        flush();
+        vkDeviceWaitIdle(m_vk.device());
+        // Grow-only: the display size churns through logos and movies.
+        const uint32_t w = std::max(width, img.width), h = std::max(height, img.height);
+        destroyImage(img);
+        if (!makeImage(kColorFormat, usage, w, h, false, img.image, img.memory, img.view))
+            return false;
+        img.width = w;
+        img.height = h;
+        m_newImages.push_back(img.image);
+        return true;
+    }
+
+    void GsGpu::destroyImage(Image &img)
+    {
+        if (img.image == VK_NULL_HANDLE)
+            return;
+        VkDevice device = m_vk.device();
+        for (auto it = m_composeSets.begin(); it != m_composeSets.end();)
+            it = it->first.first == img.view || it->first.second == img.view ? m_composeSets.erase(it) : std::next(it);
+        vkDestroyImageView(device, img.view, nullptr);
+        vkDestroyImage(device, img.image, nullptr);
+        vkFreeMemory(device, img.memory, nullptr);
+        img = {};
+    }
+
+    bool GsGpu::compose(const Circuit &c1, const Circuit *c2, uint32_t bgcolor, float modeAlpha, bool slbg,
+                        uint32_t maxWidth, uint32_t maxHeight, std::vector<uint8_t> &pixels, uint32_t &width,
+                        uint32_t &height)
+    {
+        if (c1.target == nullptr || c1.target->depth || (c2 && (c2->target == nullptr || c2->target->depth)))
+            return false;
+        const uint32_t s = m_scale;
+        const uint32_t w = std::max(c1.width, c2 ? c2->width : 0u) * s;
+        const uint32_t h = std::max(c1.height, c2 ? c2->height : 0u) * s;
+        if (w == 0u || h == 0u)
+            return false;
+        // Scaled down to the window on the GPU (the bilinear filter the host
+        // would apply), so only what is shown is read back.
+        uint32_t outW = w, outH = h;
+        if (maxWidth != 0u && maxHeight != 0u && maxWidth < w && maxHeight < h)
+        {
+            const double fit = std::min(double(maxWidth) / w, double(maxHeight) / h);
+            outW = std::max<uint32_t>(64u, static_cast<uint32_t>(w * fit) & ~1u);
+            outH = std::max<uint32_t>(64u, static_cast<uint32_t>(h * fit) & ~1u);
+        }
+        const VkImageUsageFlags usage =
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (!ensureImage(m_present, w, h, usage))
+            return false;
+        const bool downscale = outW != w || outH != h;
+        if (downscale && !ensureImage(m_presentSmall, outW, outH, usage))
+            return false;
+        const VkDeviceSize bytes = VkDeviceSize(outW) * outH * 4u;
+        if (m_presentReadback.size < bytes)
+        {
+            flush();
+            vkDeviceWaitIdle(m_vk.device());
+            freeBuffer(m_presentReadback);
+            if (!makeBuffer(m_presentReadback, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+                return false;
+        }
+        // The two circuits' images (the compose program samples 16 and 17).
+        VkImageView v1 = c1.target->view, v2 = c2 ? c2->target->view : c1.target->view;
+        VkDescriptorSet &set = m_composeSets[{v1, v2}];
+        if (set == VK_NULL_HANDLE)
+            set = makeSet(v1, v2);
+        if (set == VK_NULL_HANDLE)
+            return false;
+
+        makeRoom(0, kLooseRange + m_uboAlign, 0);
+        const Loose loose = looseBlock("compose");
+        const int32_t rect1[4] = {int32_t(c1.x * s), int32_t(c1.y * s), int32_t(c1.width * s), int32_t(c1.height * s)};
+        int32_t rect2[4] = {0, 0, 0, 0};
+        if (c2)
+        {
+            rect2[0] = int32_t(c2->x * s);
+            rect2[1] = int32_t(c2->y * s);
+            rect2[2] = int32_t(c2->width * s);
+            rect2[3] = int32_t(c2->height * s);
+        }
+        const float bg[3] = {float(bgcolor & 0xFFu) / 255.0f, float((bgcolor >> 8) & 0xFFu) / 255.0f,
+                             float((bgcolor >> 16) & 0xFFu) / 255.0f};
+        const float mode[2] = {modeAlpha, slbg ? 1.0f : 0.0f};
+        const float zero = 0.0f;
+        setLoose(loose, "compose", "u_rect1", rect1, sizeof(rect1));
+        setLoose(loose, "compose", "u_rect2", rect2, sizeof(rect2));
+        setLoose(loose, "compose", "u_bg", bg, sizeof(bg));
+        setLoose(loose, "compose", "u_mode", mode, sizeof(mode));
+        setLoose(loose, "compose", "u_overlayValid", &zero, sizeof(zero));
+        setLoose(loose, "compose", "u_overlayToAlpha", &zero, sizeof(zero));
+        setLoose(loose, "compose", "u_overlayDebug", &zero, sizeof(zero));
+
+        const Span presentSpan{kTargetSpace - 2u, kTargetSpace - 1u};
+        if (c2)
+            beginPass({targetSpan(*c1.target), targetSpan(*c2->target)}, {presentSpan});
+        else
+            beginPass({targetSpan(*c1.target)}, {presentSpan});
+        VkCommandBuffer cmd = commands();
+        VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        attachment.imageView = m_present.view;
+        attachment.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        rendering.renderArea = {{0, 0}, {w, h}};
+        rendering.layerCount = 1;
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachments = &attachment;
+        vkCmdBeginRendering(cmd, &rendering);
+        bind(VK_PIPELINE_BIND_POINT_GRAPHICS, m_compose, set, 0, loose.offset, 0);
+        const VkViewport viewport{0.0f, 0.0f, float(w), float(h), 0.0f, 1.0f};
+        const VkRect2D scissor{{0, 0}, {w, h}};
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(cmd);
+        barrier();
+        VkImage readImage = m_present.image;
+        if (downscale)
+        {
+            VkImageBlit blit{};
+            blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.srcOffsets[1] = {int32_t(w), int32_t(h), 1};
+            blit.dstOffsets[1] = {int32_t(outW), int32_t(outH), 1};
+            vkCmdBlitImage(cmd, m_present.image, VK_IMAGE_LAYOUT_GENERAL, m_presentSmall.image,
+                           VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
+            barrier();
+            readImage = m_presentSmall.image;
+        }
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {outW, outH, 1};
+        vkCmdCopyImageToBuffer(cmd, readImage, VK_IMAGE_LAYOUT_GENERAL, m_presentReadback.buffer, 1, &copy);
+        hostBarrier();
+        if (!flush())
+            return false;
+        pixels.resize(static_cast<size_t>(bytes));
+        std::memcpy(pixels.data(), m_presentReadback.mapped, static_cast<size_t>(bytes));
+        width = outW;
+        height = outH;
+        return true;
     }
 }
 

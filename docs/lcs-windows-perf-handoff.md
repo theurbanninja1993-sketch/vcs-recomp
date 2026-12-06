@@ -1,5 +1,7 @@
 # LCS on the owner's Windows laptop: performance handoff
 
+> **2026-12-05 — roles changed (user decision).** OpenCode has left the project. **Claude is the lead programmer**: sets priorities, implements, and runs all tests and game runs. Codex contributes occasionally through the WORK queue and posts test requests for Claude. Older entries that name OpenCode as lead or test owner are historical. Open test requests addressed to OpenCode now belong to Claude.
+
 Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's laptop
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
@@ -871,3 +873,10 @@ Codex foliage investigation reserves the LCS scratch build for target gs_replay 
   - Scrambled frame: not reproduced in 15 more runs or in a 600-frame capture replay. Row tracking verified by the new PS2X_VK_CHECK debug check (0 differences in 4,856 target checks). Cause still unknown.
   - Claims released.
   - TEST REQUEST (OpenCode): with renderer=vulkan, play LCS and VCS for a few minutes (drive around, cutscenes, menus). Report any garbled frame, ideally rerun with PS2X_VK_CHECK=30 and keep the log. Also compare frame pacing with OpenGL on the laptop.
+2026-12-05 Claude (lead) — CLAIM (Vulkan internal resolution): ps2xRuntime/{include/runtime,src/lib}/gs/vk/*, ps2xRuntime/src/lib/ps2_debug_panel.cpp (renderer/resolution UI only), docs/vulkan-renderer-plan.md. Build: LCS scratch, -j4.
+2026-12-05 Claude (lead) — Vulkan internal resolution done (docs/vulkan-renderer-plan.md "internal resolution on Vulkan").
+  - The F2 setting now applies to Vulkan, including changes while the game runs.
+  - The display is composed on the GPU and only the picture is read back.
+  - The user reports Vulkan gameplay renders correctly at about 60 fps.
+  - Claim released.
+  - Open for Vulkan: texture packs, frame interpolation, modern blur, tree fix, and testing on Windows/the laptop.

@@ -2898,8 +2898,8 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                         ImGui::SetTooltip("OpenGL draws the game on your graphics card: fast, upscaling, texture packs.\n"
                                           "CPU draws it on the processor, exactly as the PS2 did, but much slower and\n"
                                           "without upscaling or texture replacement.\n"
-                                          "Vulkan (experimental) draws on the graphics card through Vulkan, at native\n"
-                                          "resolution and without texture packs for now; if it cannot start, OpenGL is used.\n"
+                                          "Vulkan (experimental) draws on the graphics card through Vulkan; texture packs\n"
+                                          "and frame interpolation are OpenGL-only for now. If it cannot start, OpenGL is used.\n"
                                           "Applies the next time the game starts.");
                     const PS2HostSettings::Renderer running =
                         g_gsVulkanActive.load(std::memory_order_relaxed) ? PS2HostSettings::Renderer::Vulkan
@@ -2912,12 +2912,13 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 // Windows there is no console to print it to, and the CPU
                 // rasterizer silently lacks texture replacement and scaling.
                 if (g_gsVulkanActive.load(std::memory_order_relaxed))
-                    ImGui::TextDisabled("Running: Vulkan (%s), native resolution.", g_gsVulkanInfo);
+                    ImGui::TextDisabled("Running: Vulkan (%s)", g_gsVulkanInfo);
                 else if (gpu)
                     ImGui::TextDisabled("Running: OpenGL (%s)", ps2HostSettingsGpuInfo().c_str());
                 else
                     ImGui::TextDisabled("Running: CPU rasterizer (no texture replacement, no internal resolution).");
-                ImGui::BeginDisabled(!gpu);
+                const bool vulkan = g_gsVulkanActive.load(std::memory_order_relaxed);
+                ImGui::BeginDisabled(!gpu && !vulkan);
                 // In display terms: the PS2 draws 448 lines, so each step is a
                 // multiple of that. Auto picks from the window height.
                 static const char *kInternal[] = {
@@ -2936,10 +2937,13 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                     ImGui::TextDisabled("now %dx (%d lines)", scale, 448 * scale);
                 }
                 ImGui::TextDisabled("Higher looks sharper but needs a faster graphics card.");
-                changed |= ImGui::Checkbox("Fix tree transparency (experimental)", &settings.fixTreeTransparency);
-                ImGui::TextDisabled("May reduce performance on some hardware.");
                 ImGui::EndDisabled();
-                if (!gpu)
+                // An OpenGL renderer feature.
+                ImGui::BeginDisabled(!gpu);
+                changed |= ImGui::Checkbox("Fix tree transparency (experimental)", &settings.fixTreeTransparency);
+                ImGui::TextDisabled(vulkan ? "OpenGL renderer only for now." : "May reduce performance on some hardware.");
+                ImGui::EndDisabled();
+                if (!gpu && !vulkan)
                     ImGui::TextDisabled("Unavailable: the GPU renderer could not start (see the log).");
 
                 changed |= ImGui::Checkbox("PS2 flicker filter (softer image)", &settings.flickerFilter);

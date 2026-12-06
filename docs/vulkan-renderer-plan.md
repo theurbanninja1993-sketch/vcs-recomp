@@ -221,3 +221,19 @@ work.
   None showed it.
 - The failing run differed: one 300-frame window had twice the usual draws, transfers and CLUT loads (203k draws vs about 86k), next to the bad screenshot. It also ran alongside an OpenGL run on the same GPU.
 - If it shows up again: run with `PS2X_VK_CHECK=1` and `PS2X_GS_CAPTURE` around it, and keep both logs.
+
+### Progress: internal resolution on Vulkan (2026-12-05)
+
+The user played LCS on Vulkan: everything renders correctly, close to a locked 60 fps. Added in this step:
+- **Internal resolution** (F2 > Display > Internal resolution, the same setting as OpenGL, including Auto): render targets are `scale` times their GS size. Loads and resolves pass `u_scale`; draws scale the render area, scissor, viewport and feedback copy, and vertices use the GL half-pixel rule (`0.5/scale`).
+- **Changing the scale while the game runs** works between frames, as in OpenGL: every target is resolved to local memory, the targets are dropped (`GsGpu::resetTargets`, which frees their descriptor sets), and they are rebuilt at the new size as the game draws.
+- **GPU presentation** (plan item 4b, readback form): the display is composed on the GPU from the targets with the GL renderer's compose program, under the same conditions as `upscalePresentation` (each enabled circuit reads a drawn target, no preferred-source substitution, no field bob). It is scaled down to the window with a linear blit and only that picture is read back. Otherwise (movies, some cutscenes) the old CPU composition from local memory runs.
+- At presentation the wait is under 1 ms per frame at 1×, 2× and 3×; there is no per-frame 4 MB readback or CPU compose any more.
+- Vulkan reports its device in `g_gsGpuInfo` ("Vulkan on ..."), so Auto's mobile-GPU cap applies.
+- **Still OpenGL-only:** texture packs, frame interpolation, the modern blur and the tree-transparency fix (greyed out in F2 under Vulkan).
+- **Evidence:**
+  - Self-tests pass with validation clean.
+  - LCS save-load runs at 1×, 2× and 3×: validation clean, and 3× matches OpenGL 3× by eye.
+  - Switching 1× → 3× → 2× → 4× mid-game: clean, all frames correct.
+  - VCS capture 1869 at 2× against OpenGL 2×: frames match within about 0.4% of pixels, apart from the frames where OpenGL's dump is a moment behind.
+  - Replay frame numbering differs between backends: the CPU and GL backends hand pictures over asynchronously, so compare against neighbouring frames.

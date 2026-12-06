@@ -8,6 +8,7 @@ char g_gsVulkanInfo[160] = {};
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/gs/vk/vk_context.h"
+#include "runtime/ps2_host_settings.h"
 #include "runtime/gs/vk/vk_gs.h"
 #include "runtime/gs/ps2_gs_memory.h"
 
@@ -193,16 +194,28 @@ namespace gsvk
             std::lock_guard<std::mutex> lock(m_mutex);
             flushUpload();
             const auto t0 = std::chrono::steady_clock::now();
-            readbackVram();
             if (static const bool s_check = std::getenv("PS2X_VK_CHECK") != nullptr; s_check)
+            {
+                readbackVram();
                 checkTargets();
+            }
+            // On the GPU at the internal resolution where the display reads
+            // buffers the GPU drew; otherwise (movies, some cutscenes) from
+            // local memory on the CPU, as the GL renderer does.
+            PresentationFrame frame;
+            const bool composed = composeOnGpu(request, frame);
             const auto t1 = std::chrono::steady_clock::now();
-            m_cpu.Sync(GSSyncReason::Presentation);
-            m_cpu.TextureFlush();
-            PresentationFrame frame = m_cpu.Present(request);
+            if (!composed)
+            {
+                readbackVram();
+                m_cpu.Sync(GSSyncReason::Presentation);
+                m_cpu.TextureFlush();
+                frame = m_cpu.Present(request);
+            }
             const auto t2 = std::chrono::steady_clock::now();
             reportStats(std::chrono::duration<double, std::milli>(t1 - t0).count(),
                         std::chrono::duration<double, std::milli>(t2 - t1).count());
+            applyScale();
             return frame;
         }
 
@@ -608,7 +621,7 @@ namespace gsvk
                 m_keyClutSlot = m_currentClutSlot;
                 m_haveKey = true;
             }
-            appendPrimitive(state, vertices, vertexCount, 1u, m_vertices);
+            appendPrimitive(state, vertices, vertexCount, m_gpu->scale(), m_vertices);
         }
 
         bool skipForMotionBlur() const
@@ -937,6 +950,102 @@ namespace gsvk
                 m_checked += (!t->depth && t->usedRows != 0u && !t->gpuDirty()) ? 1u : 0u;
         }
 
+        // ------------------------------------------------------- presentation
+
+        // The GL renderer's upscalePresentation, without its blur, overlay
+        // mask and interpolation: each enabled circuit has to read a target
+        // the GPU drew, else the CPU path composes.
+        bool composeOnGpu(const GSPresentationRequest &request, PresentationFrame &frame)
+        {
+            static const bool s_cpuCompose = []()
+            {
+                const char *env = std::getenv("PS2X_GS_GPU_COMPOSE");
+                return env != nullptr && std::atoi(env) == 0;
+            }();
+            static const bool s_fieldBob = std::getenv("PS2X_FIELD_BOB") != nullptr;
+            if ((s_cpuCompose && m_gpu->scale() == 1u) || s_fieldBob)
+                return false;
+            flushBatch();
+            auto circuit = [&](uint64_t dispfb, uint64_t display, GsGpu::Circuit &out, Target *&owner) -> bool
+            {
+                const uint32_t fbp = static_cast<uint32_t>(dispfb & 0x1FFu);
+                const uint32_t fbw = static_cast<uint32_t>((dispfb >> 9) & 0x3Fu);
+                const uint8_t psm = static_cast<uint8_t>((dispfb >> 15) & 0x1Fu);
+                out.x = static_cast<uint32_t>((dispfb >> 32) & 0x7FFu);
+                out.y = static_cast<uint32_t>((dispfb >> 43) & 0x7FFu);
+                const uint32_t dw = static_cast<uint32_t>((display >> 32) & 0x0FFFu);
+                const uint32_t dh = static_cast<uint32_t>((display >> 44) & 0x07FFu);
+                const uint32_t magh = static_cast<uint32_t>((display >> 23) & 0x0Fu);
+                out.width = (dw + 1u) / (magh + 1u);
+                out.height = dh + 1u;
+                if (out.width < 64u || out.height < 64u || out.width > 640u || out.height > 512u)
+                    return false; // the CPU path substitutes defaults here
+                for (auto &candidate : m_targets)
+                {
+                    Target &target = *candidate;
+                    if (target.depth || target.block != fbp * 32u || target.bw != std::max<uint32_t>(fbw, 1u) ||
+                        is16Bit(target.psm) != is16Bit(psm) || target.gpu == nullptr)
+                        continue;
+                    if (out.x + out.width > target.width || out.y + out.height > target.usedRows)
+                        return false;
+                    out.target = target.gpu;
+                    owner = &target;
+                    return true;
+                }
+                return false;
+            };
+            const bool crt1 = (request.pmode & 1u) != 0u, crt2 = (request.pmode & 2u) != 0u;
+            GsGpu::Circuit c1, c2;
+            Target *t1 = nullptr, *t2 = nullptr;
+            if ((crt1 && !circuit(request.dispfb1, request.display1, c1, t1)) ||
+                (crt2 && !circuit(request.dispfb2, request.display2, c2, t2)) || (!crt1 && !crt2))
+                return false;
+            // A game-specific display source substitution (GS frontend) is the
+            // CPU path's.
+            if (request.hasPreferredSource && !(crt1 && crt2) &&
+                request.preferredDestFbp == (crt1 ? t1 : t2)->block / 32u)
+                return false;
+            if (crt1)
+                loadStaleRows(*t1, c1.y, c1.y + c1.height - 1u);
+            if (crt2)
+                loadStaleRows(*t2, c2.y, c2.y + c2.height - 1u);
+            const bool both = crt1 && crt2;
+            const GsGpu::Circuit &top = crt1 ? c1 : c2; // a lone circuit is composed as circuit 1
+            const bool mmod = ((request.pmode >> 5) & 1u) != 0u, slbg = ((request.pmode >> 7) & 1u) != 0u;
+            const float alp = static_cast<float>((request.pmode >> 8) & 0xFFu) / 255.0f;
+            const float modeAlpha = both ? (mmod ? alp : -1.0f) : 1.0f;
+            uint32_t width = 0, height = 0;
+            if (!m_gpu->compose(top, both ? &c2 : nullptr, static_cast<uint32_t>(request.bgcolor), modeAlpha,
+                                both && slbg, g_gsGpuPresentWidth.load(std::memory_order_relaxed),
+                                g_gsGpuPresentHeight.load(std::memory_order_relaxed), frame.pixels, width, height))
+            {
+                reportFailure();
+                return false;
+            }
+            frame.width = width;
+            frame.height = height;
+            frame.rowPixels = width;
+            frame.displayFbp = frame.sourceFbp = (crt1 ? t1 : t2)->block / 32u;
+            return true;
+        }
+
+        // Settings > Internal resolution, between frames: the targets carry
+        // what local memory lacks, so it goes there, and they are rebuilt at
+        // the new size from memory as they are drawn again.
+        void applyScale()
+        {
+            const uint32_t requested =
+                std::clamp<uint32_t>(g_gsGpuScaleRequest.load(std::memory_order_relaxed), 1u, 8u);
+            if (g_gsGpuScaleRequest.load(std::memory_order_relaxed) == 0u || requested == m_gpu->scale())
+                return;
+            flushBatch();
+            resolveRange(0u, kLocalMemoryBytes);
+            m_gpu->resetTargets();
+            m_targets.clear();
+            m_gpu->setScale(requested);
+            std::cerr << "[gs:vk] internal resolution x" << requested << std::endl;
+        }
+
         // ------------------------------------------------------- reporting
 
         void reportFailure()
@@ -1023,8 +1132,15 @@ namespace gsvk
         }
         std::snprintf(g_gsVulkanInfo, sizeof(g_gsVulkanInfo), "%s", vk->deviceName().c_str());
         g_gsVulkanActive.store(true, std::memory_order_relaxed);
-        std::cerr << "[gs:vk] Vulkan renderer on " << vk->deviceName()
-                  << " (experimental: internal scale 1, CPU-composed presentation)" << std::endl;
+        // Auto internal resolution caps itself on mobile GPUs by this name.
+        std::snprintf(g_gsGpuInfo, sizeof(g_gsGpuInfo), "Vulkan on %s", vk->deviceName().c_str());
+        ps2HostSettingsGpuIdentified();
+        if (const char *env = std::getenv("PS2X_GS_SCALE")) // tests: wins over the setting, as in the GL renderer
+            g_gsGpuScaleRequest.store(static_cast<uint32_t>(std::atoi(env)), std::memory_order_relaxed);
+        const uint32_t scale = std::clamp<uint32_t>(g_gsGpuScaleRequest.load(std::memory_order_relaxed), 1u, 8u);
+        gpu->setScale(scale);
+        std::cerr << "[gs:vk] Vulkan renderer on " << vk->deviceName() << " (experimental), internal resolution x"
+                  << scale << std::endl;
         return std::make_unique<Backend>(std::move(vk), std::move(gpu));
     }
 }

@@ -143,12 +143,31 @@ namespace gsvk
                       uint32_t cov, bool fourBit, uint32_t slot);
 
         // --- targets
+        // Sizes are GS pixels; images are `scale` times that (internal
+        // resolution). The scale changes only with no targets (resetTargets).
+        uint32_t scale() const { return m_scale; }
+        void setScale(uint32_t scale) { m_scale = scale < 1u ? 1u : scale; }
+        void resetTargets();
         Target *makeTarget(bool depth, uint32_t width, uint32_t height);
         // Rows [y0, y0 + rows) of the target from / to the buffer at
         // (block, bw, psm) in local memory.
         void loadRows(Target &target, uint32_t block, uint32_t bw, uint32_t psm, uint32_t y0, uint32_t rows);
         void resolveRows(Target &target, uint32_t block, uint32_t bw, uint32_t psm, uint32_t y0, uint32_t rows);
         void draw(Target &color, Target *depth, const DrawSetup &setup, const Vertex *vertices, size_t count);
+
+        // The display: one or two circuits (target, read origin and size in
+        // GS pixels; c2 may be null) merged as the CRTC does - the GL
+        // renderer's compose program - at the internal resolution, then
+        // scaled down to fit maxWidth x maxHeight when given (0 = no cap), and
+        // read back as RGBA8 rows. Runs everything recorded and waits.
+        struct Circuit
+        {
+            Target *target = nullptr;
+            uint32_t x = 0, y = 0, width = 0, height = 0;
+        };
+        bool compose(const Circuit &c1, const Circuit *c2, uint32_t bgcolor, float modeAlpha, bool slbg,
+                     uint32_t maxWidth, uint32_t maxHeight, std::vector<uint8_t> &pixels, uint32_t &width,
+                     uint32_t &height);
 
         // Runs everything recorded and waits for it.
         bool flush();
@@ -194,7 +213,7 @@ namespace gsvk
         VkPipeline graphicsPipeline(const char *program, const PipelineKey &key, bool colorAttachment,
                                     bool depthAttachment, bool vertexInput);
         VkPipeline drawPipeline(const PipelineKey &key);
-        VkDescriptorSet makeSet(VkImageView source, VkImageView target);
+        VkDescriptorSet makeSet(VkImageView source, VkImageView target, VkImageView overlay = VK_NULL_HANDLE);
 
         // The command buffer being recorded (begun on first use).
         VkCommandBuffer commands();
@@ -227,6 +246,23 @@ namespace gsvk
         void hostBarrier();
         std::vector<Span> m_pendingReads, m_pendingWrites;
         std::vector<VkCommandBuffer> m_inFlight;
+        uint32_t m_scale = 1;
+        void destroyTarget(Target &t);
+        // Presentation: the composed display, a downscaled copy, a readback.
+        struct Image
+        {
+            VkImage image = VK_NULL_HANDLE;
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            VkImageView view = VK_NULL_HANDLE;
+            uint32_t width = 0, height = 0;
+        };
+        bool ensureImage(Image &img, uint32_t width, uint32_t height, VkImageUsageFlags usage);
+        void destroyImage(Image &img);
+        Image m_present, m_presentSmall;
+        Buffer m_presentReadback;
+        VkPipeline m_compose = VK_NULL_HANDLE;
+        std::map<std::pair<VkImageView, VkImageView>, VkDescriptorSet> m_composeSets;
+        std::vector<VkImage> m_newImages; // to GENERAL at the next command buffer
         uint64_t m_lastSubmit = 0;
         uint32_t m_passesInBuffer = 0;
         void maybeSubmit();
