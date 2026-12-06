@@ -341,10 +341,41 @@ namespace gsvk
         poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
         poolInfo.poolSizeCount = static_cast<uint32_t>(std::size(sizes));
         poolInfo.pPoolSizes = sizes;
-        if (vkCreateDescriptorPool(m_vk.device(), &poolInfo, nullptr, &m_pool) != VK_SUCCESS)
+        if (vkCreateDescriptorPool(m_vk.device(), &poolInfo, nullptr, &m_pool) != VK_SUCCESS ||
+            vkCreateDescriptorPool(m_vk.device(), &poolInfo, nullptr, &m_replPool) != VK_SUCCESS)
         {
             fail("descriptor pool");
             return;
+        }
+        // Texture-pack samplers, as the GL renderer's m_replSamplers: the
+        // game's filter and wrap modes, mipmapped; anisotropic when linear
+        // (PS2X_TEXREPL_ANISO, default 4: 16 halved the frame rate at the
+        // airport with the HD pack, 4 costs nothing visible).
+        for (uint32_t i = 0; i < 8u; ++i)
+        {
+            const bool linear = (i & 4u) != 0u, clampS = (i & 2u) != 0u, clampT = (i & 1u) != 0u;
+            VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            info.magFilter = info.minFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+            info.mipmapMode = linear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            info.addressModeU = clampS ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            info.addressModeV = clampT ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            info.maxLod = VK_LOD_CLAMP_NONE;
+            static const float s_aniso = []()
+            {
+                const char *env = std::getenv("PS2X_TEXREPL_ANISO");
+                return env ? static_cast<float>(std::atof(env)) : 4.0f;
+            }();
+            if (linear && m_vk.maxAnisotropy() > 1.0f && s_aniso > 1.0f)
+            {
+                info.anisotropyEnable = VK_TRUE;
+                info.maxAnisotropy = std::min(s_aniso, m_vk.maxAnisotropy());
+            }
+            if (vkCreateSampler(m_vk.device(), &info, nullptr, &m_replSamplers[i]) != VK_SUCCESS)
+            {
+                fail("sampler");
+                return;
+            }
         }
         m_baseSet = makeSet(m_dummyView, m_dummyView);
         if (m_baseSet == VK_NULL_HANDLE)
@@ -402,6 +433,17 @@ namespace gsvk
         vkDestroyImage(device, m_dummy, nullptr);
         vkFreeMemory(device, m_dummyMemory, nullptr);
         vkDestroySampler(device, m_sampler, nullptr);
+        for (VkSampler sampler : m_replSamplers)
+            vkDestroySampler(device, sampler, nullptr);
+        for (auto &entry : m_replImages)
+        {
+            vkDestroyImageView(device, entry.second.view, nullptr);
+            vkDestroyImage(device, entry.second.image, nullptr);
+            vkFreeMemory(device, entry.second.memory, nullptr);
+        }
+        for (Buffer &b : m_uploadBuffers)
+            freeBuffer(b);
+        vkDestroyDescriptorPool(device, m_replPool, nullptr);
         vkDestroyDescriptorPool(device, m_pool, nullptr);
         vkDestroyPipelineLayout(device, m_layout, nullptr);
         vkDestroyDescriptorSetLayout(device, m_setLayout, nullptr);
@@ -648,16 +690,18 @@ namespace gsvk
         return pipeline;
     }
 
-    VkDescriptorSet GsGpu::makeSet(VkImageView source, VkImageView target, VkImageView overlay, VkImageView rtTex)
+    VkDescriptorSet GsGpu::makeSet(VkImageView source, VkImageView target, VkImageView overlay, VkImageView rtTex,
+                                   VkImageView repl, VkSampler replSampler, VkDescriptorPool pool)
     {
         VkDescriptorSetAllocateInfo allocInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        allocInfo.descriptorPool = m_pool;
+        allocInfo.descriptorPool = pool != VK_NULL_HANDLE ? pool : m_pool;
         allocInfo.descriptorSetCount = 1;
         allocInfo.pSetLayouts = &m_setLayout;
         VkDescriptorSet set = VK_NULL_HANDLE;
         if (vkAllocateDescriptorSets(m_vk.device(), &allocInfo, &set) != VK_SUCCESS)
         {
-            fail("descriptor set (too many render targets?)");
+            if (pool == VK_NULL_HANDLE) // the replacement pool's caller empties it and retries
+                fail("descriptor set (too many render targets?)");
             return VK_NULL_HANDLE;
         }
         const VkDescriptorBufferInfo buffers[] = {{m_uniforms.buffer.buffer, 0, sizeof(DrawParams)},
@@ -677,7 +721,10 @@ namespace gsvk
                                                 {m_sampler, target, VK_IMAGE_LAYOUT_GENERAL},
                                                 {m_sampler, rtTex != VK_NULL_HANDLE ? rtTex : m_dummyView,
                                                  VK_IMAGE_LAYOUT_GENERAL},
-                                                {m_sampler, m_dummyView, VK_IMAGE_LAYOUT_GENERAL},
+                                                {repl != VK_NULL_HANDLE ? replSampler : m_sampler,
+                                                 repl != VK_NULL_HANDLE ? repl : m_dummyView,
+                                                 repl != VK_NULL_HANDLE ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                                        : VK_IMAGE_LAYOUT_GENERAL},
                                                 {m_sampler, overlay != VK_NULL_HANDLE ? overlay : m_dummyView,
                                                  VK_IMAGE_LAYOUT_GENERAL}};
         const uint32_t imageBindings[] = {kBindSource, kBindTarget, kBindRtTex, kBindReplTex, kBindOverlay};
@@ -1033,6 +1080,12 @@ namespace gsvk
             m_vk.freeCommands(cmd);
         m_inFlight.clear();
         m_uniforms.used = m_vertices.used = m_staging.used = 0;
+        if (submitted)
+        {
+            for (Buffer &b : m_uploadBuffers)
+                freeBuffer(b);
+            m_uploadBuffers.clear();
+        }
         ++m_stats.flushes;
         if (!submitted)
             return fail("submit (device lost or timed out)");
@@ -1263,8 +1316,52 @@ namespace gsvk
     }
 
     void GsGpu::draw(Target &color, Target *depth, const DrawSetup &setup, const Vertex *vertices, size_t count,
-                     Target *rtSource)
+                     Target *rtSource, uint32_t replacement, uint32_t replSampler)
     {
+        const ReplImage *repl = nullptr;
+        if (replacement != 0u)
+        {
+            const auto it = m_replImages.find(replacement);
+            if (it == m_replImages.end() || rtSource != nullptr)
+            {
+                fail("draw with an unknown replacement image");
+                return;
+            }
+            repl = &it->second;
+        }
+        // Its set first, before anything is recorded: a full pool empties
+        // only once the GPU is idle (sets of earlier frames may be in use).
+        VkDescriptorSet replSet = VK_NULL_HANDLE;
+        if (repl != nullptr)
+        {
+            const auto key = std::make_tuple(color.feedbackView, repl->view, replSampler & 7u);
+            auto it = m_replSets.find(key);
+            if (it == m_replSets.end())
+            {
+                auto make = [&]()
+                {
+                    return makeSet(m_dummyView, color.feedbackView, VK_NULL_HANDLE, VK_NULL_HANDLE, repl->view,
+                                   m_replSamplers[replSampler & 7u], m_replPool);
+                };
+                VkDescriptorSet made = make();
+                if (made == VK_NULL_HANDLE)
+                {
+                    endRendering();
+                    flush();
+                    vkDeviceWaitIdle(m_vk.device());
+                    vkResetDescriptorPool(m_vk.device(), m_replPool, 0);
+                    m_replSets.clear();
+                    made = make();
+                    if (made == VK_NULL_HANDLE)
+                    {
+                        fail("replacement descriptor set");
+                        return;
+                    }
+                }
+                it = m_replSets.emplace(key, made).first;
+            }
+            replSet = it->second;
+        }
         if (rtSource != nullptr && (rtSource->depth || (rtSource == &color && setup.readsTarget)))
         {
             // Both would want the feedback copy for different rows; never
@@ -1359,7 +1456,7 @@ namespace gsvk
             readList.push_back(feedbackSpan(color));
         if (rtSource != nullptr && !selfSource)
             readList.push_back(targetSpan(*rtSource));
-        if (setup.textured && rtSource == nullptr)
+        if (setup.textured && rtSource == nullptr && repl == nullptr)
             rectSpans(setup.texBp, setup.texBw, setup.texPsm, 0u, 0u, setup.texW, setup.texH, readList);
         const Span *reads = readList.data();
         const size_t readCount = readList.size();
@@ -1409,7 +1506,9 @@ namespace gsvk
         const VkRect2D area{{x0 * sc, y0 * sc},
                             {static_cast<uint32_t>((x1 - x0 + 1) * sc), static_cast<uint32_t>((y1 - y0 + 1) * sc)}};
         VkDescriptorSet set = color.drawSet;
-        if (rtSource != nullptr)
+        if (repl != nullptr)
+            set = replSet;
+        else if (rtSource != nullptr)
         {
             const VkImageView rtView = selfSource ? color.feedbackView : rtSource->view;
             VkDescriptorSet &cached = m_rtSets[{color.feedbackView, rtView}];
@@ -1522,6 +1621,9 @@ namespace gsvk
         for (auto &entry : m_rtSets)
             sets.push_back(entry.second);
         m_rtSets.clear();
+        // Replacement sets name the targets' feedback views too.
+        vkResetDescriptorPool(m_vk.device(), m_replPool, 0);
+        m_replSets.clear();
         if (!sets.empty())
             vkFreeDescriptorSets(m_vk.device(), m_pool, static_cast<uint32_t>(sets.size()), sets.data());
         m_composeSets.clear();
@@ -1678,6 +1780,144 @@ namespace gsvk
         height = outH;
         return true;
     }
+
+    uint32_t GsGpu::createReplacement(const gsrepl::Image &image)
+    {
+        if (image.levels.empty() || image.levels[0].width == 0u || image.levels[0].height == 0u)
+            return 0u;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        switch (image.glFormat) // gs_texture_replacements.cpp's GL formats
+        {
+        case 0x8058u: format = VK_FORMAT_R8G8B8A8_UNORM; break;
+        case 0x83F1u: format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; break;
+        case 0x83F2u: format = VK_FORMAT_BC2_UNORM_BLOCK; break;
+        case 0x83F3u: format = VK_FORMAT_BC3_UNORM_BLOCK; break;
+        case 0x8E8Cu: format = VK_FORMAT_BC7_UNORM_BLOCK; break;
+        default: return 0u;
+        }
+        if (image.compressed && !m_vk.bcTextures())
+        {
+            static bool s_reported = false;
+            if (!s_reported)
+                std::cerr << "[gs:vk] this GPU cannot sample BCn textures: compressed texture-pack images are skipped"
+                          << std::endl;
+            s_reported = true;
+            return 0u;
+        }
+        VkDevice device = m_vk.device();
+        const uint32_t levels = static_cast<uint32_t>(image.levels.size());
+        ReplImage out;
+        VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        info.imageType = VK_IMAGE_TYPE_2D;
+        info.format = format;
+        info.extent = {image.levels[0].width, image.levels[0].height, 1};
+        info.mipLevels = levels;
+        info.arrayLayers = 1;
+        info.samples = VK_SAMPLE_COUNT_1_BIT;
+        info.tiling = VK_IMAGE_TILING_OPTIMAL;
+        info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(device, &info, nullptr, &out.image) != VK_SUCCESS)
+            return 0u;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(device, out.image, &req);
+        VkMemoryAllocateInfo allocInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocInfo.allocationSize = req.size;
+        allocInfo.memoryTypeIndex = m_vk.findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        viewInfo.format = format;
+        viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
+        // Staging: each level at a 16-byte offset (a BC block, and 4 bytes).
+        VkDeviceSize total = 0;
+        for (const auto &l : image.levels)
+            total += (l.data.size() + 15u) & ~VkDeviceSize(15u);
+        Buffer staging;
+        bool ok = allocInfo.memoryTypeIndex != UINT32_MAX &&
+                  vkAllocateMemory(device, &allocInfo, nullptr, &out.memory) == VK_SUCCESS &&
+                  vkBindImageMemory(device, out.image, out.memory, 0) == VK_SUCCESS;
+        if (ok)
+        {
+            viewInfo.image = out.image;
+            ok = vkCreateImageView(device, &viewInfo, nullptr, &out.view) == VK_SUCCESS;
+        }
+        if (ok)
+        {
+            const std::string error = m_error;
+            ok = makeBuffer(staging, total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            // A texture that does not fit is not a renderer failure: the
+            // original shows instead.
+            m_error = error;
+        }
+        if (!ok)
+        {
+            if (out.view != VK_NULL_HANDLE)
+                vkDestroyImageView(device, out.view, nullptr);
+            vkDestroyImage(device, out.image, nullptr);
+            if (out.memory != VK_NULL_HANDLE)
+                vkFreeMemory(device, out.memory, nullptr);
+            freeBuffer(staging);
+            return 0u;
+        }
+        std::vector<VkBufferImageCopy> regions(levels);
+        VkDeviceSize offset = 0;
+        for (uint32_t i = 0; i < levels; ++i)
+        {
+            const auto &l = image.levels[i];
+            std::memcpy(static_cast<uint8_t *>(staging.mapped) + offset, l.data.data(), l.data.size());
+            regions[i] = {};
+            regions[i].bufferOffset = offset;
+            regions[i].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1};
+            regions[i].imageExtent = {l.width, l.height, 1};
+            offset += (l.data.size() + 15u) & ~VkDeviceSize(15u);
+        }
+        // Recorded in order with the draws, outside a render pass.
+        endRendering();
+        VkCommandBuffer cmd = commands();
+        VkImageMemoryBarrier toCopy{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        toCopy.srcQueueFamilyIndex = toCopy.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toCopy.image = out.image;
+        toCopy.subresourceRange = viewInfo.subresourceRange;
+        toCopy.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        toCopy.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toCopy.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &toCopy);
+        vkCmdCopyBufferToImage(cmd, staging.buffer, out.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels,
+                               regions.data());
+        VkImageMemoryBarrier toRead = toCopy;
+        toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        toRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr,
+                             0, nullptr, 1, &toRead);
+        m_uploadBuffers.push_back(staging);
+        const uint32_t id = m_nextRepl++;
+        m_replImages.emplace(id, out);
+        return id;
+    }
+
+    void GsGpu::releaseReplacement(uint32_t id)
+    {
+        const auto it = m_replImages.find(id);
+        if (it == m_replImages.end())
+            return;
+        // Only when the pack changes: wait for the GPU, then drop the image
+        // and every set naming it (the pool empties; the rest are remade).
+        endRendering();
+        flush();
+        vkDeviceWaitIdle(m_vk.device());
+        vkResetDescriptorPool(m_vk.device(), m_replPool, 0);
+        m_replSets.clear();
+        VkDevice device = m_vk.device();
+        vkDestroyImageView(device, it->second.view, nullptr);
+        vkDestroyImage(device, it->second.image, nullptr);
+        vkFreeMemory(device, it->second.memory, nullptr);
+        m_replImages.erase(it);
+    }
+
 }
 
 #endif

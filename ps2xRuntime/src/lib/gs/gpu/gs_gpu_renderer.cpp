@@ -117,6 +117,38 @@ void gsTextureCaptureRequest(const std::string &keyName, const std::string &path
     g_captureGeneration.fetch_add(1u, std::memory_order_release);
 }
 
+// For renderers other than this one (the Vulkan renderer's texture matcher).
+bool gsTextureCaptureWanted()
+{
+    return g_captureWanted.load(std::memory_order_acquire);
+}
+
+uint64_t gsTextureCaptureGeneration()
+{
+    return g_captureGeneration.load(std::memory_order_acquire);
+}
+
+void gsTextureCaptureNames(std::vector<std::string> &out)
+{
+    std::lock_guard<std::mutex> lock(g_captureMutex);
+    out.clear();
+    for (const auto &entry : g_captureRequests)
+        out.push_back(entry.first);
+}
+
+std::string gsTextureCaptureTake(const std::string &keyName)
+{
+    std::lock_guard<std::mutex> lock(g_captureMutex);
+    const auto it = g_captureRequests.find(keyName);
+    if (it == g_captureRequests.end())
+        return {};
+    std::string path = it->second;
+    g_captureRequests.erase(it);
+    g_captureWanted.store(!g_captureRequests.empty(), std::memory_order_release);
+    g_captureGeneration.fetch_add(1u, std::memory_order_release);
+    return path;
+}
+
 // ------------------------------------------------------------- dump worker
 // PS2X_TEXREPL_DUMP writes from a background thread: PNG encoding on the
 // render thread caused visible stutter while hunting textures. The queue is

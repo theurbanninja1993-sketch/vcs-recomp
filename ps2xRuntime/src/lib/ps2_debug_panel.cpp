@@ -2898,8 +2898,8 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                         ImGui::SetTooltip("OpenGL draws the game on your graphics card: fast, upscaling, texture packs.\n"
                                           "CPU draws it on the processor, exactly as the PS2 did, but much slower and\n"
                                           "without upscaling or texture replacement.\n"
-                                          "Vulkan (experimental) draws on the graphics card through Vulkan; texture packs\n"
-                                          "and frame interpolation are OpenGL-only for now. If it cannot start, OpenGL is used.\n"
+                                          "Vulkan (experimental) draws on the graphics card through Vulkan; frame\n"
+                                          "interpolation is OpenGL-only for now. If it cannot start, OpenGL is used.\n"
                                           "Applies the next time the game starts.");
                     const PS2HostSettings::Renderer running =
                         g_gsVulkanActive.load(std::memory_order_relaxed) ? PS2HostSettings::Renderer::Vulkan
@@ -3465,8 +3465,8 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                     ps2ModsRefresh();
                 if (ImGui::Checkbox("Apply .pnach memory patches", &settings.pnachCheats))
                     ps2HostSettingsSave();
-                if (!ps2HostSettingsGpuRenderer())
-                    ImGui::TextDisabled("Texture packs need the GPU renderer (PS2X_GS_GPU=1).");
+                if (!ps2HostSettingsGpuRenderer() && !g_gsVulkanActive.load(std::memory_order_relaxed))
+                    ImGui::TextDisabled("Texture packs need the OpenGL or Vulkan renderer.");
                 ImGui::Spacing();
                 const auto &mods = ps2Mods();
                 if (mods.empty())

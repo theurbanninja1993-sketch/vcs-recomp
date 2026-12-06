@@ -11,6 +11,7 @@ char g_gsVulkanInfo[160] = {};
 #include "runtime/ps2_host_settings.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/vk/vk_gs.h"
+#include "runtime/gs/gs_texture_matcher.h"
 #include "runtime/gs/ps2_gs_memory.h"
 
 #include <algorithm>
@@ -102,7 +103,10 @@ namespace gsvk
     class Backend final : public GSRasterBackend
     {
     public:
-        Backend(std::unique_ptr<Context> vk, std::unique_ptr<GsGpu> gpu) : m_vk(std::move(vk)), m_gpu(std::move(gpu))
+        Backend(std::unique_ptr<Context> vk, std::unique_ptr<GsGpu> gpu)
+            : m_vk(std::move(vk)), m_gpu(std::move(gpu)),
+              m_repl([this](const gsrepl::Image &image) { return m_gpu->createReplacement(image); },
+                     [this](uint32_t id) { m_gpu->releaseReplacement(id); })
         {
             m_transferState.direction = 3u;
         }
@@ -121,6 +125,11 @@ namespace gsvk
             flushUpload();
             m_vram = vram;
             m_cpu.Initialize(vram, vramSize);
+            // Texture packs hash the CPU copy (kept current while a pack is
+            // active: uploads and palette loads are mirrored into it).
+            m_repl.setMemory(
+                vram, [this](uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y)
+                { return m_cpu.ReadVram(psm, bp, bw, x, y); }, &m_cpu.clutTable());
             if (m_vram)
                 m_gpu->uploadVram(0u, std::min(vramSize, kLocalMemoryBytes), m_vram);
             m_mirrorStale = false;
@@ -160,6 +169,14 @@ namespace gsvk
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             flushUpload();
+            if (m_repl.active())
+            {
+                // The palette hash reads the CPU CLUT: drawn batches hash
+                // with the palette they were drawn with.
+                flushBatch();
+                m_cpu.LoadClut(tex0, texclut);
+                m_repl.clutLoaded();
+            }
             loadClut(tex0, texclut);
         }
 
@@ -194,6 +211,7 @@ namespace gsvk
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             flushUpload();
+            updateReplacements();
             const auto t0 = std::chrono::steady_clock::now();
             if (static const bool s_check = std::getenv("PS2X_VK_CHECK") != nullptr; s_check)
             {
@@ -367,6 +385,12 @@ namespace gsvk
                 const uint32_t rows = std::min(target.dirtyY1, target.height - 1u) - y0 + 1u;
                 m_gpu->resolveRows(*target.gpu, target.block, target.bw, target.psm, y0, rows);
                 m_mirrorStale = true;
+                if (m_repl.active())
+                {
+                    uint32_t begin = 0, end = 0;
+                    rowsToBytes(target, y0, y0 + rows - 1u, begin, end);
+                    m_repl.pagesWritten(begin, end, true);
+                }
                 ++m_statResolves;
             }
             target.dirtyY0 = ~0u;
@@ -552,6 +576,7 @@ namespace gsvk
                 if (!m_gpu->downloadVram(m_vram))
                     reportFailure();
                 m_mirrorStale = false;
+                m_repl.allPagesCurrent();
             }
             else if (!m_gpu->flush())
                 reportFailure();
@@ -565,6 +590,7 @@ namespace gsvk
             flushBatch();
             m_gpu->uploadVram(beginByte, endByte - beginByte, m_vram + beginByte);
             vramWroteRange(beginByte, endByte);
+            m_repl.pagesWritten(beginByte, endByte, false);
         }
 
         // ------------------------------------------------------- draws
@@ -712,13 +738,27 @@ namespace gsvk
             // otherwise it is read from local memory, where targets drawn
             // over it go first.
             Target *source = nullptr;
+            uint32_t replacement = 0u, replSampler = 0u;
             if (state.prim.tme)
             {
                 static const bool s_vramTextures = std::getenv("PS2X_GS_GPU_NO_RT_TEXTURE") != nullptr;
                 if (!s_vramTextures)
                     source = textureSourceTarget(state, ctx, color, setup.readsTarget);
+                if (source == nullptr && m_repl.active())
+                {
+                    m_repl.uploadLoaded();
+                    replacement = m_repl.lookup(state);
+                }
                 if (source != nullptr)
                     setup.params.flags3[3] = static_cast<int32_t>(m_gpu->scale());
+                else if (replacement != 0u)
+                {
+                    // Sampled from the pack's image, not local memory; the
+                    // game's filter and wrap modes (region modes never match).
+                    setup.params.flags3[2] = 1;
+                    replSampler = (state.linearFilter ? 4u : 0u) | ((ctx.clamp & 3u) == 1u ? 2u : 0u) |
+                                  (((ctx.clamp >> 2) & 3u) == 1u ? 1u : 0u);
+                }
                 else
                 {
                     uint32_t begin = 0, end = 0;
@@ -742,7 +782,8 @@ namespace gsvk
                 (source == nullptr || source->gpu != nullptr))
             {
                 m_gpu->draw(*color.gpu, depth ? depth->gpu : nullptr, setup, m_vertices.data(), m_vertices.size(),
-                            source ? source->gpu : nullptr);
+                            source ? source->gpu : nullptr, replacement, replSampler);
+                m_statReplDraws += replacement != 0u ? 1u : 0u;
                 m_statRtTextures += source != nullptr ? 1u : 0u;
                 m_statAlphaSplits += setup.alphaSplit != 0u ? 1u : 0u;
                 ++m_statDraws;
@@ -895,6 +936,9 @@ namespace gsvk
             m_transferState.y = command.trxpos.dsay;
             m_transferState.totalPixels = static_cast<uint32_t>(command.trxreg.rrw) * command.trxreg.rrh;
             m_transferState.direction = command.direction;
+            m_uploadMirrored = command.direction == 0u && m_repl.active();
+            if (m_uploadMirrored)
+                m_cpu.BeginTransfer(command); // keeps the CPU copy (texture hashing) in step
             const auto &buf = command.bitbltbuf;
             if (command.direction == 0u || command.direction == 2u)
             {
@@ -929,6 +973,7 @@ namespace gsvk
                                     command.trxpos.dir, overlap);
                 m_mirrorStale = true;
                 vramWroteRange(dstBegin, dstEnd);
+                m_repl.pagesWritten(dstBegin, dstEnd, true);
                 m_transferState.copiedPixels = m_transferState.totalPixels;
                 m_transferState.direction = 3u;
                 ++m_statTransfers;
@@ -972,6 +1017,8 @@ namespace gsvk
                 m_pendingBegin = begin;
                 m_pendingEnd = end;
             }
+            if (m_uploadMirrored)
+                m_cpu.UploadImage(data, sizeBytes);
             m_pending.insert(m_pending.end(), data, data + streamBytes);
             m_pendingPixels += pixels;
             m_transferState.copiedPixels += pixels;
@@ -999,6 +1046,7 @@ namespace gsvk
                                m_transfer.trxreg.rrw, m_pendingFirst, m_pendingPixels, m_pending.data(),
                                m_pending.size());
             m_mirrorStale = true;
+            m_repl.pagesWritten(m_pendingBegin, m_pendingEnd, !m_uploadMirrored);
             ++m_statTransfers;
             // Anything that went stale since (a target that grew over it) is
             // marked again: the data is in memory only now.
@@ -1061,6 +1109,25 @@ namespace gsvk
             m_gpu->flush();
             for (auto &t : m_targets)
                 m_checked += (!t->depth && t->usedRows != 0u && !t->gpuDirty()) ? 1u : 0u;
+        }
+
+        // ------------------------------------------------------- texture packs
+
+        // Between frames: a changed pack index (mods enabled, prompt art
+        // rewritten). Becoming active, the CPU copy is brought up to date:
+        // hashing reads it, and uploads keep it so from here on.
+        void updateReplacements()
+        {
+            switch (m_repl.update())
+            {
+            case gsrepl::Matcher::Change::Activated:
+                readbackVram();
+                m_repl.allPagesCurrent();
+                break;
+            default:
+                break;
+            }
+            m_repl.beginFrame();
         }
 
         // ------------------------------------------------------- presentation
@@ -1172,15 +1239,23 @@ namespace gsvk
 
         void reportStats(double readbackMs, double composeMs)
         {
-            static const bool s_stats = std::getenv("PS2X_VK_STATS") != nullptr;
+            // PS2X_VK_STATS=1: every 300 frames; a larger value: every that many.
+            static const uint64_t s_every = []() -> uint64_t
+            {
+                const char *env = std::getenv("PS2X_VK_STATS");
+                if (env == nullptr)
+                    return 0u;
+                const long n = std::atol(env);
+                return n > 1 ? static_cast<uint64_t>(n) : 300u;
+            }();
             ++m_presents;
             m_readbackMs += readbackMs;
             m_composeMs += composeMs;
-            if (!s_stats || m_presents % 300u != 0u)
+            if (s_every == 0u || m_presents % s_every != 0u)
                 return;
             const GsGpu::Stats gpu = m_gpu->takeStats();
             std::fprintf(stderr,
-                         "[gs:vk] 300 frames: %llu draws (%llu from targets, %llu tree-fix), %llu loads, %llu resolves, %llu transfers, %llu CLUT loads, "
+                         "[gs:vk] stats: %llu draws (%llu from targets, %llu tree-fix), %llu loads, %llu resolves, %llu transfers, %llu CLUT loads, "
                          "%llu readbacks, %llu submits, %llu passes, %llu barriers, %llu render passes; per frame %.2f ms GPU+readback, %.2f ms CPU compose, "
                          "%zu targets\n",
                          (unsigned long long)m_statDraws, (unsigned long long)m_statRtTextures, (unsigned long long)m_statAlphaSplits,
@@ -1188,10 +1263,21 @@ namespace gsvk
                          (unsigned long long)m_statResolves, (unsigned long long)m_statTransfers,
                          (unsigned long long)m_statCluts, (unsigned long long)m_statReadbacks,
                          (unsigned long long)gpu.flushes, (unsigned long long)gpu.passes,
-                         (unsigned long long)gpu.barriers, (unsigned long long)gpu.renderPasses, m_readbackMs / 300.0,
-                         m_composeMs / 300.0, m_targets.size());
+                         (unsigned long long)gpu.barriers, (unsigned long long)gpu.renderPasses, m_readbackMs / double(s_every),
+                         m_composeMs / double(s_every), m_targets.size());
             m_statDraws = m_statRtTextures = m_statAlphaSplits = m_statLoads = m_statResolves = m_statTransfers = m_statCluts = m_statReadbacks = 0;
             m_readbackMs = m_composeMs = 0.0;
+            if (m_repl.active())
+            {
+                const gsrepl::Matcher::Stats r = m_repl.takeStats();
+                std::fprintf(stderr,
+                             "[gs:vk] texture pack: %llu lookups, %llu hits, %llu misses, %llu loaded, %llu hashed, "
+                             "%llu draws replaced\n",
+                             (unsigned long long)r.draws, (unsigned long long)r.hits, (unsigned long long)r.misses,
+                             (unsigned long long)r.loaded, (unsigned long long)r.hashed,
+                             (unsigned long long)m_statReplDraws);
+                m_statReplDraws = 0;
+            }
         }
 
         std::unique_ptr<Context> m_vk;
@@ -1199,7 +1285,10 @@ namespace gsvk
         std::mutex m_mutex;
         GSCpuBackend m_cpu; // presentation, local->host, CPU reads and writes
         uint8_t *m_vram = nullptr;
-        bool m_mirrorStale = false; // the GPU has changed memory since the last readback
+        bool m_mirrorStale = false;
+        gsrepl::Matcher m_repl;
+        bool m_uploadMirrored = false; // the transfer in progress also goes to the CPU copy
+        uint64_t m_statReplDraws = 0; // the GPU has changed memory since the last readback
 
         std::vector<std::unique_ptr<Target>> m_targets;
         uint64_t m_drawSeq = 0;

@@ -284,6 +284,17 @@ namespace gsvk
             // write it), so the fragment programs that only read it still
             // need this.
             features.features.fragmentStoresAndAtomics = supported.fragmentStoresAndAtomics;
+            // Texture packs ship DDS files in BC1/2/3/7; anisotropic filtering
+            // keeps them sharp at grazing angles (as the GL renderer).
+            features.features.textureCompressionBC = supported.textureCompressionBC;
+            features.features.samplerAnisotropy = supported.samplerAnisotropy;
+            m_bc = supported.textureCompressionBC == VK_TRUE;
+            if (supported.samplerAnisotropy == VK_TRUE)
+            {
+                VkPhysicalDeviceProperties props{};
+                vkGetPhysicalDeviceProperties(m_physical, &props);
+                m_maxAnisotropy = props.limits.maxSamplerAnisotropy;
+            }
         }
 
         // synchronization2 is core in 1.3; on a 1.2 device it is the extension.

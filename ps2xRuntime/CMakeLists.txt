@@ -477,6 +477,7 @@ add_library(ps2_runtime STATIC
     src/lib/gs/gs_swizzle_tables.cpp
     src/lib/gs/gpu/gs_gpu_renderer.cpp
     src/lib/gs/gs_texture_replacements.cpp
+    src/lib/gs/gs_texture_matcher.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_iop_worker.cpp
     src/lib/ps2_memory.cpp

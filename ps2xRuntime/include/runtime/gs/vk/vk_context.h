@@ -34,6 +34,9 @@ namespace gsvk
         uint32_t apiVersion() const { return m_apiVersion; }
         // shaderFloat64 enabled (the depth programs use doubles).
         bool float64() const { return m_float64; }
+        // Texture packs: BCn images uploaded as they are, anisotropic filtering.
+        bool bcTextures() const { return m_bc; }
+        float maxAnisotropy() const { return m_maxAnisotropy; }
 
         // Memory type with the given bits and properties; UINT32_MAX if none.
         uint32_t findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags properties) const;
@@ -65,6 +68,8 @@ namespace gsvk
         std::string m_deviceName;
         uint32_t m_apiVersion = 0;
         bool m_float64 = false;
+        bool m_bc = false;
+        float m_maxAnisotropy = 0.0f; // 0: not enabled
     };
 
     // Creates (and frees) a shader module for every program stage of

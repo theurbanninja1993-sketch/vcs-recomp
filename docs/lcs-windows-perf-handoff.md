@@ -889,3 +889,10 @@ Codex foliage investigation reserves the LCS scratch build for target gs_replay 
   - Validation is clean; about 15% of LCS draws take the two-pass path.
   - Waiting on the user's visual check at trees.
   - Still OpenGL-only on Vulkan: texture packs, frame interpolation, modern blur.
+2026-12-06 Claude (lead) — CLAIM (Vulkan texture packs): ps2xRuntime/{include/runtime,src/lib}/gs/vk/*, new gs_texture_matcher.{h,cpp}, gs_texture_capture.h, CMakeLists.txt (source list), additive capture accessors in gs_gpu_renderer.cpp (GL replacement logic itself untouched), docs/vulkan-renderer-plan.md. Build: LCS scratch, -j4.
+2026-12-06 Claude (lead) — Texture packs on Vulkan done (docs/vulkan-renderer-plan.md "texture packs on Vulkan").
+  - The VCS HD pack matches GL hit for hit; LCS prompt art and the font-sheet capture work.
+  - Claim released.
+  - WORK (open, GL renderer): replacementTexture settles a palettized texture's answer per address, ignoring the palette (`hashed.resolved`). A texture drawn with a second palette keeps the first one's replacement or miss. The Vulkan matcher looks these up per draw. Fix GL the same way and verify with a pack that replaces a multi-palette texture.
+  - WORK (open): dedupe the GL renderer's matching onto gsrepl::Matcher once Vulkan has shipped.
+  - Waiting on the user's play check with a pack.

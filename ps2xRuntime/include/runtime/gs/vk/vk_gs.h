@@ -24,6 +24,10 @@
 #include <string>
 #include <vector>
 
+#include "runtime/gs/gs_texture_replacements.h"
+#include <tuple>
+#include <unordered_map>
+
 namespace gsvk
 {
     // The draw program's vertex (same layout as the GL renderer's).
@@ -161,8 +165,17 @@ namespace gsvk
         // rtSource: a colour target holding the texture, sampled at the internal
         // resolution in place of local memory (setup.params.flags3[3] = the
         // scale); the draw's own target is sampled through a copy.
+        // replacement: a texture-pack image (createReplacement) sampled in
+        // place of local memory (setup.params.flags3[2] = 1) with sampler
+        // variant replSampler (4 linear | 2 clamp S | 1 clamp T).
         void draw(Target &color, Target *depth, const DrawSetup &setup, const Vertex *vertices, size_t count,
-                  Target *rtSource = nullptr);
+                  Target *rtSource = nullptr, uint32_t replacement = 0, uint32_t replSampler = 0);
+
+        // Texture-pack images: 0 when the device cannot take the format (BCn
+        // without textureCompressionBC) or on failure. Release waits for the
+        // GPU (only when the pack changes).
+        uint32_t createReplacement(const gsrepl::Image &image);
+        void releaseReplacement(uint32_t id);
 
         // The display: one or two circuits (target, read origin and size in
         // GS pixels; c2 may be null) merged as the CRTC does - the GL
@@ -223,7 +236,22 @@ namespace gsvk
                                     bool depthAttachment, bool vertexInput);
         VkPipeline drawPipeline(const PipelineKey &key);
         VkDescriptorSet makeSet(VkImageView source, VkImageView target, VkImageView overlay = VK_NULL_HANDLE,
-                                VkImageView rtTex = VK_NULL_HANDLE);
+                                VkImageView rtTex = VK_NULL_HANDLE, VkImageView repl = VK_NULL_HANDLE,
+                                VkSampler replSampler = VK_NULL_HANDLE, VkDescriptorPool pool = VK_NULL_HANDLE);
+        struct ReplImage
+        {
+            VkImage image = VK_NULL_HANDLE;
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            VkImageView view = VK_NULL_HANDLE;
+        };
+        std::unordered_map<uint32_t, ReplImage> m_replImages;
+        uint32_t m_nextRepl = 1;
+        std::vector<Buffer> m_uploadBuffers; // replacement staging, freed at the next waiting flush
+        VkSampler m_replSamplers[8] = {};
+        // Draw sets sampling a replacement: (draw target's feedback, image,
+        // sampler) from their own pool, emptied when it fills.
+        VkDescriptorPool m_replPool = VK_NULL_HANDLE;
+        std::map<std::tuple<VkImageView, VkImageView, uint32_t>, VkDescriptorSet> m_replSets;
         // Draw sets sampling a render target: (draw target's feedback, source).
         std::map<std::pair<VkImageView, VkImageView>, VkDescriptorSet> m_rtSets;
 

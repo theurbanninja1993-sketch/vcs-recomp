@@ -272,3 +272,26 @@ The user played LCS on Vulkan: everything renders correctly, close to a locked 6
   - Validation is clean and all frames are correct.
   - With the setting off, output is unchanged: the code path is skipped.
 - **Not verified on screen:** the test save's scene has no foliage near the camera, and the replay tool does not apply this setting. The user's play check is the visual test.
+
+### Progress: texture packs on Vulkan (2026-12-06)
+
+- **Matcher:** `gsrepl::Matcher` (`gs_texture_matcher.{h,cpp}`) is the GL renderer's replacement matching without its GL calls. It covers hashing (PCSX2 key format), the per-texture hash cache by page generation, the pack index, the loader thread, the 6 MB/frame upload budget, the inline prompt-art load and the prompt-art font-sheet capture (`gsTextureCaptureRequest`, now reachable through additive accessors in `gs_gpu_renderer.cpp`). The renderer supplies an image upload and release callback and a CPU copy of local memory.
+- **Vulkan backend:**
+  - **CPU copy:** while a pack is active, uploads (`m_cpu.BeginTransfer/UploadImage`) and palette loads (`m_cpu.LoadClut`, after flushing the batch) are mirrored into the CPU copy.
+  - **Stale pages:** resolves and local→local copies mark pages stale; mirrored uploads, `uploadFromMirror` and full downloads mark them current.
+  - **Lookup:** happens only when no render target serves the texture, as in GL.
+- **GsGpu:**
+  - Replacement images (RGBA8, BC1/2/3/7) are uploaded through their own staging buffers, freed at the next waiting flush.
+  - Eight samplers (filter × clamp per axis, mipmapped, 4× anisotropic when linear, `PS2X_TEXREPL_ANISO`).
+  - Draw sets sampling a replacement come from their own pool, emptied when full or on a target reset.
+  - Device features `textureCompressionBC` and `samplerAnisotropy` are enabled where supported; without BC, compressed images are skipped and the originals show.
+- **F2:** the Mods tab and renderer tooltip no longer call packs OpenGL-only.
+- **Bug found while porting:** the matcher's page range first copied Vulkan's `vramRange` (one page row of slack). The VCS HD pack textures at block 13592 sit right before a motion-blur buffer, so the slack page was always stale and only 5% of lookups got through. It now uses GL's `bufferRange` exactly.
+- **Evidence:**
+  - VCS HD pack (6279 textures), captures 1102/1282/1869: 97.5% of lookups hit, as in GL. Images loaded per capture are 82/82/86, identical to GL. Validation is clean.
+  - At 3×, Vulkan with the pack shows the HD location text and floor; it matches GL with the pack within 1438 px at 1920×1338, against 19027 px changed from Vulkan without the pack.
+  - 94 resolution changes during a pack replay: validation clean, hit rate unchanged.
+  - LCS with Xbox prompts: prompt textures are replaced and both font sheets are captured to `prompts_rt/_base`. GL also hashes nearly every LCS draw while prompts are on, so this is the existing cost, not a regression.
+  - No pack: VCS capture hashes are unchanged (fc75083…/0c99a14…/34273eb…) and all self-tests pass.
+- **Not ported:** `PS2X_TEXREPL_DUMP`/`DUMP_ALL` (pack-authoring dumps) and GL's repeat-upload skip (an optimisation).
+- **Differs from GL:** GL settles a palettized texture's answer once per address. A texture drawn with a second palette keeps the first palette's answer there; the matcher looks palettized textures up per draw (work request in the handoff).

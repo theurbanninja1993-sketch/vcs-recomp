@@ -5,10 +5,9 @@
 // and drawn into render targets; targets are loaded from and resolved to GS
 // local memory (kept on the GPU) as the GL renderer decides it - by rows,
 // dirty and stale, with aliasing between buffers; transfers and CLUT loads run
-// as compute passes. First version: internal scale 1, and presentation reads
-// local memory back and composes the picture on the CPU (the GL renderer's
-// reference path), so the host window is unchanged. Texture replacement,
-// upscaling, frame interpolation and the modern blur stay OpenGL features.
+// as compute passes. Internal resolution, GPU-composed presentation, the tree
+// transparency fix and texture packs (gsrepl::Matcher) as in the GL renderer;
+// frame interpolation and the modern blur stay OpenGL features.
 
 #include "runtime/gs/gs_backend.h"
 
