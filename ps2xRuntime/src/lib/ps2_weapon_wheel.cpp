@@ -98,18 +98,20 @@ namespace
     // gradient on, its colour runs from the main to the second colour.
     std::vector<uint8_t> restyle(const Icon &icon, int body, int highlight, bool twoTone, int &outW, int &outH)
     {
-        // The source: the player's own icon, else a texture pack's, else the
-        // port's modern one or the game's (the setting); small art is
-        // upscaled first (Scale2x, until at least 256 wide).
+        // The source: the player's own icon, else the port's modern one (the
+        // setting), else the game's - from a texture pack when one replaces
+        // it. A pack replaces the game's art, so it stands in for the
+        // original style only; small art is upscaled first (Scale2x, until
+        // at least 256 wide).
         const bool modern = ps2HostSettings().weaponIconStyle == 0 && !icon.portRgba.empty();
         const std::vector<uint8_t> *pick = &icon.rgba;
         int w = icon.w, h = icon.h;
         if (!icon.playerRgba.empty())
             pick = &icon.playerRgba, w = icon.playerW, h = icon.playerH;
-        else if (!icon.modRgba.empty())
-            pick = &icon.modRgba, w = icon.modW, h = icon.modH;
         else if (modern)
             pick = &icon.portRgba, w = icon.portW, h = icon.portH;
+        else if (!icon.modRgba.empty())
+            pick = &icon.modRgba, w = icon.modW, h = icon.modH;
         std::vector<uint8_t> src = *pick;
         while (w < 256 && w * h <= 128 * 128)
         {

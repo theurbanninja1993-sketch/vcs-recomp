@@ -904,3 +904,6 @@ Codex foliage investigation reserves the LCS scratch build for target gs_replay 
     - The user's LCS HD pack on Vulkan, with the weapons cheat and the wheel held open: no crash or hang, and every pack icon loads.
     - The four icons decoded with bcdec show correct HD art.
   - Claim released. Waiting on the user's check of the wheel in game.
+2026-12-06 Claude (lead) — Weapon wheel icon order (user report: with Modern icons selected, some weapons showed the pack's art).
+  - Order is now: the player's own icon, then Modern (when selected and the port has one), then the pack's replacement of the game's icon, then the game's icon. A pack replaces the game's art, so it stands in for the Original style only.
+  - Smoke run with the user's pack and the wheel open: no crash, 23 pack icons loaded. The wheel overlay is not in automated screenshots, so the visual check is the user's.
