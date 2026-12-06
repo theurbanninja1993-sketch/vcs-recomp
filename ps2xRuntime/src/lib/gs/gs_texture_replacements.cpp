@@ -1,5 +1,9 @@
 #include "runtime/gs/gs_texture_replacements.h"
 
+#define BCDEC_STATIC
+#define BCDEC_IMPLEMENTATION
+#include "bcdec.h"
+
 #include "raylib.h"
 
 #include <algorithm>
@@ -255,5 +259,48 @@ namespace gsrepl
         if (hasSuffix(path, ".dds"))
             return loadDds(path, out, error);
         return loadPng(path, out, error);
+    }
+
+    bool decodeRgba(const Image &image, std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height)
+    {
+        if (image.levels.empty())
+            return false;
+        const Image::Level &level = image.levels[0];
+        width = level.width;
+        height = level.height;
+        if (width == 0u || height == 0u)
+            return false;
+        const size_t pixels = size_t(width) * height;
+        if (!image.compressed)
+        {
+            if (level.data.size() < pixels * 4u)
+                return false;
+            rgba.assign(level.data.begin(), level.data.begin() + static_cast<std::ptrdiff_t>(pixels * 4u));
+            return true;
+        }
+        size_t blockBytes = 16u;
+        void (*decode)(const void *, void *, int) = nullptr;
+        switch (image.glFormat)
+        {
+        case kGlBc1: decode = bcdec_bc1, blockBytes = 8u; break;
+        case kGlBc2: decode = bcdec_bc2; break;
+        case kGlBc3: decode = bcdec_bc3; break;
+        case kGlBc7: decode = bcdec_bc7; break;
+        default: return false;
+        }
+        const uint32_t bw = (width + 3u) / 4u, bh = (height + 3u) / 4u;
+        if (level.data.size() < size_t(bw) * bh * blockBytes)
+            return false; // never read past the file's data
+        // Whole blocks into a padded buffer, then cropped to the image.
+        const uint32_t pw = bw * 4u;
+        std::vector<uint8_t> padded(size_t(pw) * bh * 4u * 4u);
+        for (uint32_t by = 0; by < bh; ++by)
+            for (uint32_t bx = 0; bx < bw; ++bx)
+                decode(level.data.data() + (size_t(by) * bw + bx) * blockBytes,
+                       padded.data() + (size_t(by) * 4u * pw + bx * 4u) * 4u, static_cast<int>(pw * 4u));
+        rgba.resize(pixels * 4u);
+        for (uint32_t y = 0; y < height; ++y)
+            std::memcpy(rgba.data() + size_t(y) * width * 4u, padded.data() + size_t(y) * pw * 4u, size_t(width) * 4u);
+        return true;
     }
 }

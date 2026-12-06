@@ -739,6 +739,20 @@ if(NOT xxhash_POPULATED)
 endif()
 target_include_directories(ps2_runtime PRIVATE "${xxhash_SOURCE_DIR}")
 
+# bcdec (MIT / Unlicense, single header): texture-pack DDS images decoded to
+# RGBA on the CPU for the wheels' icons (gsrepl::decodeRgba).
+FetchContent_Declare(
+    bcdec
+    URL https://github.com/iOrange/bcdec/archive/80859ed3b7afb1c527a2a99d70c61457bea72d0c.tar.gz
+    URL_HASH SHA256=c54b589fd1db768994c8bb4bbe9dbd658fb9401ce56cb7a1c544cb1ca2c0a033
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_GetProperties(bcdec)
+if(NOT bcdec_POPULATED)
+    FetchContent_Populate(bcdec)
+endif()
+target_include_directories(ps2_runtime PRIVATE "${bcdec_SOURCE_DIR}")
+
 # Vulkan GS renderer (docs/vulkan-renderer-plan.md). Headers and the volk
 # loader are fetched (pinned), so no Vulkan SDK is needed to build; Vulkan is
 # loaded at run time, so a machine without a driver still runs (OpenGL).

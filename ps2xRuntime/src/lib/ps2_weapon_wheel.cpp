@@ -213,13 +213,15 @@ namespace
                 for (const auto &[k, e] : index->files)
                     if (k.clutHash == icon.clutHash && k.bits == icon.gsBits && !e.inlineLoad)
                     {
-                        Image image = LoadImage(e.path.c_str());
-                        if (image.data != nullptr)
+                        // Through the pack loader: packs ship block-compressed DDS
+                        // (BC7) that raylib cannot decode - reading its buffer as
+                        // RGBA read past the end and crashed the wheel.
+                        gsrepl::Image image;
+                        std::string error;
+                        uint32_t w = 0, h = 0;
+                        if (gsrepl::loadImage(e.path, image, error) && gsrepl::decodeRgba(image, icon.modRgba, w, h))
                         {
-                            ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
-                            icon.modW = image.width, icon.modH = image.height;
-                            const auto *p = static_cast<const uint8_t *>(image.data);
-                            icon.modRgba.assign(p, p + static_cast<size_t>(image.width) * image.height * 4u);
+                            icon.modW = static_cast<int>(w), icon.modH = static_cast<int>(h);
                             // PCSX2 packs keep the PS2's alpha range (0x80 = opaque).
                             uint8_t maxAlpha = 0;
                             for (size_t k = 3; k < icon.modRgba.size(); k += 4)
@@ -227,8 +229,13 @@ namespace
                             if (maxAlpha <= 0x80u)
                                 for (size_t k = 3; k < icon.modRgba.size(); k += 4)
                                     icon.modRgba[k] = static_cast<uint8_t>(std::min(255, icon.modRgba[k] * 2));
-                            UnloadImage(image);
                             std::fprintf(stderr, "[weapon wheel] icon from mod: %s\n", e.path.c_str());
+                        }
+                        else
+                        {
+                            icon.modRgba.clear();
+                            std::fprintf(stderr, "[weapon wheel] mod icon %s not usable (%s)\n", e.path.c_str(),
+                                         error.empty() ? "unsupported format" : error.c_str());
                         }
                         break;
                     }

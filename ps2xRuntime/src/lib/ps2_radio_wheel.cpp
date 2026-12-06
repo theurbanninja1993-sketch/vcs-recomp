@@ -319,33 +319,22 @@ namespace
                 ps2RadioWheelSetIconOverride(static_cast<int>(s), 0, 0, nullptr);
                 continue;
             }
+            // Through the pack loader, BCn decoded on the CPU: raylib cannot
+            // decode BC7, and reading its buffer as RGBA read past the end.
             gsrepl::Image image;
             std::string error;
-            if (gsrepl::loadImage(entry->path, image, error) && !image.compressed && !image.levels.empty() &&
-                image.levels[0].data.size() >= static_cast<size_t>(image.levels[0].width) * image.levels[0].height * 4u)
+            std::vector<uint8_t> rgba;
+            uint32_t w = 0, h = 0;
+            if (gsrepl::loadImage(entry->path, image, error) && gsrepl::decodeRgba(image, rgba, w, h))
             {
-                const auto &level = image.levels[0];
-                ps2RadioWheelSetIconOverride(static_cast<int>(s), static_cast<int>(level.width),
-                                             static_cast<int>(level.height), level.data.data());
+                ps2RadioWheelSetIconOverride(static_cast<int>(s), static_cast<int>(w), static_cast<int>(h), rgba.data());
                 std::fprintf(stderr, "[radio wheel] station %zu icon from mod: %s\n", s, entry->path.c_str());
             }
             else
             {
-                // Block-compressed DDS stays GPU-only; the original is kept.
-                Image fallback = LoadImage(entry->path.c_str());
-                if (fallback.data != nullptr)
-                {
-                    ImageFormat(&fallback, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
-                    ps2RadioWheelSetIconOverride(static_cast<int>(s), fallback.width, fallback.height,
-                                                 static_cast<const uint8_t *>(fallback.data));
-                    UnloadImage(fallback);
-                }
-                else
-                {
-                    ps2RadioWheelSetIconOverride(static_cast<int>(s), 0, 0, nullptr);
-                    std::fprintf(stderr, "[radio wheel] station %zu: mod icon %s not usable (%s)\n", s,
-                                 entry->path.c_str(), error.c_str());
-                }
+                ps2RadioWheelSetIconOverride(static_cast<int>(s), 0, 0, nullptr);
+                std::fprintf(stderr, "[radio wheel] station %zu: mod icon %s not usable (%s)\n", s,
+                             entry->path.c_str(), error.empty() ? "unsupported format" : error.c_str());
             }
         }
     }

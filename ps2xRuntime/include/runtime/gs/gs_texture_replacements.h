@@ -87,4 +87,8 @@ namespace gsrepl
         std::vector<Level> levels;
     };
     bool loadImage(const std::string &path, Image &out, std::string &error);
+    // The image's first level as RGBA8 (BCn decoded on the CPU), for
+    // consumers outside the renderer (the wheels' icons). Alpha as stored:
+    // packs keep the PS2's range (0x80 = opaque).
+    bool decodeRgba(const Image &image, std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height);
 }

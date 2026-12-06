@@ -896,3 +896,11 @@ Codex foliage investigation reserves the LCS scratch build for target gs_replay 
   - WORK (open, GL renderer): replacementTexture settles a palettized texture's answer per address, ignoring the palette (`hashed.resolved`). A texture drawn with a second palette keeps the first one's replacement or miss. The Vulkan matcher looks these up per draw. Fix GL the same way and verify with a pack that replaces a multi-palette texture.
   - WORK (open): dedupe the GL renderer's matching onto gsrepl::Matcher once Vulkan has shipped.
   - Waiting on the user's play check with a pack.
+2026-12-06 Claude (lead) — CLAIM (weapon wheel crash with texture packs, user report): ps2xRuntime/src/lib/{ps2_weapon_wheel.cpp,ps2_radio_wheel.cpp}, gs_texture_replacements.{h,cpp}, CMakeLists.txt (bcdec fetch). Cause: the wheels load pack DDS icons with raylib LoadImage, which cannot decode BC7; the code then reads width*height*4 bytes from the compressed buffer (renderer-independent).
+2026-12-06 Claude (lead) — Fixed the weapon wheel crash and blank icons with texture packs (user report).
+  - Cause: the weapon and radio wheels loaded pack DDS icons with raylib LoadImage, which cannot decode BC7 (it reports format UNKNOWN). The code then copied width*height*4 bytes from the smaller compressed buffer, which read out of bounds and crashed when the wheel opened with weapons. This was independent of the renderer.
+  - Fix: gsrepl::decodeRgba, which decodes BC1/2/3/7 on the CPU through bcdec (MIT/Unlicense, FetchContent pinned at 80859ed with SHA-256). It checks sizes and never reads past the file. Both wheels now use it.
+  - Evidence:
+    - The user's LCS HD pack on Vulkan, with the weapons cheat and the wheel held open: no crash or hang, and every pack icon loads.
+    - The four icons decoded with bcdec show correct HD art.
+  - Claim released. Waiting on the user's check of the wheel in game.
