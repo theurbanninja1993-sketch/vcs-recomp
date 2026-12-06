@@ -9,6 +9,7 @@ char g_gsVulkanInfo[160] = {};
 #include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/gs/vk/vk_context.h"
 #include "runtime/ps2_host_settings.h"
+#include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/vk/vk_gs.h"
 #include "runtime/gs/ps2_gs_memory.h"
 
@@ -689,6 +690,22 @@ namespace gsvk
             if (depth)
                 prepareTargetForDraw(*depth, drawY0, drawY1);
             DrawSetup setup = describeDraw(state, color.width, color.height, m_keyClutSlot);
+            // Fix tree transparency, under the GL renderer's conditions: alpha
+            // test on, AFAIL FB_ONLY (colour kept, depth written in error),
+            // depth tested and written.
+            {
+                const uint64_t test = ctx.test;
+                const uint32_t comparison = static_cast<uint32_t>((test >> 1) & 7u);
+                if (g_gsFixTreeTransparency.load(std::memory_order_relaxed) && (test & 1u) != 0u &&
+                    ((test >> 12) & 3u) == 1u && comparison != 1u && setup.pipeline.depth &&
+                    setup.pipeline.depthWrite)
+                {
+                    if (comparison == 0u)
+                        setup.pipeline.depthWrite = false; // every fragment fails
+                    else
+                        setup.alphaSplit = 2u;
+                }
+            }
             // Texture: a colour target holding it is sampled directly, which
             // keeps an upscaled picture's detail through render-to-texture
             // passes (LCS's colour filter copies the scene this way);
@@ -709,12 +726,25 @@ namespace gsvk
                     resolveRange(begin, end);
                 }
             }
+            if (setup.alphaSplit == 2u)
+            {
+                // The Stories foliage state: source-alpha blending, GEQUAL,
+                // ATST GEQUAL 120, no DATE: the whole batch in two passes
+                // (intersecting leaves may blend out of primitive order).
+                static const bool s_ordered = std::getenv("PS2X_GS_ORDERED_ALPHA_FAIL") != nullptr;
+                const uint64_t test = ctx.test;
+                if (!s_ordered && state.prim.tme && state.prim.abe && (ctx.alpha & 0xFFu) == 0x44u &&
+                    ((test >> 17) & 3u) == 2u && (test & (1u << 14)) == 0u && ((test >> 1) & 7u) == 5u &&
+                    ((test >> 4) & 0xFFu) == 120u && source != &color)
+                    setup.alphaSplit = 1u;
+            }
             if (color.gpu != nullptr && (depth == nullptr || depth->gpu != nullptr) &&
                 (source == nullptr || source->gpu != nullptr))
             {
                 m_gpu->draw(*color.gpu, depth ? depth->gpu : nullptr, setup, m_vertices.data(), m_vertices.size(),
                             source ? source->gpu : nullptr);
                 m_statRtTextures += source != nullptr ? 1u : 0u;
+                m_statAlphaSplits += setup.alphaSplit != 0u ? 1u : 0u;
                 ++m_statDraws;
                 // Rows drawn: the scissor (clipped to the target) and the batch.
                 const int32_t y0 = std::max(setup.scissor[1], drawY0);
@@ -1150,17 +1180,17 @@ namespace gsvk
                 return;
             const GsGpu::Stats gpu = m_gpu->takeStats();
             std::fprintf(stderr,
-                         "[gs:vk] 300 frames: %llu draws (%llu from targets), %llu loads, %llu resolves, %llu transfers, %llu CLUT loads, "
+                         "[gs:vk] 300 frames: %llu draws (%llu from targets, %llu tree-fix), %llu loads, %llu resolves, %llu transfers, %llu CLUT loads, "
                          "%llu readbacks, %llu submits, %llu passes, %llu barriers, %llu render passes; per frame %.2f ms GPU+readback, %.2f ms CPU compose, "
                          "%zu targets\n",
-                         (unsigned long long)m_statDraws, (unsigned long long)m_statRtTextures,
+                         (unsigned long long)m_statDraws, (unsigned long long)m_statRtTextures, (unsigned long long)m_statAlphaSplits,
                          (unsigned long long)m_statLoads,
                          (unsigned long long)m_statResolves, (unsigned long long)m_statTransfers,
                          (unsigned long long)m_statCluts, (unsigned long long)m_statReadbacks,
                          (unsigned long long)gpu.flushes, (unsigned long long)gpu.passes,
                          (unsigned long long)gpu.barriers, (unsigned long long)gpu.renderPasses, m_readbackMs / 300.0,
                          m_composeMs / 300.0, m_targets.size());
-            m_statDraws = m_statRtTextures = m_statLoads = m_statResolves = m_statTransfers = m_statCluts = m_statReadbacks = 0;
+            m_statDraws = m_statRtTextures = m_statAlphaSplits = m_statLoads = m_statResolves = m_statTransfers = m_statCluts = m_statReadbacks = 0;
             m_readbackMs = m_composeMs = 0.0;
         }
 
@@ -1194,7 +1224,7 @@ namespace gsvk
         uint64_t m_checked = 0;
         uint64_t m_presents = 0;
         uint64_t m_statDraws = 0, m_statLoads = 0, m_statResolves = 0, m_statTransfers = 0, m_statCluts = 0,
-                 m_statReadbacks = 0, m_statRtTextures = 0;
+                 m_statReadbacks = 0, m_statRtTextures = 0, m_statAlphaSplits = 0;
         double m_readbackMs = 0.0, m_composeMs = 0.0;
     };
 

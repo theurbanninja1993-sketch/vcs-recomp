@@ -81,6 +81,11 @@ namespace gsvk
         bool textured = false, indexed = false;
         uint32_t texBp = 0, texBw = 0, texPsm = 0, texW = 0, texH = 0; // the texture's rectangle
         uint32_t clutSlot = 0;
+        // Settings > Fix tree transparency (the GL renderer's drawAlphaBatch):
+        // 0 one draw; 1 the whole batch twice, alpha-passing fragments with
+        // depth writes then failing ones without (the Stories foliage state);
+        // 2 the same per group of non-overlapping triangles.
+        uint8_t alphaSplit = 0;
     };
 
     // Bytes of local memory a buffer of `height` rows covers: whole pages from

@@ -1301,7 +1301,7 @@ namespace gsvk
             fail("draw batch larger than the vertex ring");
             return;
         }
-        makeRoom(vertexBytes + sizeof(Vertex), 2u * (kLooseRange + m_uboAlign), 0);
+        makeRoom(vertexBytes + sizeof(Vertex), 4u * (kLooseRange + m_uboAlign), 0);
         const VkDeviceSize vertexOffset = alloc(m_vertices, vertexBytes, sizeof(Vertex), vertexBytes);
         std::memcpy(static_cast<uint8_t *>(m_vertices.buffer.mapped) + vertexOffset, vertices, vertexBytes);
         const VkDeviceSize paramsOffset = alloc(m_uniforms, sizeof(DrawParams), m_uboAlign, kLooseRange);
@@ -1419,10 +1419,69 @@ namespace gsvk
                 return;
             set = cached;
         }
-        bind(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline, set, paramsOffset, loose.offset, 0);
         vkCmdSetScissor(cmd, 0, 1, &area);
         vkCmdBindVertexBuffers(cmd, 0, 1, &m_vertices.buffer.buffer, &vertexOffset);
-        vkCmdDraw(cmd, static_cast<uint32_t>(count), 1, 0, 0);
+        if (setup.alphaSplit == 0u || !setup.pipeline.depthWrite)
+        {
+            bind(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline, set, paramsOffset, loose.offset, 0);
+            vkCmdDraw(cmd, static_cast<uint32_t>(count), 1, 0, 0);
+        }
+        else
+        {
+            // Alpha-passing fragments with depth writes, then the failing
+            // ones blended without: the pipeline variant without depth writes
+            // and u_alphaPass 1 / 2.
+            PipelineKey noWrite = setup.pipeline;
+            noWrite.depthWrite = false;
+            VkPipeline pipelineNoZ = drawPipeline(noWrite);
+            if (pipelineNoZ == VK_NULL_HANDLE)
+                return;
+            const Loose passLoose = looseBlock("draw"), failLoose = looseBlock("draw");
+            const int32_t one = 1, two = 2;
+            setLoose(passLoose, "draw", "u_alphaPass", &one, sizeof(one));
+            setLoose(failLoose, "draw", "u_alphaPass", &two, sizeof(two));
+            auto passes = [&](uint32_t first, uint32_t n)
+            {
+                bind(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline, set, paramsOffset, passLoose.offset, 0);
+                vkCmdDraw(cmd, n, 1, first, 0);
+                bind(VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineNoZ, set, paramsOffset, failLoose.offset, 0);
+                vkCmdDraw(cmd, n, 1, first, 0);
+            };
+            if (setup.alphaSplit == 1u)
+                passes(0u, static_cast<uint32_t>(count));
+            else
+            {
+                // Non-overlapping triangles share the two passes; a group ends
+                // before any possible overlap, keeping colour and depth order.
+                struct Bounds
+                {
+                    float left, right, top, bottom;
+                };
+                auto boundsAt = [&](size_t i)
+                {
+                    const Vertex &a = vertices[i], &b = vertices[i + 1], &c = vertices[i + 2];
+                    return Bounds{std::min({a.x, b.x, c.x}), std::max({a.x, b.x, c.x}), std::min({a.y, b.y, c.y}),
+                                  std::max({a.y, b.y, c.y})};
+                };
+                const size_t whole = count - count % 3u;
+                for (size_t begin = 0; begin < whole;)
+                {
+                    Bounds bounds = boundsAt(begin);
+                    size_t end = begin + 3u;
+                    for (; end < whole; end += 3u)
+                    {
+                        const Bounds next = boundsAt(end);
+                        if (!(next.right < bounds.left || next.left > bounds.right || next.bottom < bounds.top ||
+                              next.top > bounds.bottom))
+                            break;
+                        bounds = {std::min(bounds.left, next.left), std::max(bounds.right, next.right),
+                                  std::min(bounds.top, next.top), std::max(bounds.bottom, next.bottom)};
+                    }
+                    passes(static_cast<uint32_t>(begin), static_cast<uint32_t>(end - begin));
+                    begin = end;
+                }
+            }
+        }
         ++m_stats.draws;
         m_stats.vertices += count;
     }

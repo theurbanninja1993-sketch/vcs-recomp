@@ -256,3 +256,19 @@ The user played LCS on Vulkan: everything renders correctly, close to a locked 6
   - VCS captures at 1× with CPU presentation forced (`PS2X_GS_GPU_COMPOSE=0`) give the old hashes fc75083cd1e0d274 / 0c99a14d293175e5 / 34273eb1794be4f4, so 1× output is bit-identical.
 - **Testing note:** with GPU presentation, the replay's end-of-run VRAM hash differs (2a42a4a3…, b9dd4699…, b1a7e494…). Presentation no longer resolves every target to memory each frame, so the hash sees memory without the last frame's unresolved buffers. Compare hashes with `PS2X_GS_GPU_COMPOSE=0`.
 - **New log line:** `[gs:vk] present: ...` reports which presentation path runs and why, whenever it changes.
+
+### Progress: Fix tree transparency on Vulkan (2026-12-06)
+
+- **What it does:** a port of the GL renderer's `drawAlphaBatch`. With the setting on, a batch qualifies when it has the alpha test on, AFAIL FB_ONLY, the depth test on and depth writes on (the GS writes depth for alpha-failing fragments too).
+- **How it draws:** the batch is drawn twice. The first pass draws alpha-passing fragments with depth writes (`u_alphaPass` 1). The second draws failing fragments blended without depth writes (`u_alphaPass` 2), using the pipeline variant with depth writes off.
+  - The Stories foliage state (source-alpha blend, GEQUAL, ATST GEQUAL 120, no DATE, not sampling its own target) does this for the whole batch.
+  - Other qualifying batches do it per group of non-overlapping triangles.
+  - ATST NEVER just drops depth writes.
+  - `PS2X_GS_ORDERED_ALPHA_FAIL` keeps the grouped path for foliage too, as in GL.
+- **F2:** the checkbox is enabled under Vulkan.
+- **Stats:** `PS2X_VK_STATS` counts tree-fix batches.
+- **Evidence:**
+  - In LCS gameplay with the setting on, about 15% of draws use the two-pass path.
+  - Validation is clean and all frames are correct.
+  - With the setting off, output is unchanged: the code path is skipped.
+- **Not verified on screen:** the test save's scene has no foliage near the camera, and the replay tool does not apply this setting. The user's play check is the visual test.

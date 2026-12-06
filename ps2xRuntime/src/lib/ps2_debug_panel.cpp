@@ -2938,10 +2938,9 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 }
                 ImGui::TextDisabled("Higher looks sharper but needs a faster graphics card.");
                 ImGui::EndDisabled();
-                // An OpenGL renderer feature.
-                ImGui::BeginDisabled(!gpu);
+                ImGui::BeginDisabled(!gpu && !vulkan);
                 changed |= ImGui::Checkbox("Fix tree transparency (experimental)", &settings.fixTreeTransparency);
-                ImGui::TextDisabled(vulkan ? "OpenGL renderer only for now." : "May reduce performance on some hardware.");
+                ImGui::TextDisabled("May reduce performance on some hardware.");
                 ImGui::EndDisabled();
                 if (!gpu && !vulkan)
                     ImGui::TextDisabled("Unavailable: the GPU renderer could not start (see the log).");

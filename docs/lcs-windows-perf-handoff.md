@@ -885,3 +885,7 @@ Codex foliage investigation reserves the LCS scratch build for target gs_replay 
   - Fix: ported textureSourceTarget (details in docs/vulkan-renderer-plan.md).
   - 1× output is bit-identical. Compare replay hashes with PS2X_GS_GPU_COMPOSE=0.
   - Awaiting the user's play check at 2×–4×.
+2026-12-06 Claude (lead) — Fix tree transparency ported to Vulkan (docs/vulkan-renderer-plan.md).
+  - Validation is clean; about 15% of LCS draws take the two-pass path.
+  - Waiting on the user's visual check at trees.
+  - Still OpenGL-only on Vulkan: texture packs, frame interpolation, modern blur.
