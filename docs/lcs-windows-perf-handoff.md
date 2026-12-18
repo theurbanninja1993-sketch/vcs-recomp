@@ -7,6 +7,20 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 VCS Windows port. Updated as work lands; newest state first.
 
 
+
+## 2026-12-18 (Claude): VU1 register-based generator - DONE (negative result, opt-in only; claim released)
+
+Owner decision 2026-12-18: start the register-based VU1 generator. Generated programs keep VF/VI/ACC in function locals instead of `VU1State`, so stores to VU memory and helper calls no longer force reloads; state goes back to `VU1State` at exits and around interpreter fallbacks. Gate: `vu1_replay` mismatches=0 with unchanged gifHash and cycle counts on the LCS and VCS captures.
+
+Result:
+- Implemented as a post-pass in `vu1_recomp` (`localRegisterPass`), **opt-in** with `VU1_RECOMP_LOCAL_REGS=1`. Default output is byte-identical to the current `lcs-vu-avx` set; `lcs-vu-avx` was not replaced.
+- Hidden reader found: `fmac4`'s rare exact-recomputation path (`normalizeFmacResult` -> `VU1Interpreter::calculateFmacExactResult`) re-reads its operands from `m_state.vf` / `m_state.acc`. With locals that gave 400 mismatches (program `vu1p_5ea174881afe395a`, entry 0x7f0) until `fmac4`/`fmacFinish` got a defaulted `Spill` callable that the local pass uses to store VF/ACC first (cold path only). Any future register work in generated code must keep that rule; `execUpper`/`execLower` are the other readers (wrapped).
+- With the fix: mismatches=0, gifHash and cycles unchanged on both LCS captures. Speed (same private build, -O2, interleaved x3): gameplay 5.19-5.30 (default) vs 5.50-5.56 us/call (locals), baseline 4.71-4.80 vs 4.97-5.02: **4-5% slower**. VI+ACC local with VF in memory: +1% (noise level). `-O3` for the program TUs: no change.
+- Why: GCC keeps the 512-byte VF array on the stack in these very large single-function programs (no scalarisation, extra copies; hot loop 0x1160-0x1180: 49 -> 69 instructions, 24 -> 50 stack references). Even in the default build `cyc`, `budgetEnd` and the data pointer live on the stack (register pressure). VF/VI reloads from `VU1State` are not where the time goes; per-pair bookkeeping (stall checks, `endCycle` commit/XGKICK checks, branch-backup clears) and register pressure are.
+- Replay profile (default build, gameplay capture): ~67% in compiled program bodies (`vu1p_99ffa1fa545a1fc6` 45%), ~22% replay GIF sink, progressXgkick / lookupCompiled / regionChunks / advanceTo 1-2% each.
+- Shared `ps2_vu1_jit.h` changes (all default-neutral): `Spill` parameter (defaults to a no-op), `branchViL`, `clip` always_inline. Checked with the rebuilt stories-lcs replay on all four captures: LCS gameplay 38ed53807e0afe53 / 76062940 (x10), LCS baseline 322889146361b003 / 20421450 (x10), VCS 3c42eaafadab3afc / 16010409 (x3), VCS capture2 5753baed70637022 / 26271852 (x3); mismatches=0 everywhere.
+- Next options for VU1 (none started): (1) loop versioning for the hot software-pipelined loop at 0x1160 (its head merges an unknown entry state, so it keeps stall checks); (2) fewer per-pair checks where the generator can prove nothing is pending (no flags queued, no DIV in flight, no XGKICK active); (3) splitting giant programs into smaller functions to cut register pressure. VU1 is about a third of the game's host CPU, so even 2x on VU1 is roughly a 15-18% whole-game cut.
+
 ## 2026-12-18 (Claude): host CPU/GPU load reduction, target 3x (CLAIM: build dir `/mnt/2TBSSD/tmp/claude-vcs/stories-lcs`; runtime scheduling/wait paths in `ps2xRuntime/src/lib/` (ps2_runtime.cpp, VBlank/timing, VU1 worker, GS GPU threads) and `ps2xRuntime/tools/vu1_recomp.cpp` as found; exact files listed as they are edited)
 
 Owner goal: same game speed, about 3x less host CPU/GPU per frame. Step 1: measure per-thread split in a fixed Linux run (lcs_drive2.sh), separate waiting from work.
@@ -15,7 +29,7 @@ Progress (in progress, numbers from the apartment scene of lcs_drive2.sh, 70-140
 - Baseline host load ~2.0 cores: Vu1Worker 0.72, GsFrontend 0.43, GsGpu 0.37, GameThread 0.38 (CPU time from /proc, 70 s window).
 - `dd37afc` VU1: deferred ready marks (vu1_recomp) + advanceTo jumping to the next commit. vu1_replay LCS gameplay 5.78 -> 5.33 us/call, mismatches=0, identical gifHash and cycle counts on LCS and VCS captures. `lcs-vu-avx` regenerated (old set kept in `lcs-vu-avx.pre-1218`).
 - Ablations (replay): stubbing all stall/mark/range bookkeeping is an upper bound of 1.74x on VU1, not more; removing marks alone is not exact-preserving in general (its speed came from stalls no longer firing).
-- Uncommitted: GSGpuBackend::Command `blended` moved behind a pointer (only PS2X_INTERP_GEOM=1 allocates it): 264 -> ~144 bytes per queued primitive.
+- `bd8956b`: GSGpuBackend::Command `blended` moved behind a pointer (only PS2X_INTERP_GEOM=1 allocates it): 264 -> ~144 bytes per queued primitive.
 - PGO capture on Linux: the runtime's weak `__gcov_dump` is null in this link and the game process does not see the shell's /tmp. Working recipe: `GCOV_PREFIX=<dir> GCOV_PREFIX_STRIP=<n>`, then `gdb -p <pid> -batch -ex 'call (void)__gcov_exit()'` near the end of the run.
 - Whole-game A/B on a quiet machine (cores, 70 s window; base = build of 8575f4b, A = dd37afc + Command change, B = A + Linux PGO):
   GL: base 1.77 / 1.86, A 1.77, B 1.70 / 1.89. Vulkan (renderer=vulkan, x4): base 1.78, B 1.70.

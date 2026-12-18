@@ -282,7 +282,164 @@ public:
             if (at != std::string::npos)
                 out.replace(at, 17, decl);
         }
+        if (localRegisters())
+            localRegisterPass(out);
         return true;
+    }
+
+    // ------------------------------------------------ register file in locals
+    // VU1_RECOMP_LOCAL_REGS=1 (experimental, off by default): VF, VI and ACC
+    // live in function locals (V, VI, A) whose address never leaves the
+    // function, so a store to VU memory (a char pointer) or a call into the
+    // runtime cannot force the compiler to reload them. VU1State is refreshed
+    // where code outside the program can see the registers: every exit
+    // (through one label), around the interpreter fallbacks, and before
+    // fmac4's exact recomputation (which reads its operands from VU1State).
+    // Nothing else writes them while a compiled program runs: compiled
+    // programs only run in the fast-commit model, which queues no VF/VI/ACC
+    // writes.
+    // Measured 2026-12-18 on the LCS captures (bit-exact): 4-5% slower than
+    // the default. GCC keeps the 512-byte VF array on the stack in these
+    // very large functions (no scalarization, extra copies); VI/ACC alone is
+    // within noise. Reloads from VU1State are not what these programs pay
+    // for; see docs/lcs-windows-perf-handoff.md.
+    static bool localRegisters()
+    {
+        static const bool s_on = std::getenv("VU1_RECOMP_LOCAL_REGS") != nullptr;
+        return s_on;
+    }
+    static void replaceAll(std::string &text, const std::string &from, const std::string &to)
+    {
+        std::string result;
+        result.reserve(text.size());
+        size_t pos = 0;
+        for (;;)
+        {
+            const size_t at = text.find(from, pos);
+            if (at == std::string::npos)
+                break;
+            result.append(text, pos, at - pos);
+            result += to;
+            pos = at + from.size();
+        }
+        result.append(text, pos, std::string::npos);
+        text.swap(result);
+    }
+    // End of the statement starting at `from` (the `;` at bracket depth 0).
+    static size_t statementEnd(const std::string &text, size_t from)
+    {
+        int depth = 0;
+        for (size_t i = from; i < text.size(); ++i)
+        {
+            const char c = text[i];
+            if (c == '(' || c == '[' || c == '{')
+                ++depth;
+            else if (c == ')' || c == ']' || c == '}')
+                --depth;
+            else if (c == ';' && depth == 0)
+                return i;
+        }
+        return std::string::npos;
+    }
+    void localRegisterPass(std::string &out) const
+    {
+        static const char *kSpill =
+            "std::memcpy(S.vf, V, sizeof(V)); std::memcpy(S.vi, VI, sizeof(VI)); std::memcpy(S.acc, A, sizeof(A));";
+        static const char *kReload =
+            "std::memcpy(V, S.vf, sizeof(V)); std::memcpy(VI, S.vi, sizeof(VI)); std::memcpy(A, S.acc, sizeof(A));";
+        // Register accesses.
+        replaceAll(out, "S.vf[", "V[");
+        replaceAll(out, "S.vi[", "VI[");
+        replaceAll(out, "S.acc", "A");
+        // Branch reads of VI.
+        {
+            std::string result;
+            size_t pos = 0;
+            const std::string key = "J::branchVi<";
+            for (;;)
+            {
+                const size_t at = out.find(key, pos);
+                if (at == std::string::npos)
+                    break;
+                const size_t close = out.find(">(vu)", at);
+                const std::string reg = out.substr(at + key.size(), close - at - key.size());
+                result.append(out, pos, at - pos);
+                result += "J::branchViL<" + reg + ">(vu, VI[" + reg + "])";
+                pos = close + 5;
+            }
+            result.append(out, pos, std::string::npos);
+            out.swap(result);
+        }
+        // Interpreter fallbacks read and write VU1State.
+        for (const char *call : {"J::execLower(", "J::execUpper("})
+        {
+            std::string result;
+            size_t pos = 0;
+            for (;;)
+            {
+                const size_t at = out.find(call, pos);
+                if (at == std::string::npos)
+                    break;
+                const size_t end = statementEnd(out, at);
+                result.append(out, pos, at - pos);
+                result += std::string("{ ") + kSpill + " " + out.substr(at, end + 1 - at) + " " + kReload + " }";
+                pos = end + 1;
+            }
+            result.append(out, pos, std::string::npos);
+            out.swap(result);
+        }
+        // fmac4's rare exact-recomputation path reads its operands from
+        // VU1State (VU1Interpreter::calculateFmacExactResult): give it a
+        // callable that stores VF and ACC first. It only runs on that path.
+        {
+            std::string result;
+            size_t pos = 0;
+            const std::string key = "J::fmac4<";
+            for (;;)
+            {
+                const size_t at = out.find(key, pos);
+                if (at == std::string::npos)
+                    break;
+                const size_t end = statementEnd(out, at);
+                const size_t close = out.rfind(')', end);
+                result.append(out, pos, close - pos);
+                result += ", [&]() { std::memcpy(S.vf, V, sizeof(V)); std::memcpy(S.acc, A, sizeof(A)); }";
+                pos = close;
+            }
+            result.append(out, pos, std::string::npos);
+            out.swap(result);
+        }
+        // Every exit goes through L_spill, which stores the registers back.
+        {
+            std::string result;
+            size_t pos = 0;
+            const std::string key = "return J::";
+            for (;;)
+            {
+                const size_t at = out.find(key, pos);
+                if (at == std::string::npos)
+                    break;
+                const size_t end = statementEnd(out, at);
+                result.append(out, pos, at - pos);
+                result += "{ exitCode = " + out.substr(at + 7, end - at - 7) + "; goto L_spill; }";
+                pos = end + 1;
+            }
+            result.append(out, pos, std::string::npos);
+            out.swap(result);
+        }
+        // Prologue: the locals, loaded once per call.
+        const std::string anchor = "    VU1State &S = J::st(vu);\n";
+        const size_t at = out.find(anchor);
+        if (at != std::string::npos)
+            out.insert(at + anchor.size(),
+                       std::string("    // Register file in locals (see localRegisterPass in vu1_recomp).\n"
+                                   "    alignas(16) float V[32][4];\n    alignas(16) float A[4];\n    int32_t VI[16];\n"
+                                   "    int exitCode = VU1CompiledContinue;\n    ") +
+                           kReload + "\n");
+        // Epilogue before the function's closing brace.
+        const size_t close = out.rfind("}\n");
+        if (close != std::string::npos)
+            out.insert(close, std::string("L_spill:\n    ") + kSpill + "\n    return exitCode;\n");
     }
 
 private:

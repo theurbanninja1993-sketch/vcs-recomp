@@ -424,6 +424,16 @@ struct VU1Jit
             return vu.m_viBranchBackupValue;
         return vu.m_state.vi[reg];
     }
+    // branchVi for programs that keep VI in a local (`value` is VI[reg] there).
+    template <uint8_t reg>
+    __attribute__((always_inline)) static inline int32_t branchViL(const V &vu, int32_t value)
+    {
+        if (reg == 0u)
+            return 0;
+        if (vu.m_viBranchBackupValid && vu.m_viBranchBackupReg == reg)
+            return vu.m_viBranchBackupValue;
+        return value;
+    }
     __attribute__((always_inline)) static inline void clearBranchBackup(V &vu) { vu.m_viBranchBackupValid = false; }
     template <uint8_t reg>
     __attribute__((always_inline)) static inline void recordBranchBackup(V &vu, int32_t oldValue)
@@ -482,9 +492,16 @@ struct VU1Jit
     // needs no exact recomputation.
     // Flags = false: the program reads no MAC/status flags (generator
     // analysis), so none are queued.
-    template <uint8_t dest, bool Flags = true>
+    // Spill: programs that keep VF/ACC in locals (vu1_recomp's local register
+    // pass) pass a callable that stores them to VU1State, because the exact
+    // recomputation below reads the operands from there.
+    struct NoSpill
+    {
+        void operator()() const {}
+    };
+    template <uint8_t dest, bool Flags = true, typename Spill = NoSpill>
     __attribute__((always_inline)) static inline void fmacFinish(V &vu, uint64_t cyc, uint32_t instr, float *result, float *dst,
-                                                                 uint32_t extraSticky, uint32_t exactZero = 0u)
+                                                                 uint32_t extraSticky, uint32_t exactZero = 0u, Spill spill = Spill{})
     {
         uint32_t mac = 0u, status = 0u;
         bool slow = false;
@@ -506,6 +523,7 @@ struct VU1Jit
         {
             uint8_t laneFlags[4] = {0, 0, 0, 0};
             vu.m_currentUpperInstruction = instr;
+            spill();
             vu.normalizeFmacResult(result, dest, laneFlags);
             mac = status = 0u;
             for (uint32_t c = 0; c < 4u; ++c)
@@ -645,9 +663,9 @@ struct VU1Jit
     }
 
     // fmacFinish for a four-lane result (exactZero in component bits).
-    template <uint8_t dest, bool Flags = true>
+    template <uint8_t dest, bool Flags = true, typename Spill = NoSpill>
     __attribute__((always_inline)) static inline void fmac4(V &vu, uint64_t cyc, uint32_t instr, __m128 r, float *dst, uint32_t extraSticky,
-                                                            int exactZero)
+                                                            int exactZero, Spill spill = Spill{})
     {
         constexpr int dm = destBits(dest);
         const __m128i bits = _mm_castps_si128(r);
@@ -664,7 +682,7 @@ struct VU1Jit
         {
             alignas(16) float tmp[4];
             _mm_store_ps(tmp, r);
-            fmacFinish<dest, Flags>(vu, cyc, instr, tmp, dst, extraSticky, static_cast<uint32_t>(exactZero));
+            fmacFinish<dest, Flags>(vu, cyc, instr, tmp, dst, extraSticky, static_cast<uint32_t>(exactZero), spill);
             return;
         }
         if constexpr (Flags && dest != 0u)
@@ -749,7 +767,9 @@ struct VU1Jit
     }
     // CLIP: judgement of vf[fs].xyz against |vf[ft].w| (raw bits), queued
     // through the flag pipeline like queueClip.
-    static inline void clip(V &vu, uint64_t cyc, const float *xyz, const float *w)
+    // Always inlined: programs keeping VF in locals pass them here, and an
+    // out-of-line call would make the whole register file escape to memory.
+    __attribute__((always_inline)) static inline void clip(V &vu, uint64_t cyc, const float *xyz, const float *w)
     {
         uint32_t wBits;
         std::memcpy(&wBits, &w[3], 4);
