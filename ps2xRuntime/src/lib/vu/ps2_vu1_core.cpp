@@ -1209,8 +1209,27 @@ void VU1Interpreter::advanceOneCycle()
 
 void VU1Interpreter::advanceTo(uint64_t targetCycle)
 {
+    // Same effect as advanceOneCycle() per cycle, in jumps: commitReadyPipelines
+    // does nothing before m_nextCommitCycle, and PATH1 progress over cycles with
+    // no commit in between copies what stepping would (progressXgkick catches
+    // up). Before a commit cycle, PATH1 first moves to the cycle before it, so
+    // the qwords of those cycles are read before the commit lands, as stepping does.
     while (m_cycle < targetCycle)
+    {
+        const uint64_t commitAt = m_nextCommitCycle;
+        if (commitAt > m_cycle + 1u)
+        {
+            const uint64_t quietEnd = std::min(targetCycle, commitAt - 1u);
+            if (quietEnd > m_cycle)
+            {
+                m_cycle = quietEnd;
+                m_state.cycles = m_cycle;
+                progressXgkick();
+                continue;
+            }
+        }
         advanceOneCycle();
+    }
 }
 
 bool VU1Interpreter::pipelinesPending() const

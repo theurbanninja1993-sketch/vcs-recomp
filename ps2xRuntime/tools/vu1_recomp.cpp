@@ -136,7 +136,7 @@ public:
           << "    const uint32_t vuDataMask = vuDataSize - 1u;\n"
           << (m_skipsFlags ? "    J::noteFlagless(vu);\n" : "")
           << (m_regionEnd > m_regionStart ? regionPrologue() : std::string())
-          << "    switch (S.pc)\n    {\n";
+          << "/*PS2X_MARKVARS*/    switch (S.pc)\n    {\n";
         if (m_regionEnd > m_regionStart)
         {
             for (uint32_t pc : regionEntries())
@@ -155,6 +155,8 @@ public:
             for (uint32_t pc : regionEntries())
                 jumpEntries.insert(pc);
         std::set<uint32_t> entries = jumpEntries;
+        clearPending();
+        m_markVars.clear();
         for (uint32_t pc : m_normal)
         {
             const Decoded d = decode(pc);
@@ -169,6 +171,7 @@ public:
             if (op != 0x24u && op != 0x25u)
                 entries.insert((pc + 8u + static_cast<uint32_t>(IMM11(d.lower) * 8)) & 0x3FFFu);
         }
+        m_entries = entries;
         // Forward dataflow over the program's labels: the timing / normalization
         // state at a label is the pessimistic merge of every static
         // predecessor's exit state (jump entries are unknown), iterated to a
@@ -232,6 +235,9 @@ public:
                 const auto it = labelState.find(pc);
                 History history = (it != labelState.end() ? it->second : Rel::unknown()).toHistory();
                 m_suppressBudget = (i + 1 < end);
+                m_blockNext = (i + 1 < end) ? normal[i + 1] : ~0u;
+                if (i == index)
+                    clearPending(); // block start (a jump entry); the previous block flushed
                 o << "L_" << pc << ":\n    {\n";
                 dispatch |= emitInstance(o, pc, history, nullptr);
                 o << "    }\n";
@@ -266,6 +272,16 @@ public:
         }
         o << "}\n\n";
         out = o.str();
+        {
+            std::string decl;
+            for (const auto &name : m_markVars)
+                decl += "    uint64_t " + name + " = 0;\n";
+            if (!decl.empty())
+                decl = "    // Write cycles of deferred ready marks (see flushPending in vu1_recomp).\n" + decl;
+            const size_t at = out.find("/*PS2X_MARKVARS*/");
+            if (at != std::string::npos)
+                out.replace(at, 17, decl);
+        }
         return true;
     }
 
@@ -389,6 +405,123 @@ private:
     std::vector<uint32_t> m_normal, m_delay;
     std::set<uint32_t> m_normalSet;
     bool m_eagerFlags = false; // FSSET/FCSET present
+
+    // ------------------------------------------------ deferred ready marks
+    // A pair's VF/VI ready time is only read by later stall checks (which the
+    // History makes static) and by the interpreter once compiled code exits.
+    // Instead of storing it per pair, the write cycle goes into a local and the
+    // ready time is stored only at exits and non-fallthrough edges, and only
+    // while it can still be in the future. ACC marks (latency 1) are always
+    // past by the next pair, so they are not stored at all.
+    struct Pending
+    {
+        bool live = false;
+        std::string var;     // local holding the writing pair's cycle
+        uint32_t latency = 0;
+        uint32_t at = 0;     // m_pairCounter of the write
+    };
+    Pending m_pendVf[32][4];
+    Pending m_pendVi[16];
+    uint32_t m_preDoneVf[32][4] = {}; // counter by which a pre-deferral memory value is ready
+    uint32_t m_preDoneVi[16] = {};
+    uint32_t m_pairCounter = 0;
+    std::set<std::string> m_markVars;
+    std::set<uint32_t> m_entries;
+    uint32_t m_blockNext = ~0u;      // pc of the pair emitted right after this one (same block)
+    bool m_analysis = false;
+    static bool deferMarks()
+    {
+        static const bool s_eager = std::getenv("VU1_RECOMP_EAGER_MARKS") != nullptr;
+        return !s_eager;
+    }
+    void clearPending()
+    {
+        for (auto &reg : m_pendVf)
+            for (auto &p : reg)
+                p.live = false;
+        for (auto &p : m_pendVi)
+            p.live = false;
+    }
+    bool anyPending() const
+    {
+        for (const auto &reg : m_pendVf)
+            for (const auto &p : reg)
+                if (p.live)
+                    return true;
+        for (const auto &p : m_pendVi)
+            if (p.live)
+                return true;
+        return false;
+    }
+    // Stores of every pending mark (state after them = eager marking).
+    std::string flushText() const
+    {
+        std::string text;
+        for (uint32_t reg = 0; reg < 32u; ++reg)
+        {
+            bool done[4] = {};
+            for (uint32_t c = 0; c < 4u; ++c)
+            {
+                const Pending &p = m_pendVf[reg][c];
+                if (!p.live || done[c])
+                    continue;
+                uint32_t lanes = 0;
+                for (uint32_t d = c; d < 4u; ++d)
+                {
+                    const Pending &q = m_pendVf[reg][d];
+                    if (q.live && !done[d] && q.var == p.var && q.latency == p.latency)
+                    {
+                        lanes |= VU1Jit::lane(d);
+                        done[d] = true;
+                    }
+                }
+                text += " J::markVfAt<" + std::to_string(reg) + ", " + std::to_string(lanes) + ">(vu, " + p.var + " + " +
+                        std::to_string(p.latency) + "u);";
+            }
+        }
+        for (uint32_t reg = 0; reg < 16u; ++reg)
+            if (m_pendVi[reg].live)
+                text += " J::markViAt<" + std::to_string(reg) + ">(vu, " + m_pendVi[reg].var + " + " +
+                        std::to_string(m_pendVi[reg].latency) + "u);";
+        return text;
+    }
+    // Emits the stores and forgets the pending marks (control leaves the run).
+    void flushPending(std::ostringstream &o)
+    {
+        const std::string text = flushText();
+        if (!text.empty())
+            o << "   " << text << "\n";
+        clearPending();
+    }
+    // Start of a pair: drop marks that can no longer be in the future, and rebase
+    // lanes with nothing pending on the History's bound for what memory holds.
+    void beginPairMarks(const History &h)
+    {
+        for (uint32_t reg = 0; reg < 32u; ++reg)
+            for (uint32_t c = 0; c < 4u; ++c)
+            {
+                Pending &p = m_pendVf[reg][c];
+                if (p.live && m_pairCounter - p.at >= p.latency && m_pairCounter >= m_preDoneVf[reg][c])
+                    p.live = false;
+                if (!p.live)
+                    m_preDoneVf[reg][c] = m_pairCounter + (h.vf[reg][c] > h.index ? h.vf[reg][c] - h.index : 0u);
+            }
+        for (uint32_t reg = 0; reg < 16u; ++reg)
+        {
+            Pending &p = m_pendVi[reg];
+            if (p.live && m_pairCounter - p.at >= p.latency && m_pairCounter >= m_preDoneVi[reg])
+                p.live = false;
+            if (!p.live)
+                m_preDoneVi[reg] = m_pairCounter + (h.vi[reg] > h.index ? h.vi[reg] - h.index : 0u);
+        }
+    }
+    std::string markVar(uint32_t pc, char unit)
+    {
+        std::string name = "mk" + std::to_string(pc) + unit;
+        if (!m_analysis)
+            m_markVars.insert(name);
+        return name;
+    }
 
 public:
     // No MAC/status flag reader: FMACs queue no flags (MAC/status are then
@@ -671,6 +804,9 @@ private:
     {
         const Decoded d = decode(pc);
         const bool branch = isBranch(d);
+        m_analysis = successors != nullptr;
+        if (m_analysis || m_entries.count(pc))
+            clearPending(); // analysis, or an entry: nothing deferred reaches here
         if (branch)
             o << "    bool taken = false;\n    uint32_t target = 0;\n";
         emitPair(o, pc, d, Context::Normal, h);
@@ -680,6 +816,7 @@ private:
             // Delay slot, then the branch.
             const Decoded ds = decode(next);
             emitPair(o, next, ds, Context::BranchDelay, h);
+            flushPending(o);
             const uint32_t op = opHi(d);
             if (op == 0x24u || op == 0x25u)
             {
@@ -721,13 +858,18 @@ private:
         {
             const Decoded ds = decode(next);
             emitPair(o, next, ds, Context::EbitDelay, h);
+            flushPending(o);
             o << "    return J::ended(vu, cyc);\n";
         }
         else
         {
             if (successors)
                 successors->emplace_back(next, h);
-            o << "    " << go(pc, next) << "\n";
+            const std::string edge = go(pc, next);
+            // Stay deferred only into the next pair of this block, entered from here alone.
+            if (!(next == m_blockNext && !m_entries.count(next) && edge == "goto L_" + std::to_string(next) + ";"))
+                flushPending(o);
+            o << "    " << edge << "\n";
         }
         return false;
     }
@@ -739,9 +881,13 @@ private:
         char comment[96];
         std::snprintf(comment, sizeof(comment), "    // 0x%04x: %08x %08x\n", pc, d.upper, d.lower);
         o << comment << "    {\n";
-        const std::string exitCode = ctx == Context::BranchDelay
-                                         ? "return J::exitInDelaySlot(vu, cyc, " + std::to_string(pc) + "u, taken, target);"
-                                         : "return J::exitAt(vu, cyc, " + std::to_string(pc) + "u);";
+        if (deferMarks())
+            beginPairMarks(h);
+        const std::string exitReturn = ctx == Context::BranchDelay
+                                           ? "return J::exitInDelaySlot(vu, cyc, " + std::to_string(pc) + "u, taken, target);"
+                                           : "return J::exitAt(vu, cyc, " + std::to_string(pc) + "u);";
+        const std::string pendingStores = deferMarks() ? flushText() : std::string();
+        const std::string exitCode = pendingStores.empty() ? exitReturn : "{" + pendingStores + " " + exitReturn + " }";
         if (!m_suppressBudget)
             o << "        if (J::atBudget(vu, cyc, budgetEnd)) " << exitCode << "\n";
 
@@ -758,12 +904,34 @@ private:
                 for (uint32_t c = 0; c < 4u; ++c)
                     if ((lanes & VU1Jit::lane(c)) && h.vf[reg][c] > k)
                         mayStall = true;
-                if (mayStall)
-                    ready << " r = J::vf<" << reg << ", " << lanes << ">(vu, r);";
+                if (!mayStall)
+                    continue;
+                // Lanes with a deferred mark read it from its local; the rest from memory.
+                uint32_t memLanes = 0;
+                std::set<std::string> terms;
+                for (uint32_t c = 0; c < 4u; ++c)
+                {
+                    if (!(lanes & VU1Jit::lane(c)))
+                        continue;
+                    const Pending &p = m_pendVf[reg][c];
+                    if (deferMarks() && p.live)
+                        terms.insert(p.var + " + " + std::to_string(p.latency) + "u");
+                    else
+                        memLanes |= VU1Jit::lane(c);
+                }
+                if (memLanes)
+                    ready << " r = J::vf<" << reg << ", " << memLanes << ">(vu, r);";
+                for (const auto &t : terms)
+                    ready << " r = std::max<uint64_t>(r, " << t << ");";
             }
             for (uint32_t reg = 1; reg < 16u; ++reg)
                 if ((usage->viRead & (1u << reg)) && h.vi[reg] > k)
-                    ready << " r = J::vi<" << reg << ">(vu, r);";
+                {
+                    if (deferMarks() && m_pendVi[reg].live)
+                        ready << " r = std::max<uint64_t>(r, " << m_pendVi[reg].var << " + " << m_pendVi[reg].latency << "u);";
+                    else
+                        ready << " r = J::vi<" << reg << ">(vu, r);";
+                }
         }
         const auto &lu = d.lowerUsage;
         if (lu.pipeline == VU1Interpreter::PipelineFdiv || lu.waitQ)
@@ -815,18 +983,44 @@ private:
 
         // markPairWrites.
         const auto lw = lu.vfWrite;
-        if (lw.reg != 0u && d.suppressedLowerVf != lw.reg)
-            o << "        J::markVf<" << unsigned(lw.reg) << ", " << unsigned(lw.lanes) << ", "
-              << unsigned(lu.vfLatency ? lu.vfLatency : lu.latency) << ">(vu, cyc);\n";
         const auto &uu = d.upperUsage;
-        if (uu.vfWrite.reg != 0u)
-            o << "        J::markVf<" << unsigned(uu.vfWrite.reg) << ", " << unsigned(uu.vfWrite.lanes) << ", "
-              << unsigned(uu.vfLatency ? uu.vfLatency : uu.latency) << ">(vu, cyc);\n";
-        for (uint32_t reg = 1; reg < 16u; ++reg)
-            if (lu.viWrite & (1u << reg))
-                o << "        J::markVi<" << reg << ", " << unsigned(lu.viLatency ? lu.viLatency : lu.latency) << ">(vu, cyc);\n";
-        if (uu.accWrite)
-            o << "        J::markAcc<" << unsigned(uu.accWrite) << ">(vu, cyc);\n";
+        if (deferMarks())
+        {
+            // The same order as the eager marks: lower, then upper (wins per lane).
+            auto deferVf = [&](uint32_t reg, uint32_t lanes, uint32_t latency, char unit) {
+                const std::string var = markVar(pc, unit);
+                o << "        " << var << " = cyc;\n";
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if (lanes & VU1Jit::lane(c))
+                        m_pendVf[reg][c] = Pending{true, var, latency, m_pairCounter};
+            };
+            if (lw.reg != 0u && d.suppressedLowerVf != lw.reg)
+                deferVf(lw.reg, lw.lanes, lu.vfLatency ? lu.vfLatency : lu.latency, 'l');
+            if (uu.vfWrite.reg != 0u)
+                deferVf(uu.vfWrite.reg, uu.vfWrite.lanes, uu.vfLatency ? uu.vfLatency : uu.latency, 'u');
+            for (uint32_t reg = 1; reg < 16u; ++reg)
+                if (lu.viWrite & (1u << reg))
+                {
+                    const std::string var = markVar(pc, 'i');
+                    o << "        " << var << " = cyc;\n";
+                    m_pendVi[reg] = Pending{true, var, unsigned(lu.viLatency ? lu.viLatency : lu.latency), m_pairCounter};
+                }
+            // ACC: ready one cycle on, i.e. by the next pair; never stored.
+        }
+        else
+        {
+            if (lw.reg != 0u && d.suppressedLowerVf != lw.reg)
+                o << "        J::markVf<" << unsigned(lw.reg) << ", " << unsigned(lw.lanes) << ", "
+                  << unsigned(lu.vfLatency ? lu.vfLatency : lu.latency) << ">(vu, cyc);\n";
+            if (uu.vfWrite.reg != 0u)
+                o << "        J::markVf<" << unsigned(uu.vfWrite.reg) << ", " << unsigned(uu.vfWrite.lanes) << ", "
+                  << unsigned(uu.vfLatency ? uu.vfLatency : uu.latency) << ">(vu, cyc);\n";
+            for (uint32_t reg = 1; reg < 16u; ++reg)
+                if (lu.viWrite & (1u << reg))
+                    o << "        J::markVi<" << reg << ", " << unsigned(lu.viLatency ? lu.viLatency : lu.latency) << ">(vu, cyc);\n";
+            if (uu.accWrite)
+                o << "        J::markAcc<" << unsigned(uu.accWrite) << ">(vu, cyc);\n";
+        }
         if (lw.reg != 0u && d.suppressedLowerVf != lw.reg)
             for (uint32_t c = 0; c < 4u; ++c)
                 if (lw.lanes & VU1Jit::lane(c))
@@ -839,6 +1033,7 @@ private:
             if (lu.viWrite & (1u << reg))
                 h.vi[reg] = k + (lu.viLatency ? lu.viLatency : lu.latency);
         ++h.index;
+        ++m_pairCounter;
         // Normalization state after the pair: lower write, then upper (which
         // wins on the same register).
         {

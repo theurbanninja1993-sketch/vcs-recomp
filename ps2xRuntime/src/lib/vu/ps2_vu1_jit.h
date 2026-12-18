@@ -393,6 +393,18 @@ struct VU1Jit
     }
     template <uint8_t reg, uint32_t latency>
     __attribute__((always_inline)) static inline void markVi(V &vu, uint64_t cyc) { vu.m_viReady[reg] = cyc + latency; }
+    // Deferred marks (vu1_recomp keeps a write's cycle in a local and stores the
+    // ready time only where code outside the block could look at it).
+    template <uint8_t reg, uint8_t lanes>
+    __attribute__((always_inline)) static inline void markVfAt(V &vu, uint64_t ready)
+    {
+        for (uint32_t c = 0; c < 4u; ++c)
+            if (lanes & lane(c))
+                vu.m_vfReady[reg][c] = ready;
+        vu.m_vfRegReady[reg] = std::max(vu.m_vfRegReady[reg], ready);
+    }
+    template <uint8_t reg>
+    __attribute__((always_inline)) static inline void markViAt(V &vu, uint64_t ready) { vu.m_viReady[reg] = ready; }
     template <uint8_t lanes>
     __attribute__((always_inline)) static inline void markAcc(V &vu, uint64_t cyc)
     {

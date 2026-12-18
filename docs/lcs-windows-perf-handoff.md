@@ -6,6 +6,11 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+
+## 2026-12-18 (Claude): host CPU/GPU load reduction, target 3x (CLAIM: build dir `/mnt/2TBSSD/tmp/claude-vcs/stories-lcs`; runtime scheduling/wait paths in `ps2xRuntime/src/lib/` (ps2_runtime.cpp, VBlank/timing, VU1 worker, GS GPU threads) and `ps2xRuntime/tools/vu1_recomp.cpp` as found; exact files listed as they are edited)
+
+Owner goal: same game speed, about 3x less host CPU/GPU per frame. Step 1: measure per-thread split in a fixed Linux run (lcs_drive2.sh), separate waiting from work.
+
 ## 2026-12-01 (Claude): port the LCS enhancements to VCS (CLAIM: `ps2xRuntime/src/lib/game_overrides.cpp` VCS sections, `games/vcs/retry/`; VCS test build in the scratch copy `/mnt/2TBSSD/tmp/claude-vcs/gps-vcs-src/build` synced from this repo, excluding src/runner)
 
 Mission retry first (screen, sounds, wasted/busted/tutorial waits), then
