@@ -276,7 +276,9 @@ void GSGpuBackend::pairLoop()
             {
                 // Always set: unpaired primitives get their own positions, so
                 // the shadow batch stays the same size as the real one.
-                m_pairer->pair(state, command.vertices.data(), command.vertexCount, stateChanged, command.blended.data());
+                if (!command.blended)
+                    command.blended = std::make_unique<std::array<GSVertex, 3>>();
+                m_pairer->pair(state, command.vertices.data(), command.vertexCount, stateChanged, command.blended->data());
                 command.hasBlend = true;
                 stateChanged = false;
             }
@@ -432,7 +434,7 @@ void GSGpuBackend::execute(Command &command)
     case CommandType::Submit:
         // By reference: a primitive used to copy the whole draw state.
         m_renderer->submitPrimitive(m_currentState, command.vertices.data(), command.vertexCount, m_stateChanged,
-                                    command.hasBlend ? command.blended.data() : nullptr);
+                                    command.hasBlend && command.blended ? command.blended->data() : nullptr);
         m_stateChanged = false;
         break;
     case CommandType::LoadClut:

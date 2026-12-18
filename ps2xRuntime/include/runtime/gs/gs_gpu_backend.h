@@ -134,7 +134,9 @@ private:
         uint8_t vertexCount = 0;
         bool hasBlend = false; // lockstep interpolation: `blended` holds the in-between positions
         std::array<GSVertex, 3> vertices{};
-        std::array<GSVertex, 3> blended{};
+        // Only with PS2X_INTERP_GEOM=1 (allocated by the pairing thread): inline it
+        // made every queued primitive 120 bytes bigger to zero and move.
+        std::unique_ptr<std::array<GSVertex, 3>> blended;
         std::unique_ptr<Payload> payload;
 
         static Command make(CommandType type)

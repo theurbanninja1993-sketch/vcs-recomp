@@ -11,6 +11,23 @@ VCS Windows port. Updated as work lands; newest state first.
 
 Owner goal: same game speed, about 3x less host CPU/GPU per frame. Step 1: measure per-thread split in a fixed Linux run (lcs_drive2.sh), separate waiting from work.
 
+Progress (in progress, numbers from the apartment scene of lcs_drive2.sh, 70-140 s, desktop):
+- Baseline host load ~2.0 cores: Vu1Worker 0.72, GsFrontend 0.43, GsGpu 0.37, GameThread 0.38 (CPU time from /proc, 70 s window).
+- `dd37afc` VU1: deferred ready marks (vu1_recomp) + advanceTo jumping to the next commit. vu1_replay LCS gameplay 5.78 -> 5.33 us/call, mismatches=0, identical gifHash and cycle counts on LCS and VCS captures. `lcs-vu-avx` regenerated (old set kept in `lcs-vu-avx.pre-1218`).
+- Ablations (replay): stubbing all stall/mark/range bookkeeping is an upper bound of 1.74x on VU1, not more; removing marks alone is not exact-preserving in general (its speed came from stalls no longer firing).
+- Uncommitted: GSGpuBackend::Command `blended` moved behind a pointer (only PS2X_INTERP_GEOM=1 allocates it): 264 -> ~144 bytes per queued primitive.
+- PGO capture on Linux: the runtime's weak `__gcov_dump` is null in this link and the game process does not see the shell's /tmp. Working recipe: `GCOV_PREFIX=<dir> GCOV_PREFIX_STRIP=<n>`, then `gdb -p <pid> -batch -ex 'call (void)__gcov_exit()'` near the end of the run.
+- Whole-game A/B on a quiet machine (cores, 70 s window; base = build of 8575f4b, A = dd37afc + Command change, B = A + Linux PGO):
+  GL: base 1.77 / 1.86, A 1.77, B 1.70 / 1.89. Vulkan (renderer=vulkan, x4): base 1.78, B 1.70.
+  Run-to-run spread (~0.1 core) is larger than any difference: **no measurable whole-game gain yet**; the
+  first Vulkan reading of 1.55 was build-load noise. Vulkan moves the GPU thread's work onto GsFrontend
+  (0.61-0.64) and saves nothing overall here.
+- Conclusion so far: the load is spread over four threads with no hot spot; micro-work moves single
+  components by 5-10%. A 3x cut needs structural projects (VU1 generator keeping state in registers /
+  static timing, frontend-to-renderer vertex streaming instead of per-primitive commands, draw merging).
+- Claim on `stories-lcs` build dir released. `lcs-vu-avx` holds the deferred-mark programs (old set in `lcs-vu-avx.pre-1218`).
+- TEST PENDING: `PS2X_INTERP_GEOM=1` (frame interpolation) after the Command change - not run.
+
 ## 2026-12-01 (Claude): port the LCS enhancements to VCS (CLAIM: `ps2xRuntime/src/lib/game_overrides.cpp` VCS sections, `games/vcs/retry/`; VCS test build in the scratch copy `/mnt/2TBSSD/tmp/claude-vcs/gps-vcs-src/build` synced from this repo, excluding src/runner)
 
 Mission retry first (screen, sounds, wasted/busted/tutorial waits), then
