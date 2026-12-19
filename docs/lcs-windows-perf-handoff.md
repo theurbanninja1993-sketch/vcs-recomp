@@ -8,7 +8,7 @@ VCS Windows port. Updated as work lands; newest state first.
 
 
 
-## 2026-12-19 (Claude): VU1 worker thread - profile, then cut its cost (CLAIM: `ps2xRuntime/tools/vu1_recomp.cpp`, `ps2xRuntime/src/lib/vu/ps2_vu1_jit.h`, `ps2xRuntime/src/lib/vu/` `ps2xRuntime/src/lib/ps2_memory.cpp` (VIF1 worker loop, VIF1 chain buffers, GS work queue) and `ps2xRuntime/include/runtime/ps2_memory.h`; builds in `/mnt/2TBSSD/tmp/claude-vcs/stories-lcs` (vu1_recomp, vu1_replay, ps2EntryRunner) and a private copy under the session scratchpad; generated sets go to new folders)
+## 2026-12-19 (Claude): VU1 worker thread - profile, then cut its cost (CLAIM: `ps2xRuntime/tools/vu1_recomp.cpp`, `ps2xRuntime/src/lib/vu/ps2_vu1_jit.h`, `ps2xRuntime/src/lib/vu/` `ps2xRuntime/src/lib/ps2_memory.cpp` (VIF1 worker loop, VIF1 chain buffers, GS work queue) and `ps2xRuntime/include/runtime/ps2_memory.h`; `ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp` (UNPACK loops); builds in `/mnt/2TBSSD/tmp/claude-vcs/stories-lcs` (vu1_recomp, vu1_replay, ps2EntryRunner) and a private copy under the session scratchpad; generated sets go to new folders)
 
 Owner decision 2026-12-19: profile the VU1 worker in the running game and go after where its time goes. It is now the largest thread: 0.64 of 1.65 cores in the LCS drive benchmark.
 
@@ -29,6 +29,14 @@ Changes (committed locally, not pushed):
   - final pool sizes: **1.51 / 1.49 vs 1.62 / 1.65** (about -8%). Vu1Worker 0.55 / 0.53 vs 0.64 / 0.63 (-15%), GsFrontend 0.24 / 0.24 vs 0.27 / 0.28, GsGpu 0.30 both, GameThread 0.36 vs 0.36 / 0.37. Speed 100% in all runs, interpretedVu1Calls=0, the same log warnings as the old build.
   - Since the start of 12-18 (HEAD 5f42db8, 1.87 / 1.74 cores): about -17%.
 - Not run: VCS live (same runtime; its VU1 sets pass the replay gate), the Windows build. TEST REQUEST (owner): play on the next build.
+
+Second round (committed locally, not pushed):
+- Re-profile after 5412fa6 (38k samples): malloc internals 3.3% -> 0.2%, the lock wake/wait entries gone. In `vu1p_99ffa1fa545a1fc6` the two steady copies now hold ~56% of its samples. An instruction-level view (scratchpad `annot.py`: objdump of the `-g` object with the sample counts) showed the 0x1160 loop's vf2 check stalls one cycle every iteration and so takes `J::stall`'s slow path: a call to `VU1Interpreter::advanceTo` per stall.
+- `ps2_vu1_jit.h` `J::stall`: a stall that ends before the next commit cycle, inside the budget, with no XGKICK transfer in progress, just moves `cyc` on (what advanceTo's quiet jump does; nothing it commits could change the operands' readiness). vu1_replay, interleaved x3: LCS gameplay 4.86-4.92 -> 4.23-4.28 us/call (-13%), baseline 4.50-4.51 -> 3.82-3.84 (-15%); VCS vu1_capture 4.93 -> 4.33, capture2 8.47 -> 7.40, capture3 5.79 -> 4.93. mismatches=0, unchanged gifHash and cycles on all five captures.
+  - Live A/B (interleaved, vs 5412fa6's runner): 1.49 / 1.44 vs 1.47 / 1.52 cores; Vu1Worker 0.49 / 0.47 vs 0.55 / 0.55 (-13%), GameThread 0.38 / 0.37 vs 0.35 / 0.36 (within run-to-run noise), speed 100%, interpretedVu1Calls=0. Profile after it: 33.4k worker samples vs 38.2k over the same frames (-12.5%); advanceTo no longer in the list.
+- `ps2_vif1_interpreter.cpp`: the general UNPACK loops (VIF0 and VIF1) keep `writeIndex % wl` and `/ wl` as counters instead of dividing per vector. No measurable change (the loop's time is its per-lane mask handling, see below); kept as the simpler loop. Memory/VIF unit tests (`register_ps2_memory_tests`, linked on their own because the full ps2x_tests link wants ps2_analyzer_lib): 52 passed, 1 failed, the same as HEAD.
+- **Pre-existing bug found (not changed, not perf):** the V4-32 fast path in `processVIF1Data` (a plain copy when there is no mask and `cl >= wl`) also takes skip mode (CL > WL), where the hardware leaves CL-WL vectors untouched after every WL written; it writes them contiguously. That is the failing unit test "VIF STCYCL skip mode advances destination by CL when CL>=WL"; it dates from the runtime import (ac83d17). Fix: `cl == wl` for that path. Not yet checked whether LCS or VCS ever unpack V4-32 in skip mode.
+- Looked at and left: `fesetround`/`fegetround` per VU1 run (1.2% of the worker). The interpreter and the slow FMAC paths compute in `long double` (x87), so the x87 control word has to follow the VU rounding mode as well, and keeping the worker thread in that mode between runs would change any other float code on it.
 
 ## 2026-12-18 (Claude): graphics batching, then VU1 hot-loop versioning - DONE (committed locally, not pushed; claims on the GS files, gs_backend.h, gs_replay.cpp and vu1_recomp.cpp released)
 

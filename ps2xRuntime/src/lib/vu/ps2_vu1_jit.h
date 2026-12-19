@@ -335,6 +335,15 @@ struct VU1Jit
         uint64_t r = ready();
         if (__builtin_expect(r <= cyc, 1))
             return cyc < budgetEnd;
+        // A stall that ends before the next commit, with no PATH1 transfer in
+        // progress: advanceTo would only move the cycle on (its quiet jump,
+        // progressXgkick doing nothing), and nothing it commits could change
+        // `ready`. The cycle lives in `cyc` here, as in endCycle.
+        if (r < budgetEnd && r < vu.m_nextCommitCycle && !vu.m_xgkick.active)
+        {
+            cyc = r;
+            return true;
+        }
         vu.m_cycle = cyc;
         while (r > vu.m_cycle)
         {

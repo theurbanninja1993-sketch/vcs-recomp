@@ -362,11 +362,18 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
                     vuAddr = (vuAddr + (vif0_regs.tops & 0x3FFu)) & 0x3FFu;
                 const uint8_t *srcBase = data + pos;
                 uint32_t srcIndex = 0u;
+                // writeIndex % wl and writeIndex / wl, kept as counters (a division
+                // per vector otherwise).
+                uint32_t cyclePos = wl - 1u, cycleBlock = ~0u;
                 for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)
                 {
-                    const uint32_t cyclePos = writeIndex % wl;
+                    if (++cyclePos == wl)
+                    {
+                        cyclePos = 0u;
+                        ++cycleBlock;
+                    }
                     const bool sourceAvailable = (cl >= wl) || (cyclePos < cl);
-                    uint32_t destVec = (cl >= wl) ? ((vuAddr + (writeIndex / wl) * cl + cyclePos) & 0x3FFu)
+                    uint32_t destVec = (cl >= wl) ? ((vuAddr + cycleBlock * cl + cyclePos) & 0x3FFu)
                                                   : ((vuAddr + writeIndex) & 0x3FFu);
                     const uint32_t destOff = destVec * 16u;
                     if (destOff + 16u > PS2_VU0_DATA_SIZE)
@@ -828,15 +835,22 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 }
                 const uint8_t *srcBase = data + pos;
                 uint32_t srcIndex = 0u;
+                // writeIndex % wl and writeIndex / wl, kept as counters: this loop
+                // runs per vector, and the division fed the destination address.
+                uint32_t cyclePos = wl - 1u, cycleBlock = ~0u;
                 for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)
                 {
-                    const uint32_t cyclePos = writeIndex % wl;
+                    if (++cyclePos == wl)
+                    {
+                        cyclePos = 0u;
+                        ++cycleBlock;
+                    }
                     const bool sourceAvailable = (cl >= wl) || (cyclePos < cl);
 
                     uint32_t destVec = 0;
                     if (cl >= wl)
                     {
-                        destVec = (vuAddr + (writeIndex / wl) * cl + cyclePos) & 0x3FFu;
+                        destVec = (vuAddr + cycleBlock * cl + cyclePos) & 0x3FFu;
                     }
                     else
                     {
