@@ -296,6 +296,10 @@ public:
         return checkpointDueSlow(cycles);
     }
     void accountCycles(uint32_t cycles) noexcept;
+    // What checkpointDue's inline test reads and writes, for PS2Runtime's copy
+    // of it (executor thread only).
+    uint64_t *checkpointCycleRef() noexcept { return &m_eeCycle; }
+    const std::atomic<uint64_t> *checkpointLimitRef() const noexcept { return &m_fastCheckLimit; }
     [[nodiscard]] bool isExecutingGuest() const noexcept;
     // A host hook calling a guest function to completion (a game query such
     // as a line-of-sight test): no checkpoints until it returns, which would

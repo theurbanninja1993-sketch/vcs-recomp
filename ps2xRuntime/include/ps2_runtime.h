@@ -368,7 +368,6 @@ public:
     // TODO remove this later need to update all tests
     bool registerFunction(uint32_t address, RecompiledFunction func);
     RecompiledFunction lookupFunction(uint32_t address);
-    void noteGuestDispatch(uint32_t address);
     bool hasFunction(uint32_t address) const;
     bool dispatchGuestBranch(uint8_t *rdram,
                              R5900Context *ctx,
@@ -432,7 +431,21 @@ public:
     EeScheduler &eeScheduler();
     const EeScheduler &eeScheduler() const;
     void postEeEvent(EeEvent event);
-    bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    // EeScheduler::checkpointDue for generated code, which calls it at every
+    // backward branch: its inline test (charge the cycles, compare with the
+    // scheduler's fast-check limit) without EeScheduler's definition, so the
+    // common case is no call - a call there also made loops spill registers.
+    [[nodiscard]] bool eeCheckpointDue(uint32_t cycles = 32u) noexcept
+    {
+        const uint64_t cycle = *m_eeCheckCycle + (cycles != 0u ? cycles : 1u);
+        if (cycle < m_eeCheckLimit->load(std::memory_order_relaxed)) [[likely]]
+        {
+            *m_eeCheckCycle = cycle;
+            return false;
+        }
+        return eeCheckpointDueSlow(cycles);
+    }
+    bool eeCheckpointDueSlow(uint32_t cycles) noexcept;
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
 
     struct EeExitHandlerRegistration
@@ -465,7 +478,7 @@ public:
                                  uint32_t tadr,
                                  uint32_t chcr);
 
-    static inline bool isSpecialAddress(uint32_t addr)
+    static PS2_ALWAYS_INLINE bool isSpecialAddress(uint32_t addr)
     {
         return Ps2IsSpecialAddress(addr);
     }
@@ -553,6 +566,13 @@ private:
     VU1Interpreter m_vu1{VU1Interpreter::Unit::VU1};
     R5900Context m_cpuContext;
     std::unique_ptr<EeScheduler> m_eeScheduler;
+    // The scheduler's cycle count and fast-check limit, for eeCheckpointDue
+    // (set with the scheduler; before that a limit of 0 sends every check to
+    // the full path).
+    static inline uint64_t s_noEeCheckCycle = 0u;
+    static inline const std::atomic<uint64_t> s_noEeCheckLimit{0u};
+    uint64_t *m_eeCheckCycle = &s_noEeCheckCycle;
+    const std::atomic<uint64_t> *m_eeCheckLimit = &s_noEeCheckLimit;
     mutable std::mutex m_eeKernelStateMutex;
     std::unordered_map<int, std::vector<EeExitHandlerRegistration>> m_eeExitHandlers;
     std::unordered_map<uint32_t, uint32_t> m_eeSyscallOverrides;

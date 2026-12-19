@@ -860,6 +860,8 @@ PS2Runtime::PS2Runtime()
     m_iopWorker->start();
 
     m_eeScheduler = std::make_unique<EeScheduler>(*this);
+    m_eeCheckCycle = m_eeScheduler->checkpointCycleRef();
+    m_eeCheckLimit = m_eeScheduler->checkpointLimitRef();
 
     // Assign rather than memset: R5900Context's constructor zeroes itself and
     // then applies the COP0 reset values, which a memset here would discard.
@@ -2349,26 +2351,27 @@ void ps2ReportWatchedWrite(uint32_t addr, uint32_t size, uint64_t value, const R
     std::cerr << std::dec << std::endl;
 }
 
-// What every lookup of a guest function to enter also does: debug hooks and the
-// dispatch history kept for crash reports.
-void PS2Runtime::noteGuestDispatch(uint32_t address)
+namespace
 {
-    if (g_ps2WriteWatchAddr != 0u)
-        s_writeWatchRam = m_memory.getRDRAM();
     // PS2X_SHADOW_WATCH=<addr>: report word changes (from any source, including
     // host-side writes that bypass the store watchpoint) at dispatch granularity.
+    const uint32_t g_shadowWatchAddr = []() -> uint32_t
     {
-        static const uint32_t s_shadowAddr = []() -> uint32_t
-        {
-            const char *env = std::getenv("PS2X_SHADOW_WATCH");
-            return env ? (static_cast<uint32_t>(std::strtoul(env, nullptr, 0)) & PS2_RAM_MASK & ~3u) : 0u;
-        }();
+        const char *env = std::getenv("PS2X_SHADOW_WATCH");
+        return env ? (static_cast<uint32_t>(std::strtoul(env, nullptr, 0)) & PS2_RAM_MASK & ~3u) : 0u;
+    }();
+
+    void noteGuestDispatchWatches(const uint8_t *rdram, uint32_t address)
+    {
+        if (g_ps2WriteWatchAddr != 0u)
+            s_writeWatchRam = rdram;
+        const uint32_t s_shadowAddr = g_shadowWatchAddr;
         if (s_shadowAddr != 0u)
         {
             static uint32_t s_last = 0u;
             static uint32_t s_reports = 0u;
             uint32_t now = 0u;
-            std::memcpy(&now, m_memory.getRDRAM() + s_shadowAddr, 4u);
+            std::memcpy(&now, rdram + s_shadowAddr, 4u);
             if (now != s_last && s_reports < 64u)
             {
                 ++s_reports;
@@ -2380,12 +2383,22 @@ void PS2Runtime::noteGuestDispatch(uint32_t address)
             s_last = now;
         }
     }
-    pushDispatchPc(address);
+
+    // What every entry into a guest function records: the dispatch history kept
+    // for crash reports, and the debug watches (normally off, so out of line:
+    // inline, their statics and stream output cost every guest call a large
+    // frame and a stack-protector check).
+    inline void noteGuestDispatch(const uint8_t *rdram, uint32_t address)
+    {
+        if (g_ps2WriteWatchAddr != 0u || g_shadowWatchAddr != 0u) [[unlikely]]
+            noteGuestDispatchWatches(rdram, address);
+        pushDispatchPc(address);
+    }
 }
 
 PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
 {
-    noteGuestDispatch(address);
+    noteGuestDispatch(m_memory.getRDRAM(), address);
 
     uint32_t slot = 0u;
     if (generatedFunctionTableSlot(address, slot))
@@ -2721,7 +2734,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    noteGuestDispatch(targetPc); // lookupFunction's hooks; the entry is exact here
+    noteGuestDispatch(rdram, targetPc); // lookupFunction's hooks; the entry is exact here
     const uint32_t entryPc = ctx->pc;
     const uint32_t entrySp = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[29], 0));
     targetFn(rdram, ctx, this);
@@ -3635,7 +3648,7 @@ void PS2Runtime::postEeEvent(EeEvent event)
     m_eeScheduler->postEvent(event);
 }
 
-bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
+bool PS2Runtime::eeCheckpointDueSlow(uint32_t cycles) noexcept
 {
     return m_eeScheduler->checkpointDue(cycles);
 }
