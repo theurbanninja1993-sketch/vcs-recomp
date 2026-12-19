@@ -912,14 +912,17 @@ private:
     }
 
     // ------------------------------------------------ loop versioning
-    // A loop closed by a conditional backward branch, over a straight-line body
-    // nothing else enters part-way, gets a second copy of its body (labels
-    // Lv_<pc>) for the iterations after the first. Both copies' back edges go to
-    // that copy, so its head state is the merge of the back edges alone; the
-    // original head also merges whatever reaches the loop from outside - often
-    // a jump entry, i.e. every register possibly in flight and nothing known to
-    // be normalized. The steady copy then keeps only the stall checks and
-    // normalizations the loop itself needs. Off with VU1_RECOMP_NO_LOOP_COPY=1.
+    // A loop closed by a conditional backward branch over a straight-line body
+    // gets a second copy of its body (labels Lv_<pc>) for the iterations after
+    // the first. Both copies' back edges go to that copy, so its head state is
+    // the merge of the back edges alone; the original head also merges whatever
+    // reaches the loop from outside - often a jump entry, i.e. every register
+    // possibly in flight and nothing known to be normalized. The steady copy then
+    // keeps only the stall checks and normalizations the loop itself needs.
+    // Jumps and branches from outside into the body land in the original copy
+    // only, so they do not stop a loop from being copied; nor does the body
+    // crossing a region segment (the copy keeps the check, see goSteady).
+    // Off with VU1_RECOMP_NO_LOOP_COPY=1.
     static constexpr uint32_t kVersioned = 0x10000u; // label key of a pc in a steady copy
     std::map<uint32_t, uint32_t> m_loopBack;         // closing branch pc -> loop head
     std::set<uint32_t> m_versionedBody;              // pairs that have a steady copy
@@ -945,15 +948,14 @@ private:
             const uint32_t head = (back + 8u + static_cast<uint32_t>(IMM11(d.lower) * 8)) & 0x3FFFu;
             if (head > back || (back - head) / 8u >= 64u || !delaySet.count(nextPc(back)))
                 continue;
-            if (go(back, head) != "goto L_" + std::to_string(head) + ";")
-                continue; // leaves the program or crosses a region segment
-            bool ok = !m_versionedBody.count(back) && (back == head || !m_entries.count(back));
+            if (!staysCompiled(back, head))
+                continue;
+            bool ok = !m_versionedBody.count(back);
             for (uint32_t pc = head; ok && pc < back; pc += 8u)
             {
                 const Decoded b = decode(pc);
                 ok = m_normalSet.count(pc) && !m_versionedBody.count(pc) && !isBranch(b) && !b.eBit &&
-                     (pc == head || !m_entries.count(pc)) &&
-                     go(pc, pc + 8u) == "goto L_" + std::to_string(pc + 8u) + ";";
+                     staysCompiled(pc, pc + 8u);
             }
             if (!ok)
                 continue;
@@ -964,6 +966,24 @@ private:
         static const bool s_verbose = std::getenv("VU1_RECOMP_VERBOSE") != nullptr;
         if (s_verbose && !m_loopBack.empty())
             std::fprintf(stderr, "loop copies: %zu (%zu pairs)\n", m_loopBack.size(), m_versionedBody.size());
+    }
+    // Whether go(from, pc) can stay in this program's code (it may check the
+    // region's chunks first).
+    bool staysCompiled(uint32_t from, uint32_t pc) const
+    {
+        return go(from, pc).find("goto L_" + std::to_string(pc) + ";") != std::string::npos;
+    }
+    // go() into a steady copy: the same transfer and the same region check, to
+    // the copy's label. The check stays: a jump may have entered the loop past
+    // the place where the original copy checks.
+    std::string goSteady(uint32_t from, uint32_t pc) const
+    {
+        std::string text = go(from, pc);
+        const std::string label = "goto L_" + std::to_string(pc) + ";";
+        const size_t at = text.find(label);
+        if (at != std::string::npos)
+            text.replace(at, label.size(), "goto Lv_" + std::to_string(pc) + ";");
+        return text;
     }
     // The steady copy of the loop [head, back], emitted after the original's
     // closing branch. One budget check per iteration, at its head (the original
@@ -1049,7 +1069,8 @@ private:
         const Decoded d = decode(pc);
         const bool branch = isBranch(d);
         m_analysis = successors != nullptr;
-        if (m_analysis || m_entries.count(pc))
+        // (No entry reaches a steady copy: its head is cleared by emitSteadyCopy.)
+        if (m_analysis || (!m_version && m_entries.count(pc)))
             clearPending(); // analysis, or an entry: nothing deferred reaches here
         if (branch)
             o << "    bool taken = false;\n    uint32_t target = 0;\n";
@@ -1094,7 +1115,7 @@ private:
                     if (op != 0x20u && op != 0x21u)
                         successors->emplace_back(nextPc(next), h);
                 }
-                const std::string toDest = backEdge ? "goto Lv_" + std::to_string(dest) + ";" : go(pc, dest);
+                const std::string toDest = backEdge ? goSteady(pc, dest) : go(pc, dest);
                 if (op == 0x20u || op == 0x21u)
                     o << "    " << toDest << "\n";
                 else
@@ -1114,9 +1135,9 @@ private:
             if (successors)
                 successors->emplace_back(m_version ? (next | kVersioned) : next, h);
             const std::string plain = (m_version ? "goto Lv_" : "goto L_") + std::to_string(next) + ";";
-            const std::string edge = m_version ? plain : go(pc, next);
+            const std::string edge = m_version ? goSteady(pc, next) : go(pc, next);
             // Stay deferred only into the next pair of this block, entered from here alone.
-            if (!(next == m_blockNext && !m_entries.count(next) && edge == plain))
+            if (!(next == m_blockNext && (m_version || !m_entries.count(next)) && edge == plain))
                 flushPending(o);
             o << "    " << edge << "\n";
         }

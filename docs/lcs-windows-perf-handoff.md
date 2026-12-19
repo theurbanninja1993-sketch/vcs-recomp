@@ -8,6 +8,28 @@ VCS Windows port. Updated as work lands; newest state first.
 
 
 
+## 2026-12-19 (Claude): VU1 worker thread - profile, then cut its cost (CLAIM: `ps2xRuntime/tools/vu1_recomp.cpp`, `ps2xRuntime/src/lib/vu/ps2_vu1_jit.h`, `ps2xRuntime/src/lib/vu/` `ps2xRuntime/src/lib/ps2_memory.cpp` (VIF1 worker loop, VIF1 chain buffers, GS work queue) and `ps2xRuntime/include/runtime/ps2_memory.h`; builds in `/mnt/2TBSSD/tmp/claude-vcs/stories-lcs` (vu1_recomp, vu1_replay, ps2EntryRunner) and a private copy under the session scratchpad; generated sets go to new folders)
+
+Owner decision 2026-12-19: profile the VU1 worker in the running game and go after where its time goes. It is now the largest thread: 0.64 of 1.65 cores in the LCS drive benchmark.
+
+Profile (built-in sampler `PS2X_PC_SAMPLE=<file>,4200 PS2X_PC_SAMPLE_VIF1=1` on the drive benchmark, frames 4200-8400, 44k samples; thread CPU timers fire at most once per ms, so ~1 kHz). Samples inside one program were mapped to VU pcs by compiling that generated file again with `-g` (same code, same function size) and `addr2line -i` (scratchpad `prof3.py`); callers of leaf functions from `<file>.callers` (`callers.py`):
+- VU1 programs 66% of the worker; `vu1p_99ffa1fa545a1fc6` alone 50%. Inside it, the loop 0xa68-0xac8 (14 pairs, delay slot 0xad0) about half, the loop at 0x1160 (versioned 12-18) about 15%.
+- `processVIF1Data` 9.3% + unpack 0.9%; memcpy 3.7% (submitGifPacket, VIF unpack, xgkick); malloc internals ~4% (nm shows them as `__default_morecore`: libc's internal functions have no exported names) plus lll_lock wake/wait 1.8% called from them (arena lock contention); GS hand-off (enqueueGsWork, cond signal, mutex) ~4%; VU runtime glue (advanceTo, progressXgkick, lookupCompiled, run, resetScheduler, commitSlow, regionChunks) ~6.5%; fesetround/fegetround 1.2%.
+- Why the 0xa68 loop had no steady copy: its body crosses a region segment cut (one upload ends at 0xa90, another starts there), so the fallthrough into 0xa90 and the back edge check the region's chunks, and 0xa88 is a jump entry. Neither needs to stop versioning: outside entries only reach the original copy, and the copy can keep the check.
+
+Changes (committed locally, not pushed):
+- `vu1_recomp`: loop bodies may contain jump entries and branch targets, and edges that check the region's chunks (the steady copy keeps the check, to its own label, `goSteady`); only edges that leave compiled code stop a loop. A steady copy does not treat an original-copy entry as a reason to drop or flush deferred marks. LCS 19 -> 30 loops (411 pairs), VCS 17 -> 29 (452). The 0xa68 loop's steady copy has 1 stall check (the DIV's Q, a real dependency) instead of 7. `VU1_RECOMP_NO_LOOP_COPY=1` still gives the pre-12-18 output byte for byte.
+  - vu1_replay, interleaved x3: LCS gameplay 5.05-5.28 -> 4.81-4.82 us/call, baseline 4.62-4.67 -> 4.44-4.45; VCS vu1_capture 4.94 -> 4.86, capture2 8.37 -> 8.23, capture3 5.85 -> 5.73. mismatches=0 and unchanged gifHash/cycles on all five captures.
+  - `lcs-vu-avx` is now this set (the 12-18 set kept as `lcs-vu-avx.loop1`).
+  - Tried and dropped: storing pending marks only on the leave path of a chunk-checked edge (no measurable change).
+- `ps2_memory`: the GS work queue is a vector swapped whole with the frontend's batch (the deque allocated and freed nodes across the two threads); the frontend keeps up to 8192 finished packet buffers for the worker instead of 64 (with 256-packet wake batches most buffers were freed on the frontend and allocated again on the worker); VIF1 chain buffers come back from the worker to the EE through a small pool (16 buffers of up to 8 MB; `takeVif1ChainBuffer`), so a batch is no longer a large allocation on the EE and a free on the worker.
+  - First pool sizes (8192 GS buffers, 16 chain buffers) cost 60-240 MB more resident memory by the end of the run; cut to 1024 GS buffers of up to 64 KB and 4 chain buffers of up to 8 MB: +20-45 MB (715/744 vs 696/698 MB at 150 s).
+- Live A/B (bench.sh, interleaved, 12-18 build `game.l2` = batching + first loop copies vs this build), cores over the 70-140 s window:
+  - first pool sizes: 1.51 / 1.49 vs 1.76 / 1.62.
+  - final pool sizes: **1.51 / 1.49 vs 1.62 / 1.65** (about -8%). Vu1Worker 0.55 / 0.53 vs 0.64 / 0.63 (-15%), GsFrontend 0.24 / 0.24 vs 0.27 / 0.28, GsGpu 0.30 both, GameThread 0.36 vs 0.36 / 0.37. Speed 100% in all runs, interpretedVu1Calls=0, the same log warnings as the old build.
+  - Since the start of 12-18 (HEAD 5f42db8, 1.87 / 1.74 cores): about -17%.
+- Not run: VCS live (same runtime; its VU1 sets pass the replay gate), the Windows build. TEST REQUEST (owner): play on the next build.
+
 ## 2026-12-18 (Claude): graphics batching, then VU1 hot-loop versioning - DONE (committed locally, not pushed; claims on the GS files, gs_backend.h, gs_replay.cpp and vu1_recomp.cpp released)
 
 Owner decision 2026-12-18: graphics batching first (fewer per-primitive commands from the GS frontend, fewer GL draws), then the VU1 hot loop. Harness: an LCS GS capture replayed with `tools/gs_replay` on the GPU backend; output checked by VRAM hash and dumped frames, CPU by per-thread time.

@@ -1526,7 +1526,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     // the EE here for minutes (the observed dormant-guest stall). Bound
                     // the total copied bytes so a bad chain bails quickly instead.
                     constexpr uint64_t kMaxChainBytes = 256ull * 1024ull * 1024ull;
-                    std::vector<uint8_t> chainBuf;
+                    std::vector<uint8_t> chainBuf = takeVif1ChainBuffer();
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -1897,6 +1897,21 @@ uint64_t ps2Vif1StreamPosition()
     return t_streamPos;
 }
 
+namespace
+{
+    // Spare VIF1 chain buffers kept for the EE (a batch holds one or two, and at
+    // most one batch waits behind the worker's), each up to a size that bounds
+    // what the pool can hold on to.
+    constexpr size_t kVif1FreeChains = 4u;
+    constexpr size_t kVif1PooledChainBytes = 8u << 20;
+    // GS work queue bound, and the packet buffers kept for reuse: several wake
+    // batches' worth (enqueueGsWork), of packet sizes; larger ones (big DIRECT
+    // uploads) are freed rather than kept.
+    constexpr size_t kGsMaxQueued = 4096u;
+    constexpr size_t kGsFreeBuffers = 1024u;
+    constexpr size_t kGsPooledBufferBytes = 64u << 10;
+}
+
 // VU1 execution time, nested inside the worker's unpack phase (the MSCAL /
 // MSCNT callbacks in ps2_vif1_interpreter.cpp). Only written when
 // PS2X_VU1_TIMERS is set.
@@ -1906,6 +1921,16 @@ std::atomic<uint64_t> g_vif1Commands{0};
 std::atomic<uint64_t> g_vif1CarryBytes{0};
 std::atomic<uint64_t> g_vif1CarryCalls{0};
 std::atomic<uint64_t> g_vif1OpcodeCounts[128];
+
+std::vector<uint8_t> PS2Memory::takeVif1ChainBuffer()
+{
+    std::lock_guard<std::mutex> lock(m_vif1QueueMutex);
+    if (m_vif1FreeChains.empty())
+        return {};
+    std::vector<uint8_t> buffer = std::move(m_vif1FreeChains.back());
+    m_vif1FreeChains.pop_back();
+    return buffer;
+}
 
 void PS2Memory::asyncVif1WorkerLoop()
 {
@@ -1973,12 +1998,21 @@ void PS2Memory::asyncVif1WorkerLoop()
         timerWait = timerUnpack = timerGs = 0.0;
         timerBatches = timerBytes = timerTransfers = 0;
     };
+    std::vector<PendingTransfer> batch;
     for (;;)
     {
-        std::vector<PendingTransfer> batch;
         const auto waitStart = s_timers ? Clock::now() : Clock::time_point();
         {
             std::unique_lock<std::mutex> lock(m_vif1QueueMutex);
+            // The last batch's buffers go back to the EE (takeVif1ChainBuffer).
+            for (PendingTransfer &done : batch)
+                if (done.chainData.capacity() != 0u && done.chainData.capacity() <= kVif1PooledChainBytes &&
+                    m_vif1FreeChains.size() < kVif1FreeChains)
+                {
+                    done.chainData.clear();
+                    m_vif1FreeChains.push_back(std::move(done.chainData));
+                }
+            batch.clear();
             m_vif1QueueCv.wait(lock, [this]()
                                { return m_vif1Stop || !m_vif1Batches.empty(); });
             if (m_vif1Batches.empty())
@@ -2060,7 +2094,7 @@ void PS2Memory::enqueueGsWork(GsWorkItem &&item)
     {
         std::unique_lock<std::mutex> lock(m_gsQueueMutex);
         // Bounded so the VU1 worker cannot run far ahead of the GS.
-        constexpr size_t kMaxQueued = 4096u;
+        constexpr size_t kMaxQueued = kGsMaxQueued;
         if (m_gsQueue.size() >= kMaxQueued)
         {
             g_ps2GsSpaceBlocks.fetch_add(1u, std::memory_order_relaxed);
@@ -2106,7 +2140,7 @@ void PS2Memory::gsFrontendLoop()
     // Everything queued is taken in one go, and the buffers of the packets done
     // go back in the same lock: per packet, the queue lock and a wake-up each way
     // cost the VU1 worker and this thread a good part of their time on a laptop.
-    std::deque<GsWorkItem> batch;
+    std::vector<GsWorkItem> batch; // swapped with m_gsQueue: the two keep their capacity
     std::vector<std::vector<uint8_t>> spent;
     for (;;)
     {
@@ -2115,7 +2149,7 @@ void PS2Memory::gsFrontendLoop()
         {
             std::unique_lock<std::mutex> lock(m_gsQueueMutex);
             for (auto &buffer : spent)
-                if (m_gsFreeBuffers.size() < 64u)
+                if (m_gsFreeBuffers.size() < kGsFreeBuffers && buffer.capacity() <= kGsPooledBufferBytes)
                     m_gsFreeBuffers.push_back(std::move(buffer));
             spent.clear();
             while (m_gsQueue.empty() && !m_gsStop)
@@ -2508,6 +2542,8 @@ void PS2Memory::processPendingTransfers()
         {
             if (p.chainData.empty() && p.qwc > 0)
             {
+                if (p.chainData.capacity() == 0u)
+                    p.chainData = takeVif1ChainBuffer();
                 uint32_t srcPhys = 0;
                 try
                 {

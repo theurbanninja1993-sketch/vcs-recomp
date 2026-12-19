@@ -477,7 +477,7 @@ public:
     std::mutex m_gsQueueMutex;
     std::condition_variable m_gsQueueCv;
     std::condition_variable m_gsSpaceCv;
-    std::deque<GsWorkItem> m_gsQueue;
+    std::vector<GsWorkItem> m_gsQueue; // swapped whole with the frontend's batch: no allocation per item
     std::vector<std::vector<uint8_t>> m_gsFreeBuffers; // guarded by m_gsQueueMutex
     // Packet buffers the producer (the VU1 worker, the only thread that defers GS
     // work) took from m_gsFreeBuffers while it held the lock to enqueue anyway,
@@ -496,6 +496,12 @@ public:
     std::condition_variable m_vif1QueueCv;
     std::condition_variable m_vif1IdleCv;
     std::deque<std::vector<PendingTransfer>> m_vif1Batches;
+    // VIF1 chain buffers the worker is done with (guarded by m_vif1QueueMutex):
+    // the EE fills a batch's buffers and the worker frees them, so without this
+    // every batch was a large allocation on one thread and a free on another
+    // (heap growth and trimming, arena lock contention, fresh pages to fault in).
+    std::vector<std::vector<uint8_t>> m_vif1FreeChains;
+    std::vector<uint8_t> takeVif1ChainBuffer();
     bool m_vif1WorkerActive = false; // guarded by m_vif1QueueMutex
     bool m_vif1Stop = false;          // guarded by m_vif1QueueMutex
     std::atomic<uint32_t> m_vif1Finished{0};
