@@ -834,60 +834,87 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
 #define PS2_VSQRT(x) Ps2FloatSqrt(x)
 #define PS2_VRSQRT(x) Ps2FloatRsqrt(1.0f, (x))
 
-#define GPR_U32(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0U : static_cast<uint32_t>(PS2_EXTRACT_EPI32_0(ctx_ptr->r[reg_idx])))
-#define GPR_S32(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0 : PS2_EXTRACT_EPI32_0(ctx_ptr->r[reg_idx]))
-#define GPR_U64(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0ULL : static_cast<uint64_t>(PS2_EXTRACT_EPI64_0(ctx_ptr->r[reg_idx])))
-#define GPR_S64(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0LL : PS2_EXTRACT_EPI64_0(ctx_ptr->r[reg_idx]))
-#define GPR_VEC(ctx_ptr, reg_idx) ((reg_idx == 0) ? _mm_setzero_si128() : ctx_ptr->r[reg_idx])
+// Guest GPRs are 128-bit slots, but nearly every access is to the low 32 or
+// 64 bits; those are read and written as plain scalars. Through vector types
+// the compiler mixed 8-byte stores (movlpd) with 16-byte loads (movdqa) of the
+// same slot, and a load that is wider than the store it depends on cannot take
+// its bytes from the store buffer: it waits until the store reaches the cache
+// (a register written and read a few instructions later - most MIPS code). A
+// full 128-bit read is put together from its two halves for the same reason.
+// The values are unchanged; only the access widths are.
+static inline uint32_t Ps2GprLoadU32(const R5900Context *ctx, int reg)
+{
+    uint32_t value;
+    std::memcpy(&value, reinterpret_cast<const unsigned char *>(&ctx->r[reg]), sizeof(value));
+    return value;
+}
 
-static inline void Ps2SetGprLow64(R5900Context *ctx, int reg, __m128i new_low)
+static inline uint64_t Ps2GprLoadU64(const R5900Context *ctx, int reg)
+{
+    uint64_t value;
+    std::memcpy(&value, reinterpret_cast<const unsigned char *>(&ctx->r[reg]), sizeof(value));
+    return value;
+}
+
+static inline __m128i Ps2GprLoadVec(const R5900Context *ctx, int reg)
+{
+    const unsigned char *slot = reinterpret_cast<const unsigned char *>(&ctx->r[reg]);
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+    // GCC merges two adjacent 8-byte loads back into one 16-byte load (the
+    // shape that waits); the empty asm keeps the halves apart.
+    __m128i lo = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(slot));
+    __asm__("" : "+x"(lo));
+    const __m128i hi = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(slot + 8));
+    return _mm_unpacklo_epi64(lo, hi);
+#else
+    uint64_t lo, hi;
+    std::memcpy(&lo, slot, sizeof(lo));
+    std::memcpy(&hi, slot + 8, sizeof(hi));
+    return _mm_set_epi64x(static_cast<long long>(hi), static_cast<long long>(lo));
+#endif
+}
+
+// Writes the low 64 bits; the upper 64 are kept (MIPS 32/64-bit ops on R5900).
+static inline void Ps2SetGprLow64(R5900Context *ctx, int reg, uint64_t value)
 {
     if (reg != 0)
     {
-        ctx->r[reg] = _mm_castpd_si128(_mm_move_sd(_mm_castsi128_pd(ctx->r[reg]), _mm_castsi128_pd(new_low)));
+        std::memcpy(reinterpret_cast<unsigned char *>(&ctx->r[reg]), &value, sizeof(value));
     }
 }
 
-#define SET_GPR_U32(ctx_ptr, reg_idx, val)                                \
-    do                                                                    \
-    {                                                                     \
-        if ((reg_idx) != 0)                                               \
-        {                                                                 \
-            __m128i _newVal = _mm_cvtsi64_si128((int64_t)(int32_t)(val)); \
-                                                                          \
-            Ps2SetGprLow64(ctx_ptr, reg_idx, _newVal);                    \
-        }                                                                 \
+#define GPR_U32(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0U : Ps2GprLoadU32(ctx_ptr, reg_idx))
+#define GPR_S32(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0 : static_cast<int32_t>(Ps2GprLoadU32(ctx_ptr, reg_idx)))
+#define GPR_U64(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0ULL : Ps2GprLoadU64(ctx_ptr, reg_idx))
+#define GPR_S64(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0LL : static_cast<int64_t>(Ps2GprLoadU64(ctx_ptr, reg_idx)))
+#define GPR_VEC(ctx_ptr, reg_idx) ((reg_idx == 0) ? _mm_setzero_si128() : Ps2GprLoadVec(ctx_ptr, reg_idx))
+
+#define SET_GPR_U32(ctx_ptr, reg_idx, val)                                                \
+    do                                                                                    \
+    {                                                                                     \
+        if ((reg_idx) != 0)                                                               \
+            Ps2SetGprLow64(ctx_ptr, reg_idx, (uint64_t)(int64_t)(int32_t)(val));          \
     } while (0)
 
-
-#define SET_GPR_ZE32(ctx_ptr, reg_idx, val)                               \
-    do                                                                    \
-    {                                                                     \
-        if ((reg_idx) != 0)                                               \
-        {                                                                 \
-            __m128i _newVal = _mm_cvtsi64_si128((int64_t)(uint32_t)(val)); \
-            Ps2SetGprLow64(ctx_ptr, reg_idx, _newVal);                    \
-        }                                                                 \
+#define SET_GPR_ZE32(ctx_ptr, reg_idx, val)                                               \
+    do                                                                                    \
+    {                                                                                     \
+        if ((reg_idx) != 0)                                                               \
+            Ps2SetGprLow64(ctx_ptr, reg_idx, (uint64_t)(uint32_t)(val));                  \
     } while (0)
 
-#define SET_GPR_S32(ctx_ptr, reg_idx, val)                                \
-    do                                                                    \
-    {                                                                     \
-        if ((reg_idx) != 0)                                               \
-        {                                                                 \
-            __m128i _newVal = _mm_cvtsi64_si128((int64_t)(int32_t)(val)); \
-            Ps2SetGprLow64(ctx_ptr, reg_idx, _newVal);                    \
-        }                                                                 \
+#define SET_GPR_S32(ctx_ptr, reg_idx, val)                                                \
+    do                                                                                    \
+    {                                                                                     \
+        if ((reg_idx) != 0)                                                               \
+            Ps2SetGprLow64(ctx_ptr, reg_idx, (uint64_t)(int64_t)(int32_t)(val));          \
     } while (0)
 
-#define SET_GPR_U64(ctx_ptr, reg_idx, val)                       \
-    do                                                           \
-    {                                                            \
-        if ((reg_idx) != 0)                                      \
-        {                                                        \
-            __m128i _newVal = _mm_cvtsi64_si128((int64_t)(val)); \
-            Ps2SetGprLow64(ctx_ptr, reg_idx, _newVal);           \
-        }                                                        \
+#define SET_GPR_U64(ctx_ptr, reg_idx, val)                                                \
+    do                                                                                    \
+    {                                                                                     \
+        if ((reg_idx) != 0)                                                               \
+            Ps2SetGprLow64(ctx_ptr, reg_idx, (uint64_t)(int64_t)(val));                   \
     } while (0)
 
 #define SET_GPR_S64(ctx_ptr, reg_idx, val) SET_GPR_U64(ctx_ptr, reg_idx, val)
