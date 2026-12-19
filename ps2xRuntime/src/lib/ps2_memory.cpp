@@ -1526,7 +1526,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     // the EE here for minutes (the observed dormant-guest stall). Bound
                     // the total copied bytes so a bad chain bails quickly instead.
                     constexpr uint64_t kMaxChainBytes = 256ull * 1024ull * 1024ull;
-                    std::vector<uint8_t> chainBuf = takeVif1ChainBuffer();
+                    // Sized from this channel's recent chains: started empty (or
+                    // from a pooled buffer a small chain had used), a big chain
+                    // grew by reallocation, copying what it had gathered each
+                    // time - ~3% of the game thread. GIF and VIF0 chains do not
+                    // come back to the VIF1 pool, so they do not drain it.
+                    static std::atomic<size_t> s_chainSizeHint[3] = {};
+                    const size_t chainSlot = channelBase == 0x10009000u ? 0u : channelBase == 0x1000A000u ? 1u : 2u;
+                    std::vector<uint8_t> chainBuf = takeVif1ChainBuffer(
+                        s_chainSizeHint[chainSlot].load(std::memory_order_relaxed), channelBase == 0x10009000u);
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -1741,6 +1749,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             std::cerr << "[dma:chain-cap] ch=0x" << std::hex << channelBase << " tadr=0x" << tagAddr << std::dec
                                       << " tags=" << tagsProcessed << std::endl;
                     }
+                    {
+                        // The largest recent chain, forgotten slowly (1/32 per chain).
+                        const size_t hint = s_chainSizeHint[chainSlot].load(std::memory_order_relaxed);
+                        s_chainSizeHint[chainSlot].store(std::max(chainBuf.size(), hint - hint / 32u),
+                                                         std::memory_order_relaxed);
+                    }
                     m_ioRegisters[channelBase + 0x30] = tagAddr;
                     m_ioRegisters[channelBase + 0x40] = asr0;
                     m_ioRegisters[channelBase + 0x50] = asr1;
@@ -1926,13 +1940,22 @@ std::atomic<uint64_t> g_vif1CarryBytes{0};
 std::atomic<uint64_t> g_vif1CarryCalls{0};
 std::atomic<uint64_t> g_vif1OpcodeCounts[128];
 
-std::vector<uint8_t> PS2Memory::takeVif1ChainBuffer()
+std::vector<uint8_t> PS2Memory::takeVif1ChainBuffer(size_t sizeHint, bool fromPool)
 {
-    std::lock_guard<std::mutex> lock(m_vif1QueueMutex);
-    if (m_vif1FreeChains.empty())
-        return {};
-    std::vector<uint8_t> buffer = std::move(m_vif1FreeChains.back());
-    m_vif1FreeChains.pop_back();
+    std::vector<uint8_t> buffer;
+    if (fromPool)
+    {
+        std::lock_guard<std::mutex> lock(m_vif1QueueMutex);
+        if (!m_vif1FreeChains.empty())
+        {
+            buffer = std::move(m_vif1FreeChains.back());
+            m_vif1FreeChains.pop_back();
+        }
+    }
+    // The buffer is empty, so this copies nothing.
+    const size_t wanted = std::min(sizeHint, kVif1PooledChainBytes);
+    if (buffer.capacity() < wanted)
+        buffer.reserve(wanted);
     return buffer;
 }
 

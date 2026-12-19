@@ -505,7 +505,10 @@ public:
     // every batch was a large allocation on one thread and a free on another
     // (heap growth and trimming, arena lock contention, fresh pages to fault in).
     std::vector<std::vector<uint8_t>> m_vif1FreeChains;
-    std::vector<uint8_t> takeVif1ChainBuffer();
+    // An empty buffer for a DMA chain's data with room for sizeHint bytes (up
+    // to what the pool keeps). Only VIF1 chains come back to the pool (the
+    // worker returns them), so only they should take from it.
+    std::vector<uint8_t> takeVif1ChainBuffer(size_t sizeHint = 0u, bool fromPool = true);
     bool m_vif1WorkerActive = false; // guarded by m_vif1QueueMutex
     bool m_vif1Stop = false;          // guarded by m_vif1QueueMutex
     std::atomic<uint32_t> m_vif1Finished{0};
