@@ -529,5 +529,13 @@ struct Ps2VuRunTotals
     uint64_t cycles = 0;
 };
 Ps2VuRunTotals ps2VuRunTotals(int unit);
+// Whether VU runs are timed (Ps2VuRunTotals::micros; 0 otherwise): two clock
+// reads per run, so only while something reads it - the perf log
+// (PS2X_PERF_LOG, the default) or a tool that sets it.
+extern bool g_ps2VuRunTiming;
+// Puts the calling thread in the VU's rounding (toward zero) for good, so VU
+// runs on it switch nothing: for a thread that runs only VU code and integer
+// work (the VU1 worker).
+void ps2VuUseVuRoundingOnThisThread();
 
 #endif

@@ -28,41 +28,31 @@ extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 
 namespace
 {
-    // The VU rounds toward zero. A run switches the thread's SSE and x87
-    // rounding (the interpreter and the slow FMAC paths compute in long double)
-    // to that and back, what fegetround/fesetround(FE_TOWARDZERO)/fesetround did,
-    // inline and without writing a control register that already holds the
-    // value: three libm calls per run were ~2% of the game thread with ~200k
-    // VU0 calls a second. Each register gets its own saved value back.
+    // The VU rounds toward zero. A run switches the thread's SSE rounding to
+    // that and back (fegetround + 2x fesetround did, with the x87 too: ~2% of
+    // the game thread with ~200k VU0 calls a second), and writes MXCSR only
+    // when it differs - never on a thread that keeps the VU's rounding
+    // (ps2VuUseVuRoundingOnThisThread). The x87 is only used by the exact
+    // FMAC path (long double), which sets its own rounding (VuX87TowardZero).
     struct VuRoundingScope
     {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
         unsigned int savedCsr;
-        unsigned short savedCw;
         VuRoundingScope()
         {
             savedCsr = _mm_getcsr();
             const unsigned int vuCsr = savedCsr | 0x6000u; // MXCSR.RC = 11
             if (vuCsr != savedCsr)
                 _mm_setcsr(vuCsr);
-            __asm__ __volatile__("fnstcw %0" : "=m"(savedCw));
-            const unsigned short vuCw = static_cast<unsigned short>(savedCw | 0x0C00u); // x87 RC = 11
-            if (vuCw != savedCw)
-                __asm__ __volatile__("fldcw %0" : : "m"(vuCw));
         }
         ~VuRoundingScope()
         {
-            // Only the rounding fields go back, as fesetround did: the run's
-            // sticky exception flags in MXCSR stay set.
+            // Only the rounding field goes back, as fesetround did: the run's
+            // sticky exception flags stay set.
             const unsigned int csr = _mm_getcsr();
             const unsigned int restoredCsr = (csr & ~0x6000u) | (savedCsr & 0x6000u);
             if (restoredCsr != csr)
                 _mm_setcsr(restoredCsr);
-            unsigned short cw;
-            __asm__ __volatile__("fnstcw %0" : "=m"(cw));
-            const unsigned short restoredCw = static_cast<unsigned short>((cw & ~0x0C00u) | (savedCw & 0x0C00u));
-            if (restoredCw != cw)
-                __asm__ __volatile__("fldcw %0" : : "m"(restoredCw));
         }
 #else
         int previous;
@@ -72,6 +62,30 @@ namespace
         {
             if (changed && previous != -1)
                 std::fesetround(previous);
+        }
+#endif
+    };
+
+    // x87 rounding toward zero for the exact FMAC path's long double arithmetic
+    // (rare: results with an extreme exponent). Elsewhere fesetround in
+    // VuRoundingScope covers it, or long double is double.
+    struct VuX87TowardZero
+    {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+        unsigned short savedCw;
+        VuX87TowardZero()
+        {
+            __asm__ __volatile__("fnstcw %0" : "=m"(savedCw));
+            const unsigned short vuCw = static_cast<unsigned short>(savedCw | 0x0C00u); // RC = 11
+            if (vuCw != savedCw)
+                __asm__ __volatile__("fldcw %0" : : "m"(vuCw));
+        }
+        ~VuX87TowardZero()
+        {
+            unsigned short cw;
+            __asm__ __volatile__("fnstcw %0" : "=m"(cw));
+            if (cw != savedCw)
+                __asm__ __volatile__("fldcw %0" : : "m"(savedCw));
         }
 #endif
     };
@@ -421,6 +435,7 @@ void VU1Interpreter::normalizeFmacResult(float *result, uint8_t dest,
         }
 
         long double exactResult = 0.0L;
+        const VuX87TowardZero x87Rounding;
         if (calculateFmacExactResult(component, exactResult))
         {
             laneFlags[component] = normalizeFmacExactResult(result[component], exactResult);
@@ -1971,6 +1986,13 @@ namespace
     };
     VuRunCounters g_vuRunCounters[2];
 
+    // The counters are statistics with one writer per unit (VU0: the game
+    // thread; VU1: its worker), so a plain load and store, not a locked add.
+    inline void vuCount(std::atomic<uint64_t> &counter, uint64_t amount)
+    {
+        counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
+    }
+
     inline uint64_t vuRunTicks()
     {
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
@@ -1998,6 +2020,17 @@ namespace
         return 1000.0; // nanoseconds
 #endif
     }
+}
+
+bool g_ps2VuRunTiming = std::getenv("PS2X_PERF_LOG") != nullptr;
+
+void ps2VuUseVuRoundingOnThisThread()
+{
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+    _mm_setcsr(_mm_getcsr() | 0x6000u);
+#else
+    std::fesetround(FE_TOWARDZERO);
+#endif
 }
 
 Ps2VuRunTotals ps2VuRunTotals(int unit)
@@ -2050,7 +2083,7 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     const uint64_t cycleBefore = m_cycle;
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
     if (m_cycle > cycleBefore)
-        g_vuRunCounters[m_unit == Unit::VU0 ? 0u : 1u].cycles.fetch_add(m_cycle - cycleBefore, std::memory_order_relaxed);
+        vuCount(g_vuRunCounters[m_unit == Unit::VU0 ? 0u : 1u].cycles, m_cycle - cycleBefore);
 }
 
 void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
@@ -2065,7 +2098,7 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
     const uint64_t cycleBefore = m_cycle;
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
     if (m_cycle > cycleBefore)
-        g_vuRunCounters[m_unit == Unit::VU0 ? 0u : 1u].cycles.fetch_add(m_cycle - cycleBefore, std::memory_order_relaxed);
+        vuCount(g_vuRunCounters[m_unit == Unit::VU0 ? 0u : 1u].cycles, m_cycle - cycleBefore);
 }
 
 // Defined here, read by the perf log. VU1 runs only (they counted VU0's too),
@@ -2088,10 +2121,11 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         uint64_t start;
         ~VuRunScope()
         {
-            counters.ticks.fetch_add(vuRunTicks() - start, std::memory_order_relaxed);
-            counters.calls.fetch_add(1u, std::memory_order_relaxed);
+            if (start != 0u)
+                vuCount(counters.ticks, vuRunTicks() - start);
+            vuCount(counters.calls, 1u);
         }
-    } vuRunScope{g_vuRunCounters[m_unit == Unit::VU0 ? 0u : 1u], vuRunTicks()};
+    } vuRunScope{g_vuRunCounters[m_unit == Unit::VU0 ? 0u : 1u], g_ps2VuRunTiming ? vuRunTicks() : 0u};
     m_activeVuData = vuData;
     m_activeVuDataSize = dataSize;
     m_activeGs = &gs;

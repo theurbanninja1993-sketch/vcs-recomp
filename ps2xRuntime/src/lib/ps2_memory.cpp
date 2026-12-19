@@ -5,6 +5,7 @@
 #include <string>
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_address.h"
+#include "runtime/ps2_vu1.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include <atomic>
@@ -1963,6 +1964,9 @@ void PS2Memory::asyncVif1WorkerLoop()
 {
     t_onAsyncVif1Worker = true;
     ThreadNaming::SetCurrentThreadName("Vu1Worker");
+    // VU1 programs, VIF unpacking and GS packets: nothing here wants
+    // round-to-nearest, so stay in the VU's rounding and runs switch nothing.
+    ps2VuUseVuRoundingOnThisThread();
     ps2PcSampleCurrentThread();
     // PS2X_VU1_TIMERS: where the worker's time goes (waiting for a batch,
     // unpacking it, handing the packets to the GS). Opt-in because it costs

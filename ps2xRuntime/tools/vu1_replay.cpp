@@ -74,6 +74,7 @@ namespace
 
 int main(int argc, char **argv)
 {
+    g_ps2VuRunTiming = true; // the per-record and total VU times below
     if (argc < 2)
     {
         std::fprintf(stderr, "usage: %s <capture.bin> [passes]\n", argv[0]);
