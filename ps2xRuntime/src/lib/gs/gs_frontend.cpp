@@ -303,6 +303,7 @@ void GS::reset()
 {
     std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
     std::memset(m_ctx, 0, sizeof(m_ctx));
+    m_drawStateDirty = true;
     m_prim = {};
     m_primRegister = {};
     m_prmodeRegister = {};
@@ -1575,10 +1576,31 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         }
     });
 
+    // Every register but vertex data and image data can change the draw state
+    // (PRIM marks it below, only when it does).
+    switch (regAddr)
+    {
+    case GS_REG_PRIM:
+    case GS_REG_RGBAQ:
+    case GS_REG_ST:
+    case GS_REG_UV:
+    case GS_REG_XYZF2:
+    case GS_REG_XYZ2:
+    case GS_REG_XYZF3:
+    case GS_REG_XYZ3:
+    case GS_REG_FOG:
+    case GS_REG_HWREG:
+        break;
+    default:
+        m_drawStateDirty = true;
+        break;
+    }
+
     switch (regAddr)
     {
     case GS_REG_PRIM:
     {
+        const GSPrimReg primBefore = m_prim;
         m_primRegister = decodePrimRegister(value);
         if (m_prmodecont)
         {
@@ -1590,6 +1612,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             // rendering attributes remain sourced from PRMODE.
             m_prim.type = m_primRegister.type;
         }
+        if (!(m_prim == primBefore))
+            m_drawStateDirty = true;
         m_vtxCount = 0;
         m_vtxIndex = 0;
         break;
@@ -2012,9 +2036,12 @@ void GS::vertexKick(bool drawing)
 
     if (drawing && m_backend)
     {
-        GSPrimitiveBatch batch = buildDrawBatch(needed);
-        updatePreferredDisplaySourceForDraw(batch);
-        m_backend->Submit(batch);
+        const bool stateChanged = refreshDrawState();
+        m_drawBatch.vertexCount = static_cast<uint8_t>(std::min(needed, 3));
+        for (int i = 0; i < m_drawBatch.vertexCount; ++i)
+            m_drawBatch.vertices[static_cast<size_t>(i)] = m_vtxQueue[i];
+        updatePreferredDisplaySourceForDraw(m_drawBatch);
+        m_backend->SubmitDraw(m_drawBatch, stateChanged);
         recordDrawDebugEventUnlocked(needed);
     }
 
@@ -2097,6 +2124,7 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
     }
 
     m_backend = std::move(backend);
+    m_drawStateSent = false; // the new backend has been given no state
     m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
 }
 
@@ -2113,38 +2141,57 @@ void GS::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_
         m_backend->WriteVram(psm, base, bw, x, y, value);
 }
 
-GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
+bool GS::halfFieldOffsetActive() const
 {
-    GSPrimitiveBatch batch{};
-    batch.vertexCount = static_cast<uint8_t>(std::min(vertexCount, 3));
-    for (int i = 0; i < batch.vertexCount; ++i)
-        batch.vertices[static_cast<size_t>(i)] = m_vtxQueue[i];
-    batch.state.context = m_ctx[m_prim.ctxt ? 1 : 0];
     // Half-height interlaced output (e.g. VCS movies / loading screens): the
     // game draws alternate fields half a pixel apart (XYOFFSET.OFY +-8) for
     // the TV to interlace. Every field is shown at the same place here, so
     // that offset only makes the picture bob; drop it.
-    if (m_privRegs && (m_privRegs->smode2 & 1ull) != 0ull && ((m_privRegs->display1 >> 44) & 0x7FFull) < 256ull &&
-        ((m_privRegs->display2 >> 44) & 0x7FFull) < 256ull)
-        batch.state.context.xyoffset.ofy &= static_cast<uint16_t>(~0xFu);
-    batch.state.prim = m_prim;
-    batch.state.texa = m_texa;
-    batch.state.texclut = m_texclut;
-    batch.state.pabe = m_pabe;
-    batch.state.scanmsk = m_scanmsk;
-    batch.state.dimx = m_dimx;
-    batch.state.dthe = m_dthe;
-    batch.state.colclamp = m_colclamp;
-    batch.state.fogR = m_fogR;
-    batch.state.fogG = m_fogG;
-    batch.state.fogB = m_fogB;
-    batch.state.textureWidth = static_cast<uint16_t>(1u << std::min<uint32_t>(batch.state.context.tex0.tw, 10u));
-    batch.state.textureHeight = static_cast<uint16_t>(1u << std::min<uint32_t>(batch.state.context.tex0.th, 10u));
-    const uint64_t tex1 = batch.state.context.tex1;
+    return m_privRegs && (m_privRegs->smode2 & 1ull) != 0ull && ((m_privRegs->display1 >> 44) & 0x7FFull) < 256ull &&
+           ((m_privRegs->display2 >> 44) & 0x7FFull) < 256ull;
+}
+
+GSDrawState GS::buildDrawState(bool halfFieldOffset) const
+{
+    GSDrawState state{};
+    state.context = m_ctx[m_prim.ctxt ? 1 : 0];
+    if (halfFieldOffset)
+        state.context.xyoffset.ofy &= static_cast<uint16_t>(~0xFu);
+    state.prim = m_prim;
+    state.texa = m_texa;
+    state.texclut = m_texclut;
+    state.pabe = m_pabe;
+    state.scanmsk = m_scanmsk;
+    state.dimx = m_dimx;
+    state.dthe = m_dthe;
+    state.colclamp = m_colclamp;
+    state.fogR = m_fogR;
+    state.fogG = m_fogG;
+    state.fogB = m_fogB;
+    state.textureWidth = static_cast<uint16_t>(1u << std::min<uint32_t>(state.context.tex0.tw, 10u));
+    state.textureHeight = static_cast<uint16_t>(1u << std::min<uint32_t>(state.context.tex0.th, 10u));
+    const uint64_t tex1 = state.context.tex1;
     const uint8_t mmag = static_cast<uint8_t>((tex1 >> 5u) & 0x1u);
     const uint8_t mmin = static_cast<uint8_t>((tex1 >> 6u) & 0x7u);
-    batch.state.linearFilter = mmag != 0u || mmin == 1u || (mmin & 0x4u) != 0u;
-    return batch;
+    state.linearFilter = mmag != 0u || mmin == 1u || (mmin & 0x4u) != 0u;
+    return state;
+}
+
+bool GS::refreshDrawState()
+{
+    // The field-offset test reads privileged registers the EE writes directly,
+    // so it is checked on every primitive; everything else only changes
+    // through writeRegisterUnlocked (or reset), which marks the state dirty.
+    const bool halfField = halfFieldOffsetActive();
+    if (!m_drawStateDirty && m_drawStateSent && halfField == m_drawHalfField)
+        return false;
+    const GSDrawState next = buildDrawState(halfField);
+    const bool changed = !m_drawStateSent || !(next == m_drawBatch.state);
+    m_drawBatch.state = next;
+    m_drawHalfField = halfField;
+    m_drawStateDirty = false;
+    m_drawStateSent = true;
+    return changed;
 }
 
 void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)

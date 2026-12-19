@@ -212,7 +212,11 @@ private:
 
     void processImageData(const uint8_t *data, uint32_t sizeBytes);
     bool tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeBytes);
-    GSPrimitiveBatch buildDrawBatch(int vertexCount) const;
+    GSDrawState buildDrawState(bool halfFieldOffset) const;
+    bool halfFieldOffsetActive() const;
+    // Brings m_drawBatch.state up to date; true when it may differ from the
+    // state the backend was last given.
+    bool refreshDrawState();
     void updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch);
     GSPresentationRequest buildPresentationRequestUnlocked() const;
 
@@ -257,6 +261,14 @@ private:
     GSVertex m_vtxQueue[kMaxVerts];
     int m_vtxCount = 0;
     int m_vtxIndex = 0;
+
+    // The draw state of the last submitted primitive. Rebuilt only after a
+    // register write that can change it: every primitive used to rebuild the
+    // whole state and the backend compared it member by member.
+    GSPrimitiveBatch m_drawBatch{};
+    bool m_drawStateDirty = true;
+    bool m_drawStateSent = false; // m_drawBatch.state went to the current backend
+    bool m_drawHalfField = false;  // built with the half-height field offset dropped
 
     std::vector<uint8_t> m_displaySnapshot;
     std::mutex m_snapshotMutex;

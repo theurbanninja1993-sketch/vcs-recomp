@@ -14,6 +14,15 @@ public:
     virtual void Reset() = 0;
 
     virtual void Submit(const GSPrimitiveBatch &batch) = 0;
+    // The GS frontend's form of Submit. `stateChanged` false promises that
+    // batch.state equals the state of this backend's previous Submit or
+    // SubmitDraw, so the backend may skip comparing it (LCS sends ~60k
+    // primitives a frame, nearly all in runs with one state). Default: Submit.
+    virtual void SubmitDraw(const GSPrimitiveBatch &batch, bool stateChanged)
+    {
+        (void)stateChanged;
+        Submit(batch);
+    }
     virtual void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) = 0;
 
     virtual void BeginTransfer(const GSTransferCommand &command) = 0;

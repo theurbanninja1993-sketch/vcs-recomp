@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 // The runtime library references the generated function table; no guest code runs here.
@@ -277,6 +278,22 @@ int main(int argc, char **argv)
         if (FILE *f = std::fopen(profilePath, "wb"))
         {
             std::fwrite(g_samples.data(), sizeof(uint32_t), std::min<size_t>(g_sampleCount.load(), g_samples.size()), f);
+            std::fclose(f);
+        }
+        // <file>.maps: this process's mappings, with profileHandler's address on
+        // the first line, so samples in shared libraries (driver, libc) can be
+        // attributed too.
+        if (FILE *f = std::fopen((std::string(profilePath) + ".maps").c_str(), "w"))
+        {
+            std::fprintf(f, "profileHandler %llx\n",
+                         static_cast<unsigned long long>(reinterpret_cast<uint64_t>(&profileHandler)));
+            if (FILE *maps = std::fopen("/proc/self/maps", "r"))
+            {
+                char line[4096];
+                while (std::fgets(line, sizeof(line), maps))
+                    std::fputs(line, f);
+                std::fclose(maps);
+            }
             std::fclose(f);
         }
     }

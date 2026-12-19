@@ -119,6 +119,10 @@ namespace gsgpu
         // vertices (GeomPairer), drawn into the shadow targets; nullptr for none.
         void submitPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount, bool stateChanged,
                              const GSVertex *blended = nullptr);
+        // `count` primitives of `perPrimitive` vertices each, all with `state`:
+        // the same as that many submitPrimitive calls (stateChanged on the first).
+        void submitPrimitives(const GSDrawState &state, const GSVertex *vertices, uint8_t perPrimitive, size_t count,
+                              bool stateChanged);
         void appendPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount);
         void loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
         void beginTransfer(const GSTransferCommand &command);
@@ -356,6 +360,8 @@ namespace gsgpu
         GLuint shadowFeedbackCopy(Target &target);
         void drawShadowBatch();
         void appendPrimitiveTo(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount, std::vector<Vertex> &out);
+        // The batch key part of submitPrimitive: flushes the batch when the key changes.
+        void prepareSubmitKey(const GSDrawState &state, bool stateChanged);
         uint64_t m_lsShadowDraws = 0; // shadow batches drawn since the last picture change
         void *m_geomMidFence[2] = {}; // the two newest in-between pictures' fences (one may still be checked)
         struct GeomHostView // under m_geomMutex

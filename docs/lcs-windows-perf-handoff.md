@@ -8,6 +8,29 @@ VCS Windows port. Updated as work lands; newest state first.
 
 
 
+## 2026-12-18 (Claude): graphics batching, then VU1 hot-loop versioning (CLAIM: `ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp`, `ps2xRuntime/include/runtime/gs/gs_gpu_backend.h`, `ps2xRuntime/src/lib/gs/gpu/gs_gpu_renderer.cpp`, `ps2xRuntime/include/runtime/gs/gpu/gs_gpu_renderer.h`, `ps2xRuntime/src/lib/gs/gs_frontend.cpp`, `ps2xRuntime/include/runtime/gs/gs_frontend.h`, `ps2xRuntime/include/runtime/gs/gs_backend.h`, `ps2xRuntime/tools/gs_replay.cpp`; later `ps2xRuntime/tools/vu1_recomp.cpp`; builds in `/mnt/2TBSSD/tmp/claude-vcs/stories-lcs` and a private copy under the session scratchpad)
+
+Owner decision 2026-12-18: graphics batching first (fewer per-primitive commands from the GS frontend, fewer GL draws), then the VU1 hot loop. Harness: an LCS GS capture replayed with `tools/gs_replay` on the GPU backend; output checked by VRAM hash and dumped frames, CPU by per-thread time.
+
+Findings (capture `gscap/lcs_apt.bin`: 120 frames of the apartment scene, 1.75M records; replay with texture packs off via `PS2X_MODS_DIR=<empty dir>` because async pack loading makes the VRAM hash vary between runs):
+- 7.4M primitives reach the renderer per pass (~59k a frame) but only 126.5k GL draws (~1000 a frame, ~59 primitives each). 110.7k state changes.
+- Why draws end (private instrumented copy): 118.5k at a texture transfer (94%), 7.7k at a draw-key change, 188 at CLUT loads, 91 at presents. LCS uploads each texture to the same VRAM slot (dbp 13592, CLUT at 13584) just before the draw that uses it, so a draw cannot be merged past the next upload without versioned textures. Merging draws across transfers (the earlier "L2" idea) is a texture-cache project, not a batching change; not started.
+- So the batching done here is the per-primitive path ("L1"): no visual change possible by construction.
+
+Change (committed, see the commit after 5f42db8; default on, no setting):
+- `GSRasterBackend::SubmitDraw(batch, stateChanged)` (default: `Submit`). The GS frontend keeps the draw state of the last primitive and rebuilds it only after a register write that can change it (`m_drawStateDirty`: every register except vertex/image data; PRIM only when the decoded value changes; reset; backend swap). The half-height field-offset test reads privileged registers and is checked per primitive.
+- `GSGpuBackend`: skips the member-wise state compare when the frontend says nothing changed; primitives with one state become one `SubmitRun` command whose vertices go into a vertex stream that travels with the command batch (`m_pendingVertices` -> `m_queueVertices` -> render thread), so no allocation per run. Queue bound also counts vertices (1M). With `PS2X_INTERP_GEOM=1` (pairing) the old one-command-per-primitive path is kept.
+- `gsgpu::Renderer::submitPrimitives`: one key check per run, then the same `appendPrimitiveTo` per primitive; points/lines, the CPU path and the geometry-interpolation modes loop over `submitPrimitive` as before.
+- `tools/gs_replay`: `GS_REPLAY_PROFILE` also writes `<file>.maps` (mappings + profileHandler address) so samples in libc/driver can be attributed.
+
+Evidence so far:
+- Replay, 3 passes: vramHash 88d160eee9d1474f on every pass for both builds; draws/resolves/loads/barriers identical (126543/14090/879/63/8267 per pass).
+- Replay CPU (GS_REPLAY_PROFILE, 5 passes, process-wide samples): 5323 -> 4762 (-10.5%). Submit 470 -> SubmitDraw 168, flushPendingLocked 228 -> 54, vertexKick 467 -> 266 samples. A first version with one heap vector per run was no better overall (memcpy/malloc growth); the shared stream fixed that.
+- Replay of the second capture (`lcs_drive.bin`, menus): vramHash a77ebf5fdab67dfb and identical counts for both builds. `PS2X_INTERP_GEOM=1` replay: same hash as without it, both builds.
+- Live A/B (bench.sh: LCS drive script, cores over the 70-140 s window; base = HEAD 5f42db8 built in the private tree with the same `lcs-vu-avx` programs, interleaved):
+  base 1.87 / 1.74 (GsFrontend 0.39 / 0.39, GsGpu 0.36 / 0.34); batching 1.65 / 1.63 (GsFrontend 0.28 / 0.27, GsGpu 0.31 / 0.30), plus an earlier batching run of 1.56. About -10% whole-game CPU: GsFrontend -30%, GsGpu -13%. Speed 100% in round 1 and 98% for both builds in round 2 (the display measured 58.7 Hz that round), so no slowdown.
+- Not run: the Vulkan renderer (it takes the default `SubmitDraw` -> `Submit`, so it only gets the frontend half), the Windows build. TEST REQUEST (owner): normal play on the laptop build when the next build is made; nothing should look different.
+
 ## 2026-12-18 (Claude): VU1 register-based generator - DONE (negative result, opt-in only; claim released)
 
 Owner decision 2026-12-18: start the register-based VU1 generator. Generated programs keep VF/VI/ACC in function locals instead of `VU1State`, so stores to VU memory and helper calls no longer force reloads; state goes back to `VU1State` at exits and around interpreter fallbacks. Gate: `vu1_replay` mismatches=0 with unchanged gifHash and cycle counts on the LCS and VCS captures.

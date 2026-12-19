@@ -2850,6 +2850,14 @@ void main()
         if (!m_isGeomWorker && geomMode() == 2)
             geomRecordPrim(state, vertices, vertexCount, stateChanged);
 
+        prepareSubmitKey(state, stateChanged);
+        appendPrimitive(state, vertices, vertexCount);
+        if (lockstep)
+            appendPrimitiveTo(state, blended, vertexCount, m_shadowVertices);
+    }
+
+    void Renderer::prepareSubmitKey(const GSDrawState &state, bool stateChanged)
+    {
         if (stateChanged || !m_submitKeyValid || m_submitKeyClut != m_clutVersion || m_submitKeyScale != m_scale)
         {
             m_submitKey = buildDrawKey(state);
@@ -2867,9 +2875,34 @@ void main()
             m_keyState = state;
             m_haveKey = true;
         }
-        appendPrimitive(state, vertices, vertexCount);
-        if (lockstep)
-            appendPrimitiveTo(state, blended, vertexCount, m_shadowVertices);
+    }
+
+    void Renderer::submitPrimitives(const GSDrawState &state, const GSVertex *vertices, uint8_t perPrimitive, size_t count,
+                                    bool stateChanged)
+    {
+        if (count == 0u)
+            return;
+        const GSPrimType type = state.prim.type;
+        const bool triangles = type == GS_PRIM_TRIANGLE || type == GS_PRIM_TRISTRIP || type == GS_PRIM_TRIFAN;
+        // Points and lines (converted per primitive), the CPU path and the
+        // geometry-interpolation modes keep the one-at-a-time path.
+        if (!m_gpu || m_isGeomWorker || geomMode() != 0 || !(triangles || type == GS_PRIM_SPRITE))
+        {
+            for (size_t i = 0; i < count; ++i)
+                submitPrimitive(state, vertices + i * perPrimitive, perPrimitive, stateChanged && i == 0u);
+            return;
+        }
+        const Ps2SamplerPhase samplerPhase{"submit"};
+        // Nothing between these primitives can change the key: the batch is
+        // flushed only on a key change, and the CLUT and scale only change
+        // through other commands.
+        prepareSubmitKey(state, stateChanged);
+        // Doubling: reserve() alone grows to the exact size, a copy per run.
+        const size_t needed = m_vertices.size() + count * (type == GS_PRIM_SPRITE ? 6u : 3u);
+        if (needed > m_vertices.capacity())
+            m_vertices.reserve(std::max(needed, m_vertices.capacity() * 2u));
+        for (size_t i = 0; i < count; ++i)
+            appendPrimitiveTo(state, vertices + i * perPrimitive, perPrimitive, m_vertices);
     }
 
     Renderer::DrawKey Renderer::buildDrawKey(const GSDrawState &state) const

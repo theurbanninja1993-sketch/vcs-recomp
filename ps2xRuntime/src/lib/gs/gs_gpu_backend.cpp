@@ -96,6 +96,8 @@ namespace
 {
     // Bound on queued commands so the producer can't run unboundedly ahead.
     constexpr size_t kMaxQueuedCommands = 65536u;
+    // And on queued SubmitRun vertices (48 MB): a long run counts as one command.
+    constexpr size_t kMaxQueuedVertices = 1u << 20;
 }
 
 GSGpuBackend::GSGpuBackend()
@@ -205,7 +207,7 @@ void GSGpuBackend::flushPendingLocked()
     {
         std::unique_lock<std::mutex> lock(m_mutex);
         m_space.wait(lock, [this]()
-                     { return m_queue.size() < kMaxQueuedCommands; });
+                     { return m_queue.size() < kMaxQueuedCommands && m_queueVertices.size() < kMaxQueuedVertices; });
         if (m_freePayloads.empty())
             m_freePayloads.swap(m_spentPayloads);
         else if (!m_spentPayloads.empty())
@@ -217,11 +219,24 @@ void GSGpuBackend::flushPendingLocked()
         m_freePayloadsApprox.store(m_freePayloads.size(), std::memory_order_relaxed);
         wasEmpty = m_queue.empty();
         if (wasEmpty)
+        {
             m_queue.swap(m_pending);
+            m_queueVertices.swap(m_pendingVertices); // empty with the queue
+        }
         else
+        {
+            // Runs index the vertex stream they arrived with: rebase them.
+            const uint32_t base = static_cast<uint32_t>(m_queueVertices.size());
             for (Command &pending : m_pending)
+            {
+                if (pending.type == CommandType::SubmitRun)
+                    pending.runBegin += base;
                 m_queue.push_back(std::move(pending));
+            }
+            m_queueVertices.insert(m_queueVertices.end(), m_pendingVertices.begin(), m_pendingVertices.end());
+        }
         m_pending.clear();
+        m_pendingVertices.clear();
     }
     // The render thread only sleeps on an empty queue.
     if (wasEmpty)
@@ -361,6 +376,7 @@ void GSGpuBackend::renderLoop()
     }
 #endif
     std::vector<Command> batch;
+    std::vector<GSVertex> batchVertices;
     std::vector<std::unique_ptr<Payload>> spent;
     for (;;)
     {
@@ -386,9 +402,11 @@ void GSGpuBackend::renderLoop()
             if (m_queue.empty() && m_stop)
                 break;
             batch.swap(m_queue);
+            batchVertices.swap(m_queueVertices);
         }
-        if (batch.size() >= kMaxQueuedCommands)
+        if (batch.size() >= kMaxQueuedCommands || batchVertices.size() >= kMaxQueuedVertices)
             m_space.notify_all(); // a producer may be waiting for room
+        m_execVertices = batchVertices.data();
         const Ps2SamplerPhase dispatchPhase{"dispatch"};
         for (Command &command : batch)
         {
@@ -407,6 +425,8 @@ void GSGpuBackend::renderLoop()
             }
         }
         batch.clear();
+        batchVertices.clear();
+        m_execVertices = nullptr;
     }
     m_hostRenderer.store(nullptr);
     m_renderer.reset(); // GL objects die with the context, on this thread
@@ -435,6 +455,12 @@ void GSGpuBackend::execute(Command &command)
         // By reference: a primitive used to copy the whole draw state.
         m_renderer->submitPrimitive(m_currentState, command.vertices.data(), command.vertexCount, m_stateChanged,
                                     command.hasBlend && command.blended ? command.blended->data() : nullptr);
+        m_stateChanged = false;
+        break;
+    case CommandType::SubmitRun:
+        if (command.vertexCount != 0u && command.runVertices != 0u)
+            m_renderer->submitPrimitives(m_currentState, m_execVertices + command.runBegin, command.vertexCount,
+                                         command.runVertices / command.vertexCount, m_stateChanged);
         m_stateChanged = false;
         break;
     case CommandType::LoadClut:
@@ -469,11 +495,17 @@ void GSGpuBackend::Reset()
 
 void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
 {
+    SubmitDraw(batch, true);
+}
+
+void GSGpuBackend::SubmitDraw(const GSPrimitiveBatch &batch, bool stateChanged)
+{
     std::lock_guard<std::mutex> lock(m_pendingMutex);
     // Member-wise: a memcmp also compared GSDrawState's padding, which the Windows
     // build leaves undefined, so nearly every primitive looked like a state change
     // (a State command, a 177-byte copy and a new draw key per primitive).
-    if (!m_haveLastState || !(m_lastState == batch.state))
+    // Not at all when the frontend says nothing changed since the last one.
+    if ((stateChanged || !m_haveLastState) && (!m_haveLastState || !(m_lastState == batch.state)))
     {
         Command state = makeLocked(CommandType::State);
         state.payload->state = batch.state;
@@ -481,11 +513,43 @@ void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
         m_lastState = batch.state;
         m_haveLastState = true;
     }
-    Command &command = m_pending.emplace_back();
-    command.type = CommandType::Submit;
-    command.vertexCount = batch.vertexCount;
-    command.vertices = batch.vertices;
-    if (m_pending.size() >= kBatchCommands)
+    if (m_pairing)
+    {
+        // The pairing thread matches primitives one command each.
+        Command &command = m_pending.emplace_back();
+        command.type = CommandType::Submit;
+        command.vertexCount = batch.vertexCount;
+        command.vertices = batch.vertices;
+        if (m_pending.size() >= kBatchCommands)
+            flushPendingLocked();
+        return;
+    }
+    // Primitives with one state go as one command: LCS draws ~60k a frame,
+    // and a command each (with its queue moves and dispatch) was most of the
+    // frontend's and a good part of the render thread's per-primitive cost.
+    // Their vertices go into one stream beside the commands. The pending batch
+    // is handed over every kRunVertices vertices, so the render thread is not
+    // left waiting behind a long run.
+    constexpr uint32_t kRunVertices = 768u;
+    Command *run = nullptr;
+    if (!m_pending.empty())
+    {
+        Command &back = m_pending.back();
+        if (back.type == CommandType::SubmitRun && back.vertexCount == batch.vertexCount)
+            run = &back;
+    }
+    if (run == nullptr)
+    {
+        run = &m_pending.emplace_back();
+        run->type = CommandType::SubmitRun;
+        run->vertexCount = batch.vertexCount;
+        run->runBegin = static_cast<uint32_t>(m_pendingVertices.size());
+    }
+    // push_back, not insert: a range insert is a libc memmove call per primitive.
+    for (uint8_t i = 0; i < batch.vertexCount; ++i)
+        m_pendingVertices.push_back(batch.vertices[i]);
+    run->runVertices += batch.vertexCount;
+    if (m_pendingVertices.size() >= kRunVertices || m_pending.size() >= kBatchCommands)
         flushPendingLocked();
 }
 
