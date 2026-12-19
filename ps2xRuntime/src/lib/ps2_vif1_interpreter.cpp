@@ -12,6 +12,10 @@
 #include <iostream>
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
+#include <algorithm>
+#include <map>
+
+extern std::atomic<uint64_t> g_ps2PresentedFrameCounter; // ps2_runtime.h
 #include <cstring>
 
 enum VIFCmd : uint8_t
@@ -119,6 +123,189 @@ namespace
     }
     // Indexed by vn | vl << 2 | mode << 4.
     constexpr auto kUnpackLinear = unpackLinearTable(std::make_integer_sequence<uint32_t, 64>{});
+
+    // Masked UNPACK with CL == WL, so again vector i lands at vuAddr + i, and
+    // STMOD none or offset: the general loop's result for that case. Each field
+    // takes the data (plus ROW in offset mode), ROW, COL[row] or its old value
+    // by the 2-bit STMASK selector of its write-cycle row (rows past the fourth
+    // use the fourth), here as a lane mask per source instead of a branch per
+    // field. LCS sends most of its vertex data this way (masked V2-8 and V3-16,
+    // CL = WL = 1).
+    // The first N (1-8) bytes at src, little-endian, put together in a register:
+    // a copy into a zeroed uint64_t goes through the stack as several narrow
+    // stores that the 8-byte load cannot forward from (a stall per vector).
+    template <uint32_t N>
+    __attribute__((always_inline)) inline uint64_t loadUnpackBytes(const uint8_t *src)
+    {
+        static_assert(N >= 1u && N <= 8u);
+        if constexpr (N == 8u)
+        {
+            uint64_t v;
+            std::memcpy(&v, src, 8);
+            return v;
+        }
+        else if constexpr (N >= 4u)
+        {
+            uint32_t lo;
+            std::memcpy(&lo, src, 4);
+            if constexpr (N == 4u)
+                return lo;
+            else
+                return static_cast<uint64_t>(lo) | (loadUnpackBytes<N - 4u>(src + 4) << 32);
+        }
+        else if constexpr (N >= 2u)
+        {
+            uint16_t lo;
+            std::memcpy(&lo, src, 2);
+            if constexpr (N == 2u)
+                return lo;
+            else
+                return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(src[2]) << 16);
+        }
+        else
+            return src[0];
+    }
+
+    // One UNPACK vector as four lanes; fields the format does not unpack keep
+    // `old`, and a single component fills all four (as unpackLinear).
+    template <uint32_t VN, uint32_t VL>
+    __attribute__((always_inline)) inline __m128i decodeUnpackVector(const uint8_t *src, __m128i old, bool zeroExtend)
+    {
+        constexpr uint32_t components = VN + 1u;
+        if constexpr (VL == 3u) // RGBA 5551 (VN == 3)
+        {
+            uint16_t packed;
+            std::memcpy(&packed, src, sizeof(packed));
+            return _mm_setr_epi32(static_cast<int>((packed & 0x1Fu) << 3), static_cast<int>(((packed >> 5) & 0x1Fu) << 3),
+                                  static_cast<int>(((packed >> 10) & 0x1Fu) << 3), static_cast<int>(((packed >> 15) & 0x01u) << 7));
+        }
+        else
+        {
+            __m128i v;
+            if constexpr (VL == 0u && components == 4u)
+                v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src));
+            else if constexpr (VL == 0u)
+            {
+                uint32_t raw[4] = {0u, 0u, 0u, 0u};
+                std::memcpy(raw, src, components * 4u);
+                v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(raw));
+            }
+            else
+            {
+                const uint64_t raw = loadUnpackBytes<components * (VL == 1u ? 2u : 1u)>(src);
+                const __m128i packed = _mm_cvtsi64_si128(static_cast<long long>(raw));
+                if constexpr (VL == 1u)
+                    v = zeroExtend ? _mm_cvtepu16_epi32(packed) : _mm_cvtepi16_epi32(packed);
+                else
+                    v = zeroExtend ? _mm_cvtepu8_epi32(packed) : _mm_cvtepi8_epi32(packed);
+            }
+            if constexpr (components == 1u)
+                return _mm_shuffle_epi32(v, 0);
+            else if constexpr (components == 2u)
+                return _mm_blend_epi16(old, v, 0x0F);
+            else if constexpr (components == 3u)
+                return _mm_blend_epi16(old, v, 0x3F);
+            else
+                return v;
+        }
+    }
+
+    template <uint32_t VN, uint32_t VL, uint32_t Mode>
+    void unpackMasked(uint8_t *vu, uint32_t vuAddr, const uint8_t *src, uint32_t count, uint32_t wl, bool zeroExtend,
+                      const uint32_t *row, const uint32_t *col, uint32_t mask)
+    {
+        constexpr bool rgba5551 = VL == 3u && VN == 3u;
+        constexpr uint32_t bytesPerVector = rgba5551 ? 2u : (VN + 1u) * (VL == 0u ? 4u : VL == 1u ? 2u : 1u);
+        // Per write-cycle row: lanes taking the data, lanes keeping their value,
+        // and the ROW / COL lanes, which do not change in these modes.
+        __m128i takeData[4], keep[4], fixed[4];
+        for (uint32_t r = 0; r < 4u; ++r)
+        {
+            alignas(16) uint32_t d[4], k[4], f[4];
+            for (uint32_t field = 0; field < 4u; ++field)
+            {
+                const uint32_t spec = (mask >> ((r * 4u + field) * 2u)) & 3u;
+                d[field] = spec == 0u ? ~0u : 0u;
+                k[field] = spec == 3u ? ~0u : 0u;
+                f[field] = spec == 1u ? row[field] : spec == 2u ? col[r] : 0u;
+            }
+            takeData[r] = _mm_load_si128(reinterpret_cast<const __m128i *>(d));
+            keep[r] = _mm_load_si128(reinterpret_cast<const __m128i *>(k));
+            fixed[r] = _mm_load_si128(reinterpret_cast<const __m128i *>(f));
+        }
+        const __m128i rowv = _mm_loadu_si128(reinterpret_cast<const __m128i *>(row));
+        uint32_t cycle = 0u;
+        for (uint32_t i = 0; i < count; ++i, src += bytesPerVector)
+        {
+            __m128i *dest = reinterpret_cast<__m128i *>(vu + ((vuAddr + i) & 0x3FFu) * 16u);
+            const __m128i old = _mm_loadu_si128(dest);
+            __m128i data = decodeUnpackVector<VN, VL>(src, old, zeroExtend);
+            if constexpr (Mode == 1u && !rgba5551)
+                data = _mm_add_epi32(data, rowv);
+            const uint32_t r = cycle < 3u ? cycle : 3u;
+            const __m128i result =
+                _mm_or_si128(_mm_or_si128(_mm_and_si128(data, takeData[r]), _mm_and_si128(old, keep[r])), fixed[r]);
+            _mm_storeu_si128(dest, result);
+            if (++cycle == wl)
+                cycle = 0u;
+        }
+    }
+
+    using UnpackMaskedFn = void (*)(uint8_t *, uint32_t, const uint8_t *, uint32_t, uint32_t, bool, const uint32_t *,
+                                    const uint32_t *, uint32_t);
+    template <uint32_t Index>
+    constexpr UnpackMaskedFn unpackMaskedAt()
+    {
+        constexpr uint32_t vn = Index & 3u, vl = (Index >> 2) & 3u, mode = Index >> 4;
+        if constexpr ((vl == 3u && vn != 3u) || mode == 2u)
+            return nullptr; // not a format, or difference mode (ROW changes per field): the general path
+        else
+            return &unpackMasked<vn, vl, mode == 3u ? 0u : mode>;
+    }
+    template <uint32_t... I>
+    constexpr std::array<UnpackMaskedFn, sizeof...(I)> unpackMaskedTable(std::integer_sequence<uint32_t, I...>)
+    {
+        return {unpackMaskedAt<I>()...};
+    }
+    // Indexed by vn | vl << 2 | mode << 4.
+    constexpr auto kUnpackMasked = unpackMaskedTable(std::make_integer_sequence<uint32_t, 64>{});
+
+    // PS2X_VIF_UNPACK_STATS=1: VIF1 UNPACK commands and vectors by the path that
+    // wrote them (0 copy, 1 linear, 2 general loop, 3 masked), format, mask, mode and write
+    // cycle, every 1200 presented frames: which forms reach the general loop.
+    const bool s_unpackStats = std::getenv("PS2X_VIF_UNPACK_STATS") != nullptr;
+    void recordUnpackStats(uint32_t path, uint32_t vn, uint32_t vl, bool mask, uint32_t mode, uint32_t cl, uint32_t wl,
+                           uint32_t vectors)
+    {
+        static std::mutex mutex;
+        static std::map<uint64_t, std::pair<uint64_t, uint64_t>> counts;
+        static uint64_t lastFrame = 0;
+        std::lock_guard<std::mutex> lock(mutex);
+        const uint64_t key = (static_cast<uint64_t>(path) << 40) | (static_cast<uint64_t>(vn) << 36) |
+                             (static_cast<uint64_t>(vl) << 32) | (static_cast<uint64_t>(mask ? 1u : 0u) << 28) |
+                             (static_cast<uint64_t>(mode) << 24) | (cl << 8) | wl;
+        auto &entry = counts[key];
+        ++entry.first;
+        entry.second += vectors;
+        const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+        if (frame < lastFrame + 1200u)
+            return;
+        lastFrame = frame;
+        std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> sorted(counts.begin(), counts.end());
+        std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.second.second > b.second.second; });
+        std::fprintf(stderr, "[unpack] f=%llu\n", static_cast<unsigned long long>(frame));
+        for (size_t i = 0; i < sorted.size() && i < 20u; ++i)
+        {
+            const uint64_t k = sorted[i].first;
+            std::fprintf(stderr, "[unpack]   path=%u V%u-%u mask=%u mode=%u cl=%u wl=%u cmds=%llu vectors=%llu\n",
+                         static_cast<unsigned>(k >> 40), static_cast<unsigned>((k >> 36) & 3u) + 1u,
+                         32u >> ((k >> 32) & 3u), static_cast<unsigned>((k >> 28) & 1u), static_cast<unsigned>((k >> 24) & 3u),
+                         static_cast<unsigned>((k >> 8) & 0xFFu), static_cast<unsigned>(k & 0xFFu),
+                         static_cast<unsigned long long>(sorted[i].second.first),
+                         static_cast<unsigned long long>(sorted[i].second.second));
+        }
+        counts.clear();
+    }
 
     constexpr uint8_t kGifFmtImage = 2u;
 
@@ -813,6 +1000,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 if (vl == 0u && components == 4 && !maskEnable && cl >= wl && (writeMode == 0u || writeMode == 3u) &&
                     totalBytes == writeVectorCount * 16u)
                 {
+                    if (s_unpackStats)
+                        recordUnpackStats(0u, vn, vl, maskEnable, writeMode, cl, wl, writeVectorCount);
                     const uint8_t *copySrc = data + pos;
                     const uint32_t firstVectors = std::min<uint32_t>(writeVectorCount, 0x400u - vuAddr);
                     std::memcpy(m_vu1Data + static_cast<size_t>(vuAddr) * 16u, copySrc,
@@ -828,11 +1017,27 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 {
                     if (const UnpackLinearFn unpack = kUnpackLinear[vn | (vl << 2) | (writeMode << 4)])
                     {
+                        if (s_unpackStats)
+                            recordUnpackStats(1u, vn, vl, maskEnable, writeMode, cl, wl, writeVectorCount);
                         unpack(m_vu1Data, vuAddr, data + pos, writeVectorCount, zeroExtend, vif1_regs.row);
                         pos += totalBytes;
                         continue;
                     }
                 }
+                if (maskEnable && cl == wl && s_linearUnpack)
+                {
+                    if (const UnpackMaskedFn unpack = kUnpackMasked[vn | (vl << 2) | (writeMode << 4)])
+                    {
+                        if (s_unpackStats)
+                            recordUnpackStats(3u, vn, vl, maskEnable, writeMode, cl, wl, writeVectorCount);
+                        unpack(m_vu1Data, vuAddr, data + pos, writeVectorCount, wl, zeroExtend, vif1_regs.row, vif1_regs.col,
+                               vif1_regs.mask);
+                        pos += totalBytes;
+                        continue;
+                    }
+                }
+                if (s_unpackStats)
+                    recordUnpackStats(2u, vn, vl, maskEnable, writeMode, cl, wl, writeVectorCount);
                 const uint8_t *srcBase = data + pos;
                 uint32_t srcIndex = 0u;
                 // writeIndex % wl and writeIndex / wl, kept as counters: this loop

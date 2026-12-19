@@ -470,6 +470,7 @@ public:
     };
     void gsFrontendLoop();
     void enqueueGsWork(GsWorkItem &&item);
+    void publishGsWork(bool urgent);
     bool deferGsWork() const;
     void submitGifPacketNow(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately, bool path2DirectHl);
     bool m_asyncGs = false;
@@ -483,6 +484,9 @@ public:
     // work) took from m_gsFreeBuffers while it held the lock to enqueue anyway,
     // so taking one per packet needs no lock of its own.
     std::vector<std::vector<uint8_t>> m_gsProducerBuffers;
+    // Work the producer has gathered but not yet put on m_gsQueue (enqueueGsWork);
+    // only the producer touches it.
+    std::vector<GsWorkItem> m_gsLocal;
     bool m_gsStop = false;
     // Who is asleep on the queue (under m_gsQueueMutex): a notify is sent only
     // when someone is waiting for it, not once per packet.

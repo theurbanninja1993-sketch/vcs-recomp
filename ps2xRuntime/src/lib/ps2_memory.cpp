@@ -1908,6 +1908,10 @@ namespace
     // batches' worth (enqueueGsWork), of packet sizes; larger ones (big DIRECT
     // uploads) are freed rather than kept.
     constexpr size_t kGsMaxQueued = 4096u;
+    // Packets the producer gathers before taking the queue lock (enqueueGsWork),
+    // and the spare packet buffers it keeps for them.
+    constexpr size_t kGsPublishBatch = 32u;
+    constexpr size_t kGsProducerBuffers = 2u * kGsPublishBatch;
     constexpr size_t kGsFreeBuffers = 1024u;
     constexpr size_t kGsPooledBufferBytes = 64u << 10;
 }
@@ -2090,22 +2094,36 @@ bool PS2Memory::deferGsWork() const
 void PS2Memory::enqueueGsWork(GsWorkItem &&item)
 {
     item.streamPos = t_streamPos;
+    // The producer (the VU1 worker) gathers packets (submitGifPacket builds them
+    // in m_gsLocal directly) and hands them over a group at a time: per packet, the queue lock - its cache line and the queue's,
+    // last written by the frontend - cost the worker ~4% of its time. Anything
+    // but a packet goes at once, with what came before it: a batch's end is what
+    // the EE waits for, and nothing waits on a packet alone (PATH3 waits for the
+    // batch's end, waitForAsyncVif1).
+    const bool urgent = item.kind != GsWorkItem::Kind::Packet;
+    m_gsLocal.push_back(std::move(item));
+    if (urgent || m_gsLocal.size() >= kGsPublishBatch)
+        publishGsWork(urgent);
+}
+
+void PS2Memory::publishGsWork(bool urgent)
+{
     bool wake = false;
     {
         std::unique_lock<std::mutex> lock(m_gsQueueMutex);
         // Bounded so the VU1 worker cannot run far ahead of the GS.
         constexpr size_t kMaxQueued = kGsMaxQueued;
-        if (m_gsQueue.size() >= kMaxQueued)
+        const size_t adding = m_gsLocal.size();
+        if (m_gsQueue.size() + adding > kMaxQueued)
         {
             g_ps2GsSpaceBlocks.fetch_add(1u, std::memory_order_relaxed);
             ++m_gsProducersWaiting;
-            m_gsSpaceCv.wait(lock, [this]()
-                             { return m_gsQueue.size() < kMaxQueued || m_gsStop; });
+            m_gsSpaceCv.wait(lock, [this, adding]()
+                             { return m_gsQueue.size() + adding <= kMaxQueued || m_gsStop; });
             --m_gsProducersWaiting;
         }
-        const bool urgent = item.kind != GsWorkItem::Kind::Packet;
-        m_gsQueue.push_back(std::move(item));
-        while (m_gsProducerBuffers.size() < 16u && !m_gsFreeBuffers.empty())
+        m_gsQueue.insert(m_gsQueue.end(), std::make_move_iterator(m_gsLocal.begin()), std::make_move_iterator(m_gsLocal.end()));
+        while (m_gsProducerBuffers.size() < kGsProducerBuffers && !m_gsFreeBuffers.empty())
         {
             m_gsProducerBuffers.push_back(std::move(m_gsFreeBuffers.back()));
             m_gsFreeBuffers.pop_back();
@@ -2123,6 +2141,7 @@ void PS2Memory::enqueueGsWork(GsWorkItem &&item)
         constexpr size_t kWakeBatch = 256u;
         wake = m_gsConsumerWaiting && (urgent || m_gsQueue.size() >= kWakeBatch);
     }
+    m_gsLocal.clear();
     if (wake)
         m_gsQueueCv.notify_one();
 }
@@ -2738,7 +2757,11 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
         return;
     if (deferGsWork())
     {
-        GsWorkItem item;
+        // Built in place in the producer's list: moving a just-filled item there
+        // reloaded its buffer pointers straight after they were stored, a load
+        // that has to wait for the packet copy's stores to drain (~3% of the
+        // VU1 worker).
+        GsWorkItem &item = m_gsLocal.emplace_back();
         item.path = pathId;
         item.drain = drainImmediately;
         item.path2DirectHl = path2DirectHl;
@@ -2748,7 +2771,9 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
             m_gsProducerBuffers.pop_back();
         }
         item.data.assign(data, data + sizeBytes);
-        enqueueGsWork(std::move(item));
+        item.streamPos = t_streamPos;
+        if (m_gsLocal.size() >= kGsPublishBatch)
+            publishGsWork(false);
         return;
     }
     submitGifPacketNow(pathId, data, sizeBytes, drainImmediately, path2DirectHl);
