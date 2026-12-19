@@ -8,7 +8,7 @@ VCS Windows port. Updated as work lands; newest state first.
 
 
 
-## 2026-12-18 (Claude): graphics batching, then VU1 hot-loop versioning (CLAIM: `ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp`, `ps2xRuntime/include/runtime/gs/gs_gpu_backend.h`, `ps2xRuntime/src/lib/gs/gpu/gs_gpu_renderer.cpp`, `ps2xRuntime/include/runtime/gs/gpu/gs_gpu_renderer.h`, `ps2xRuntime/src/lib/gs/gs_frontend.cpp`, `ps2xRuntime/include/runtime/gs/gs_frontend.h`, `ps2xRuntime/include/runtime/gs/gs_backend.h`, `ps2xRuntime/tools/gs_replay.cpp`; later `ps2xRuntime/tools/vu1_recomp.cpp`; builds in `/mnt/2TBSSD/tmp/claude-vcs/stories-lcs` and a private copy under the session scratchpad)
+## 2026-12-18 (Claude): graphics batching, then VU1 hot-loop versioning - DONE (committed locally, not pushed; claims on the GS files, gs_backend.h, gs_replay.cpp and vu1_recomp.cpp released)
 
 Owner decision 2026-12-18: graphics batching first (fewer per-primitive commands from the GS frontend, fewer GL draws), then the VU1 hot loop. Harness: an LCS GS capture replayed with `tools/gs_replay` on the GPU backend; output checked by VRAM hash and dumped frames, CPU by per-thread time.
 
@@ -30,6 +30,14 @@ Evidence so far:
 - Live A/B (bench.sh: LCS drive script, cores over the 70-140 s window; base = HEAD 5f42db8 built in the private tree with the same `lcs-vu-avx` programs, interleaved):
   base 1.87 / 1.74 (GsFrontend 0.39 / 0.39, GsGpu 0.36 / 0.34); batching 1.65 / 1.63 (GsFrontend 0.28 / 0.27, GsGpu 0.31 / 0.30), plus an earlier batching run of 1.56. About -10% whole-game CPU: GsFrontend -30%, GsGpu -13%. Speed 100% in round 1 and 98% for both builds in round 2 (the display measured 58.7 Hz that round), so no slowdown.
 - Not run: the Vulkan renderer (it takes the default `SubmitDraw` -> `Submit`, so it only gets the frontend half), the Windows build. TEST REQUEST (owner): normal play on the laptop build when the next build is made; nothing should look different.
+
+VU1 hot loop: loop versioning in `vu1_recomp` (default on; `VU1_RECOMP_NO_LOOP_COPY=1` gives the previous output byte for byte):
+- A loop closed by a conditional backward branch over a straight-line body that nothing else enters part-way (up to 64 pairs) gets a steady-state copy of its body (labels `Lv_<pc>`). Both copies' back edges go to it, so its head state is the merge of the back edges only; the original head also merges the loop's entry, often a jump entry (all registers possibly in flight, nothing known normalized). One budget check per iteration at the steady head (the original relied on its stall checks for that). Exits keep the real pcs.
+- LCS set: 19 loops in 12 programs (233 pairs); VCS set: 17 loops (220 pairs). In the hot loop (0x1160-0x1180, `vu1p_99ffa1fa545a1fc6`) the steady copy keeps 1 stall check (vf2, a real 3-pair dependency) instead of 3, and drops the normalization of the loop's own results (vf2-vf4); the invariants vf29-vf31 keep theirs.
+- vu1_replay, interleaved x3, LCS set built from the new generator vs `lcs-vu-avx`: gameplay 5.29-5.34 -> 5.18-5.22 us/call, baseline 4.89-4.93 -> 4.80-4.83 (about -2%), mismatches=0, gifHash/cycles unchanged (38ed53807e0afe53/76062940, 322889146361b003/20421450). VCS sets generated from SLUS_215.90 with the switch off vs on: vu1_capture 3c42eaafadab3afc/16010409, vu1_capture2 5753baed70637022/26271852, vu1_capture3 fc814e756f431672/21901554, mismatches=0 for both, 0-1% faster.
+- `lcs-vu-avx` replaced by the new set (old one kept as `lcs-vu-avx.pre-loop`).
+- Live (bench.sh, batching plus the new `lcs-vu-avx`, runner built in `stories-lcs`): 1.65 cores (GameThread 0.36, GsFrontend 0.28, GsGpu 0.31, Vu1Worker 0.64), 98% speed (display at 58.7 Hz), interpretedVu1Calls=0, no errors. The ~2% VU1 gain (~0.013 cores) is below what one 70 s live window resolves; the replay numbers above are the evidence.
+- Not done (next VU1 step if wanted): carrying deferred ready marks across the back edge into the steady copy (4 mark stores per iteration in the hot loop) - needs the pending-mark state to be loop-invariant; estimated another ~2% of VU1.
 
 ## 2026-12-18 (Claude): VU1 register-based generator - DONE (negative result, opt-in only; claim released)
 
