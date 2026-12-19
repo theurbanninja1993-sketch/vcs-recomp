@@ -278,7 +278,23 @@ public:
     void run();
     void requestStop();
     void postEvent(EeEvent event);
-    [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
+    // Charges `cycles` (at least 1) and says whether the caller must return to
+    // the dispatcher. Generated code calls it at every backward branch and the
+    // dispatcher at every guest call - tens of millions of times a second - so
+    // the common case is inline: one add and one compare with m_fastCheckLimit,
+    // the first cycle at which anything could be due (the next timer/IOP sync,
+    // the next deadline, the end of the time slice; 0 while an event, a stop or
+    // a host call is pending). The out-of-line path is the full check.
+    [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept
+    {
+        const uint64_t cycle = m_eeCycle + (cycles != 0u ? cycles : 1u);
+        if (cycle < m_fastCheckLimit.load(std::memory_order_relaxed)) [[likely]]
+        {
+            m_eeCycle = cycle;
+            return false;
+        }
+        return checkpointDueSlow(cycles);
+    }
     void accountCycles(uint32_t cycles) noexcept;
     [[nodiscard]] bool isExecutingGuest() const noexcept;
     // A host hook calling a guest function to completion (a game query such
@@ -286,8 +302,16 @@ public:
     // otherwise make the function return early with its work undone (a
     // pending event keeps every checkpoint due until the scheduler runs).
     // Executor thread only; nests.
-    void beginHostCall() noexcept { ++m_hostCallDepth; }
-    void endHostCall() noexcept { --m_hostCallDepth; }
+    void beginHostCall() noexcept
+    {
+        ++m_hostCallDepth;
+        m_fastCheckLimit.store(0u, std::memory_order_relaxed); // see checkpointDue
+    }
+    void endHostCall() noexcept
+    {
+        --m_hostCallDepth;
+        m_fastCheckLimit.store(0u, std::memory_order_relaxed);
+    }
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
     // EE executor and therefore need no host synchronization.
@@ -402,6 +426,12 @@ private:
     void writeGuestU32(uint32_t address, uint32_t value);
     void waitForEvent();
     void scheduleEvent(uint64_t deadlineCycle, std::chrono::steady_clock::time_point hostDeadline, EeEvent event);
+    bool checkpointDueSlow(uint32_t cycles) noexcept;
+    bool checkpointDueChecks(uint32_t cycles) noexcept;
+    void refreshFastCheckLimit() noexcept;
+    // Guest dispatch accounts 8-32 cycles at a time; the EE timers and the IOP
+    // are stepped every this many (~14 us).
+    static constexpr uint64_t kSyncQuantum = 4096u;
     void updateNextDeadline();
     [[nodiscard]] bool hasReadyAtOrAbovePriority(int priority) const;
     void renewTimeSlice();
@@ -444,6 +474,12 @@ private:
     bool m_insideInterrupt = false;
     uint32_t m_pendingEeTimerInterrupts = 0;
     uint64_t m_eeCycle = 0;
+    // checkpointDue's inline test: below this cycle nothing can be due. Set by
+    // refreshFastCheckLimit on the executor; any thread that raises an event or
+    // a stop, or moves a deadline, stores 0 so the next check takes the full path.
+    std::atomic<uint64_t> m_fastCheckLimit{0};
+    // m_eeCycle at the last timer/IOP sync (accountCycles syncs every kSyncQuantum).
+    uint64_t m_lastSyncCycle = 0;
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
     std::thread::id m_executorThread{};
     std::atomic<bool> m_running{false};

@@ -119,12 +119,23 @@ public:
     explicit VU1Interpreter(Unit unit = Unit::VU1);
 
     void reset();
+    // reset() without the state and pipeline clears, for a caller that rebuilds
+    // the whole state itself and then calls execute(), which clears the
+    // pipelines (VU0 VCALLMS: ~200k calls a second in LCS gameplay, where
+    // reset() cleared both twice).
+    void resetCycleCounters()
+    {
+        m_cycle = 0;
+        m_nextCommitCycle = 0;
+    }
 
+    // knownEntry: the caller's own lookupCompiled() result for startPC, with
+    // nothing changed since; execute() then does not look it up again.
     void execute(uint8_t *vuCode, uint32_t codeSize,
                  uint8_t *vuData, uint32_t dataSize,
                  GS &gs, PS2Memory *memory = nullptr,
                  uint32_t startPC = 0, uint32_t top = 0, uint32_t itop = 0,
-                 uint32_t maxCycles = 65536);
+                 uint32_t maxCycles = 65536, const VU1CompiledFn *knownEntry = nullptr);
 
     void resume(uint8_t *vuCode, uint32_t codeSize,
                 uint8_t *vuData, uint32_t dataSize,
@@ -353,6 +364,11 @@ private:
     std::array<uint64_t, 32> m_vfRegReady{}; // upper bound of m_vfReady[reg][*]
     std::array<uint64_t, 16> m_viReady{};
     std::array<uint64_t, 4> m_accReady{};
+    // Set when the interpreter loop or a queue*Write touched the write queues
+    // or the latest-write sequences; compiled programs never do, so after a
+    // compiled run resetScheduler has nothing to clear there (~2.3 KB of its
+    // ~4 KB, once per VU0 call - ~200k a second - and per VU1 run).
+    bool m_writeQueuesUsed = false;
     std::array<std::array<uint64_t, 4>, 32> m_vfLatestWrite{};
     std::array<uint64_t, 16> m_viLatestWrite{};
     std::array<uint64_t, 4> m_accLatestWrite{};
@@ -503,5 +519,15 @@ private:
     void reportReservedInstruction(bool upper, uint32_t instruction);
     float broadcast(const float *vf, uint8_t bc);
 };
+
+// Host time, calls and VU cycles inside VU1Interpreter::run() so far, per unit
+// (0 = VU0, 1 = VU1), for the perf log.
+struct Ps2VuRunTotals
+{
+    uint64_t micros = 0;
+    uint64_t calls = 0;
+    uint64_t cycles = 0;
+};
+Ps2VuRunTotals ps2VuRunTotals(int unit);
 
 #endif

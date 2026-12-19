@@ -255,6 +255,11 @@ extern std::atomic<bool> g_ps2Crosshair;
 // even if the emulation falls behind (the price is a gap, not drift).
 extern bool (*g_ps2AudioFollowsGameClock)(const uint8_t *rdram);
 
+// PS2X_WATCH_BOOL_WRITES logging (ps2_runtime.cpp). Out of line: with the
+// file and the formatting inline, large generated functions stopped inlining
+// ps2TraceGuestWrite (every guest store calls it) and called a copy instead.
+void ps2LogGuestBoolWrite(uint32_t addr, uint64_t valueLo, const char *op, const R5900Context *ctx);
+
 inline void ps2TraceGuestWrite(uint8_t *rdram,
                                uint32_t guestAddr,
                                uint32_t size,
@@ -270,10 +275,7 @@ inline void ps2TraceGuestWrite(uint8_t *rdram,
     const uint32_t addr = guestAddr & PS2_RAM_MASK;
     if (addr < 0x00400000u || addr >= 0x00800000u)
         return; // the game's static data: settings, flags, config
-    static FILE *s_out = std::fopen("boolwrites.log", "a");
-    std::fprintf(s_out != nullptr ? s_out : stderr, "[ww] f=%llu pc=0x%08x %s addr=0x%06x val=%llu\n",
-                 (unsigned long long)g_ps2PresentedFrameCounter.load(std::memory_order_relaxed),
-                 ctx != nullptr ? ctx->pc : 0u, op, addr, (unsigned long long)valueLo);
+    ps2LogGuestBoolWrite(addr, valueLo, op, ctx);
 }
 
 extern uint32_t g_ps2WriteWatchAddr;
@@ -366,6 +368,7 @@ public:
     // TODO remove this later need to update all tests
     bool registerFunction(uint32_t address, RecompiledFunction func);
     RecompiledFunction lookupFunction(uint32_t address);
+    void noteGuestDispatch(uint32_t address);
     bool hasFunction(uint32_t address) const;
     bool dispatchGuestBranch(uint8_t *rdram,
                              R5900Context *ctx,

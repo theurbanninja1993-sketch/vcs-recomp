@@ -18,11 +18,64 @@
 #include <fstream>
 #include <limits>
 #include <ps2_log.h>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <x86intrin.h>
+#endif
 
 extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 
 namespace
 {
+    // The VU rounds toward zero. A run switches the thread's SSE and x87
+    // rounding (the interpreter and the slow FMAC paths compute in long double)
+    // to that and back, what fegetround/fesetround(FE_TOWARDZERO)/fesetround did,
+    // inline and without writing a control register that already holds the
+    // value: three libm calls per run were ~2% of the game thread with ~200k
+    // VU0 calls a second. Each register gets its own saved value back.
+    struct VuRoundingScope
+    {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+        unsigned int savedCsr;
+        unsigned short savedCw;
+        VuRoundingScope()
+        {
+            savedCsr = _mm_getcsr();
+            const unsigned int vuCsr = savedCsr | 0x6000u; // MXCSR.RC = 11
+            if (vuCsr != savedCsr)
+                _mm_setcsr(vuCsr);
+            __asm__ __volatile__("fnstcw %0" : "=m"(savedCw));
+            const unsigned short vuCw = static_cast<unsigned short>(savedCw | 0x0C00u); // x87 RC = 11
+            if (vuCw != savedCw)
+                __asm__ __volatile__("fldcw %0" : : "m"(vuCw));
+        }
+        ~VuRoundingScope()
+        {
+            // Only the rounding fields go back, as fesetround did: the run's
+            // sticky exception flags in MXCSR stay set.
+            const unsigned int csr = _mm_getcsr();
+            const unsigned int restoredCsr = (csr & ~0x6000u) | (savedCsr & 0x6000u);
+            if (restoredCsr != csr)
+                _mm_setcsr(restoredCsr);
+            unsigned short cw;
+            __asm__ __volatile__("fnstcw %0" : "=m"(cw));
+            const unsigned short restoredCw = static_cast<unsigned short>((cw & ~0x0C00u) | (savedCw & 0x0C00u));
+            if (restoredCw != cw)
+                __asm__ __volatile__("fldcw %0" : : "m"(restoredCw));
+        }
+#else
+        int previous;
+        bool changed;
+        VuRoundingScope() : previous(std::fegetround()), changed(std::fesetround(FE_TOWARDZERO) == 0) {}
+        ~VuRoundingScope()
+        {
+            if (changed && previous != -1)
+                std::fesetround(previous);
+        }
+#endif
+    };
+
     // Opt-in first-failure inputs. Normal runs neither copy VU memory nor
     // allocate these buffers. Each worker owns its capture and VU instances.
     struct VuFailureInput
@@ -209,9 +262,16 @@ void VU1Interpreter::resetScheduler()
     m_fdiv = {};
     m_efu = {};
     m_storePipeline = {};
-    m_vfWritePipeline = {};
-    m_viWritePipeline = {};
-    m_accWritePipeline = {};
+    if (m_writeQueuesUsed)
+    {
+        m_vfWritePipeline = {};
+        m_viWritePipeline = {};
+        m_accWritePipeline = {};
+        m_vfLatestWrite = {};
+        m_viLatestWrite = {};
+        m_accLatestWrite = {};
+        m_writeQueuesUsed = false;
+    }
     m_efuMask = m_storeMask = m_vfMask = m_viMask = m_accMask = 0;
     m_flagHead = m_flagCount = 0;
     resetXgkickState(m_xgkick);
@@ -219,9 +279,6 @@ void VU1Interpreter::resetScheduler()
     m_vfRegReady = {};
     m_viReady = {};
     m_accReady = {};
-    m_vfLatestWrite = {};
-    m_viLatestWrite = {};
-    m_accLatestWrite = {};
     m_nextWriteSequence = 0;
     m_efuResourceReady = 0;
     m_workingClip = m_state.clip;
@@ -809,6 +866,7 @@ void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
 {
     if (reg == 0u || laneMask == 0u)
         return;
+    m_writeQueuesUsed = true;
     for (PendingVfWrite &write : m_vfWritePipeline)
     {
         if (!write.valid)
@@ -837,6 +895,7 @@ void VU1Interpreter::queueViWrite(uint8_t reg, int32_t value, uint32_t latency)
 {
     if (reg == 0u)
         return;
+    m_writeQueuesUsed = true;
     for (PendingViWrite &write : m_viWritePipeline)
     {
         if (!write.valid)
@@ -860,6 +919,7 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
 {
     if (laneMask == 0u)
         return;
+    m_writeQueuesUsed = true;
     for (PendingAccWrite &write : m_accWritePipeline)
     {
         if (!write.valid)
@@ -1885,19 +1945,83 @@ void VU1Interpreter::reportReservedInstruction(bool upper, uint32_t instruction)
     m_stopRequested = true;
 }
 
-// Accumulated in execute()/resume() below and defined further down; this file
-// declares it here so those two can reach it.
-extern std::atomic<uint64_t> g_vuRunCycles[2];
+// Host CPU time spent inside run(), split by unit. VU0 and VU1 share this
+// interpreter class and the hot methods are the same code for both, so a
+// gameplay profile full of VU1Interpreter::* could be either; this says which,
+// in host time. With it, the VU's own cycle counter (accumulated per run the
+// same way): the two together say what the emulation costs per unit of
+// *emulated* work rather than per call, which is what decides whether the VU
+// path is wasteful or simply doing a lot (host cycles per VU cycle; the
+// pipeline model issues one instruction per cycle, so this is also
+// instructions issued).
+//
+// One cache line per unit: VU0 runs on the game thread and VU1 on its worker,
+// each 100k+ times a second, and with the counters side by side (as they were)
+// every update pulled the line from the other core. Time is counted in TSC
+// ticks on x86 and converted when read: two vDSO clock reads per run were ~2%
+// of the game thread, and microseconds truncated per call made VU0's ~0.2 us
+// runs read as nothing.
+namespace
+{
+    struct alignas(64) VuRunCounters
+    {
+        std::atomic<uint64_t> ticks{0};
+        std::atomic<uint64_t> calls{0};
+        std::atomic<uint64_t> cycles{0};
+    };
+    VuRunCounters g_vuRunCounters[2];
+
+    inline uint64_t vuRunTicks()
+    {
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+        return __rdtsc();
+#else
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count());
+#endif
+    }
+
+    // Ticks per microsecond, measured against the steady clock over the run so
+    // far (the TSC is invariant on every x86 CPU the runtime supports).
+    double vuRunTicksPerMicro()
+    {
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+        static const uint64_t s_tsc0 = vuRunTicks();
+        static const auto s_clock0 = std::chrono::steady_clock::now();
+        const uint64_t tsc = vuRunTicks();
+        const double micros = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - s_clock0).count();
+        if (micros < 1000.0 || tsc <= s_tsc0)
+            return 0.0; // not measurable yet
+        return static_cast<double>(tsc - s_tsc0) / micros;
+#else
+        return 1000.0; // nanoseconds
+#endif
+    }
+}
+
+Ps2VuRunTotals ps2VuRunTotals(int unit)
+{
+    const VuRunCounters &counters = g_vuRunCounters[unit == 0 ? 0 : 1];
+    Ps2VuRunTotals totals;
+    const double ticksPerMicro = vuRunTicksPerMicro();
+    if (ticksPerMicro > 0.0)
+        totals.micros = static_cast<uint64_t>(static_cast<double>(counters.ticks.load(std::memory_order_relaxed)) / ticksPerMicro);
+    totals.calls = counters.calls.load(std::memory_order_relaxed);
+    totals.cycles = counters.cycles.load(std::memory_order_relaxed);
+    return totals;
+}
 
 void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
                              uint8_t *vuData, uint32_t dataSize,
                              GS &gs, PS2Memory *memory,
                              uint32_t startPC, uint32_t top, uint32_t itop,
-                             uint32_t maxCycles)
+                             uint32_t maxCycles, const VU1CompiledFn *knownEntry)
 {
     resetScheduler();
     m_state.pc = startPC & microAddressMask();
-    g_vu1LastStartPc = startPC & microAddressMask();
+    if (m_unit == Unit::VU1)
+        g_vu1LastStartPc = startPC & microAddressMask(); // VU0 runs on another thread
     m_state.ebit = false;
     m_state.haltAfterDelaySlot = false;
     m_state.stoppedByD = false;
@@ -1912,7 +2036,9 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     m_state.vf[0][2] = 0.0f;
     m_state.vf[0][3] = 1.0f;
     // Recompiled programs assume the default (fast-commit) pipeline model.
-    m_compiledEntry = fastCommitEnabled() ? lookupCompiled(vuCode, codeSize, memory, m_state.pc) : nullptr;
+    m_compiledEntry = !fastCommitEnabled() ? nullptr
+                      : knownEntry != nullptr ? *knownEntry
+                                              : lookupCompiled(vuCode, codeSize, memory, m_state.pc);
     m_ranRegion = m_compiledEntry != nullptr && m_lastLookupRegion;
     if (m_unit == Unit::VU1)
         (m_compiledEntry ? g_ps2Vu1CompiledCalls : g_ps2Vu1InterpretedCalls).fetch_add(1, std::memory_order_relaxed);
@@ -1924,7 +2050,7 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     const uint64_t cycleBefore = m_cycle;
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
     if (m_cycle > cycleBefore)
-        g_vuRunCycles[m_unit == Unit::VU0 ? 0u : 1u].fetch_add(m_cycle - cycleBefore, std::memory_order_relaxed);
+        g_vuRunCounters[m_unit == Unit::VU0 ? 0u : 1u].cycles.fetch_add(m_cycle - cycleBefore, std::memory_order_relaxed);
 }
 
 void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
@@ -1939,47 +2065,33 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
     const uint64_t cycleBefore = m_cycle;
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
     if (m_cycle > cycleBefore)
-        g_vuRunCycles[m_unit == Unit::VU0 ? 0u : 1u].fetch_add(m_cycle - cycleBefore, std::memory_order_relaxed);
+        g_vuRunCounters[m_unit == Unit::VU0 ? 0u : 1u].cycles.fetch_add(m_cycle - cycleBefore, std::memory_order_relaxed);
 }
 
-// Defined here, read by the perf log.
-std::atomic<uint64_t> g_ps2Vu1ExitEnded{0}, g_ps2Vu1ExitBudget{0}, g_ps2Vu1ExitContinue{0};
+// Defined here, read by the perf log. VU1 runs only (they counted VU0's too),
+// each on a line of its own, away from anything the game thread updates.
+alignas(64) std::atomic<uint64_t> g_ps2Vu1ExitEnded{0};
+alignas(64) std::atomic<uint64_t> g_ps2Vu1ExitBudget{0};
+alignas(64) std::atomic<uint64_t> g_ps2Vu1ExitContinue{0};
 // Hand-overs from one compiled program to another at a jump (see run()).
 std::atomic<uint64_t> g_ps2Vu1ChainedCalls{0};
 // Compiled runs that still finished in the interpreter (no compiled code at a jump target).
 std::atomic<uint64_t> g_ps2Vu1FellBack{0};
 
-// Host CPU time spent inside run(), split by unit. VU0 and VU1 share this
-// interpreter class but only VU1 has a compiled path (lookupCompiled requires
-// Unit::VU1), so a gameplay profile full of VU1Interpreter::* could be either.
-// This says which, in host time - the profile cannot, because the hot methods
-// are the same code for both.
-std::atomic<uint64_t> g_vuRunMicros[2];
-std::atomic<uint64_t> g_vuRunCalls[2];
-// The VU's own cycle counter, accumulated per run the same way as the host time.
-// Two numbers together say what the emulation costs per unit of *emulated* work
-// rather than per call, which is what decides whether the VU path is wasteful or
-// simply doing a lot: host cycles per VU cycle. The pipeline model issues one
-// instruction per cycle, so this is also instructions issued.
-std::atomic<uint64_t> g_vuRunCycles[2];
-
 void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                          uint8_t *vuData, uint32_t dataSize,
                          GS &gs, PS2Memory *memory, uint32_t maxCycles)
 {
-    const auto vuRunStart = std::chrono::steady_clock::now();
     struct VuRunScope
     {
-        std::chrono::steady_clock::time_point start;
-        uint32_t index;
+        VuRunCounters &counters;
+        uint64_t start;
         ~VuRunScope()
         {
-            const uint64_t micros = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
-            g_vuRunMicros[index].fetch_add(micros, std::memory_order_relaxed);
-            g_vuRunCalls[index].fetch_add(1u, std::memory_order_relaxed);
+            counters.ticks.fetch_add(vuRunTicks() - start, std::memory_order_relaxed);
+            counters.calls.fetch_add(1u, std::memory_order_relaxed);
         }
-    } vuRunScope{vuRunStart, static_cast<uint32_t>(m_unit == Unit::VU0 ? 0u : 1u)};
+    } vuRunScope{g_vuRunCounters[m_unit == Unit::VU0 ? 0u : 1u], vuRunTicks()};
     m_activeVuData = vuData;
     m_activeVuDataSize = dataSize;
     m_activeGs = &gs;
@@ -2003,8 +2115,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         failureInput.data.assign(vuData, vuData + dataSize);
     }
 
-    const int previousRoundingMode = std::fegetround();
-    const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
+    const VuRoundingScope vuRounding;
     const uint64_t budgetEnd = m_cycle + maxCycles;
     // Timing-neutral first-failure ring (PS2X_VU_RING): one state memcpy per
     // run, no allocation, so it does not suppress the intermittent cascade.
@@ -2046,9 +2157,10 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         // the interpreter loop below runs the rest of the program - at ~10x the
         // cost of the compiled path (measured with tools/vu1_replay) - which is
         // what a gameplay profile showing VU1Interpreter::* but no vu1p_* means.
-        (exit == VU1CompiledEnded ? g_ps2Vu1ExitEnded : exit == VU1CompiledBudget ? g_ps2Vu1ExitBudget
-                                                                                   : g_ps2Vu1ExitContinue)
-            .fetch_add(1u, std::memory_order_relaxed);
+        if (m_unit == Unit::VU1)
+            (exit == VU1CompiledEnded ? g_ps2Vu1ExitEnded : exit == VU1CompiledBudget ? g_ps2Vu1ExitBudget
+                                                                                       : g_ps2Vu1ExitContinue)
+                .fetch_add(1u, std::memory_order_relaxed);
         if (exit == VU1CompiledEnded)
             programEnded = true;
         static const bool s_stats = std::getenv("PS2X_VU1_COMPILED_STATS") != nullptr;
@@ -2189,6 +2301,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         }
 
         m_viBranchBackupValid = false;
+        m_writeQueuesUsed = true; // the latest-write sequences below (and the queues)
 
         if (fastCommitEnabled())
         {
@@ -2423,6 +2536,4 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         if (++s_vuPcRuns % 200000u == 0u)
             reportVuPcStats();
     }
-    if (useVuRounding && previousRoundingMode != -1)
-        std::fesetround(previousRoundingMode);
 }

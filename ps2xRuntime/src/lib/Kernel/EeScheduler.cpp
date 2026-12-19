@@ -173,9 +173,11 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_insideInterrupt = false;
     m_pendingEeTimerInterrupts = 0u;
     m_eeCycle = 0u;
+    m_lastSyncCycle = 0u;
     m_sliceEndCycle = kDefaultTimeSliceCycles;
     m_stopRequested.store(false, std::memory_order_release);
     m_checkpointPending.store(false, std::memory_order_release);
+    m_fastCheckLimit.store(0u, std::memory_order_seq_cst);
     m_debugPublishCountdown = 0u;
     {
         std::lock_guard lock(m_eventMutex);
@@ -402,6 +404,7 @@ void EeScheduler::requestStop()
 {
     m_stopRequested.store(true, std::memory_order_release);
     m_checkpointPending.store(true, std::memory_order_release);
+    m_fastCheckLimit.store(0u, std::memory_order_seq_cst);
     m_eventCv.notify_all();
 }
 
@@ -417,11 +420,39 @@ void EeScheduler::postEvent(EeEvent event)
         std::lock_guard lock(m_eventMutex);
         m_events.push_back(event);
         m_checkpointPending.store(true, std::memory_order_release);
+        m_fastCheckLimit.store(0u, std::memory_order_seq_cst);
     }
     m_eventCv.notify_one();
 }
 
-bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+bool EeScheduler::checkpointDueSlow(uint32_t cycles) noexcept
+{
+    const bool due = checkpointDueChecks(cycles);
+    refreshFastCheckLimit();
+    return due;
+}
+
+// The first cycle at which checkpointDueChecks could do anything but charge
+// the cycles and return false: the next sync, the next deadline, the end of the
+// slice - or 0 (always check) while a host call, an event or a stop is pending.
+// Executor only. Other threads store 0 after raising a flag or moving the
+// deadline (seq_cst, as here): whichever store lands last, the re-reads below
+// see their change, so the limit cannot stay above a new deadline.
+void EeScheduler::refreshFastCheckLimit() noexcept
+{
+    const uint64_t nextDeadline = m_nextDeadlineCycle.load(std::memory_order_seq_cst);
+    uint64_t limit = std::min(m_lastSyncCycle + kSyncQuantum, m_sliceEndCycle);
+    if (nextDeadline != 0u)
+        limit = std::min(limit, nextDeadline);
+    if (m_hostCallDepth != 0u)
+        limit = 0u;
+    m_fastCheckLimit.store(limit, std::memory_order_seq_cst);
+    if (m_checkpointPending.load(std::memory_order_seq_cst) || m_stopRequested.load(std::memory_order_seq_cst) ||
+        m_nextDeadlineCycle.load(std::memory_order_seq_cst) != nextDeadline)
+        m_fastCheckLimit.store(0u, std::memory_order_seq_cst);
+}
+
+bool EeScheduler::checkpointDueChecks(uint32_t cycles) noexcept
 {
     accountCycles(cycles);
     if (m_hostCallDepth != 0u)
@@ -464,15 +495,12 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
     m_eeCycle += elapsed;
     // Guest dispatch accounts 8-32 cycles at a time; stepping the EE timers
     // and the IOP at that grain cost ~13% of the game thread. Batch them into
-    // ~14 us quanta (well below any timer/IOP event spacing that matters).
-    // Only touched on the executor thread.
-    static uint64_t s_unsynced = 0u;
-    constexpr uint64_t kSyncQuantum = 4096u;
-    s_unsynced += elapsed;
-    if (s_unsynced < kSyncQuantum)
+    // kSyncQuantum (~14 us, well below any timer/IOP event spacing that
+    // matters). Every cycle since the last sync went through here or through
+    // checkpointDue's inline add, so the difference is what is unsynced.
+    if (m_eeCycle - m_lastSyncCycle < kSyncQuantum)
         return;
-    uint64_t batch = s_unsynced;
-    s_unsynced = 0u;
+    uint64_t batch = m_eeCycle - m_lastSyncCycle;
     // Time spent in host-side work (MPEG decode, IOP calls, GS) adds no EE
     // cycles, so the cycle count can fall behind real time; an event that is
     // due by the clock (a VBlank) then waited for the count and fired late
@@ -489,14 +517,17 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
             m_eeCycle = nextCycle;
             batch += skip;
             m_checkpointPending.store(true, std::memory_order_release);
+            m_fastCheckLimit.store(0u, std::memory_order_relaxed); // executor: see checkpointDue
         }
     }
+    m_lastSyncCycle = m_eeCycle;
     m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(batch);
     m_runtime.advanceIopEeCycles(batch);
     m_runtime.pollAsyncDma();
     if (m_pendingEeTimerInterrupts != 0u)
     {
         m_checkpointPending.store(true, std::memory_order_release);
+        m_fastCheckLimit.store(0u, std::memory_order_relaxed); // executor: see checkpointDue
     }
 }
 
@@ -831,13 +862,13 @@ void ps2PerfLogVBlank(double lateMs, uint64_t eeCycle)
         // the VU's own cycles. micros over cycles is the host cost of one emulated
         // VU cycle, which is the number that says whether the VU path is expensive
         // because it does a lot of work or because it does it wastefully.
-        extern std::atomic<uint64_t> g_vuRunMicros[2], g_vuRunCalls[2], g_vuRunCycles[2];
         static uint64_t s_lastVuMicros[2] = {}, s_lastVuCalls[2] = {}, s_lastVuCycles[2] = {};
         for (int unit = 0; unit < 2; ++unit)
         {
-            const uint64_t micros = g_vuRunMicros[unit].load(std::memory_order_relaxed);
-            const uint64_t calls = g_vuRunCalls[unit].load(std::memory_order_relaxed);
-            const uint64_t cycles = g_vuRunCycles[unit].load(std::memory_order_relaxed);
+            const Ps2VuRunTotals totals = ps2VuRunTotals(unit);
+            const uint64_t micros = std::max(totals.micros, s_lastVuMicros[unit]);
+            const uint64_t calls = totals.calls;
+            const uint64_t cycles = totals.cycles;
             std::fprintf(s_file, " vu%dMs=%llu vu%dCalls=%llu vu%dCyc=%llu", unit,
                          static_cast<unsigned long long>((micros - s_lastVuMicros[unit]) / 1000u), unit,
                          static_cast<unsigned long long>(calls - s_lastVuCalls[unit]), unit,
@@ -1535,6 +1566,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
     invocation.sequence = ++m_invocationSequence;
     m_pendingInvocations.push_back(std::move(invocation));
     m_checkpointPending.store(true, std::memory_order_release);
+    m_fastCheckLimit.store(0u, std::memory_order_seq_cst);
 }
 
 [[noreturn]] void EeScheduler::invokeCurrent(GuestInvocation invocation)
@@ -2159,6 +2191,7 @@ void EeScheduler::requestPreemptionIfHigher(const GuestThread &readyThread, bool
     if (interruptSafe || m_insideInterrupt)
     {
         m_checkpointPending.store(true, std::memory_order_release);
+        m_fastCheckLimit.store(0u, std::memory_order_seq_cst);
     }
 }
 
@@ -2212,6 +2245,7 @@ void EeScheduler::processPendingEvents()
         const bool pendingWork = !m_events.empty() || cycleEventDue || m_stopRequested.load(std::memory_order_acquire);
         m_checkpointPending.store(pendingWork, std::memory_order_release);
     }
+    refreshFastCheckLimit();
     applyPendingPreemption();
 }
 
@@ -2634,6 +2668,7 @@ void EeScheduler::waitForEvent()
             remaining -= step;
         }
         m_checkpointPending.store(true, std::memory_order_release);
+        m_fastCheckLimit.store(0u, std::memory_order_seq_cst);
     }
 }
 
@@ -2653,7 +2688,8 @@ void EeScheduler::updateNextDeadline()
 {
     if (m_deadlines.empty())
     {
-        m_nextDeadlineCycle.store(0u, std::memory_order_release);
+        m_nextDeadlineCycle.store(0u, std::memory_order_seq_cst);
+        m_fastCheckLimit.store(0u, std::memory_order_seq_cst); // see checkpointDue
         return;
     }
     const auto it = std::min_element(m_deadlines.begin(), m_deadlines.end(),
@@ -2665,9 +2701,10 @@ void EeScheduler::updateNextDeadline()
                                          }
                                          return left.sequence < right.sequence;
                                      });
-    m_nextDeadlineCycle.store(it->deadlineCycle, std::memory_order_release);
+    m_nextDeadlineCycle.store(it->deadlineCycle, std::memory_order_seq_cst);
     m_nextDeadlineHostNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(it->hostDeadline.time_since_epoch()).count(),
                                std::memory_order_release);
+    m_fastCheckLimit.store(0u, std::memory_order_seq_cst); // see checkpointDue
 }
 
 bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const
@@ -2687,6 +2724,7 @@ void EeScheduler::renewTimeSlice()
 {
     m_sliceEndCycle = m_eeCycle + kDefaultTimeSliceCycles;
     m_timeSliceExpired = false;
+    m_fastCheckLimit.store(0u, std::memory_order_relaxed); // see checkpointDue
 }
 
 void EeScheduler::copyMainContextToRuntime()

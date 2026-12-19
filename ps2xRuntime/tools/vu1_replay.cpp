@@ -21,6 +21,16 @@
 #include <string>
 #include <vector>
 
+// Microseconds of VU run time since `before` (a ps2VuRunTotals(unit).micros).
+// The tick rate is re-estimated on every read, so two reads with no run in
+// between can differ by a rounding step either way: never below zero.
+static uint64_t microsSince(int unit, uint64_t before)
+{
+    const uint64_t now = ps2VuRunTotals(unit).micros;
+    return now > before ? now - before : 0u;
+}
+
+
 // The runtime library references the generated function table; the replay
 // tool runs no guest code.
 const uint32_t g_ps2RecompiledFunctionTableBase = 0;
@@ -258,7 +268,6 @@ int main(int argc, char **argv)
             std::vector<uint8_t> writes;
             double seconds = 0.0;
         };
-        extern std::atomic<uint64_t> g_vuRunMicros[2];
         std::vector<Job> jobs(records.size());
         for (size_t i = 0; i < records.size(); ++i)
         {
@@ -282,9 +291,9 @@ int main(int argc, char **argv)
             VU1Interpreter &vu = r.vu0 ? vu0 : vu1;
             vu.state() = r.before;
             vu.clearRanFlagless();
-            const uint64_t before = g_vuRunMicros[r.vu0 ? 0 : 1].load(std::memory_order_relaxed);
+            const uint64_t before = ps2VuRunTotals(r.vu0 ? 0 : 1).micros;
             vu.execute(code, r.codeSize, data, r.dataSize, gs, &memory, r.startPC, r.top, r.itop, 65536);
-            job.seconds = static_cast<double>(g_vuRunMicros[r.vu0 ? 0 : 1].load(std::memory_order_relaxed) - before) / 1e6;
+            job.seconds = static_cast<double>(microsSince(r.vu0 ? 0 : 1, before)) / 1e6;
         }
         double serial = 0.0;
         for (const Job &job : jobs)
@@ -362,11 +371,9 @@ int main(int argc, char **argv)
     };
     std::map<uint32_t, ProgramStat> byProgram;
     // Counters for the per-cycle comparison with the game's perf log.
-    extern std::atomic<uint64_t> g_vuRunCycles[2], g_vuRunCalls[2];
-    const uint64_t cyclesBefore = g_vuRunCycles[1].load();
-    extern std::atomic<uint64_t> g_vuRunMicros[2];
-    const uint64_t microsBefore = g_vuRunMicros[1].load();
-    const uint64_t callsBefore = g_vuRunCalls[1].load();
+    const uint64_t cyclesBefore = ps2VuRunTotals(1).cycles;
+    const uint64_t microsBefore = ps2VuRunTotals(1).micros;
+    const uint64_t callsBefore = ps2VuRunTotals(1).calls;
     for (int pass = 0; pass < passes; ++pass)
     {
         for (size_t index = 0; index < records.size(); ++index)
@@ -387,8 +394,8 @@ int main(int argc, char **argv)
             vu.state() = r.before;
             vu.clearRanFlagless();
 
-            const uint64_t recordCycles0 = g_vuRunCycles[1].load(std::memory_order_relaxed);
-            const uint64_t recordMicros0 = g_vuRunMicros[1].load(std::memory_order_relaxed);
+            const uint64_t recordCycles0 = ps2VuRunTotals(1).cycles;
+            const uint64_t recordMicros0 = ps2VuRunTotals(1).micros;
             const auto t0 = std::chrono::steady_clock::now();
             vu.execute(code, r.codeSize, data, r.dataSize, gs, &memory, r.startPC, r.top, r.itop, 65536);
             seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -396,8 +403,8 @@ int main(int argc, char **argv)
             {
                 ProgramStat &stat = byProgram[r.startPC];
                 ++stat.calls;
-                stat.cycles += g_vuRunCycles[1].load(std::memory_order_relaxed) - recordCycles0;
-                stat.micros += g_vuRunMicros[1].load(std::memory_order_relaxed) - recordMicros0;
+                stat.cycles += ps2VuRunTotals(1).cycles - recordCycles0;
+                stat.micros += microsSince(1, recordMicros0);
             }
 
             if (pass == 0 && (!sameState(vu.state(), r.after, vu.ranFlaglessProgram()) ||
@@ -417,8 +424,8 @@ int main(int argc, char **argv)
         // the game's perf log per *cycle* rather than per call: a call's length
         // varies by more than an order of magnitude between scenes, so per-call
         // figures taken from different scenes are not comparable.
-        const uint64_t cycles = g_vuRunCycles[1].load() - cyclesBefore;
-        const uint64_t vuCalls = g_vuRunCalls[1].load() - callsBefore;
+        const uint64_t cycles = ps2VuRunTotals(1).cycles - cyclesBefore;
+        const uint64_t vuCalls = ps2VuRunTotals(1).calls - callsBefore;
         if (cycles != 0u)
             std::printf("cycles=%llu vuCalls=%llu cyc/call=%.1f us/call=%.2f ns/cycle=%.3f\n",
                         static_cast<unsigned long long>(cycles), static_cast<unsigned long long>(vuCalls),
@@ -435,9 +442,8 @@ int main(int argc, char **argv)
         // VU1 emulation alone has to come from the runtime's own counter, and this
         // is the figure that lines up with the game's perf log, whose vu1Ms is the
         // same quantity measured inside the running game.
-        extern std::atomic<uint64_t> g_vuRunMicros[2];
-        const uint64_t micros = g_vuRunMicros[1].load() - microsBefore;
-        const uint64_t vuCalls = g_vuRunCalls[1].load() - callsBefore;
+        const uint64_t micros = microsSince(1, microsBefore);
+        const uint64_t vuCalls = ps2VuRunTotals(1).calls - callsBefore;
         if (vuCalls != 0u)
             std::printf("vu1Only: us/call=%.2f total=%.3fs  (execute()=%.1f us/record includes the GS)\n",
                         static_cast<double>(micros) / static_cast<double>(vuCalls), micros / 1e6, seconds * 1e6 / static_cast<double>(records.size() * passes));

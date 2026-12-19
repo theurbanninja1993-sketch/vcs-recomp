@@ -1951,6 +1951,14 @@ extern std::atomic<float> g_gsInterpLastPhase;  // gs_gpu_renderer.cpp, for PS2X
 extern std::atomic<float> g_gsInterpShownYaw;
 bool g_ps2TraceBoolWrites = std::getenv("PS2X_WATCH_BOOL_WRITES") != nullptr;
 
+void ps2LogGuestBoolWrite(uint32_t addr, uint64_t valueLo, const char *op, const R5900Context *ctx)
+{
+    static FILE *s_out = std::fopen("boolwrites.log", "a");
+    std::fprintf(s_out != nullptr ? s_out : stderr, "[ww] f=%llu pc=0x%08x %s addr=0x%06x val=%llu\n",
+                 (unsigned long long)g_ps2PresentedFrameCounter.load(std::memory_order_relaxed),
+                 ctx != nullptr ? ctx->pc : 0u, op, addr, (unsigned long long)valueLo);
+}
+
 #if defined(__linux__)
 // PS2X_PC_SAMPLE=<file>[,<startFrame>]: SIGPROF-based sampling of the guest PC on
 // the game thread (every 100 us of game-thread CPU time, from startFrame on),
@@ -2341,7 +2349,9 @@ void ps2ReportWatchedWrite(uint32_t addr, uint32_t size, uint64_t value, const R
     std::cerr << std::dec << std::endl;
 }
 
-PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
+// What every lookup of a guest function to enter also does: debug hooks and the
+// dispatch history kept for crash reports.
+void PS2Runtime::noteGuestDispatch(uint32_t address)
 {
     if (g_ps2WriteWatchAddr != 0u)
         s_writeWatchRam = m_memory.getRDRAM();
@@ -2371,6 +2381,11 @@ PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
         }
     }
     pushDispatchPc(address);
+}
+
+PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
+{
+    noteGuestDispatch(address);
 
     uint32_t slot = 0u;
     if (generatedFunctionTableSlot(address, slot))
@@ -2679,7 +2694,12 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    if (!hasFunction(targetPc))
+    // The table entry is read once here (it was read by hasFunction and again by
+    // lookupFunction: one cache miss each time a call site's target was cold).
+    uint32_t targetSlot = 0u;
+    const RecompiledFunction targetFn =
+        generatedFunctionTableSlot(targetPc, targetSlot) ? g_ps2RecompiledFunctionTable[targetSlot] : nullptr;
+    if (targetFn == nullptr)
     {
         reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
 
@@ -2701,7 +2721,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    RecompiledFunction targetFn = lookupFunction(targetPc);
+    noteGuestDispatch(targetPc); // lookupFunction's hooks; the entry is exact here
     const uint32_t entryPc = ctx->pc;
     const uint32_t entrySp = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[29], 0));
     targetFn(rdram, ctx, this);
@@ -2757,7 +2777,10 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
         return;
     }
 
-    m_vu0.reset(); // zeroes the cycle counter, so measure from here
+    // reset() minus what the next two steps redo: copyVu0ContextToState clears
+    // the whole state and execute() clears the pipelines. Zeroes the cycle
+    // counter, so measure from here.
+    m_vu0.resetCycleCounters();
     VuStatsScope statsScope(0, m_vu0.state().cycles);
     copyVu0ContextToState(ctx, m_vu0.state());
     // VU0 programs with no compiled version are recorded for the next Optimize
@@ -2766,7 +2789,8 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
     // loaded by the game in gameplay, not at boot.
     static std::unordered_map<uint64_t, uint32_t> s_vu0Captured;
     FILE *recordTo = nullptr;
-    if (m_vu0.lookupCompiled(vu0Code, PS2_VU0_CODE_SIZE, &m_memory, startPC) == nullptr)
+    const VU1CompiledFn compiled = m_vu0.lookupCompiled(vu0Code, PS2_VU0_CODE_SIZE, &m_memory, startPC);
+    if (compiled == nullptr)
     {
         uint32_t &runs = s_vu0Captured[ps2Vu1ProgramKey(vu0Code, PS2_VU0_CODE_SIZE, startPC & 0xFF8u)];
         if (runs < 4u)
@@ -2786,7 +2810,7 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
     m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
                   vu0Data, PS2_VU0_DATA_SIZE,
                   m_gs, &m_memory,
-                  startPC, 0u, ctx->vu0_itop, 4096);
+                  startPC, 0u, ctx->vu0_itop, 4096, &compiled);
     if (recordTo)
     {
         std::fwrite(&m_vu0.state(), sizeof(VU1State), 1, recordTo);
