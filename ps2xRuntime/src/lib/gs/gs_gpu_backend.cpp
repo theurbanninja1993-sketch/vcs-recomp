@@ -139,7 +139,11 @@ GSGpuBackend::~GSGpuBackend()
 
 namespace
 {
-    constexpr size_t kBatchCommands = 128u;
+    // Hand-over sizes. Each hand-over to an idle render thread is a futex wake
+    // on this side and a sleep on the other (3-5% of each thread at 128 / 768);
+    // a frame is ~60k primitives, so these batches are still ~1/60 of one.
+    constexpr size_t kBatchCommands = 512u;
+    constexpr uint32_t kRunVertices = 3072u;
 }
 
 void GSGpuBackend::enqueue(Command &&command, bool urgent)
@@ -530,7 +534,6 @@ void GSGpuBackend::SubmitDraw(const GSPrimitiveBatch &batch, bool stateChanged)
     // Their vertices go into one stream beside the commands. The pending batch
     // is handed over every kRunVertices vertices, so the render thread is not
     // left waiting behind a long run.
-    constexpr uint32_t kRunVertices = 768u;
     Command *run = nullptr;
     if (!m_pending.empty())
     {
@@ -576,7 +579,6 @@ void GSGpuBackend::SubmitDrawRun(const GSDrawState &state, uint8_t vertexCount, 
         m_lastState = state;
         m_haveLastState = true;
     }
-    constexpr uint32_t kRunVertices = 768u; // as SubmitDraw
     Command *run = nullptr;
     if (!m_pending.empty())
     {
