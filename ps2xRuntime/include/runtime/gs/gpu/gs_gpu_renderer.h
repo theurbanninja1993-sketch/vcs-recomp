@@ -508,6 +508,11 @@ namespace gsgpu
         uint64_t m_replVersion = 0;
         std::unordered_map<gsrepl::Key, Replacement, gsrepl::KeyHash> m_replacements;
         std::unordered_map<uint64_t, HashedTexture> m_textureHashes;
+        // The key bits (format, size, TEXA) of every replacement file, sorted.
+        // The lookup needs all of the key to match, so a texture whose bits are
+        // not here cannot have a replacement and is not hashed at all.
+        std::vector<uint32_t> m_replBits;
+        bool replacementBitsPossible(uint32_t bits) const;
         std::unordered_set<gsrepl::Key, gsrepl::KeyHash> m_dumpedTextures; // PS2X_TEXREPL_DUMP
         std::vector<uint32_t> m_pageGeneration = std::vector<uint32_t>(512, 0u); // 8 KiB pages of local memory
         std::vector<uint8_t> m_pageCpuStale = std::vector<uint8_t>(512, 0u);

@@ -1,5 +1,12 @@
 #include <mutex>
 #include <array>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(USE_SSE2NEON)
+#include "sse2neon.h"
+#else
+#include <emmintrin.h>
+#endif
 
 #include "runtime/gs/ps2_gs_memory.h"
 
@@ -477,6 +484,81 @@ namespace GSMem
         }
     }
 
+    namespace
+    {
+        // One whole block of a 16- or 32-bit format with SSE. Inside a block a
+        // column is two rows of pixels stored as one 64-byte run:
+        //   CT16 (16x2 per column): words x0 x8 x1 x9 of row 0, the same of row 1,
+        //        then x2 x10 x3 x11 of each row, ... - unpack_epi16 of each row's
+        //        two halves, then unpack_epi64 across the rows;
+        //   CT32 (8x2 per column): pixels 0-1 of row 0, 0-1 of row 1, 2-3 of row 0,
+        //        ... - unpack_epi64 across the rows.
+        // Checked once against the table-driven layout (blockWritersMatchLayout)
+        // before use; the table loop stays the fallback.
+        void WriteBlock16Sse(u8* dst, const u8* src, u32 srcRowBytes)
+        {
+            for (u32 column = 0; column < 4u; ++column)
+            {
+                const u8* r0 = src + (column * 2u) * srcRowBytes;
+                const u8* r1 = r0 + srcRowBytes;
+                const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r0));
+                const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r0 + 16));
+                const __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r1));
+                const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r1 + 16));
+                const __m128i lo0 = _mm_unpacklo_epi16(a0, b0), lo1 = _mm_unpacklo_epi16(a1, b1);
+                const __m128i hi0 = _mm_unpackhi_epi16(a0, b0), hi1 = _mm_unpackhi_epi16(a1, b1);
+                __m128i* out = reinterpret_cast<__m128i*>(dst + column * 64u);
+                _mm_storeu_si128(out + 0, _mm_unpacklo_epi64(lo0, lo1));
+                _mm_storeu_si128(out + 1, _mm_unpackhi_epi64(lo0, lo1));
+                _mm_storeu_si128(out + 2, _mm_unpacklo_epi64(hi0, hi1));
+                _mm_storeu_si128(out + 3, _mm_unpackhi_epi64(hi0, hi1));
+            }
+        }
+
+        void WriteBlock32Sse(u8* dst, const u8* src, u32 srcRowBytes)
+        {
+            for (u32 column = 0; column < 4u; ++column)
+            {
+                const u8* r0 = src + (column * 2u) * srcRowBytes;
+                const u8* r1 = r0 + srcRowBytes;
+                const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r0));
+                const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r0 + 16));
+                const __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r1));
+                const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r1 + 16));
+                __m128i* out = reinterpret_cast<__m128i*>(dst + column * 64u);
+                _mm_storeu_si128(out + 0, _mm_unpacklo_epi64(a0, a1));
+                _mm_storeu_si128(out + 1, _mm_unpackhi_epi64(a0, a1));
+                _mm_storeu_si128(out + 2, _mm_unpacklo_epi64(b0, b1));
+                _mm_storeu_si128(out + 3, _mm_unpackhi_epi64(b0, b1));
+            }
+        }
+
+        // The SSE writer must put every pixel where the layout table does.
+        bool BlockWriterMatchesLayout(const BlockLayout& layout, void (*writer)(u8*, const u8*, u32))
+        {
+            const u32 rowBytes = layout.bw * layout.bytesPerPixel;
+            u8 src[256], viaTable[256], viaWriter[256];
+            for (u32 i = 0; i < 256u; ++i)
+                src[i] = static_cast<u8>(i * 7u + 3u);
+            for (u32 i = 0; i < layout.bw * layout.bh; ++i)
+                std::memcpy(viaTable + layout.offset[i], src + i * layout.bytesPerPixel, layout.bytesPerPixel);
+            writer(viaWriter, src, rowBytes);
+            return std::memcmp(viaTable, viaWriter, 256u) == 0;
+        }
+
+        template <u32 BytesPerPixel>
+        void WriteBlocksSse(void (*writer)(u8*, const u8*, u32), const BlockLayout& layout, u32 psm, u8* data, u32 bp,
+                            u32 bw, u32 x0, u32 y0, u32 w, u32 h, const u8* src, u32 srcRowBytes)
+        {
+            for (u32 by = 0; by < h; by += layout.bh)
+                for (u32 bx = 0; bx < w; bx += layout.bw)
+                {
+                    const u32 base = PixelByteAddress(psm, bp, bw, x0 + bx, y0 + by) & ~255u;
+                    writer(&data[base & (MEMORY_SIZE - 1u)], src + by * srcRowBytes + bx * BytesPerPixel, srcRowBytes);
+                }
+        }
+    }
+
     bool WriteBlocks(u32 psm, u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, const u8* src, u32 srcRowBytes)
     {
         static const BlockLayout c32 = BuildBlockLayout(C32, 8u, 8u, 4u);
@@ -495,6 +577,18 @@ namespace GSMem
         if (w == 0u || h == 0u || (x % layout->bw) != 0u || (y % layout->bh) != 0u || (w % layout->bw) != 0u ||
             (h % layout->bh) != 0u)
             return false;
+        static const bool sse16 = BlockWriterMatchesLayout(c16, WriteBlock16Sse) && BlockWriterMatchesLayout(c16s, WriteBlock16Sse);
+        static const bool sse32 = BlockWriterMatchesLayout(c32, WriteBlock32Sse);
+        if (layout->bytesPerPixel == 2u && sse16)
+        {
+            WriteBlocksSse<2u>(WriteBlock16Sse, *layout, psm, data, bp, bw, x, y, w, h, src, srcRowBytes);
+            return true;
+        }
+        if (layout->bytesPerPixel == 4u && sse32)
+        {
+            WriteBlocksSse<4u>(WriteBlock32Sse, *layout, psm, data, bp, bw, x, y, w, h, src, srcRowBytes);
+            return true;
+        }
         switch (layout->bytesPerPixel)
         {
         case 4u: WriteBlocksT<4u>(*layout, psm, data, bp, bw, x, y, w, h, src, srcRowBytes); break;

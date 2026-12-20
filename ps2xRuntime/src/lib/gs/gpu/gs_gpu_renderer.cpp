@@ -69,6 +69,19 @@ std::atomic<float> g_gsModernBlurStrength{0.0f};
 // Draw calls issued to GL. One per state-change flush, so this is the number
 // the GPU driver's own threads have to process each frame.
 std::atomic<uint64_t> g_gsGpuDraws{0};
+namespace
+{
+    // The statistics above are written by the render thread and only read by
+    // the perf log: a plain load and store, no locked add. A locked add is a
+    // full fence, and right after a GL call it waits for the driver's
+    // command-buffer stores to drain (~800 cycles per draw measured on Mesa).
+    // With the opt-in geometry worker a second renderer may count too; a lost
+    // update there only skews a statistic.
+    inline void gpuStat(std::atomic<uint64_t> &counter, uint64_t amount = 1u)
+    {
+        counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
+    }
+}
 // GL state calls the cache skipped. Driver-independent: fewer calls is fewer
 // calls, so this is the number to measure locally - the fps effect is only
 // visible on the owner's driver.
@@ -1282,7 +1295,7 @@ void main()
         if (slot.valid != 0u && slot.count == count && slot.kind == kind &&
             std::memcmp(slot.bits, bits, count * sizeof(uint32_t)) == 0)
         {
-            ++g_gsGpuUniformSkips;
+            gpuStat(g_gsGpuUniformSkips);
             return;
         }
         slot.valid = 1u;
@@ -1600,8 +1613,8 @@ void main()
         if (s_loadTrace != nullptr && std::strtoull(s_loadTrace, nullptr, 10) == m_presentIndex)
             std::fprintf(stderr, "[gs:load] block=0x%x bw=%u psm=0x%x depth=%d y0=%u rows=%u of %u reason=%s\n", target.block,
                          target.bw, target.psm, target.depth ? 1 : 0, y0, rows, target.usedRows, m_syncReason);
-        g_gsGpuLoads.fetch_add(1u, std::memory_order_relaxed);
-        g_gsGpuLoadRows.fetch_add(rows, std::memory_order_relaxed);
+        gpuStat(g_gsGpuLoads, 1u);
+        gpuStat(g_gsGpuLoadRows, rows);
         GL &gl = m_context.gl;
         Program &program = target.depth ? m_loadDepth : m_loadColor;
         useProgram(program.id);
@@ -1668,12 +1681,12 @@ void main()
         static const bool s_texBarrier = std::getenv("PS2X_GS_TEXBARRIER") != nullptr;
         if (s_texBarrier)
         {
-            g_gsGpuBarriers.fetch_add(1u, std::memory_order_relaxed);
+            gpuStat(g_gsGpuBarriers, 1u);
             m_context.gl.glTextureBarrier();
         }
         else
         {
-            g_gsGpuMemBarriers.fetch_add(1u, std::memory_order_relaxed);
+            gpuStat(g_gsGpuMemBarriers, 1u);
             m_context.gl.glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
         }
     }
@@ -1704,7 +1717,7 @@ void main()
         // Ordering the resolves' VRAM writes against the read that follows.
         // Only GL_SHADER_STORAGE_BARRIER_BIT is needed: GL_BUFFER_UPDATE_BARRIER_BIT
         // is about glBufferSubData-style updates, not shader storage writes.
-        g_gsGpuMemBarriers.fetch_add(1u, std::memory_order_relaxed);
+        gpuStat(g_gsGpuMemBarriers, 1u);
         m_context.gl.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     }
 
@@ -1730,16 +1743,15 @@ void main()
                 std::fprintf(stderr, "[gs:resolve] block=0x%x bw=%u psm=0x%x depth=%d y=%u..%u reason=%s\n", target.block,
                              target.bw, target.psm, target.depth ? 1 : 0, target.dirtyY0, target.dirtyY1, m_syncReason);
         }
-        g_gsGpuResolveRows.fetch_add(std::min(target.dirtyY1, target.height - 1u) - target.dirtyY0 + 1u,
-                                     std::memory_order_relaxed);
+        gpuStat(g_gsGpuResolveRows, std::min(target.dirtyY1, target.height - 1u) - target.dirtyY0 + 1u);
         ++m_statResolveReasons[m_syncReason];
-        g_gsGpuResolves.fetch_add(1u, std::memory_order_relaxed);
+        gpuStat(g_gsGpuResolves, 1u);
         if (m_syncReason == "alias")
-            g_gsGpuSyncAlias.fetch_add(1u, std::memory_order_relaxed);
+            gpuStat(g_gsGpuSyncAlias, 1u);
         else if (m_syncReason == "texture")
-            g_gsGpuSyncTexture.fetch_add(1u, std::memory_order_relaxed);
+            gpuStat(g_gsGpuSyncTexture, 1u);
         else if (m_syncReason == "stale")
-            g_gsGpuSyncStale.fetch_add(1u, std::memory_order_relaxed);
+            gpuStat(g_gsGpuSyncStale, 1u);
         GL &gl = m_context.gl;
         resolveBarrierBegin();
         const uint32_t y0 = target.dirtyY0;
@@ -2205,7 +2217,7 @@ void main()
             else
             {
                 ++m_glStateSkips;
-                ++g_gsGpuStateSkips;
+                gpuStat(g_gsGpuStateSkips);
             }
         }
         else
@@ -2239,7 +2251,7 @@ void main()
         if (readsTarget)
         {
             gl.glBindTextureUnit(1, color.texture);
-            g_gsGpuBarriers.fetch_add(1u, std::memory_order_relaxed);
+            gpuStat(g_gsGpuBarriers, 1u);
             gl.glTextureBarrier();
         }
 
@@ -2733,8 +2745,8 @@ void main()
         }
         m_framebufferWriteSinceBarrier = true;
         ++m_statDraws;
-        g_gsGpuDraws.fetch_add(1u, std::memory_order_relaxed);
-        g_gsGpuDrawRows.fetch_add(static_cast<uint64_t>(std::max(0, m_batchY1 - m_batchY0 + 1)), std::memory_order_relaxed);
+        gpuStat(g_gsGpuDraws, 1u);
+        gpuStat(g_gsGpuDrawRows, static_cast<uint64_t>(std::max(0, m_batchY1 - m_batchY0 + 1)));
         g_gsGpuTargets.store(static_cast<uint64_t>(m_targets.size()), std::memory_order_relaxed);
 
         // The targets now hold data VRAM lacks in the drawn rows.
@@ -3115,7 +3127,7 @@ void main()
         m_syncReason = "readback";
         resolveRange(0u, kLocalMemoryBytes);
         ++m_statReadbacks;
-        g_gsGpuReadbacks.fetch_add(1u, std::memory_order_relaxed);
+        gpuStat(g_gsGpuReadbacks, 1u);
         ScopeTimer timer{m_timeReadback};
         GL &gl = m_context.gl;
         gl.glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
@@ -3285,7 +3297,9 @@ void main()
         if (!s_computeOnly && replacementsActive() && cpuVramCurrent(begin, end))
         {
             const auto &table = m_cpu->clutTable(); // LoadClutUnlocked has just written it
-            for (uint32_t i = 0; i < 512u; ++i)
+            // m_clutUntrusted counts the untrusted entries: nearly always 0, and
+            // then there is nothing to mark (this sweep ran for every palette).
+            for (uint32_t i = 0; m_clutUntrusted != 0u && i < 512u; ++i)
                 if (written[i] && !m_clutEntryTrusted[i])
                 {
                     m_clutEntryTrusted[i] = 1u;
@@ -3884,6 +3898,15 @@ void main()
         }
         m_textureHashes.clear();
         m_clutHashKey = ~0ull;
+        m_replBits.clear();
+        if (m_replIndex)
+        {
+            m_replBits.reserve(m_replIndex->files.size());
+            for (const auto &file : m_replIndex->files)
+                m_replBits.push_back(file.first.bits);
+            std::sort(m_replBits.begin(), m_replBits.end());
+            m_replBits.erase(std::unique(m_replBits.begin(), m_replBits.end()), m_replBits.end());
+        }
         if (!replacementsActive())
         {
             stopReplacementWorker();
@@ -4230,6 +4253,11 @@ void main()
         return false;
     }
 
+    bool Renderer::replacementBitsPossible(uint32_t bits) const
+    {
+        return std::binary_search(m_replBits.begin(), m_replBits.end(), bits);
+    }
+
     GLuint Renderer::replacementTexture(const GSDrawState &state)
     {
         const Ps2SamplerPhase samplerPhase{"replacement"};
@@ -4268,6 +4296,20 @@ void main()
         if ((ctx.clamp & 3u) >= 2u || ((ctx.clamp >> 2) & 3u) >= 2u)
             return 0; // region clamp / repeat: not supported by replacements
         ++m_statReplDraws;
+        const bool texa = !palettized && psm != PSM_CT32;
+        const uint32_t bits = gsrepl::makeBits(psm, tex0.tw, tex0.th, texa ? state.texa.ta0 : 0u,
+                                               texa ? state.texa.aem : 0u, texa ? state.texa.ta1 : 0u);
+        // No replacement file has this format/size/TEXA: no hash can match, so
+        // skip hashing the texture and its palette (nearly every draw: the
+        // prompt art is a handful of textures). Dumping, capturing and miss
+        // logging still see every key.
+        static const bool s_everyKey = (std::getenv("PS2X_TEXREPL_DUMP") != nullptr && *std::getenv("PS2X_TEXREPL_DUMP")) ||
+                                       std::getenv("PS2X_TEXREPL_LOG_MISSES") != nullptr;
+        if (!s_everyKey && !replacementBitsPossible(bits) && !g_captureWanted.load(std::memory_order_acquire))
+        {
+            ++m_statReplMisses;
+            return 0;
+        }
         uint32_t begin = 0, end = 0;
         bufferRange(tex0.tbp0, tex0.tbw, 1u << std::min<uint32_t>(tex0.th, 10u), static_cast<uint8_t>(psm), begin, end);
         if (begin >= end)
@@ -4279,7 +4321,6 @@ void main()
                 return 0; // drawn by the GPU (render-to-texture): never a replacement
             generation += m_pageGeneration[page];
         }
-        const bool texa = !palettized && psm != PSM_CT32;
         const uint64_t texKey = uint64_t(tex0.tbp0) | uint64_t(tex0.tbw) << 14 | uint64_t(psm) << 20 | uint64_t(tex0.tw) << 26 |
                                 uint64_t(tex0.th) << 30 |
                                 (texa ? (uint64_t(state.texa.ta0) << 34 | uint64_t(state.texa.aem) << 42 | uint64_t(state.texa.ta1) << 43) : 0u);
@@ -4301,8 +4342,7 @@ void main()
         }
         else
             key.clutHash = 0u;
-        key.bits = gsrepl::makeBits(psm, tex0.tw, tex0.th, texa ? state.texa.ta0 : 0u, texa ? state.texa.aem : 0u,
-                                    texa ? state.texa.ta1 : 0u);
+        key.bits = bits;
         // Read once: getenv per draw takes the C runtime's environment lock on
         // Windows and was a visible share of the render thread there.
         static const char *s_dumpDir = std::getenv("PS2X_TEXREPL_DUMP");
