@@ -157,6 +157,8 @@ public:
         std::set<uint32_t> entries = jumpEntries;
         clearPending();
         m_markVars.clear();
+        m_hoist.clear();
+        m_hoistVars.clear();
         for (uint32_t pc : m_normal)
         {
             const Decoded d = decode(pc);
@@ -286,6 +288,17 @@ public:
                 decl += "    uint64_t " + name + " = 0;\n";
             if (!decl.empty())
                 decl = "    // Write cycles of deferred ready marks (see flushPending in vu1_recomp).\n" + decl;
+            if (!m_hoistVars.empty())
+                decl += "    // Loop-invariant VF reads, normalised at steady-copy entry (hoistInvariantReads).\n";
+            for (const auto &var : m_hoistVars)
+                decl += "    " + var + ";\n";
+            for (size_t at = out.find("/*PS2X_HOIST_"); at != std::string::npos; at = out.find("/*PS2X_HOIST_", at))
+            {
+                const size_t end = out.find("*/", at) + 2;
+                const uint32_t head = static_cast<uint32_t>(std::strtoul(out.c_str() + at + 13, nullptr, 10));
+                const auto it = m_hoist.find(head);
+                out.replace(at, end - at, it != m_hoist.end() ? it->second : std::string());
+            }
             const size_t at = out.find("/*PS2X_MARKVARS*/");
             if (at != std::string::npos)
                 out.replace(at, 17, decl);
@@ -988,10 +1001,11 @@ private:
     // The steady copy of the loop [head, back], emitted after the original's
     // closing branch. One budget check per iteration, at its head (the original
     // relies on its stall checks, which this copy may no longer have).
-    void emitSteadyCopy(std::ostringstream &o, uint32_t head, uint32_t back, const std::map<uint32_t, Rel> &labelState)
+    void emitSteadyCopy(std::ostringstream &out, uint32_t head, uint32_t back, const std::map<uint32_t, Rel> &labelState)
     {
         const bool savedSuppress = m_suppressBudget;
         const uint32_t savedNext = m_blockNext;
+        std::ostringstream o; // the copy, before hoistInvariantReads
         m_version = true;
         for (uint32_t pc = head; pc <= back; pc += 8u)
         {
@@ -1008,6 +1022,85 @@ private:
         m_version = false;
         m_suppressBudget = savedSuppress;
         m_blockNext = savedNext;
+        std::string text = o.str();
+        m_hoist[head] = hoistInvariantReads(text, head, back);
+        out << text;
+    }
+    // A VF register the steady copy reads but never writes holds the same value
+    // through every iteration, so its normalisation (N4, or N of a broadcast
+    // lane) is done once, where the original copy's back edge enters the steady
+    // copy, into a function local.
+    // Nothing else writes VF while the copy runs: no interpreter fallback in it
+    // (execLower/execUpper) and, checked at entry, no interpreter-queued VF write
+    // pending (commit would apply it mid-loop) - otherwise it leaves at the head.
+    // Off with VU1_RECOMP_NO_LOOP_HOIST=1.
+    std::map<uint32_t, std::string> m_hoist;    // steady copy head -> entry code
+    std::vector<std::string> m_hoistVars;       // declarations of the hoisted reads' locals
+    static bool hoistLoops()
+    {
+        static const bool s_on = std::getenv("VU1_RECOMP_NO_LOOP_HOIST") == nullptr;
+        return s_on;
+    }
+    std::string hoistInvariantReads(std::string &text, uint32_t head, uint32_t back)
+    {
+        if (!hoistLoops() || text.find("execLower") != std::string::npos ||
+            text.find("execUpper") != std::string::npos)
+            return {};
+        bool written[32] = {};
+        written[0] = true; // constant, normal already
+        for (uint32_t pc = head; pc <= back + 8u; pc += 8u)
+        {
+            const Decoded d = decode(pc);
+            written[d.upperUsage.vfWrite.reg & 31u] = true;
+            written[d.lowerUsage.vfWrite.reg & 31u] = true;
+        }
+        // Any other reference that is not a read (load4, or a lane read) counts too.
+        for (size_t at = text.find("S.vf["); at != std::string::npos; at = text.find("S.vf[", at + 5))
+        {
+            const uint32_t reg = static_cast<uint32_t>(std::strtoul(text.c_str() + at + 5, nullptr, 10)) & 31u;
+            const bool load = at >= 9 && text.compare(at - 9, 9, "J::load4(") == 0;
+            size_t end = text.find(']', at) + 1;
+            bool read = load;
+            if (!load && end < text.size() && text[end] == '[')
+            {
+                end = text.find(']', end) + 1;
+                while (end < text.size() && text[end] == ' ')
+                    ++end;
+                read = !(end < text.size() && text[end] == '=' && (end + 1 >= text.size() || text[end + 1] != '='));
+            }
+            if (!read)
+                written[reg] = true;
+        }
+        std::string entry;
+        for (uint32_t reg = 1; reg < 32u; ++reg)
+        {
+            if (written[reg])
+                continue;
+            const std::string use = "J::N4(J::load4(S.vf[" + std::to_string(reg) + "]))";
+            if (text.find(use) == std::string::npos)
+                continue;
+            const std::string var = "hv" + std::to_string(head) + "_" + std::to_string(reg);
+            for (size_t at = text.find(use); at != std::string::npos; at = text.find(use, at + var.size()))
+                text.replace(at, use.size(), var);
+            m_hoistVars.push_back("__m128 " + var + " = _mm_setzero_ps()");
+            entry += var + " = " + use + "; ";
+        }
+        // Broadcast operands of the same registers: one normalised lane each.
+        for (uint32_t reg = 1; reg < 32u; ++reg)
+            for (uint32_t c = 0; c < 4u && !written[reg]; ++c)
+            {
+                const std::string use = "J::N(S.vf[" + std::to_string(reg) + "][" + std::to_string(c) + "])";
+                if (text.find(use) == std::string::npos)
+                    continue;
+                const std::string var = "hs" + std::to_string(head) + "_" + std::to_string(reg) + "_" + std::to_string(c);
+                for (size_t at = text.find(use); at != std::string::npos; at = text.find(use, at + var.size()))
+                    text.replace(at, use.size(), var);
+                m_hoistVars.push_back("float " + var + " = 0.0f");
+                entry += var + " = " + use + "; ";
+            }
+        if (entry.empty())
+            return {};
+        return "if (!J::vfQueueIdle(vu)) return J::leaveAt(vu, cyc, " + std::to_string(head) + "u); " + entry;
     }
 
     uint32_t m_regionStart = 0, m_regionEnd = 0;
@@ -1115,7 +1208,11 @@ private:
                     if (op != 0x20u && op != 0x21u)
                         successors->emplace_back(nextPc(next), h);
                 }
-                const std::string toDest = backEdge ? goSteady(pc, dest) : go(pc, dest);
+                std::string toDest = backEdge ? goSteady(pc, dest) : go(pc, dest);
+                // Entering a steady copy from the original: the copy's hoisted reads
+                // (emitSteadyCopy) are taken here.
+                if (backEdge && !m_version)
+                    toDest = "{ /*PS2X_HOIST_" + std::to_string(dest) + "*/ " + toDest + " }";
                 if (op == 0x20u || op == 0x21u)
                     o << "    " << toDest << "\n";
                 else

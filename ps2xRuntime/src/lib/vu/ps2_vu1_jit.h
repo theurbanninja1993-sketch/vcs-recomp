@@ -444,6 +444,10 @@ struct VU1Jit
         return value;
     }
     __attribute__((always_inline)) static inline void clearBranchBackup(V &vu) { vu.m_viBranchBackupValid = false; }
+    // No interpreter-queued VF write is pending (queueVfWrite; commit would
+    // apply it later). A loop's steady copy relies on this when it normalises
+    // the VF registers it only reads once, at entry (vu1_recomp emitSteadyCopy).
+    __attribute__((always_inline)) static inline bool vfQueueIdle(const V &vu) { return vu.m_vfMask == 0u; }
     template <uint8_t reg>
     __attribute__((always_inline)) static inline void recordBranchBackup(V &vu, int32_t oldValue)
     {
