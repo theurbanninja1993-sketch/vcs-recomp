@@ -1,3 +1,4 @@
+#include <bit>
 #include <atomic>
 #include "runtime/gs/gs_frontend.h"
 extern int g_gifCurrentPath;
@@ -274,6 +275,11 @@ namespace gsgpu
         // texture hash read. Decides which formats an optimization helps.
         uint64_t g_texreplMirrorBytes[64] = {};
         uint64_t g_texreplHashBytes[64] = {};
+        // Mirrored uploads that arrived as the whole image in one piece, and the
+        // pieces of images that did not (those take the per-pixel mirror path),
+        // with the partial bytes per format.
+        uint64_t g_texreplMirrorWhole = 0, g_texreplMirrorPieces = 0;
+        uint64_t g_texreplPartialBytes[64] = {};
 
         constexpr uint32_t kLocalMemoryBytes = 4u * 1024u * 1024u;
         constexpr uint32_t kPageBytes = 8192u;
@@ -3668,6 +3674,13 @@ void main()
             ScopeTimer timer{g_texreplMirrorSecs};
             m_cpu->UploadImage(data, sizeBytes);
             g_texreplMirrorBytes[m_transfer.bitbltbuf.dpsm & 0x3Fu] += streamBytes;
+            if (m_transferState.copiedPixels == 0u && pixels == m_transferState.totalPixels)
+                ++g_texreplMirrorWhole;
+            else
+            {
+                ++g_texreplMirrorPieces;
+                g_texreplPartialBytes[m_transfer.bitbltbuf.dpsm & 0x3Fu] += streamBytes;
+            }
         }
         // From the CPU copy when it is current over the whole destination: a plain
         // buffer update instead of a compute dispatch (see loadClut).
@@ -3686,8 +3699,17 @@ void main()
             const uint32_t tightBegin = std::max<uint32_t>(
                 begin, static_cast<uint32_t>(std::min<uint64_t>(rowsBegin, end)) & ~(kPageBytes - 1u));
             const uint32_t lastPage = std::min<uint32_t>((end - 1u) / kPageBytes, 511u);
-            for (uint32_t page = tightBegin / kPageBytes; page <= lastPage; ++page)
-                m_pendingUploadPages[page >> 6] |= uint64_t{1} << (page & 63u);
+            if (wholeImage)
+            {
+                // Only the blocks the image wrote (m_uploadBlocks lists them).
+                for (const uint32_t block : m_uploadBlocks)
+                    markPendingBlock(block);
+            }
+            else
+            {
+                for (uint32_t block = tightBegin / 256u; block < (lastPage + 1u) * 32u; ++block)
+                    markPendingBlock(block);
+            }
             m_pendingUpload = true;
         }
         else
@@ -3746,21 +3768,41 @@ void main()
             return;
         m_pendingUpload = false;
         bufferUpdateBarrier(m_vramShaderWriteSinceUpdate);
-        for (uint32_t page = 0; page < 512u;)
+        // One update per run of consecutive written blocks.
+        uint32_t runBegin = 0u, runEnd = 0u; // blocks [runBegin, runEnd)
+        auto send = [&]()
         {
-            if ((m_pendingUploadPages[page >> 6] & (uint64_t{1} << (page & 63u))) == 0u)
+            if (runEnd != runBegin)
+                m_context.gl.glNamedBufferSubData(m_vramBuffer, runBegin * 256u, (runEnd - runBegin) * 256u,
+                                                  m_vram + runBegin * 256u);
+        };
+        for (uint32_t group = 0; group < 4u; ++group)
+        {
+            uint64_t words = m_pendingBlockWords[group];
+            m_pendingBlockWords[group] = 0u;
+            while (words != 0u)
             {
-                ++page;
-                continue;
+                const uint32_t wordIndex = group * 64u + static_cast<uint32_t>(std::countr_zero(words));
+                words &= words - 1u;
+                uint64_t bits = m_pendingBlocks[wordIndex];
+                m_pendingBlocks[wordIndex] = 0u;
+                while (bits != 0u)
+                {
+                    const uint32_t first = static_cast<uint32_t>(std::countr_zero(bits));
+                    const uint64_t shifted = bits >> first;
+                    const uint32_t length = static_cast<uint32_t>(std::countr_one(shifted));
+                    const uint32_t begin = wordIndex * 64u + first;
+                    if (begin != runEnd)
+                    {
+                        send();
+                        runBegin = begin;
+                    }
+                    runEnd = begin + length;
+                    bits = first + length >= 64u ? 0u : bits & ~((uint64_t{1} << (first + length)) - 1u);
+                }
             }
-            uint32_t last = page;
-            while (last < 512u && (m_pendingUploadPages[last >> 6] & (uint64_t{1} << (last & 63u))) != 0u)
-                ++last;
-            m_context.gl.glNamedBufferSubData(m_vramBuffer, page * kPageBytes, (last - page) * kPageBytes,
-                                              m_vram + page * kPageBytes);
-            page = last;
         }
-        std::fill(std::begin(m_pendingUploadPages), std::end(m_pendingUploadPages), uint64_t{0});
+        send();
     }
 
     bool Renderer::cpuVramCurrent(uint32_t beginByte, uint32_t endByte) const
@@ -4468,10 +4510,12 @@ void main()
                   << " hashMs=" << static_cast<int>(g_texreplHashSecs * 1000.0)
                   << " repeatUploads=" << m_statRepeatUploads << " clutLoads=" << m_statClutLoads
                   << " clutSkips=" << m_statClutSkips << " clutPoolHits=" << m_statClutPoolHits;
-        for (int pass = 0; pass < 2; ++pass)
+        std::cerr << " mirrorWhole=" << g_texreplMirrorWhole << " mirrorPieces=" << g_texreplMirrorPieces;
+        g_texreplMirrorWhole = g_texreplMirrorPieces = 0;
+        for (int pass = 0; pass < 3; ++pass)
         {
-            uint64_t *bytes = pass == 0 ? g_texreplMirrorBytes : g_texreplHashBytes;
-            std::cerr << (pass == 0 ? " mirrorTop=" : " hashTop=");
+            uint64_t *bytes = pass == 0 ? g_texreplMirrorBytes : pass == 1 ? g_texreplHashBytes : g_texreplPartialBytes;
+            std::cerr << (pass == 0 ? " mirrorTop=" : pass == 1 ? " hashTop=" : " partialTop=");
             for (int n = 0; n < 3; ++n)
             {
                 int best = -1;
@@ -4487,6 +4531,7 @@ void main()
         }
         std::memset(g_texreplMirrorBytes, 0, sizeof(g_texreplMirrorBytes));
         std::memset(g_texreplHashBytes, 0, sizeof(g_texreplHashBytes));
+        std::memset(g_texreplPartialBytes, 0, sizeof(g_texreplPartialBytes));
         g_texreplMirrorSecs = 0.0;
         g_texreplHashSecs = 0.0;
         std::cerr << std::endl;

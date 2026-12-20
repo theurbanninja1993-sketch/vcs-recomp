@@ -1028,7 +1028,19 @@ namespace gsgpu
         bool dirtyTargetOverlaps(uint32_t beginByte, uint32_t endByte);
         uint64_t maxBlockWriteSeq(const std::vector<uint32_t> &blocks) const;
         void stampBlocks(const std::vector<uint32_t> &blocks);
-        uint64_t m_pendingUploadPages[8] = {};
+        // Blocks (256 bytes) written into the CPU copy and not yet sent to the
+        // GPU copy, one bit each, with a summary bit per non-zero word. Exactly
+        // the written blocks are sent: whole 8 KB pages were ~11 MB a frame in
+        // LCS (16x16 textures, 8x2 palettes) and overwrote GPU-written blocks
+        // that shared the page with stale CPU bytes.
+        uint64_t m_pendingBlocks[256] = {};
+        uint64_t m_pendingBlockWords[4] = {};
+        void markPendingBlock(uint32_t block)
+        {
+            block &= 16383u;
+            m_pendingBlocks[block >> 6] |= uint64_t{1} << (block & 63u);
+            m_pendingBlockWords[block >> 12] |= uint64_t{1} << ((block >> 6) & 63u);
+        }
         bool m_pendingUpload = false;
         void flushPendingUpload();
         void vramBarrierBeforeRead();

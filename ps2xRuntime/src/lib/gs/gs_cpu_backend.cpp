@@ -1710,6 +1710,31 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
             return;
         }
     }
+    // Any other whole image of those formats or T4 (small textures, 8x2
+    // palettes, partial blocks) goes block by block with fixed in-block
+    // offsets: LCS sends thousands of 16x16 / 8x8 T4 and 8x2 CT32 images a
+    // frame, and the per-pixel path below walked page/block/column for each pixel.
+    if (writes && m_transferState.copiedPixels == 0u)
+    {
+        uint32_t bits = 0u;
+        switch (dpsm & 0x3Fu)
+        {
+        case GS_PSM_CT32: bits = 32u; break;
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S: bits = 16u; break;
+        case GS_PSM_T8: bits = 8u; break;
+        case GS_PSM_T4: bits = 4u; break;
+        default: break;
+        }
+        if (bits != 0u && sizeBytes >= (static_cast<uint64_t>(total) * bits + 7u) / 8u &&
+            GSMem::WriteRect(dpsm, m_vram, dbp, dbw, dsax, m_transfer.trxpos.dsay, rrw, rrh, data))
+        {
+            m_transferState.copiedPixels = total;
+            m_transferState.direction = 3u;
+            m_transferState.totalPixels = 0u;
+            return;
+        }
+    }
     // Row-wise: x/y advance incrementally (no divide per pixel) and the
     // format's writer is looked up once - this runs for every texture upload
     // while a texture pack is active (the CPU copy that textures are hashed from).

@@ -1,5 +1,9 @@
 #include <mutex>
 #include <array>
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <vector>
 #if defined(_MSC_VER)
 #include <intrin.h>
 #elif defined(USE_SSE2NEON)
@@ -559,21 +563,163 @@ namespace GSMem
         }
     }
 
+    namespace
+    {
+        const BlockLayout* BlockLayoutFor(u32 psm)
+        {
+            static const BlockLayout c32 = BuildBlockLayout(C32, 8u, 8u, 4u);
+            static const BlockLayout c16 = BuildBlockLayout(C16, 16u, 8u, 2u);
+            static const BlockLayout c16s = BuildBlockLayout(C16S, 16u, 8u, 2u);
+            static const BlockLayout p8 = BuildBlockLayout(P8, 16u, 16u, 1u);
+            switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
+            {
+            case C32: return &c32;
+            case C16: return &c16;
+            case C16S: return &c16s;
+            case P8: return &p8;
+            default: return nullptr;
+            }
+        }
+
+        // Any rectangle, block by block: the block's base address once, then each
+        // pixel at its fixed in-block offset (partial blocks keep the bytes the
+        // rectangle does not cover).
+        template <u32 BytesPerPixel>
+        void WriteRectT(const BlockLayout& layout, u32 psm, u8* data, u32 bp, u32 bw, u32 x0, u32 y0, u32 w, u32 h,
+                        const u8* src)
+        {
+            const u32 rowBytes = w * BytesPerPixel;
+            const u32 x1 = x0 + w, y1 = y0 + h;
+            for (u32 by = y0 - y0 % layout.bh; by < y1; by += layout.bh)
+            {
+                const u32 ys = std::max(by, y0), ye = std::min(by + layout.bh, y1);
+                for (u32 bx = x0 - x0 % layout.bw; bx < x1; bx += layout.bw)
+                {
+                    const u32 xs = std::max(bx, x0), xe = std::min(bx + layout.bw, x1);
+                    u8* block = &data[(PixelByteAddress(psm, bp, bw, bx, by) & ~255u) & (MEMORY_SIZE - 1u)];
+                    for (u32 y = ys; y < ye; ++y)
+                    {
+                        const u8* row = src + (y - y0) * rowBytes + (xs - x0) * BytesPerPixel;
+                        const u8* offset = layout.offset + (y - by) * layout.bw - bx;
+                        for (u32 x = xs; x < xe; ++x, row += BytesPerPixel)
+                            std::memcpy(block + offset[x], row, BytesPerPixel);
+                    }
+                }
+            }
+        }
+
+        // 4-bit: the source is a row-major nibble stream (pixel n in byte n / 2,
+        // low nibble first); ColumnTable4 gives each pixel's nibble in its block.
+        void WriteRectP4(u8* data, u32 bp, u32 bw, u32 x0, u32 y0, u32 w, u32 h, const u8* src)
+        {
+            const u32 x1 = x0 + w, y1 = y0 + h;
+            for (u32 by = y0 & ~15u; by < y1; by += 16u)
+            {
+                const u32 ys = std::max(by, y0), ye = std::min(by + 16u, y1);
+                for (u32 bx = x0 & ~31u; bx < x1; bx += 32u)
+                {
+                    const u32 xs = std::max(bx, x0), xe = std::min(bx + 32u, x1);
+                    u8* block = &data[(PixelByteAddress(static_cast<u32>(P4), bp, bw, bx, by) & ~255u) & (MEMORY_SIZE - 1u)];
+                    for (u32 y = ys; y < ye; ++y)
+                    {
+                        u32 n = (y - y0) * w + (xs - x0);
+                        const auto& columns = ColumnTable4[y - by];
+                        for (u32 x = xs; x < xe; ++x, ++n)
+                        {
+                            const u32 value = (src[n >> 1] >> ((n & 1u) << 2)) & 0xFu;
+                            const u32 nibble = columns[x - bx];
+                            u8& byte = block[nibble >> 1];
+                            const u32 shift = (nibble & 1u) << 2;
+                            byte = static_cast<u8>((byte & ~(0xFu << shift)) | (value << shift));
+                        }
+                    }
+                }
+            }
+        }
+
+        void WriteRectAny(u32 psm, u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, const u8* src)
+        {
+            if ((psm & 0x3Fu) == static_cast<u32>(P4))
+                return WriteRectP4(data, bp, bw, x, y, w, h, src);
+            const BlockLayout& layout = *BlockLayoutFor(psm);
+            switch (layout.bytesPerPixel)
+            {
+            case 4u: WriteRectT<4u>(layout, psm, data, bp, bw, x, y, w, h, src); break;
+            case 2u: WriteRectT<2u>(layout, psm, data, bp, bw, x, y, w, h, src); break;
+            default: WriteRectT<1u>(layout, psm, data, bp, bw, x, y, w, h, src); break;
+            }
+        }
+
+        // The rectangle writer must match the per-pixel writer (WriteRow) for
+        // every format it takes, partial blocks and odd 4-bit row lengths
+        // included. Checked once on two scratch copies of local memory.
+        bool RectWriterMatchesPixelWriter()
+        {
+            std::vector<u8> viaRect(MEMORY_SIZE), viaPixels(MEMORY_SIZE);
+            for (size_t i = 0; i < viaRect.size(); ++i)
+                viaRect[i] = viaPixels[i] = static_cast<u8>(i * 131u + 7u);
+            struct Case { PixelStorageMode format; u32 bp, bw, x, y, w, h; };
+            const Case cases[] = {{C32, 64u, 1u, 0u, 0u, 8u, 2u},    {C32, 96u, 2u, 3u, 5u, 13u, 11u},
+                                  {C16, 128u, 1u, 0u, 0u, 16u, 16u}, {C16S, 160u, 4u, 7u, 9u, 21u, 5u},
+                                  {P8, 192u, 1u, 0u, 0u, 8u, 8u},    {P8, 224u, 2u, 5u, 3u, 27u, 19u},
+                                  {P4, 256u, 1u, 0u, 0u, 16u, 16u},  {P4, 288u, 1u, 0u, 0u, 8u, 8u},
+                                  {P4, 320u, 2u, 11u, 6u, 37u, 21u}, {P4, 352u, 4u, 64u, 32u, 9u, 3u}};
+            for (const Case& c : cases)
+            {
+                const u32 psm = static_cast<u32>(c.format);
+                const u32 bits = psm == static_cast<u32>(P4) ? 4u : BlockLayoutFor(psm)->bytesPerPixel * 8u;
+                std::vector<u8> src((c.w * c.h * bits + 7u) / 8u);
+                for (size_t i = 0; i < src.size(); ++i)
+                    src[i] = static_cast<u8>(i * 37u + psm);
+                WriteRectAny(psm, viaRect.data(), c.bp, c.bw, c.x, c.y, c.w, c.h, src.data());
+                std::vector<u32> row(c.w);
+                for (u32 y = 0; y < c.h; ++y)
+                {
+                    for (u32 x = 0; x < c.w; ++x)
+                    {
+                        const u32 n = y * c.w + x;
+                        u32 value = 0u;
+                        if (bits == 4u)
+                            value = (src[n >> 1] >> ((n & 1u) << 2)) & 0xFu;
+                        else
+                            std::memcpy(&value, src.data() + n * (bits / 8u), bits / 8u);
+                        row[x] = value;
+                    }
+                    WriteRow(psm, viaPixels.data(), c.bp, c.bw, c.x, c.y + y, row.data(), c.w);
+                }
+            }
+            return viaRect == viaPixels;
+        }
+    }
+
+    bool WriteRect(u32 psm, u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, const u8* src)
+    {
+        const u32 format = psm & 0x3Fu;
+        if (format != static_cast<u32>(P4) && !BlockLayoutFor(format))
+            return false;
+        if (w == 0u || h == 0u || x + w > 2048u || y + h > 2048u)
+            return false;
+        static const bool matches = []()
+        {
+            const bool ok = RectWriterMatchesPixelWriter();
+            if (!ok)
+                std::fprintf(stderr, "[gs] rectangle writer differs from the per-pixel writer; not used\n");
+            return ok;
+        }();
+        if (!matches)
+            return false;
+        WriteRectAny(format, data, bp, bw, x, y, w, h, src);
+        return true;
+    }
+
     bool WriteBlocks(u32 psm, u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, const u8* src, u32 srcRowBytes)
     {
-        static const BlockLayout c32 = BuildBlockLayout(C32, 8u, 8u, 4u);
-        static const BlockLayout c16 = BuildBlockLayout(C16, 16u, 8u, 2u);
-        static const BlockLayout c16s = BuildBlockLayout(C16S, 16u, 8u, 2u);
-        static const BlockLayout p8 = BuildBlockLayout(P8, 16u, 16u, 1u);
-        const BlockLayout* layout = nullptr;
-        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
-        {
-        case C32: layout = &c32; break;
-        case C16: layout = &c16; break;
-        case C16S: layout = &c16s; break;
-        case P8: layout = &p8; break;
-        default: return false;
-        }
+        const BlockLayout* layout = BlockLayoutFor(psm);
+        if (!layout)
+            return false;
+        const BlockLayout& c16 = *BlockLayoutFor(static_cast<u32>(C16));
+        const BlockLayout& c16s = *BlockLayoutFor(static_cast<u32>(C16S));
+        const BlockLayout& c32 = *BlockLayoutFor(static_cast<u32>(C32));
         if (w == 0u || h == 0u || (x % layout->bw) != 0u || (y % layout->bh) != 0u || (w % layout->bw) != 0u ||
             (h % layout->bh) != 0u)
             return false;

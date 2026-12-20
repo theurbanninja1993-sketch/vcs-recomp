@@ -593,6 +593,14 @@ namespace GSMem
 	T4TileTables BuildT4TileTables(u32 srcRowBytes);
 	void WriteT4Tile(u8* data, u32 bp, u32 bw, u32 tileX, u32 tileY, const u8* src, const T4TileTables& tables);
 
+	// Writes a w x h image of any shape and position (no wrap past 2048) from a
+	// tightly packed row-major source (4-bit: a nibble stream, low nibble
+	// first), block by block with fixed in-block offsets - the mirror path for
+	// small textures and palettes that do not fill whole blocks. CT32, CT16,
+	// CT16S, T8 and T4 only; returns false (nothing written) for anything else
+	// or if the one-time check against the per-pixel writer failed.
+	bool WriteRect(u32 psm, u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, const u8* src);
+
 	// Writes a w x h image of whole GS blocks (x, y, w, h multiples of the
 	// format's block size) from row-major source data, block by block: each
 	// 256-byte block is assembled with a fixed in-block offset table and copied
