@@ -2047,9 +2047,9 @@ namespace
         // PS2X_PC_SAMPLE_GS=1: sample GS rasterizer worker 0 instead.
         if (!gpu && std::getenv("PS2X_PC_SAMPLE_GS") && g_ps2GsWorkerTid.load() != 0)
             event._sigev_un._tid = static_cast<pid_t>(g_ps2GsWorkerTid.load());
-        // PS2X_PC_SAMPLE_VIF1=1: the async VIF1/VU1 worker arms its own timer
-        // (ps2PcSampleCurrentThread) instead.
-        if (!gpu && std::getenv("PS2X_PC_SAMPLE_VIF1"))
+        // PS2X_PC_SAMPLE_VIF1=1 / PS2X_PC_SAMPLE_FE=1: the async VIF1/VU1 worker
+        // or the GS frontend arms its own timer (ps2PcSampleCurrentThread) instead.
+        if (!gpu && (std::getenv("PS2X_PC_SAMPLE_VIF1") || std::getenv("PS2X_PC_SAMPLE_FE")))
             return;
         timer_t timer{};
         if (timer_create(sampleClock, &event, &timer) != 0)
@@ -2068,10 +2068,11 @@ namespace
     void writePcSamples();
 }
 
-// Samples the calling thread's CPU time with the PS2X_PC_SAMPLE handler.
-void ps2PcSampleCurrentThread()
+// Samples the calling thread's CPU time with the PS2X_PC_SAMPLE handler, when
+// the thread's selector (PS2X_PC_SAMPLE_VIF1, PS2X_PC_SAMPLE_FE) is set.
+void ps2PcSampleCurrentThread(const char *selectorEnv)
 {
-    if (!std::getenv("PS2X_PC_SAMPLE") || !std::getenv("PS2X_PC_SAMPLE_VIF1"))
+    if (!std::getenv("PS2X_PC_SAMPLE") || !std::getenv(selectorEnv))
         return;
     sigevent event{};
     event.sigev_notify = SIGEV_THREAD_ID;
@@ -2130,7 +2131,7 @@ namespace
     void startPcSampling(PS2Runtime *) {}
     void writePcSamples() {}
 }
-void ps2PcSampleCurrentThread() {}
+void ps2PcSampleCurrentThread(const char *) {}
 #endif
 
 // PS2X_VU1_TRACE=<frame>[,<count>]: from that presented frame on, log <count> (default 8)

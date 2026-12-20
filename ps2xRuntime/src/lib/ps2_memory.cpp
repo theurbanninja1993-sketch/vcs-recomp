@@ -1900,7 +1900,7 @@ bool PS2Memory::onAsyncVif1Worker()
     return t_onAsyncVif1Worker;
 }
 
-void ps2PcSampleCurrentThread();
+void ps2PcSampleCurrentThread(const char *selectorEnv);
 
 uint64_t ps2Vif1StreamCommitted()
 {
@@ -1967,7 +1967,7 @@ void PS2Memory::asyncVif1WorkerLoop()
     // VU1 programs, VIF unpacking and GS packets: nothing here wants
     // round-to-nearest, so stay in the VU's rounding and runs switch nothing.
     ps2VuUseVuRoundingOnThisThread();
-    ps2PcSampleCurrentThread();
+    ps2PcSampleCurrentThread("PS2X_PC_SAMPLE_VIF1");
     // PS2X_VU1_TIMERS: where the worker's time goes (waiting for a batch,
     // unpacking it, handing the packets to the GS). Opt-in because it costs
     // two clock reads per phase; the percentages are what matter, not the
@@ -2176,6 +2176,7 @@ void PS2Memory::publishGsWork(bool urgent)
 void PS2Memory::gsFrontendLoop()
 {
     ThreadNaming::SetCurrentThreadName("GsFrontend");
+    ps2PcSampleCurrentThread("PS2X_PC_SAMPLE_FE");
     // PS2X_GS_FRONTEND_STATS: wall time waiting for work vs processing it (by
     // item kind), every ~5 s, to tell a busy frontend from a blocked one.
     static const bool s_stats = std::getenv("PS2X_GS_FRONTEND_STATS") != nullptr;
