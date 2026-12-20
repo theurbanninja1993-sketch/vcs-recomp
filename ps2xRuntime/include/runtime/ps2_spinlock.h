@@ -23,9 +23,16 @@ public:
             ++m_depth;
             return;
         }
-        while (m_owner.exchange(self, std::memory_order_acquire) != 0u)
+        // Compare-exchange, not exchange: a waiter that swapped its token in
+        // would overwrite the owner's, and an owner that then re-entered would
+        // no longer see itself as the owner and wait for its own release.
+        uintptr_t expected = 0u;
+        while (!m_owner.compare_exchange_weak(expected, self, std::memory_order_acquire, std::memory_order_relaxed))
+        {
             while (m_owner.load(std::memory_order_relaxed) != 0u)
                 std::this_thread::yield();
+            expected = 0u;
+        }
         m_depth = 1;
     }
 
