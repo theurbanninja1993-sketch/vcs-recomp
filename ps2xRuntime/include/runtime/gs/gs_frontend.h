@@ -194,6 +194,8 @@ private:
     void snapshotVRAM();
     void writeRegisterUnlocked(uint8_t regAddr, uint64_t value);
     void writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi);
+    void setCurrentColor(uint32_t rgba);
+    uint32_t processPackedStRgbaqXyzf2(const uint8_t *data, uint32_t offset, uint32_t nloop);
     void uploadImageNativeUnlocked(uint64_t bitbltbuf,
                                    uint64_t trxpos,
                                    uint64_t trxreg,
@@ -245,6 +247,7 @@ private:
     GSPrimReg m_primRegister{};
     GSPrimReg m_prmodeRegister{};
 
+    // Kept together and in this order: setCurrentColor writes them as one word.
     uint8_t m_curR = 0x80, m_curG = 0x80, m_curB = 0x80, m_curA = 0x80;
     float m_curQ = 1.0f;
     float m_curS = 0.0f, m_curT = 0.0f;

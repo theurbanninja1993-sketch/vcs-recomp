@@ -1177,6 +1177,15 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
         if (flg == GIF_FMT_PACKED)
         {
+            // ST RGBAQ XYZF2, one vertex per loop: ~94% of the PACKED register
+            // writes in LCS gameplay (gs_capture_15636).
+            bool fast = nreg == 3u && (tagHi & 0xFFFu) == 0x412u && offset + 48ull * nloop <= sizeBytes;
+            PS2_IF_AGRESSIVE_LOGS({ fast = false; }); // writeRegisterPacked logs vertices
+            if (fast)
+            {
+                offset = processPackedStRgbaqXyzf2(data, offset, nloop);
+                continue;
+            }
             for (uint32_t loop = 0; loop < nloop; ++loop)
             {
                 for (uint32_t r = 0; r < nreg; ++r)
@@ -1355,6 +1364,53 @@ bool GS::tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeByt
     return true;
 }
 
+// PACKED ST, RGBAQ, XYZF2 repeated `nloop` times from `offset` (all in the
+// packet): what writeRegisterPacked does for the three, without the
+// per-register dispatch and with the vertex built from the values just read.
+uint32_t GS::processPackedStRgbaqXyzf2(const uint8_t *data, uint32_t offset, uint32_t nloop)
+{
+    m_gsInputSeq += 3ull * nloop;
+    for (uint32_t loop = 0; loop < nloop; ++loop, offset += 48u)
+    {
+        const uint8_t *qw = data + offset;
+        const uint64_t stLo = loadLE64(qw), stHi = loadLE64(qw + 8);
+        const uint64_t colorLo = loadLE64(qw + 16), colorHi = loadLE64(qw + 24);
+        const uint64_t xyzLo = loadLE64(qw + 32), xyzHi = loadLE64(qw + 40);
+        const uint32_t sBits = static_cast<uint32_t>(stLo), tBits = static_cast<uint32_t>(stLo >> 32);
+        const uint32_t qBits = static_cast<uint32_t>(stHi);
+        float s, t, q;
+        std::memcpy(&s, &sBits, 4);
+        std::memcpy(&t, &tBits, 4);
+        std::memcpy(&q, &qBits, 4);
+        if (q == 0.0f)
+            q = 1.0f;
+        m_curS = s;
+        m_curT = t;
+        m_curQ = q;
+        const uint8_t r = static_cast<uint8_t>(colorLo & 0xFF), g = static_cast<uint8_t>((colorLo >> 32) & 0xFF);
+        const uint8_t b = static_cast<uint8_t>(colorHi & 0xFF), a = static_cast<uint8_t>((colorHi >> 32) & 0xFF);
+        setCurrentColor(static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) | (static_cast<uint32_t>(b) << 16) |
+                        (static_cast<uint32_t>(a) << 24));
+        const uint16_t x = static_cast<uint16_t>(xyzLo & 0xFFFF);
+        const uint16_t y = static_cast<uint16_t>((xyzLo >> 32) & 0xFFFF);
+        const uint32_t z = static_cast<uint32_t>((xyzHi >> 4) & 0xFFFFFF);
+        const uint8_t f = static_cast<uint8_t>((xyzHi >> 36) & 0xFF);
+        const bool adk = ((xyzHi >> 47) & 1) != 0;
+        storeQueuedVertex(m_vtxQueue[m_vtxCount % kMaxVerts], static_cast<float>(x) / 16.0f, static_cast<float>(y) / 16.0f,
+                          static_cast<float>(z), r, g, b, a, q, s, t, m_curU, m_curV, f);
+        vertexKick(!adk);
+    }
+    return offset;
+}
+
+// RGBAQ's colour, stored as one 32-bit write: the vertex that follows reads the
+// four bytes with one load (storeQueuedVertex), which waited for four byte
+// stores to reach the cache when they were written one by one.
+void GS::setCurrentColor(uint32_t rgba)
+{
+    std::memcpy(&m_curR, &rgba, 4);
+}
+
 void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 {
     ++m_gsInputSeq;
@@ -1364,10 +1420,8 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
         writeRegisterUnlocked(GS_REG_PRIM, lo & 0x7FF);
         break;
     case 0x01:
-        m_curR = static_cast<uint8_t>(lo & 0xFF);
-        m_curG = static_cast<uint8_t>((lo >> 32) & 0xFF);
-        m_curB = static_cast<uint8_t>(hi & 0xFF);
-        m_curA = static_cast<uint8_t>((hi >> 32) & 0xFF);
+        setCurrentColor(static_cast<uint32_t>(lo & 0xFF) | (static_cast<uint32_t>((lo >> 32) & 0xFF) << 8) |
+                        (static_cast<uint32_t>(hi & 0xFF) << 16) | (static_cast<uint32_t>((hi >> 32) & 0xFF) << 24));
         break;
     case 0x02:
     {
@@ -1634,10 +1688,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case GS_REG_RGBAQ:
     {
-        m_curR = static_cast<uint8_t>(value & 0xFF);
-        m_curG = static_cast<uint8_t>((value >> 8) & 0xFF);
-        m_curB = static_cast<uint8_t>((value >> 16) & 0xFF);
-        m_curA = static_cast<uint8_t>((value >> 24) & 0xFF);
+        setCurrentColor(static_cast<uint32_t>(value));
         uint32_t qBits = static_cast<uint32_t>((value >> 32) & 0xFFFFFFFF);
         std::memcpy(&m_curQ, &qBits, 4);
         if (m_curQ == 0.0f)
