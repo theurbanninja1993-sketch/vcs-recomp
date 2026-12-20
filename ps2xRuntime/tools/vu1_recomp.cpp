@@ -1144,6 +1144,20 @@ private:
         return false;
     }
 
+    // Whether VU1Interpreter's VI branch backup may be valid when the pair at pc
+    // starts. Only J::recordBranchBackup sets it in compiled code (interpreter
+    // fallbacks run single instructions; the interpreter's pair loop sets it),
+    // and only for a lower instruction that writes VI and delays the next
+    // branch's read. Anything entered other than from the pair before it
+    // (jump entries, branch targets, call returns, the start) is in m_entries.
+    bool branchBackupMaybeSet(uint32_t pc) const
+    {
+        if (m_entries.count(pc) || m_codeSize < 16u)
+            return true;
+        const Decoded prev = decode(pc >= 8u ? pc - 8u : m_codeSize - 8u);
+        return (prev.lowerUsage.viWrite & 0xFFFEu) != 0u && prev.lowerUsage.delaysNextBranchRead;
+    }
+
     void emitPair(std::ostringstream &o, uint32_t pc, const Decoded &d, Context ctx, History &h)
     {
         m_pairFlags = !m_flagless && (m_needFlags.empty() ? !m_skipsFlags : m_needFlags.count(pc) != 0u);
@@ -1233,21 +1247,54 @@ private:
         }
         else if (d.upperVfShadowReg != 0u)
         {
+            // The lower instruction reads the register the upper one writes and
+            // must see its old value. Generated code names it as S.vf[reg], so
+            // the lower code reads a copy taken before the upper runs (a write
+            // of the lower to it is dropped: the upper's result wins, as when
+            // the copy was written back over it). One copy instead of four (save,
+            // keep the upper's result, restore, put the result back), each a
+            // load of a just-stored register. Interpreter fallbacks read the
+            // register file themselves, so those keep the old sequence.
             const unsigned reg = d.upperVfShadowReg;
-            o << "        {\n            float oldVf[4], upperVf[4];\n            std::memcpy(oldVf, S.vf[" << reg
-              << "], 16);\n";
-            emitUpper(o, d.upper);
-            o << "            std::memcpy(upperVf, S.vf[" << reg << "], 16);\n            std::memcpy(S.vf[" << reg
-              << "], oldVf, 16);\n";
-            emitLower(o, pc, d.lower, d.upper);
-            o << "            std::memcpy(S.vf[" << reg << "], upperVf, 16);\n        }\n";
+            std::ostringstream lower;
+            emitLower(lower, pc, d.lower, d.upper);
+            std::string lowerText = lower.str();
+            const std::string name = "S.vf[" + std::to_string(reg) + "]";
+            // (A lower that can leave mid-pair keeps it too: the old value is
+            // what the register holds at such an exit.)
+            if (!localRegisters() && lowerText.find("execLower") == std::string::npos &&
+                lowerText.find("vu.m_state") == std::string::npos && lowerText.find("return") == std::string::npos)
+            {
+                for (size_t at = lowerText.find(name); at != std::string::npos; at = lowerText.find(name, at))
+                {
+                    lowerText.replace(at, name.size(), "shadowVf");
+                    at += 8u;
+                }
+                o << "        {\n            float shadowVf[4];\n            std::memcpy(shadowVf, " << name << ", 16);\n";
+                emitUpper(o, d.upper);
+                o << lowerText << "        }\n";
+            }
+            else
+            {
+                o << "        {\n            float oldVf[4], upperVf[4];\n            std::memcpy(oldVf, S.vf[" << reg
+                  << "], 16);\n";
+                emitUpper(o, d.upper);
+                o << "            std::memcpy(upperVf, S.vf[" << reg << "], 16);\n            std::memcpy(S.vf[" << reg
+                  << "], oldVf, 16);\n";
+                o << lower.str();
+                o << "            std::memcpy(S.vf[" << reg << "], upperVf, 16);\n        }\n";
+            }
         }
         else
         {
             emitUpper(o, d.upper);
             emitLower(o, pc, d.lower, d.upper);
         }
-        o << "        J::clearBranchBackup(vu);\n";
+        // A recorded branch backup is read only by the next pair, which clears
+        // it: a pair entered only from the pair before it, when that pair
+        // cannot record one, finds it clear already.
+        if (branchBackupMaybeSet(pc))
+            o << "        J::clearBranchBackup(vu);\n";
         if (writtenVi)
             o << "        S.vi[" << writtenVi << "] = static_cast<int16_t>(S.vi[" << writtenVi << "]);\n";
 
