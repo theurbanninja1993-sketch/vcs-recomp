@@ -2821,6 +2821,13 @@ void PS2Memory::submitGifPacketNow(GifPathId pathId, const uint8_t *data, uint32
         flushMaskedPath3Packets(false);
     }
 
+    // Nearly every packet (each XGKICK) drains at once into an empty queue: no
+    // copy then. Queued packets (PATH3 chains that wait) keep the arbiter's order.
+    if (m_gifArbiter && drainImmediately && m_gifArbiter->empty())
+    {
+        m_gifArbiter->submitAndDrainEmpty(pathId, data, sizeBytes);
+        return;
+    }
     if (m_gifArbiter)
         m_gifArbiter->submit(pathId, data, sizeBytes, path2DirectHl);
     else if (m_gifPacketCallback)

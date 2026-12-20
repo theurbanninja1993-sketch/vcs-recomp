@@ -33,6 +33,10 @@ public:
     void submit(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl = false);
 
     void drain();
+    // submit + drain for a packet that arrives with nothing queued: processed
+    // straight from the caller's buffer (no copy, allocation or sort). The same
+    // order and the same packets as submit followed by drain.
+    void submitAndDrainEmpty(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes);
     bool empty() const { return m_queue.empty(); }
 
 private:

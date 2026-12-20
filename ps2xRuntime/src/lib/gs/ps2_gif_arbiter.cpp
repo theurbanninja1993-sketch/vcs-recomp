@@ -33,6 +33,14 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
     m_queue.push_back(std::move(pkt));
 }
 
+void GifArbiter::submitAndDrainEmpty(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes)
+{
+    if (!data || sizeBytes < 16 || !m_processFn)
+        return;
+    g_gifCurrentPath = static_cast<int>(pathId); // research logs ([gsline])
+    m_processFn(data, sizeBytes);
+}
+
 void GifArbiter::drain()
 {
     if (!m_processFn)
