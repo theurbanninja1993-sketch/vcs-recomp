@@ -17,6 +17,49 @@
 #include <thread>
 
 #include "../ps2_narrow.h"
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(USE_SSE2NEON)
+#include "sse2neon.h"
+#else
+#include <emmintrin.h>
+#endif
+
+namespace
+{
+    // A queued vertex is written whole: two 16-byte stores and an 8-byte one at
+    // offsets 0, 16 and 32, the pieces gsCopyVertex copies it with, so the copies
+    // that follow at once (into the batch, the backend's stream, the strip shift)
+    // take their data straight from the stores. Field by field, each copy waited
+    // for thirteen small stores to reach the cache. The fields are loaded one by
+    // one as before (they were stored that way) and combined in registers.
+    static_assert(offsetof(GSVertex, z) == 8 && offsetof(GSVertex, r) == 16 && offsetof(GSVertex, g) == 17 &&
+                      offsetof(GSVertex, b) == 18 && offsetof(GSVertex, a) == 19 && offsetof(GSVertex, q) == 20 &&
+                      offsetof(GSVertex, s) == 24 && offsetof(GSVertex, t) == 28 && offsetof(GSVertex, u) == 32 &&
+                      offsetof(GSVertex, v) == 34 && offsetof(GSVertex, fog) == 36,
+                  "storeQueuedVertex packs GSVertex by these offsets");
+
+    inline void storeQueuedVertex(GSVertex &dst, float x, float y, double z, uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+                                  float q, float s, float t, uint16_t u, uint16_t v, uint8_t fog)
+    {
+        const __m128i xy = _mm_unpacklo_epi32(_mm_castps_si128(_mm_set_ss(x)), _mm_castps_si128(_mm_set_ss(y)));
+        const __m128i head = _mm_unpacklo_epi64(xy, _mm_castpd_si128(_mm_set_sd(z)));
+        uint32_t qBits, sBits, tBits;
+        std::memcpy(&qBits, &q, 4);
+        std::memcpy(&sBits, &s, 4);
+        std::memcpy(&tBits, &t, 4);
+        const uint32_t rgba = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
+                              (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
+        const __m128i middle = _mm_setr_epi32(static_cast<int>(rgba), static_cast<int>(qBits), static_cast<int>(sBits),
+                                              static_cast<int>(tBits));
+        const uint64_t tail = static_cast<uint64_t>(u) | (static_cast<uint64_t>(v) << 16) | (static_cast<uint64_t>(fog) << 32);
+        auto *bytes = reinterpret_cast<unsigned char *>(&dst);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(bytes), head);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(bytes + 16), middle);
+        std::memcpy(bytes + 32, &tail, 8);
+    }
+}
 namespace
 {
     static constexpr uint32_t kHostFrameWidth = 640u;
@@ -342,6 +385,7 @@ void GS::reset()
     // window exists - which costs it the window's GL share group, and with
     // it the ability to hand a synthesized frame over as a texture, since
     // that one is drawn by the host rather than read back.
+    flushStagedDraws();
     if (m_backend && m_localMemoryStorage != nullptr)
     {
         m_backend->Flush();
@@ -1064,6 +1108,7 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+    const StagedDrawFlush stagedDrawFlush{*this}; // before the lock is released
     ++m_gsInputSeq;
     if (!data || sizeBytes < 16 || !m_backend)
         return;
@@ -1362,20 +1407,12 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
                                                     << std::endl);
             }
         });
-        GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
-        vtx.x = static_cast<float>(x) / 16.0f;
-        vtx.y = static_cast<float>(y) / 16.0f;
-        vtx.z = static_cast<float>(z);
-        vtx.r = m_curR;
-        vtx.g = m_curG;
-        vtx.b = m_curB;
-        vtx.a = m_curA;
-        vtx.q = m_curQ;
-        vtx.s = m_curS;
-        vtx.t = m_curT;
-        vtx.u = m_curU;
-        vtx.v = m_curV;
-        vtx.fog = f;
+        storeQueuedVertex(m_vtxQueue[m_vtxCount % kMaxVerts],
+                          static_cast<float>(x) / 16.0f,
+                          static_cast<float>(y) / 16.0f,
+                          static_cast<float>(z),
+                          m_curR, m_curG, m_curB, m_curA, m_curQ, m_curS, m_curT, m_curU, m_curV,
+                          f);
         vertexKick(!adk);
         break;
     }
@@ -1399,20 +1436,12 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
                                                    << std::endl);
             }
         });
-        GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
-        vtx.x = static_cast<float>(x) / 16.0f;
-        vtx.y = static_cast<float>(y) / 16.0f;
-        vtx.z = static_cast<float>(z);
-        vtx.r = m_curR;
-        vtx.g = m_curG;
-        vtx.b = m_curB;
-        vtx.a = m_curA;
-        vtx.q = m_curQ;
-        vtx.s = m_curS;
-        vtx.t = m_curT;
-        vtx.u = m_curU;
-        vtx.v = m_curV;
-        vtx.fog = m_curFog;
+        storeQueuedVertex(m_vtxQueue[m_vtxCount % kMaxVerts],
+                          static_cast<float>(x) / 16.0f,
+                          static_cast<float>(y) / 16.0f,
+                          static_cast<float>(z),
+                          m_curR, m_curG, m_curB, m_curA, m_curQ, m_curS, m_curT, m_curU, m_curV,
+                          m_curFog);
         vertexKick(!adk);
         break;
     }
@@ -1433,20 +1462,12 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
                                                      << std::endl);
             }
         });
-        GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
-        vtx.x = static_cast<float>(lo & 0xFFFF) / 16.0f;
-        vtx.y = static_cast<float>((lo >> 32) & 0xFFFF) / 16.0f;
-        vtx.z = static_cast<float>((hi >> 4) & 0xFFFFFF);
-        vtx.r = m_curR;
-        vtx.g = m_curG;
-        vtx.b = m_curB;
-        vtx.a = m_curA;
-        vtx.q = m_curQ;
-        vtx.s = m_curS;
-        vtx.t = m_curT;
-        vtx.u = m_curU;
-        vtx.v = m_curV;
-        vtx.fog = static_cast<uint8_t>((hi >> 36) & 0xFF);
+        storeQueuedVertex(m_vtxQueue[m_vtxCount % kMaxVerts],
+                          static_cast<float>(lo & 0xFFFF) / 16.0f,
+                          static_cast<float>((lo >> 32) & 0xFFFF) / 16.0f,
+                          static_cast<float>((hi >> 4) & 0xFFFFFF),
+                          m_curR, m_curG, m_curB, m_curA, m_curQ, m_curS, m_curT, m_curU, m_curV,
+                          static_cast<uint8_t>((hi >> 36) & 0xFF));
         vertexKick(false);
         break;
     }
@@ -1464,20 +1485,12 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
                                                     << std::endl);
             }
         });
-        GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
-        vtx.x = static_cast<float>(lo & 0xFFFF) / 16.0f;
-        vtx.y = static_cast<float>((lo >> 32) & 0xFFFF) / 16.0f;
-        vtx.z = static_cast<float>(hi & 0xFFFFFFFF);
-        vtx.r = m_curR;
-        vtx.g = m_curG;
-        vtx.b = m_curB;
-        vtx.a = m_curA;
-        vtx.q = m_curQ;
-        vtx.s = m_curS;
-        vtx.t = m_curT;
-        vtx.u = m_curU;
-        vtx.v = m_curV;
-        vtx.fog = m_curFog;
+        storeQueuedVertex(m_vtxQueue[m_vtxCount % kMaxVerts],
+                          static_cast<float>(lo & 0xFFFF) / 16.0f,
+                          static_cast<float>((lo >> 32) & 0xFFFF) / 16.0f,
+                          static_cast<float>(hi & 0xFFFFFFFF),
+                          m_curR, m_curG, m_curB, m_curA, m_curQ, m_curS, m_curT, m_curU, m_curV,
+                          m_curFog);
         vertexKick(false);
         break;
     }
@@ -1498,6 +1511,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 void GS::writeRegister(uint8_t regAddr, uint64_t value)
 {
     std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+    const StagedDrawFlush stagedDrawFlush{*this}; // before the lock is released
     ++m_gsInputSeq;
     if (gsCaptureActive(m_backend.get(), m_localMemoryStorage != nullptr))
         gsCaptureRecord(2u, &regAddr, 1u, &value, 8u);
@@ -1647,40 +1661,24 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     case GS_REG_XYZF2:
     case GS_REG_XYZF3:
     {
-        GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
-        vtx.x = static_cast<float>(value & 0xFFFF) / 16.0f;
-        vtx.y = static_cast<float>((value >> 16) & 0xFFFF) / 16.0f;
-        vtx.z = static_cast<double>((value >> 32) & 0xFFFFFF);
-        vtx.fog = static_cast<uint8_t>((value >> 56) & 0xFF);
-        vtx.r = m_curR;
-        vtx.g = m_curG;
-        vtx.b = m_curB;
-        vtx.a = m_curA;
-        vtx.q = m_curQ;
-        vtx.s = m_curS;
-        vtx.t = m_curT;
-        vtx.u = m_curU;
-        vtx.v = m_curV;
+        storeQueuedVertex(m_vtxQueue[m_vtxCount % kMaxVerts],
+                          static_cast<float>(value & 0xFFFF) / 16.0f,
+                          static_cast<float>((value >> 16) & 0xFFFF) / 16.0f,
+                          static_cast<double>((value >> 32) & 0xFFFFFF),
+                          m_curR, m_curG, m_curB, m_curA, m_curQ, m_curS, m_curT, m_curU, m_curV,
+                          static_cast<uint8_t>((value >> 56) & 0xFF));
         vertexKick(regAddr == GS_REG_XYZF2);
         break;
     }
     case GS_REG_XYZ2:
     case GS_REG_XYZ3:
     {
-        GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
-        vtx.x = static_cast<float>(value & 0xFFFF) / 16.0f;
-        vtx.y = static_cast<float>((value >> 16) & 0xFFFF) / 16.0f;
-        vtx.z = static_cast<double>((value >> 32) & 0xFFFFFFFF);
-        vtx.r = m_curR;
-        vtx.g = m_curG;
-        vtx.b = m_curB;
-        vtx.a = m_curA;
-        vtx.q = m_curQ;
-        vtx.s = m_curS;
-        vtx.t = m_curT;
-        vtx.u = m_curU;
-        vtx.v = m_curV;
-        vtx.fog = m_curFog;
+        storeQueuedVertex(m_vtxQueue[m_vtxCount % kMaxVerts],
+                          static_cast<float>(value & 0xFFFF) / 16.0f,
+                          static_cast<float>((value >> 16) & 0xFFFF) / 16.0f,
+                          static_cast<double>((value >> 32) & 0xFFFFFFFF),
+                          m_curR, m_curG, m_curB, m_curA, m_curQ, m_curS, m_curT, m_curU, m_curV,
+                          m_curFog);
         vertexKick(regAddr == GS_REG_XYZ2);
         break;
     }
@@ -1701,6 +1699,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         t.csm = static_cast<uint8_t>((value >> 55) & 0x1);
         t.csa = static_cast<uint8_t>((value >> 56) & 0x1F);
         t.cld = static_cast<uint8_t>((value >> 61) & 0x7);
+        flushStagedDraws();
         m_backend->LoadClut(t, m_texclut);
         break;
     }
@@ -1732,6 +1731,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         t.csm = static_cast<uint8_t>((value >> 55) & 0x1);
         t.csa = static_cast<uint8_t>((value >> 56) & 0x1F);
         t.cld = static_cast<uint8_t>((value >> 61) & 0x7);
+        flushStagedDraws();
         m_backend->LoadClut(t, m_texclut);
         break;
     }
@@ -1853,6 +1853,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             command.trxpos = m_trxpos;
             command.trxreg = m_trxreg;
             command.direction = m_trxdir;
+            flushStagedDraws();
             m_backend->BeginTransfer(command);
         }
         recordTransferDebugEventUnlocked();
@@ -1874,6 +1875,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         m_fogB = static_cast<uint8_t>((value >> 16) & 0xFFu);
         break;
     case GS_REG_TEXFLUSH:
+        flushStagedDraws();
         if (m_backend)
             m_backend->TextureFlush();
         break;
@@ -1938,6 +1940,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case GS_REG_FINISH:
     {
+        flushStagedDraws();
         if (m_backend)
         {
             m_backend->Flush();
@@ -2036,12 +2039,24 @@ void GS::vertexKick(bool drawing)
 
     if (drawing && m_backend)
     {
+        // Staged, handed over a run at a time (flushStagedDraws). A state
+        // change hands the staged ones over inside refreshDrawState, with the
+        // state they were drawn with.
         const bool stateChanged = refreshDrawState();
-        m_drawBatch.vertexCount = static_cast<uint8_t>(std::min(needed, 3));
-        for (int i = 0; i < m_drawBatch.vertexCount; ++i)
-            m_drawBatch.vertices[static_cast<size_t>(i)] = m_vtxQueue[i];
-        updatePreferredDisplaySourceForDraw(m_drawBatch);
-        m_backend->SubmitDraw(m_drawBatch, stateChanged);
+        const uint8_t count = static_cast<uint8_t>(std::min(needed, 3));
+        if (m_stagedPrimitives != 0u &&
+            (count != m_stagedVertexCount || (m_stagedPrimitives + 1u) * count > kStagedVertices))
+            flushStagedDraws();
+        if (m_stagedPrimitives == 0u)
+        {
+            m_stagedVertexCount = count;
+            m_stagedStateChanged = stateChanged;
+        }
+        GSVertex *staged = &m_stagedVertices[m_stagedPrimitives * count];
+        for (uint8_t i = 0; i < count; ++i)
+            gsCopyVertex(staged[i], m_vtxQueue[i]);
+        ++m_stagedPrimitives;
+        updatePreferredDisplaySourceForDraw(m_drawBatch.state, count, staged);
         recordDrawDebugEventUnlocked(needed);
     }
 
@@ -2054,16 +2069,16 @@ void GS::vertexKick(bool drawing)
         m_vtxCount = 0;
         break;
     case GS_PRIM_LINESTRIP:
-        m_vtxQueue[0] = m_vtxQueue[1];
+        gsCopyVertex(m_vtxQueue[0], m_vtxQueue[1]);
         m_vtxCount = 1;
         break;
     case GS_PRIM_TRISTRIP:
-        m_vtxQueue[0] = m_vtxQueue[1];
-        m_vtxQueue[1] = m_vtxQueue[2];
+        gsCopyVertex(m_vtxQueue[0], m_vtxQueue[1]);
+        gsCopyVertex(m_vtxQueue[1], m_vtxQueue[2]);
         m_vtxCount = 2;
         break;
     case GS_PRIM_TRIFAN:
-        m_vtxQueue[1] = m_vtxQueue[2];
+        gsCopyVertex(m_vtxQueue[1], m_vtxQueue[2]);
         m_vtxCount = 2;
         break;
     default:
@@ -2075,6 +2090,7 @@ void GS::vertexKick(bool drawing)
 void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
 {
     ++m_gsInputSeq;
+    flushStagedDraws();
     if (m_backend)
         m_backend->UploadImage(data, sizeBytes);
 }
@@ -2083,18 +2099,21 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
 bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
 {
     std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+    flushStagedDraws();
     return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
 }
 
 bool GS::clearActiveFramebuffer(uint32_t rgba)
 {
     std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+    flushStagedDraws();
     return m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
 }
 
 uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
     std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+    flushStagedDraws();
     return m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
 }
 
@@ -2105,6 +2124,7 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
 
     std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    flushStagedDraws(); // to the backend they were drawn for
     if (m_backend)
     {
         m_backend->Flush();
@@ -2131,12 +2151,14 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
 uint32_t GS::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
     std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+    const_cast<GS *>(this)->flushStagedDraws(); // staged only if re-entered mid-packet
     return m_backend ? m_backend->ReadVram(psm, base, bw, x, y) : 0u;
 }
 
 void GS::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
     std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+    flushStagedDraws();
     if (m_backend)
         m_backend->WriteVram(psm, base, bw, x, y, value);
 }
@@ -2187,6 +2209,8 @@ bool GS::refreshDrawState()
         return false;
     const GSDrawState next = buildDrawState(halfField);
     const bool changed = !m_drawStateSent || !(next == m_drawBatch.state);
+    if (changed)
+        flushStagedDraws(); // they were drawn with the state being replaced
     m_drawBatch.state = next;
     m_drawHalfField = halfField;
     m_drawStateDirty = false;
@@ -2194,9 +2218,19 @@ bool GS::refreshDrawState()
     return changed;
 }
 
-void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
+void GS::flushStagedDraws()
 {
-    const GSDrawState &state = batch.state;
+    if (m_stagedPrimitives == 0u)
+        return;
+    const uint32_t primitives = m_stagedPrimitives;
+    m_stagedPrimitives = 0u;
+    if (m_backend)
+        m_backend->SubmitDrawRun(m_drawBatch.state, m_stagedVertexCount, m_stagedVertices, primitives,
+                                 m_stagedStateChanged);
+}
+
+void GS::updatePreferredDisplaySourceForDraw(const GSDrawState &state, uint8_t vertexCount, const GSVertex *vertices)
+{
     const GSContext &ctx = state.context;
     // The compose reads the scene buffer directly, so a picture's camera is the
     // camera of the latest draw into that buffer: the one the game had when it
@@ -2218,11 +2252,11 @@ void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
     }
     if (m_hasPreferredDisplaySource && ctx.frame.fbp == m_preferredDisplayDestFbp)
         m_hasPreferredDisplaySource = false;
-    if (state.prim.type != GS_PRIM_SPRITE || batch.vertexCount < 2u)
+    if (state.prim.type != GS_PRIM_SPRITE || vertexCount < 2u)
         return;
 
-    const GSVertex &v0 = batch.vertices[0];
-    const GSVertex &v1 = batch.vertices[1];
+    const GSVertex &v0 = vertices[0];
+    const GSVertex &v1 = vertices[1];
     int x0 = static_cast<int>(v0.x) - (ctx.xyoffset.ofx >> 4);
     int y0 = static_cast<int>(v0.y) - (ctx.xyoffset.ofy >> 4);
     int x1 = static_cast<int>(v1.x) - (ctx.xyoffset.ofx >> 4);

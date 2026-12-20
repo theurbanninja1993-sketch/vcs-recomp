@@ -545,10 +545,55 @@ void GSGpuBackend::SubmitDraw(const GSPrimitiveBatch &batch, bool stateChanged)
         run->vertexCount = batch.vertexCount;
         run->runBegin = static_cast<uint32_t>(m_pendingVertices.size());
     }
-    // push_back, not insert: a range insert is a libc memmove call per primitive.
+    // One at a time, not a range insert (a libc memmove call per primitive), and
+    // with gsCopyVertex: the batch was written that way just before.
     for (uint8_t i = 0; i < batch.vertexCount; ++i)
-        m_pendingVertices.push_back(batch.vertices[i]);
+        gsCopyVertex(m_pendingVertices.emplace_back(), batch.vertices[i]);
     run->runVertices += batch.vertexCount;
+    if (m_pendingVertices.size() >= kRunVertices || m_pending.size() >= kBatchCommands)
+        flushPendingLocked();
+}
+
+void GSGpuBackend::SubmitDrawRun(const GSDrawState &state, uint8_t vertexCount, const GSVertex *vertices,
+                                 uint32_t primitiveCount, bool stateChanged)
+{
+    if (primitiveCount == 0u)
+        return;
+    if (m_pairing || vertexCount == 0u || vertexCount > 3u)
+    {
+        GSRasterBackend::SubmitDrawRun(state, vertexCount, vertices, primitiveCount, stateChanged);
+        return;
+    }
+    // SubmitDraw for a whole run under one lock: one state check, one run
+    // command and one copy of the vertices (the frontend's per-primitive calls
+    // were ~20% of its thread in lock, unlock and per-call work).
+    std::lock_guard<std::mutex> lock(m_pendingMutex);
+    if ((stateChanged || !m_haveLastState) && (!m_haveLastState || !(m_lastState == state)))
+    {
+        Command stateCommand = makeLocked(CommandType::State);
+        stateCommand.payload->state = state;
+        m_pending.push_back(std::move(stateCommand));
+        m_lastState = state;
+        m_haveLastState = true;
+    }
+    constexpr uint32_t kRunVertices = 768u; // as SubmitDraw
+    Command *run = nullptr;
+    if (!m_pending.empty())
+    {
+        Command &back = m_pending.back();
+        if (back.type == CommandType::SubmitRun && back.vertexCount == vertexCount)
+            run = &back;
+    }
+    if (run == nullptr)
+    {
+        run = &m_pending.emplace_back();
+        run->type = CommandType::SubmitRun;
+        run->vertexCount = vertexCount;
+        run->runBegin = static_cast<uint32_t>(m_pendingVertices.size());
+    }
+    const uint32_t count = static_cast<uint32_t>(vertexCount) * primitiveCount;
+    m_pendingVertices.insert(m_pendingVertices.end(), vertices, vertices + count);
+    run->runVertices += count;
     if (m_pendingVertices.size() >= kRunVertices || m_pending.size() >= kBatchCommands)
         flushPendingLocked();
 }

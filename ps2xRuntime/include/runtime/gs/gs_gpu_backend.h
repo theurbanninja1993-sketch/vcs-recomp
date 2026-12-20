@@ -75,6 +75,8 @@ public:
 
     void Submit(const GSPrimitiveBatch &batch) override;
     void SubmitDraw(const GSPrimitiveBatch &batch, bool stateChanged) override;
+    void SubmitDrawRun(const GSDrawState &state, uint8_t vertexCount, const GSVertex *vertices,
+                       uint32_t primitiveCount, bool stateChanged) override;
     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;

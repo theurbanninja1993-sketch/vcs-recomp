@@ -4,6 +4,7 @@
 #include "runtime/ps2_camera.h"
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 enum GSPrimType : uint8_t
@@ -117,6 +118,18 @@ struct GSVertex
     uint16_t v = 0;
     uint8_t fog = 0;
 };
+static_assert(sizeof(GSVertex) == 40, "gsCopyVertex and the GS frontend's vertex store assume 40 bytes");
+
+// Copies a vertex as 16 + 16 + 8 bytes at offsets 0, 16 and 32, the pieces the
+// GS frontend writes one with. A plain assignment copies the 37 bytes before
+// the tail padding, the last 8 from offset 29: those loads span pieces of a
+// vertex that was just stored, cannot take their data from the pending stores
+// and wait for them to reach the cache (each primitive's vertices are copied
+// out straight after they are written: ~12% of the GS frontend thread).
+inline void gsCopyVertex(GSVertex &dst, const GSVertex &src) noexcept
+{
+    std::memcpy(static_cast<void *>(&dst), static_cast<const void *>(&src), sizeof(GSVertex));
+}
 
 struct GSFrameReg
 {

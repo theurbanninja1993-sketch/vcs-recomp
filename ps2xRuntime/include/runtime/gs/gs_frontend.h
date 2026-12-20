@@ -217,7 +217,17 @@ private:
     // Brings m_drawBatch.state up to date; true when it may differ from the
     // state the backend was last given.
     bool refreshDrawState();
-    void updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch);
+    void updatePreferredDisplaySourceForDraw(const GSDrawState &state, uint8_t vertexCount, const GSVertex *vertices);
+    // Hands the staged primitives to the backend (SubmitDrawRun). Called
+    // before every other backend command, before the draw state changes, and
+    // before m_stateMutex is released by the entry points that kick vertices,
+    // so the stage is empty whenever the lock is free.
+    void flushStagedDraws();
+    struct StagedDrawFlush
+    {
+        GS &gs;
+        ~StagedDrawFlush() { gs.flushStagedDraws(); }
+    };
     GSPresentationRequest buildPresentationRequestUnlocked() const;
 
 
@@ -269,6 +279,14 @@ private:
     bool m_drawStateDirty = true;
     bool m_drawStateSent = false; // m_drawBatch.state went to the current backend
     bool m_drawHalfField = false;  // built with the half-height field offset dropped
+
+    // Primitives kicked but not yet handed to the backend: all drawn with
+    // m_drawBatch.state, m_stagedVertexCount vertices each.
+    static constexpr uint32_t kStagedVertices = 384u;
+    GSVertex m_stagedVertices[kStagedVertices];
+    uint32_t m_stagedPrimitives = 0u;
+    uint8_t m_stagedVertexCount = 0u;
+    bool m_stagedStateChanged = false;
 
     std::vector<uint8_t> m_displaySnapshot;
     std::mutex m_snapshotMutex;

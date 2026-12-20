@@ -23,6 +23,24 @@ public:
         (void)stateChanged;
         Submit(batch);
     }
+    // A run of primitiveCount primitives with one state, vertexCount vertices
+    // each, back to back in `vertices`: what SubmitDraw of each in turn would
+    // give (`stateChanged` belongs to the first; the rest share its state). The
+    // GS frontend hands primitives over this way, a GIF packet's worth at a
+    // time, instead of one locked call per primitive. Default: SubmitDraw each.
+    virtual void SubmitDrawRun(const GSDrawState &state, uint8_t vertexCount, const GSVertex *vertices,
+                               uint32_t primitiveCount, bool stateChanged)
+    {
+        GSPrimitiveBatch batch;
+        batch.state = state;
+        batch.vertexCount = vertexCount;
+        for (uint32_t p = 0; p < primitiveCount; ++p)
+        {
+            for (uint8_t i = 0; i < vertexCount; ++i)
+                gsCopyVertex(batch.vertices[i], vertices[static_cast<size_t>(p) * vertexCount + i]);
+            SubmitDraw(batch, p == 0u && stateChanged);
+        }
+    }
     virtual void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) = 0;
 
     virtual void BeginTransfer(const GSTransferCommand &command) = 0;
