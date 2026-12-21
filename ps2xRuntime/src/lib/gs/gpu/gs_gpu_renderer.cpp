@@ -533,7 +533,9 @@ layout(binding = 1) uniform sampler2D u_target;
 uniform int u_alphaPass; // 0 all, 1 alpha pass, 2 alpha fail
 layout(binding = 3) uniform sampler2D u_rtTex;
 layout(binding = 4) uniform sampler2D u_replTex;
-// u_replace: the texture is a replacement image (texels with GS-scale alpha).
+layout(binding = 5) uniform usampler2D u_decTex; // u_replace 2: the texture, decoded (Renderer::decodedTexture)
+// u_replace: 1, the texture is a replacement image (texels with GS-scale alpha);
+// 2, it is in u_decTex as packed texels (what texel() would decode).
 // u_rtScale: 0, texture read from local memory; else sampled from a render target at this scale.
 // u_blend: s_k, s_c, d_k, d_c (alpha_s = C*s_k + s_c, alpha_d = C*d_k + d_c). All in DrawParams.
 layout(std430, binding = 2) readonly buffer ClutBuffer { uint clut[]; };
@@ -603,6 +605,8 @@ uint texel(int u, int v)
 {
     u = wrapCoordinate(u, u_texSize.x, u_tex2.z & 3u, u_region.x, u_region.y);
     v = wrapCoordinate(v, u_texSize.y, (u_tex2.z >> 2) & 3u, u_region.z, u_region.w);
+    if (u_replace == 2)
+        return texelFetch(u_decTex, ivec2(u, v), 0).r;
     uint psm = u_tex.z;
     uint raw = readTexVram(psm, u_tex.x, u_tex.y, uint(u), uint(v));
     switch (psm)
@@ -680,7 +684,7 @@ void main()
         float q = abs(v_stq.z) > 1.0e-8 ? v_stq.z : 1.0;
         vec2 uv = v_stq.xy * (1.0 / q) * vec2(u_texSize);
         vec4 ct;
-        if (u_replace != 0)
+        if (u_replace == 1)
         {
             ct = floor(texture(u_replTex, uv / vec2(u_texSize)) * 255.0 + 0.5);
         }
@@ -1297,6 +1301,11 @@ void main()
             if (m_drawParamsBuffer)
                 m_context.gl.glDeleteBuffers(1, &m_drawParamsBuffer);
             m_drawParamsBuffer = 0;
+            if (std::getenv("PS2X_GS_GPU_TEX_CACHE_STATS"))
+                std::cerr << "[gs:texcache] since last report: hits=" << m_statDecodeHits << " decodes=" << m_statDecodeMisses
+                          << " uncached=" << m_statDecodeSkips << " entries=" << m_decoded.size()
+                          << " MB=" << (m_decodedBytes >> 20) << std::endl;
+            clearDecodedTextures();
         }
         if (std::getenv("PS2X_TEXREPL_STATS") && replacementsActive())
             emitTexreplStats();
@@ -2104,6 +2113,7 @@ void main()
         // otherwise it is read from VRAM, where targets drawn over it go first.
         GLuint textureSource = 0;
         GLuint replacement = 0;
+        GLuint decoded = 0;
         m_textureSourceTarget = nullptr;
         m_textureSourceWidth = m_textureSourceHeight = 0;
         if (state.prim.tme)
@@ -2163,6 +2173,7 @@ void main()
                 bufferRange(key.tbp0, key.tbw, state.textureHeight, static_cast<uint8_t>(key.tpsm), begin, end);
                 m_syncReason = "texture";
                 resolveRange(begin, end);
+                decoded = decodedTexture(state, begin, end);
             }
         }
 
@@ -2319,7 +2330,12 @@ void main()
         params.flags3[3] = textureSource != 0 ? scale : 0;
         if (textureSource != 0)
             gl.glBindTextureUnit(3, textureSource);
-        params.flags3[2] = replacement != 0 ? 1 : 0;
+        params.flags3[2] = replacement != 0 ? 1 : decoded != 0 ? 2 : 0;
+        if (decoded != 0 && m_glState.decodedTexture != decoded)
+        {
+            m_glState.decodedTexture = decoded;
+            gl.glBindTextureUnit(5, decoded);
+        }
         params.clut[0] = static_cast<int32_t>(m_currentClutSlot * 512u);
         overlayParams(params);
         setDrawParams(params);
@@ -3167,6 +3183,7 @@ void main()
         gl.glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
         gl.glGetNamedBufferSubData(m_vramBuffer, 0, kLocalMemoryBytes, m_vram);
         std::fill(m_pageCpuStale.begin(), m_pageCpuStale.end(), uint8_t{0});
+        std::fill(m_blockHashSeq.begin(), m_blockHashSeq.end(), uint64_t{0}); // the copy was replaced
     }
 
     void Renderer::uploadVram(uint32_t beginByte, uint32_t endByte)
@@ -3186,6 +3203,7 @@ void main()
 
         m_vram = vram;
         m_cpu->Initialize(vram, vramSize);
+        std::fill(m_blockHashSeq.begin(), m_blockHashSeq.end(), uint64_t{0});
         std::fill(std::begin(m_ovlEntry), std::end(m_ovlEntry), 0u); // new contents: nothing overlaid
         m_ovlCount = 0u;
         m_ovlDirty = true;
@@ -3692,7 +3710,18 @@ void main()
                 vramWroteRange(begin, end);
                 const bool overwritten = maxBlockWriteSeq(m_uploadBlocks) > before; // a target resolved into it
                 markPagesWritten(begin, end, false, false);
+                // The same bytes again: a block hash taken since the last
+                // write stays right (decodedTexture), though the stamp moves.
+                m_hashKeep.clear();
+                for (const uint32_t block : m_uploadBlocks)
+                {
+                    const uint32_t b = block & 16383u;
+                    if (m_blockHashSeq[b] != 0u && m_blockWriteSeq[b] < m_blockHashSeq[b])
+                        m_hashKeep.push_back(b);
+                }
                 stampBlocks(m_uploadBlocks);
+                for (const uint32_t b : m_hashKeep)
+                    m_blockHashSeq[b] = m_writeSeq + 1u;
                 if (overwritten)
                     m_lastUploads.erase(key);
                 else
@@ -4453,6 +4482,178 @@ void main()
     bool Renderer::replacementBitsPossible(uint32_t bits) const
     {
         return std::binary_search(m_replBits.begin(), m_replBits.end(), bits);
+    }
+
+    void Renderer::clearDecodedTextures()
+    {
+        for (auto &entry : m_decoded)
+            m_context.gl.glDeleteTextures(1, &entry.second.texture);
+        m_decoded.clear();
+        m_glState.decodedTexture = ~0u;
+        m_decodedBytes = 0;
+    }
+
+    GLuint Renderer::decodedTexture(const GSDrawState &state, uint32_t begin, uint32_t end)
+    {
+        const Ps2SamplerPhase samplerPhase{"decodedTexture"};
+        static const bool s_enabled = []()
+        {
+            const char *env = std::getenv("PS2X_GS_GPU_TEX_CACHE");
+            return env == nullptr || std::atoi(env) != 0;
+        }();
+        static const bool s_verify = std::getenv("PS2X_GS_GPU_TEX_CACHE_VERIFY") != nullptr;
+        static const bool s_stats = std::getenv("PS2X_GS_GPU_TEX_CACHE_STATS") != nullptr;
+        static const size_t s_budget = []()
+        {
+            const char *env = std::getenv("PS2X_GS_GPU_TEX_CACHE_MB");
+            return static_cast<size_t>(env ? std::max(16, std::atoi(env)) : 256) << 20;
+        }();
+        if (s_stats)
+        {
+            static uint64_t s_lastPresent = 0;
+            if (m_presentIndex < s_lastPresent)
+                s_lastPresent = m_presentIndex; // a new renderer
+            if (m_presentIndex >= s_lastPresent + 100u)
+            {
+                s_lastPresent = m_presentIndex;
+                std::cerr << "[gs:texcache] hits=" << m_statDecodeHits << " decodes=" << m_statDecodeMisses
+                          << " uncached=" << m_statDecodeSkips << " entries=" << m_decoded.size()
+                          << " MB=" << (m_decodedBytes >> 20) << std::endl;
+                m_statDecodeHits = m_statDecodeMisses = m_statDecodeSkips = 0;
+            }
+        }
+        // The CPU copy is only kept in step (and its pages' staleness tracked)
+        // while replacements are active.
+        if (!s_enabled || m_isGeomWorker || !m_vram || !replacementsActive())
+            return 0;
+        ++m_statDecodeSkips; // undone below when cached
+        const GSContext &ctx = state.context;
+        const GSTex0Reg &tex0 = ctx.tex0;
+        const uint32_t width = state.textureWidth, height = state.textureHeight;
+        if (width == 0u || height == 0u || static_cast<uint64_t>(width) * height > (1u << 20))
+            return 0;
+        // Every texel the wrap modes can reach must lie inside the texture:
+        // region clamp/repeat can address past it (the VRAM path reads there).
+        const uint64_t clamp = ctx.clamp;
+        const auto inside = [](uint32_t mode, uint32_t lo, uint32_t hi, uint32_t size)
+        { return mode == 2u ? hi < size : mode == 3u ? (lo | hi) < size : true; };
+        if (!inside(static_cast<uint32_t>(clamp & 3u), static_cast<uint32_t>((clamp >> 4) & 0x3FFu),
+                    static_cast<uint32_t>((clamp >> 14) & 0x3FFu), width) ||
+            !inside(static_cast<uint32_t>((clamp >> 2) & 3u), static_cast<uint32_t>((clamp >> 24) & 0x3FFu),
+                    static_cast<uint32_t>((clamp >> 34) & 0x3FFu), height))
+            return 0;
+        // The texels must lie in [begin, end): no wider than the buffer's row of
+        // pages, and the range not cut at the end of local memory.
+        const uint8_t psm = static_cast<uint8_t>(tex0.psm);
+        const PageShape shape = pageShape(psm);
+        const uint32_t pagesWide = (std::max<uint32_t>(tex0.tbw, 1u) * 64u + shape.width - 1u) / shape.width;
+        const uint32_t pagesHigh = (height + shape.height - 1u) / shape.height;
+        const uint64_t needBytes = static_cast<uint64_t>(pagesWide) * pagesHigh * kPageBytes +
+                                   (((tex0.tbp0 * 256u) & (kPageBytes - 1u)) != 0u ? kPageBytes : 0u);
+        if (width > pagesWide * shape.width || end - begin < needBytes || !cpuVramCurrent(begin, end))
+            return 0;
+        // The palette, by its contents: only slots filled from the CPU table. A
+        // decode also needs the CPU table to still equal the slot (it can move
+        // on while the GPU keeps the slot, see below).
+        uint64_t clutKey = 0;
+        const bool palettized = isPalettized(psm);
+        const auto cpuClutMatches = [&]()
+        { return !palettized || XXH3_64bits(m_cpu->clutTable().data(), sizeof(uint16_t) * 512u) == clutKey; };
+        if (palettized)
+        {
+            if (!m_clutSlotKeyed[m_currentClutSlot] || m_clutUntrusted != 0u)
+                return 0;
+            clutKey = m_clutSlotHash[m_currentClutSlot];
+        }
+        // The bytes: per-block hashes, refreshed for blocks written since.
+        m_decodeHashes.clear();
+        for (uint32_t block = begin / 256u; block < end / 256u; ++block)
+        {
+            if (m_blockHashSeq[block] == 0u || m_blockWriteSeq[block] >= m_blockHashSeq[block])
+            {
+                m_blockHash[block] = XXH3_64bits(m_vram + static_cast<size_t>(block) * 256u, 256u);
+                m_blockHashSeq[block] = m_writeSeq + 1u;
+            }
+            m_decodeHashes.push_back(m_blockHash[block]);
+        }
+        const uint64_t params[6] = {
+            (static_cast<uint64_t>(tex0.tbp0) << 32) | (static_cast<uint64_t>(tex0.tbw) << 16) | psm,
+            (static_cast<uint64_t>(width) << 32) | height,
+            (static_cast<uint64_t>(tex0.cpsm) << 32) | (static_cast<uint64_t>(tex0.csm) << 16) | tex0.csa,
+            (static_cast<uint64_t>(state.texa.ta0) << 32) | (static_cast<uint64_t>(state.texa.ta1) << 16) |
+                (state.texa.aem ? 1u : 0u),
+            clutKey,
+            XXH3_64bits(m_decodeHashes.data(), m_decodeHashes.size() * sizeof(uint64_t))};
+        const uint64_t key = XXH3_64bits(params, sizeof(params));
+        GL &gl = m_context.gl;
+        const auto found = m_decoded.find(key);
+        if (found != m_decoded.end())
+        {
+            found->second.lastUse = m_presentIndex;
+            --m_statDecodeSkips;
+            ++m_statDecodeHits;
+            if (s_verify && cpuClutMatches())
+            {
+                m_decodeBuffer.resize(static_cast<size_t>(width) * height);
+                m_cpu->DecodeTexture(state, width, height, m_decodeBuffer.data());
+                if (XXH3_64bits(m_decodeBuffer.data(), m_decodeBuffer.size() * 4u) != found->second.check)
+                    std::cerr << "[gs:texcache] VERIFY FAILED tbp0=" << tex0.tbp0 << " psm=" << unsigned(psm) << " "
+                              << width << "x" << height << " present " << m_presentIndex << " bytesSame="
+                              << (XXH3_64bits(m_vram + begin, end - begin) == found->second.checkBytes)
+                              << std::endl;
+            }
+            return found->second.texture;
+        }
+
+        // The CPU table has been seen to differ from the slot the GPU still
+        // uses (a load the GPU skipped): the decode would not match the draw.
+        if (!cpuClutMatches())
+            return 0;
+        // Decode it. Over budget first: drop what the longest time unused (not
+        // this present's, which queued draws may still sample).
+        const uint32_t bytes = width * height * 4u;
+        if (m_decodedBytes + bytes > s_budget)
+        {
+            std::vector<std::pair<uint64_t, uint64_t>> byAge;
+            byAge.reserve(m_decoded.size());
+            for (const auto &entry : m_decoded)
+                if (entry.second.lastUse < m_presentIndex)
+                    byAge.emplace_back(entry.second.lastUse, entry.first);
+            std::sort(byAge.begin(), byAge.end());
+            for (const auto &old : byAge)
+            {
+                if (m_decodedBytes + bytes <= s_budget * 3u / 4u)
+                    break;
+                auto it = m_decoded.find(old.second);
+                if (m_glState.decodedTexture == it->second.texture)
+                    m_glState.decodedTexture = ~0u; // deleting a bound texture unbinds it
+                gl.glDeleteTextures(1, &it->second.texture);
+                m_decodedBytes -= it->second.bytes;
+                m_decoded.erase(it);
+            }
+        }
+        m_decodeBuffer.resize(static_cast<size_t>(width) * height);
+        m_cpu->DecodeTexture(state, width, height, m_decodeBuffer.data());
+        DecodedTexture entry;
+        gl.glCreateTextures(GL_TEXTURE_2D, 1, &entry.texture);
+        gl.glTextureStorage2D(entry.texture, 1, GL_R32UI, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+        // An integer texture is only complete with nearest filtering.
+        gl.glTextureParameteri(entry.texture, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        gl.glTextureParameteri(entry.texture, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        gl.glTextureSubImage2D(entry.texture, 0, 0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height),
+                               GL_RED_INTEGER, GL_UNSIGNED_INT, m_decodeBuffer.data());
+        entry.bytes = bytes;
+        entry.lastUse = m_presentIndex;
+        if (s_verify)
+        {
+            entry.check = XXH3_64bits(m_decodeBuffer.data(), m_decodeBuffer.size() * 4u);
+            entry.checkBytes = XXH3_64bits(m_vram + begin, end - begin);
+        }
+        m_decodedBytes += bytes;
+        m_decoded.emplace(key, entry);
+        --m_statDecodeSkips;
+        ++m_statDecodeMisses;
+        return entry.texture;
     }
 
     GLuint Renderer::replacementTexture(const GSDrawState &state)

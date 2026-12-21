@@ -471,6 +471,34 @@ namespace gsgpu
         void updateReplacements(); // between frames: a new set of packs
         bool replacementsActive() const { return m_replIndex && !m_replIndex->files.empty(); }
         GLuint replacementTexture(const GSDrawState &state);
+        // Decoded-texture cache: a texture read from local memory, decoded on
+        // the CPU from its copy of local memory (kept while replacements are
+        // active) and held as an R32UI GL texture of packed RGBA texels, keyed
+        // by its bytes and decode parameters. The draw shader then fetches a
+        // texel with one texture read instead of swizzle, overlay, VRAM and
+        // palette lookups; the filtering math is unchanged, so the result is
+        // the same. 0: not cached (the draw reads local memory as before).
+        // PS2X_GS_GPU_TEX_CACHE=0 turns it off.
+        GLuint decodedTexture(const GSDrawState &state, uint32_t begin, uint32_t end);
+        void clearDecodedTextures();
+        struct DecodedTexture
+        {
+            GLuint texture = 0;
+            uint32_t bytes = 0;
+            uint64_t lastUse = 0; // m_presentIndex
+            uint64_t check = 0;   // hash of the decoded texels (PS2X_GS_GPU_TEX_CACHE_VERIFY)
+            uint64_t checkBytes = 0;
+        };
+        std::unordered_map<uint64_t, DecodedTexture> m_decoded;
+        size_t m_decodedBytes = 0;
+        // Per 256-byte block of the CPU copy: content hash, and m_writeSeq + 1
+        // when it was taken (0: none). Stale once m_blockWriteSeq reaches it.
+        std::vector<uint64_t> m_blockHash = std::vector<uint64_t>(16384, 0u);
+        std::vector<uint64_t> m_blockHashSeq = std::vector<uint64_t>(16384, 0u);
+        std::vector<uint64_t> m_decodeHashes;
+        std::vector<uint32_t> m_hashKeep; // blocks an identical re-upload leaves hashed
+        std::vector<uint32_t> m_decodeBuffer;
+        uint64_t m_statDecodeHits = 0, m_statDecodeMisses = 0, m_statDecodeSkips = 0;
         // Whether a texture capture (gsTextureCaptureRequest) wants this key.
         bool captureKeyRequested(const gsrepl::Key &key);
         std::vector<gsrepl::Key> m_captureKeys;
@@ -844,6 +872,7 @@ namespace gsgpu
             int32_t scissorTest = -1, depthTest = -1, blend = -1, blendEquation = -1;
             int32_t depthFunc = -1, depthMask = -1;
             int32_t colorMask[4] = {-1, -1, -1, -1};
+            uint32_t decodedTexture = ~0u; // on unit 5 (decodedTexture)
         };
         GlStateCache m_glState;
         uint64_t m_glStateSkips = 0; // GL state calls the cache avoided
