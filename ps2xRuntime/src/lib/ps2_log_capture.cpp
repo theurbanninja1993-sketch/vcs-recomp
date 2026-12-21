@@ -74,9 +74,29 @@ namespace
     std::atomic<double> g_lastFrameTime{0.0};
     std::chrono::steady_clock::time_point g_start = std::chrono::steady_clock::now();
 
-    // Frame-rate history for the report: one sample per second, the last 5 min.
+    // Frame-rate history for the report: one sample per second of play (the
+    // launch menu left out), the last 5 min. Three rates, because the window's
+    // alone cannot tell a slow game from a fast one: the host loop presents at
+    // its own rate whether or not the game made a new picture.
+    //   window: frames the host presented;
+    //   game:   the emulated VBlank clock, 60 at full speed (below it the
+    //           whole game runs slow);
+    //   drawn:  new pictures the game made (30 is the game's own rate, 60
+    //           with the 60 FPS option).
+    struct FpsSample
+    {
+        float window = 0.0f, game = 0.0f, drawn = 0.0f;
+    };
     std::mutex g_fpsMutex;
-    std::vector<float> g_fpsHistory;
+    std::vector<FpsSample> g_fpsHistory;
+    std::atomic<double> g_recentGameFps{0.0};
+    std::atomic<double> g_recentDrawnFps{0.0};
+
+    // The launch menu (settings before the game starts) holds the game thread,
+    // so no frames and no audio come while it is open. Kept apart so neither
+    // reads as a stuck or slow game.
+    std::atomic<double> g_launchMenuSeconds{0.0};
+    std::atomic<uint64_t> g_launchMenuUnderrun{0};
 
     std::atomic<PS2Runtime *> g_runtime{nullptr};
 
@@ -209,19 +229,48 @@ namespace
         }
     }
 
+    // The game's VBlank count and its new-picture count, 0 before the
+    // runtime is known.
+    void readGameCounters(uint64_t &vblanks, uint64_t &pictures)
+    {
+        vblanks = pictures = 0;
+        if (PS2Runtime *runtime = g_runtime.load(std::memory_order_acquire))
+        {
+            vblanks = runtime->eeScheduler().currentVSyncTick();
+            pictures = runtime->gs().latchedPresentationFrameId();
+        }
+    }
+
     // The game presents frames all the time (menus, loading screens and
-    // pauses included), so none for a while means the game thread is stuck.
+    // pauses included), so none for a while means the game thread is stuck,
+    // except while the launch menu holds it.
     void watchdogThread()
     {
         uint64_t lastFrame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
-        uint64_t secondStart = lastFrame;
-        double lastChange = secondsNow(), secondTime = lastChange;
+        uint64_t secondStart = lastFrame, vblankStart = 0, pictureStart = 0;
+        readGameCounters(vblankStart, pictureStart);
+        double lastChange = secondsNow(), secondTime = lastChange, lastTick = lastChange;
         bool stalled = false, seenFrames = false, stuckNoted = false;
         for (;;)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             const double now = secondsNow();
             const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+            if (g_ps2LaunchMenuPending.load(std::memory_order_relaxed))
+            {
+                // Not a stall and not play: count it apart and start the
+                // frame-rate second afresh once the game starts.
+                g_launchMenuSeconds.store(g_launchMenuSeconds.load(std::memory_order_relaxed) + (now - lastTick),
+                                          std::memory_order_relaxed);
+                g_launchMenuUnderrun.store(g_ps2AudioFramesUnderrun.load(std::memory_order_relaxed),
+                                           std::memory_order_relaxed);
+                lastTick = now;
+                lastFrame = secondStart = frame;
+                readGameCounters(vblankStart, pictureStart);
+                lastChange = secondTime = now;
+                continue;
+            }
+            lastTick = now;
             if (frame != lastFrame)
             {
                 if (stalled)
@@ -248,6 +297,24 @@ namespace
                 stuckNoted = true;
                 note("[watchdog] still no new frame after 20 s. Game state now:\n" + describeGameState());
             }
+            {
+                // PS2X_REPORT_AFTER=<s>: write a debug report once, that many
+                // seconds into play (tests, and players without the F2 menu).
+                static const double s_reportAfter = []
+                {
+                    const char *v = std::getenv("PS2X_REPORT_AFTER");
+                    return v != nullptr ? std::atof(v) : 0.0;
+                }();
+                static bool s_reported = false;
+                if (s_reportAfter > 0.0 && !s_reported &&
+                    now - g_launchMenuSeconds.load(std::memory_order_relaxed) >= s_reportAfter)
+                {
+                    s_reported = true;
+                    std::string error;
+                    if (ps2WriteDebugReport("Window: (report written by PS2X_REPORT_AFTER)\n", error).empty())
+                        note("[debug] PS2X_REPORT_AFTER: " + error);
+                }
+            }
             if (now - secondTime >= 1.0)
             {
                 // Keep the scheduler's snapshot fresh: it publishes one only
@@ -255,12 +322,24 @@ namespace
                 if (!stalled)
                     if (PS2Runtime *runtime = g_runtime.load(std::memory_order_acquire))
                         (void)runtime->eeScheduler().snapshot();
-                const double fps = static_cast<double>(frame - secondStart) / (now - secondTime);
+                uint64_t vblanks = 0, pictures = 0;
+                readGameCounters(vblanks, pictures);
+                const double span = now - secondTime;
+                const double fps = static_cast<double>(frame - secondStart) / span;
+                // The counters only go up; a reset (a new runtime) reads as 0.
+                const double gameFps = vblanks >= vblankStart ? static_cast<double>(vblanks - vblankStart) / span : 0.0;
+                const double drawnFps =
+                    pictures >= pictureStart ? static_cast<double>(pictures - pictureStart) / span : 0.0;
                 g_recentFps.store(fps, std::memory_order_relaxed);
+                g_recentGameFps.store(gameFps, std::memory_order_relaxed);
+                g_recentDrawnFps.store(drawnFps, std::memory_order_relaxed);
                 secondStart = frame;
+                vblankStart = vblanks;
+                pictureStart = pictures;
                 secondTime = now;
                 std::lock_guard<std::mutex> lock(g_fpsMutex);
-                g_fpsHistory.push_back(static_cast<float>(fps));
+                g_fpsHistory.push_back(
+                    {static_cast<float>(fps), static_cast<float>(gameFps), static_cast<float>(drawnFps)});
                 if (g_fpsHistory.size() > 300)
                     g_fpsHistory.erase(g_fpsHistory.begin());
             }
@@ -808,30 +887,63 @@ std::string ps2WriteDebugReport(const std::string &displayInfo, std::string &err
     out << displayInfo << "\n";
 
     out << "== Performance ==\n";
-    out << "Session time: " << static_cast<int>(secondsNow()) << " s, frames presented: "
-        << g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) << "\n";
-    out << "Last second: " << g_recentFps.load(std::memory_order_relaxed) << " fps; since the last frame: "
+    {
+        uint64_t vblanks = 0, pictures = 0;
+        readGameCounters(vblanks, pictures);
+        const double menu = g_launchMenuSeconds.load(std::memory_order_relaxed);
+        out << "Session time: " << static_cast<int>(secondsNow()) << " s";
+        if (menu >= 1.0)
+            out << " (" << static_cast<int>(menu) << " s of it in the launch menu, before the game started)";
+        out << "\nFrames presented: " << g_ps2PresentedFrameCounter.load(std::memory_order_relaxed)
+            << ", new pictures: " << pictures << ", game VBlanks: " << vblanks << "\n";
+    }
+    out << "Rates: window = frames the host presented; game = the emulated VBlank clock, 60 at full speed "
+           "(below 60 the whole game runs slow); drawn = new pictures the game made (30 is the game's own "
+           "rate, 60 with the 60 FPS option)\n";
+    out << "Last second: window " << g_recentFps.load(std::memory_order_relaxed) << ", game "
+        << g_recentGameFps.load(std::memory_order_relaxed) << ", drawn "
+        << g_recentDrawnFps.load(std::memory_order_relaxed) << " fps; since the last frame: "
         << ps2LogSecondsSinceFrame() << " s\n";
-    // The counter is missing 48 kHz sample frames, not events.
-    out << "Audio gaps: " << static_cast<double>(g_ps2AudioFramesUnderrun.load(std::memory_order_relaxed)) / 48000.0
-        << " s of silence filled in (loading screens add some)\n";
+    {
+        // The counter is missing 48 kHz sample frames, not events.
+        const uint64_t total = g_ps2AudioFramesUnderrun.load(std::memory_order_relaxed);
+        const uint64_t menu = std::min(total, g_launchMenuUnderrun.load(std::memory_order_relaxed));
+        out << "Audio gaps: " << static_cast<double>(total - menu) / 48000.0
+            << " s of silence filled in during play (loading screens add some)";
+        if (menu != 0u)
+            out << ", plus " << static_cast<double>(menu) / 48000.0 << " s while the launch menu was open";
+        out << "\n";
+    }
     {
         std::lock_guard<std::mutex> lock(g_fpsMutex);
         if (!g_fpsHistory.empty())
         {
-            float lo = g_fpsHistory[0], hi = lo, sum = 0.0f;
-            for (const float f : g_fpsHistory)
+            const auto summary = [&](const char *name, float FpsSample::*rate)
             {
-                lo = std::min(lo, f);
-                hi = std::max(hi, f);
-                sum += f;
-            }
-            out << "Last " << g_fpsHistory.size() << " s: min " << lo << ", average "
-                << sum / static_cast<float>(g_fpsHistory.size()) << ", max " << hi << " fps\n";
-            out << "Per second (oldest first):";
-            for (size_t i = 0; i < g_fpsHistory.size(); ++i)
-                out << (i % 20 == 0 ? "\n  " : " ") << static_cast<int>(g_fpsHistory[i] + 0.5f);
-            out << "\n";
+                float lo = g_fpsHistory[0].*rate, hi = lo, sum = 0.0f;
+                for (const FpsSample &sample : g_fpsHistory)
+                {
+                    lo = std::min(lo, sample.*rate);
+                    hi = std::max(hi, sample.*rate);
+                    sum += sample.*rate;
+                }
+                out << "  " << name << ": min " << lo << ", average " << sum / static_cast<float>(g_fpsHistory.size())
+                    << ", max " << hi << " fps\n";
+            };
+            const auto perSecond = [&](const char *name, float FpsSample::*rate)
+            {
+                out << "Per second, " << name << " (oldest first):";
+                for (size_t i = 0; i < g_fpsHistory.size(); ++i)
+                    out << (i % 20 == 0 ? "\n  " : " ") << static_cast<int>(g_fpsHistory[i].*rate + 0.5f);
+                out << "\n";
+            };
+            out << "Last " << g_fpsHistory.size() << " s of play:\n";
+            summary("game  ", &FpsSample::game);
+            summary("drawn ", &FpsSample::drawn);
+            summary("window", &FpsSample::window);
+            perSecond("game", &FpsSample::game);
+            perSecond("drawn", &FpsSample::drawn);
+            perSecond("window", &FpsSample::window);
         }
     }
     out << "\n== Game state ==\n" << describeGameState();
