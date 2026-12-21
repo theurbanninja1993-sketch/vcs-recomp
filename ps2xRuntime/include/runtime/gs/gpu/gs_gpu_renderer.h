@@ -799,8 +799,9 @@ namespace gsgpu
             float fog[4] = {}, target[4] = {};
             int32_t flags0[4] = {}, flags1[4] = {}, flags2[4] = {}, flags3[4] = {};
             int32_t clut[4] = {};
+            int32_t ovl[4] = {}; // overlay table word offset, first block, block count
         };
-        static_assert(sizeof(DrawParams) == 13 * 16, "DrawParams must match the std140 block");
+        static_assert(sizeof(DrawParams) == 14 * 16, "DrawParams must match the std140 block");
         DrawParams m_drawParams{};      // the block bound now
         bool m_drawParamsBound = false; // false: bind the next one whatever it holds
         GLuint m_drawParamsBuffer = 0;  // used when the stream ring cannot be mapped
@@ -850,9 +851,12 @@ namespace gsgpu
         {
             m_glState = GlStateCache{};
             m_drawParamsBound = false;
+            m_ovlBound = 0;
         }
         void useProgram(GLuint program)
         {
+            if (m_ovlCount != 0u && programReadsVram(program))
+                syncOverlayHome(); // only the draw program reads through the overlay
             if (m_pendingUpload)
                 flushPendingUpload(); // everything run with a program can read VRAM
             if (m_glState.program == program) { ++m_glStateSkips; ++g_gsGpuStateSkips; return; }
@@ -1043,6 +1047,36 @@ namespace gsgpu
         }
         bool m_pendingUpload = false;
         void flushPendingUpload();
+        // Block overlay. Writing an upload into the VRAM buffer between two draws
+        // makes the driver wait for the earlier draws to finish reading it; LCS
+        // uploads ~2000 small textures a present into one slot, and that wait was
+        // most of the GPU's draw time (nearly the same at 1x and 4x). Instead a
+        // whole-image upload's blocks go into m_ovlRing (persistently mapped, so
+        // nothing waits), and the draw shader reads them there through a table of
+        // the blocks of one window (m_ovlEntry, snapshotted into the ring when it
+        // changed and named in DrawParams::ovl). VRAM gets the blocks back in one
+        // update (syncOverlayHome) before anything else reads or writes it on the
+        // GPU, before a readback or full re-upload, when an upload falls outside
+        // the window, and before the ring could come round to blocks still named.
+        static constexpr uint32_t kOverlayBlocks = 512u;
+        StreamRing m_ovlRing;
+        uint32_t m_ovlEntry[kOverlayBlocks] = {}; // ring unit (256 bytes) + 1 of the block's data; 0: VRAM holds it
+        uint32_t m_ovlBase = 0;                   // first block of the window
+        uint32_t m_ovlCount = 0;                  // entries in use: highest named + 1
+        bool m_ovlDirty = false;                  // m_ovlEntry changed since the last snapshot
+        uint32_t m_ovlTableWord = 0;              // ring word offset of the last snapshot
+        size_t m_ovlBytesSinceSync = 0;
+        GLuint m_ovlBound = 0; // buffer bound at SSBO binding 4
+        uint64_t m_statOvlUploads = 0, m_statOvlSyncs = 0, m_statOvlSnapshots = 0;
+        bool overlayEnabled() const;
+        bool overlayUpload(); // m_uploadBlocks (already in the CPU copy) into the overlay
+        void syncOverlayHome();
+        void overlayParams(DrawParams &params);
+        bool programReadsVram(GLuint program) const
+        {
+            return program == m_loadColor.id || program == m_loadDepth.id || program == m_resolve.id ||
+                   program == m_hostToLocal.id || program == m_localToLocal.id || program == m_clutLoad.id;
+        }
         void vramBarrierBeforeRead();
         void resolveBarrierBegin();
         void resolveGroupEnd();

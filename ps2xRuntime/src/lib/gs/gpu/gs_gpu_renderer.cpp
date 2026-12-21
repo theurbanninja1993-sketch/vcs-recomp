@@ -470,6 +470,7 @@ layout(std140, binding = 0) uniform DrawParams
     ivec4 p_flags2;  // ABE, CSEL, PABE, DATE
     ivec4 p_flags3;  // DATM, FBA, replace, rtScale
     ivec4 p_clut;    // first entry of the palette slot in the pool
+    ivec4 p_ovl;     // block overlay: table word offset, first block, block count
 };
 #define u_tex p_tex
 #define u_tex2 p_tex2
@@ -532,6 +533,25 @@ layout(binding = 4) uniform sampler2D u_replTex;
 // u_rtScale: 0, texture read from local memory; else sampled from a render target at this scale.
 // u_blend: s_k, s_c, d_k, d_c (alpha_s = C*s_k + s_c, alpha_d = C*d_k + d_c). All in DrawParams.
 layout(std430, binding = 2) readonly buffer ClutBuffer { uint clut[]; };
+// Block overlay (Renderer::m_ovlEntry): the newest copy of recently uploaded
+// blocks, which VRAM gets back later. p_ovl.x is the word offset of the table
+// of blocks p_ovl.y .. p_ovl.y + p_ovl.z - 1; an entry is the 256-byte unit of
+// the block's data in this buffer, plus one (0: VRAM holds the block).
+layout(std430, binding = 4) readonly buffer OverlayBuffer { uint ovl[]; };
+
+uint readTexVram(uint psm, uint base, uint bw, uint x, uint y)
+{
+    uint word, shift, mask;
+    vramField(psm, base, bw, x, y, word, shift, mask);
+    uint rel = (word >> 6) - uint(p_ovl.y);
+    if (rel < uint(p_ovl.z))
+    {
+        uint entry = ovl[uint(p_ovl.x) + rel];
+        if (entry != 0u)
+            return (ovl[(entry - 1u) * 64u + (word & 63u)] >> shift) & mask;
+    }
+    return (vram[word] >> shift) & mask;
+}
 
 uint applyTexa(uint psm, uint texel)
 {
@@ -580,7 +600,7 @@ uint texel(int u, int v)
     u = wrapCoordinate(u, u_texSize.x, u_tex2.z & 3u, u_region.x, u_region.y);
     v = wrapCoordinate(v, u_texSize.y, (u_tex2.z >> 2) & 3u, u_region.z, u_region.w);
     uint psm = u_tex.z;
-    uint raw = readVram(psm, u_tex.x, u_tex.y, uint(u), uint(v));
+    uint raw = readTexVram(psm, u_tex.x, u_tex.y, uint(u), uint(v));
     switch (psm)
     {
     case 0x00u: case 0x30u: case 0x01u: case 0x31u:
@@ -1269,6 +1289,7 @@ void main()
             destroyStreamRing(m_vertexRing);
             destroyStreamRing(m_stagingRing);
             destroyStreamRing(m_uniformRing);
+            destroyStreamRing(m_ovlRing);
             if (m_drawParamsBuffer)
                 m_context.gl.glDeleteBuffers(1, &m_drawParamsBuffer);
             m_drawParamsBuffer = 0;
@@ -1279,7 +1300,8 @@ void main()
         {
             std::cerr << "[gs:gpu] draws=" << m_statDraws << " resolves=" << m_statResolves << " loads=" << m_statLoads
                       << " readbacks=" << m_statReadbacks << " clutLoads=" << m_statClutLoads << " repeatUploads=" << m_statRepeatUploads
-                      << " transfers=" << m_statTransfers << std::endl;
+                      << " transfers=" << m_statTransfers << " overlayUploads=" << m_statOvlUploads
+                      << " overlaySyncs=" << m_statOvlSyncs << " overlayTables=" << m_statOvlSnapshots << std::endl;
             std::cerr << "  time: readback=" << m_timeReadback << " draw=" << m_timeDraw << " present=" << m_timePresent
                       << std::endl;
             for (auto &t : m_targets)
@@ -2295,6 +2317,7 @@ void main()
             gl.glBindTextureUnit(3, textureSource);
         params.flags3[2] = replacement != 0 ? 1 : 0;
         params.clut[0] = static_cast<int32_t>(m_currentClutSlot * 512u);
+        overlayParams(params);
         setDrawParams(params);
         if (replacement != 0)
         {
@@ -3125,6 +3148,7 @@ void main()
     void Renderer::readbackVram()
     {
         const Ps2SamplerPhase samplerPhase{"readbackVram"};
+        syncOverlayHome(); // the CPU copy is about to be replaced by VRAM
         flushPendingUpload();
         vramBarrierBeforeRead(); // this reads VRAM
         if (!m_gpu || !m_vram)
@@ -3146,6 +3170,7 @@ void main()
         if (!m_gpu || !m_vram || beginByte >= endByte)
             return;
         flushBatch();
+        syncOverlayHome(); // the overlay would hide what this writes
         m_context.gl.glNamedBufferSubData(m_vramBuffer, beginByte, endByte - beginByte, m_vram + beginByte);
         vramWroteRange(beginByte, endByte);
         markPagesWritten(beginByte, endByte, false);
@@ -3157,6 +3182,9 @@ void main()
 
         m_vram = vram;
         m_cpu->Initialize(vram, vramSize);
+        std::fill(std::begin(m_ovlEntry), std::end(m_ovlEntry), 0u); // new contents: nothing overlaid
+        m_ovlCount = 0u;
+        m_ovlDirty = true;
         if (m_gpu && m_vram)
             m_context.gl.glNamedBufferSubData(m_vramBuffer, 0, std::min(vramSize, kLocalMemoryBytes), m_vram);
     }
@@ -3432,6 +3460,7 @@ void main()
 
     void Renderer::dispatchHostToLocal(const uint8_t *data, uint32_t pixels, uint32_t streamBytes)
     {
+        syncOverlayHome();
         flushPendingUpload();
         GL &gl = m_context.gl;
         const size_t bytes = (streamBytes + 3u) & ~3u;
@@ -3489,6 +3518,7 @@ void main()
     void Renderer::dispatchLocalToLocal(const GSTransferCommand &command)
     {
         const Ps2SamplerPhase samplerPhase{"localToLocal"};
+        syncOverlayHome();
         flushPendingUpload();
         const auto &buf = command.bitbltbuf;
         const uint32_t rrw = command.trxreg.rrw, rrh = command.trxreg.rrh;
@@ -3699,18 +3729,26 @@ void main()
             const uint32_t tightBegin = std::max<uint32_t>(
                 begin, static_cast<uint32_t>(std::min<uint64_t>(rowsBegin, end)) & ~(kPageBytes - 1u));
             const uint32_t lastPage = std::min<uint32_t>((end - 1u) / kPageBytes, 511u);
-            if (wholeImage)
+            if (wholeImage && overlayUpload())
             {
-                // Only the blocks the image wrote (m_uploadBlocks lists them).
-                for (const uint32_t block : m_uploadBlocks)
-                    markPendingBlock(block);
+                // In the overlay: the draws read it there, VRAM gets it later.
             }
             else
             {
-                for (uint32_t block = tightBegin / 256u; block < (lastPage + 1u) * 32u; ++block)
-                    markPendingBlock(block);
+                syncOverlayHome(); // the overlay must not hide what this writes
+                if (wholeImage)
+                {
+                    // Only the blocks the image wrote (m_uploadBlocks lists them).
+                    for (const uint32_t block : m_uploadBlocks)
+                        markPendingBlock(block);
+                }
+                else
+                {
+                    for (uint32_t block = tightBegin / 256u; block < (lastPage + 1u) * 32u; ++block)
+                        markPendingBlock(block);
+                }
+                m_pendingUpload = true;
             }
-            m_pendingUpload = true;
         }
         else
         {
@@ -3814,6 +3852,119 @@ void main()
             if (m_pageCpuStale[page])
                 return false;
         return true;
+    }
+
+    bool Renderer::overlayEnabled() const
+    {
+        static const bool s_off = std::getenv("PS2X_GS_GPU_NO_OVERLAY") != nullptr;
+        return !s_off && m_gpu && m_streamRing && !m_isGeomWorker && geomMode() == 0;
+    }
+
+    bool Renderer::overlayUpload()
+    {
+        if (m_uploadBlocks.empty() || !overlayEnabled())
+            return false;
+        uint32_t lo = ~0u, hi = 0u;
+        for (const uint32_t block : m_uploadBlocks)
+        {
+            lo = std::min(lo, block & 16383u);
+            hi = std::max(hi, block & 16383u);
+        }
+        if (hi - lo >= kOverlayBlocks / 2u)
+            return false; // a big image: the plain path
+        const size_t bytes = m_uploadBlocks.size() * 256u;
+        // Blocks still named must not be reached by the ring coming round again
+        // (its fences only cover commands already submitted): send them home
+        // well before a lap.
+        if (m_ovlRing.buffer != 0 && m_ovlBytesSinceSync + bytes + kOverlayBlocks * 4u > m_ovlRing.size / 2u)
+            syncOverlayHome();
+        if (m_ovlCount != 0u && (lo < m_ovlBase || hi >= m_ovlBase + kOverlayBlocks))
+            syncOverlayHome(); // outside the window: start a new one here
+        if (m_ovlCount == 0u)
+            m_ovlBase = std::min(lo & ~63u, 16384u - kOverlayBlocks);
+        bool recreated = false;
+        const size_t offset = ringAlloc(m_ovlRing, bytes, 256u, 32u << 20, recreated);
+        if (offset == SIZE_MAX)
+            return false;
+        if (recreated)
+        {
+            // A new buffer holds none of the blocks named so far (in practice
+            // only the first allocation): VRAM gets them from the CPU copy.
+            m_ovlBound = 0;
+            if (m_ovlCount != 0u)
+            {
+                syncOverlayHome();
+                m_ovlBase = std::min(lo & ~63u, 16384u - kOverlayBlocks);
+            }
+        }
+        const uint32_t firstUnit = static_cast<uint32_t>(offset / 256u);
+        for (size_t i = 0; i < m_uploadBlocks.size(); ++i)
+        {
+            const uint32_t block = m_uploadBlocks[i] & 16383u;
+            std::memcpy(m_ovlRing.base + offset + i * 256u, m_vram + static_cast<size_t>(block) * 256u, 256u);
+            const uint32_t rel = block - m_ovlBase;
+            m_ovlEntry[rel] = firstUnit + static_cast<uint32_t>(i) + 1u;
+            m_ovlCount = std::max(m_ovlCount, rel + 1u);
+        }
+        m_ovlBytesSinceSync += bytes;
+        m_ovlDirty = true;
+        ++m_statOvlUploads;
+        return true;
+    }
+
+    void Renderer::syncOverlayHome()
+    {
+        if (m_ovlCount == 0u)
+            return;
+        // The CPU copy holds the newest data of every named block: each came
+        // from it, and nothing on the GPU wrote them since (that would have
+        // come through here first).
+        for (uint32_t rel = 0; rel < m_ovlCount; ++rel)
+            if (m_ovlEntry[rel] != 0u)
+            {
+                markPendingBlock(m_ovlBase + rel);
+                m_ovlEntry[rel] = 0u;
+            }
+        m_ovlCount = 0u;
+        m_ovlDirty = true;
+        m_ovlBytesSinceSync = 0u;
+        ++m_statOvlSyncs;
+        m_pendingUpload = true;
+        flushPendingUpload();
+    }
+
+    void Renderer::overlayParams(DrawParams &params)
+    {
+        if (m_ovlCount != 0u && m_ovlDirty)
+        {
+            const size_t bytes = static_cast<size_t>(m_ovlCount) * 4u;
+            bool recreated = false;
+            const size_t offset = ringAlloc(m_ovlRing, bytes, 256u, 32u << 20, recreated);
+            if (offset == SIZE_MAX || recreated)
+                syncOverlayHome(); // cannot name them: VRAM gets them now
+            else
+            {
+                std::memcpy(m_ovlRing.base + offset, m_ovlEntry, bytes);
+                m_ovlTableWord = static_cast<uint32_t>(offset / 4u);
+                m_ovlBytesSinceSync += bytes;
+                m_ovlDirty = false;
+                ++m_statOvlSnapshots;
+            }
+        }
+        if (m_ovlCount == 0u)
+        {
+            params.ovl[0] = params.ovl[1] = params.ovl[2] = params.ovl[3] = 0;
+            return;
+        }
+        if (m_ovlBound != m_ovlRing.buffer)
+        {
+            m_context.gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_ovlRing.buffer);
+            m_ovlBound = m_ovlRing.buffer;
+        }
+        params.ovl[0] = static_cast<int32_t>(m_ovlTableWord);
+        params.ovl[1] = static_cast<int32_t>(m_ovlBase);
+        params.ovl[2] = static_cast<int32_t>(m_ovlCount);
+        params.ovl[3] = 0;
     }
 
     void Renderer::bufferUpdateBarrier(bool &shaderWrite)
@@ -5376,6 +5527,7 @@ namespace gsgpu
         // replay starts (GPU to GPU), and its commands follow as it draws.
         GL &gl = m_context.gl;
         flushBatch();
+        syncOverlayHome();
         flushPendingUpload();
         const int slot = m_geomSnapNext;
         m_geomSnapNext = (m_geomSnapNext + 1) % kGeomSnaps;
@@ -7792,7 +7944,15 @@ namespace gsgpu
             m_gpuFreeQueries.push_back(m_gpuMarks[done].query);
         }
         m_gpuMarks.erase(m_gpuMarks.begin(), m_gpuMarks.begin() + static_cast<std::ptrdiff_t>(done));
-        if (++m_gpuTimerFrames < 300u)
+        // PS2X_GS_GPU_TIMERS_FRAMES=<n>: report every n presents (default 300;
+        // gs_replay makes a new renderer per pass, so short captures need less).
+        static const uint32_t s_timerFrames = []()
+        {
+            const char *env = std::getenv("PS2X_GS_GPU_TIMERS_FRAMES");
+            const long n = env ? std::strtol(env, nullptr, 10) : 300;
+            return static_cast<uint32_t>(n > 0 ? n : 300);
+        }();
+        if (++m_gpuTimerFrames < s_timerFrames)
             return;
         static const char *kNames[] = {"draw", "load", "resolve", "feedback", "transfer", "present", "idle"};
         double total = 0.0;
