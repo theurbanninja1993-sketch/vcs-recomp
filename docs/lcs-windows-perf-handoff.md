@@ -18,6 +18,14 @@ Step 1 (rebuild fix): a present is new only if the display registers or the pref
 - Screenshot run (lcs_drive2 with the card save: logos, loading screen, safehouse play with the HUD clock running 23:49 -> 02:00; PS2X_SCREENSHOT_VSYNC_EVERY=150, 66 common shots): mean difference old vs new 0.00-0.59, one 3.06 (last shot, timing); no frozen or stale pictures. Not covered by this run: FMV, pause/menus - owner play check.
 - [gs:gputime] reads ms per *renderer present*; with fewer presents the same work divides by fewer (gscap_6000 at 4x 4.98 -> 5.63 ms/present, same wall time per pass) - compare totals, or use the switch, when reading it across this change.
 - Windows syntax check (rel-wincheck, llvm-mingw): gs_frontend.cpp clean. COMMITTED locally (step 1), not pushed. `PS2X_GS_PRESENT_STATS=1` stays as a diagnostic (reasons per 300 latches, first writes).
+- Step 2 (idea 2, GPU texture cost), measured on gscap_6000, [gs:gputime] busy/draw ms per present, no HD pack, each a throwaway replay build unless marked:
+  - Upper bound, texel() returns a constant: busy 1x 2.99->2.26, 4x 5.66->4.76, 8x 16.6->12.3 (texture reads 16-26% of GPU time).
+  - Overlay check skipped: ~2% (not worth a special path). `coherent` dropped from the VRAM buffer: no change.
+  - Forced nearest filtering: draw 8x 11.4->6.0, 4x 4.08->2.96. Bilinear's three extra texel reads are most of the texture cost at high scales.
+  - KEPT: swizzle address math uses shifts instead of divisions by table values (page sizes are powers of two). Busy 4x 5.61->5.25, 8x 16.64->15.3, 1x/3x unchanged. Replay hashes unchanged (gscap_6000 at 1/3/4/8x, 9995, 15636). Live muted run, 69 screenshots vs the step-1 build: max mean difference 0.76, speed 100%.
+  - REJECTED: a second draw program without `discard` for draws without alpha/destination-alpha test (lets early depth reject). 8x busy -5%, but 1x/2x +8-10% (program switches), so not kept.
+  - The texture-cache counting experiment was invalid: m_blockWriteSeq is only maintained while texture replacements are active (markPagesWritten returns early), so without the pack every lookup looked like a miss. A decoded-texture cache needs its own write tracking.
+  - Next for idea 2: cheaper bilinear (one decode per 2x2 quad: decoded-texture cache + textureGather, or a 2x2 fetch sharing the block address when all four texels sit in one block).
 
 
 ## 2026-12-21 (Claude): weaker-PC simulation (idea 1 of the owner's port-wide performance list) - DONE (owner OK 12-21; measurement only, no source edits; stories-lcs ps2EntryRunner and gs_replay at fb51fc0, muted; scripts weak.sh / weak_duty.sh / tools/duty.c in the session scratchpad)

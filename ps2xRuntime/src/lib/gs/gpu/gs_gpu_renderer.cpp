@@ -367,17 +367,21 @@ uint psmClass(uint psm)
     }
 }
 
-const uint kClassWidth[8] = uint[8](64u, 64u, 64u, 64u, 64u, 64u, 128u, 128u);
-const uint kClassHeight[8] = uint[8](32u, 32u, 64u, 64u, 64u, 64u, 64u, 128u);
+// Page width and height per class, as powers of two: dividing by a value read
+// from a table is an emulated integer division on the GPU, and every texel
+// read used to do five of them (four texels per pixel when filtering).
+const uint kClassWidthLog2[8] = uint[8](6u, 6u, 6u, 6u, 6u, 6u, 7u, 7u);
+const uint kClassHeightLog2[8] = uint[8](5u, 5u, 6u, 6u, 6u, 6u, 6u, 7u);
 const uint kClassOffset[8] = uint[8](0u, 2048u, 4096u, 8192u, 12288u, 16384u, 20480u, 28672u);
 
 // Word, bit shift and mask of pixel (x, y) of a buffer.
 void vramField(uint psm, uint base, uint bw, uint x, uint y, out uint word, out uint shift, out uint mask)
 {
     uint cls = psmClass(psm);
-    uint pw = kClassWidth[cls], ph = kClassHeight[cls];
-    uint page = base / 32u + (y / ph) * ((bw * 64u) / pw) + x / pw;
-    uint addr = page * (pw * ph) + (base % 32u) * ((pw * ph) / 32u) + swizzle[kClassOffset[cls] + (y % ph) * pw + (x % pw)];
+    uint wl = kClassWidthLog2[cls], hl = kClassHeightLog2[cls];
+    uint page = base / 32u + (y >> hl) * ((bw * 64u) >> wl) + (x >> wl);
+    uint addr = (page << (wl + hl)) + ((base & 31u) << (wl + hl - 5u)) +
+                swizzle[kClassOffset[cls] + ((y & ((1u << hl) - 1u)) << wl) + (x & ((1u << wl) - 1u))];
     if (cls <= 1u)
     {
         word = ((addr * 4u) & 0x3FFFFCu) >> 2;
