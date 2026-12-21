@@ -1877,7 +1877,11 @@ void main()
                 std::fprintf(stderr, "[gs:stale] block=0x%x psm=0x%x depth=%d bytes=0x%x..0x%x rows=%u..%u reason=%s\n",
                              target.block, target.psm, target.depth ? 1 : 0, beginByte, endByte, y0, y1, m_syncReason);
         }
-        if (target.gpuDirty())
+        // Only when the rows going stale hold drawn data: the stale and dirty
+        // ranges must not meet (a resolve would write stale rows back over
+        // newer memory), but apart they can coexist - and a draw that would
+        // join them loads the stale rows first (prepareTargetForDraw).
+        if (target.gpuDirty() && y0 <= target.dirtyY1 && target.dirtyY0 <= y1)
         {
             // Attribute it here too: resolveTarget records m_syncReason, and
             // without this the resolves this path triggers are blamed on
@@ -2031,8 +2035,13 @@ void main()
             {
                 if (other.get() == &target || other->usedRows == 0u || !other->gpuDirty())
                     continue;
+                // Only drawn rows of it that lie in this memory matter: a
+                // target's extent can overlap here while its drawn rows are
+                // elsewhere (the display buffer grows into the depth buffer
+                // below it; resolving all of it on every depth draw was ~110
+                // full-buffer resolves a picture in LCS).
                 uint32_t y0 = 0, y1 = 0;
-                if (bytesToRows(*other, begin, end, y0, y1))
+                if (bytesToRows(*other, begin, end, y0, y1) && y0 <= other->dirtyY1 && other->dirtyY0 <= y1)
                     pending.push_back(other.get());
             }
             if (!pending.empty())
