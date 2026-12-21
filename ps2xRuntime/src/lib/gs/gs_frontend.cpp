@@ -832,6 +832,140 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
 
 namespace
 {
+    // PS2X_GS_PRESENT_STATS=1: report why presents were new (diagnostics).
+    const bool g_presentStats = std::getenv("PS2X_GS_PRESENT_STATS") != nullptr;
+
+    // What the compose reads: a change here is a new picture even without a
+    // write into the displayed buffers (vsyncTick and the context frames are
+    // left out; the context-frame fallback is handled by the caller).
+    bool sameDisplaySetup(const GSPresentationRequest &a, const GSPresentationRequest &b)
+    {
+        if (a.pmode != b.pmode || a.smode2 != b.smode2 || a.dispfb1 != b.dispfb1 || a.display1 != b.display1 ||
+            a.dispfb2 != b.dispfb2 || a.display2 != b.display2 || a.bgcolor != b.bgcolor ||
+            a.hasPreferredSource != b.hasPreferredSource)
+            return false;
+        return !a.hasPreferredSource ||
+               (a.preferredSource.fbp == b.preferredSource.fbp && a.preferredSource.fbw == b.preferredSource.fbw &&
+                a.preferredSource.psm == b.preferredSource.psm && a.preferredDestFbp == b.preferredDestFbp);
+    }
+
+    constexpr uint32_t kLocalMemoryBlocks = 16384u; // 4 MiB of 256-byte blocks
+    constexpr uint32_t kBlocksPerPage = 32u;
+
+    // Local-memory blocks [begin, end) covering rows y0..y1 of a buffer: whole
+    // page rows, so it over-covers (a false hit only costs a recompose).
+    void bufferBlockRange(uint32_t baseBlock, uint32_t bufferWidth, uint8_t psm, uint32_t y0, uint32_t y1,
+                          uint32_t &begin, uint32_t &end)
+    {
+        uint32_t pageW = 64u, pageH = 32u;
+        switch (psm)
+        {
+        case 0x02u: case 0x0Au: case 0x32u: case 0x3Au: // CT16, CT16S, Z16, Z16S
+            pageH = 64u;
+            break;
+        case 0x13u: // T8
+            pageW = 128u;
+            pageH = 64u;
+            break;
+        case 0x14u: // T4
+            pageW = 128u;
+            pageH = 128u;
+            break;
+        default: // 32-bit layouts (CT32/24, Z32/24, T8H, T4HL/HH) and anything unknown
+            break;
+        }
+        const uint32_t pagesPerRow = std::max(1u, (std::max(bufferWidth, 1u) * 64u + pageW - 1u) / pageW);
+        if (y1 < y0)
+            std::swap(y0, y1);
+        begin = baseBlock + (y0 / pageH) * pagesPerRow * kBlocksPerPage;
+        end = baseBlock + (y1 / pageH + 1u) * pagesPerRow * kBlocksPerPage;
+    }
+
+    bool blockRangesOverlap(uint32_t aBegin, uint32_t aEnd, uint32_t bBegin, uint32_t bEnd)
+    {
+        return aBegin < bEnd && bBegin < aEnd;
+    }
+}
+
+void GS::setDisplayRangesUnlocked(const GSPresentationRequest &request)
+{
+    m_displayRangeCount = 0u;
+    auto add = [&](uint32_t baseBlock, uint32_t bufferWidth, uint8_t psm, uint32_t y0, uint32_t y1)
+    {
+        BlockRange range;
+        bufferBlockRange(baseBlock, bufferWidth, psm, y0, y1, range.begin, range.end);
+        m_displayRanges[m_displayRangeCount++] = range;
+    };
+    uint32_t tallest = 0u;
+    for (int circuit = 0; circuit < 2; ++circuit)
+    {
+        if ((request.pmode & (1u << circuit)) == 0u)
+            continue;
+        const uint64_t dispfb = circuit == 0 ? request.dispfb1 : request.dispfb2;
+        const uint64_t display = circuit == 0 ? request.display1 : request.display2;
+        const uint32_t fbp = static_cast<uint32_t>(dispfb & 0x1FFu);
+        const uint32_t fbw = static_cast<uint32_t>((dispfb >> 9) & 0x3Fu);
+        const uint8_t psm = static_cast<uint8_t>((dispfb >> 15) & 0x1Fu);
+        const uint32_t dby = static_cast<uint32_t>((dispfb >> 43) & 0x7FFu);
+        const uint32_t dh = static_cast<uint32_t>((display >> 44) & 0x7FFu); // display lines - 1: >= buffer rows
+        tallest = std::max(tallest, dh);
+        add(fbp * kBlocksPerPage, fbw, psm, dby, dby + dh);
+    }
+    if (request.hasPreferredSource)
+        add(request.preferredSource.fbp, request.preferredSource.fbw, request.preferredSource.psm, 0u,
+            std::max(tallest, 511u));
+    m_displayRangesChanged = true;
+}
+
+bool GS::rangeHitsDisplay(uint32_t baseBlock, uint32_t bufferWidth, uint8_t psm, uint32_t y0, uint32_t y1) const
+{
+    uint32_t begin = 0u, end = 0u;
+    bufferBlockRange(baseBlock, bufferWidth, psm, y0, y1, begin, end);
+    // Not wrapped at the end of local memory: scissors routinely reach a row
+    // past the buffer (LCS draws its scene at page 384 with a 513-row scissor,
+    // which would wrap onto the display buffer at block 0 on every draw), and
+    // real draws do not run off the end of memory.
+    end = std::min(end, kLocalMemoryBlocks);
+    for (uint32_t i = 0; i < m_displayRangeCount; ++i)
+        if (blockRangesOverlap(begin, end, m_displayRanges[i].begin, std::min(m_displayRanges[i].end, kLocalMemoryBlocks)))
+            return true;
+    return false;
+}
+
+void GS::refreshDrawHitsDisplay()
+{
+    const GSContext &ctx = m_drawBatch.state.context;
+    bool hit = false;
+    if (ctx.frame.fbmsk != 0xFFFFFFFFu)
+        hit = rangeHitsDisplay(ctx.frame.fbp * kBlocksPerPage, ctx.frame.fbw, ctx.frame.psm, ctx.scissor.y0,
+                               ctx.scissor.y1);
+    if (!hit && !ctx.zbuf.zmask)
+        hit = rangeHitsDisplay(ctx.zbuf.zbp * kBlocksPerPage, ctx.frame.fbw, ctx.zbuf.psm, ctx.scissor.y0,
+                               ctx.scissor.y1);
+    m_drawHitsDisplay = hit;
+    m_displayRangesChanged = false;
+}
+
+void GS::noteTransferWrite()
+{
+    // Host-to-local (0) and local-to-local (2) write local memory.
+    if (m_trxdir != 0u && m_trxdir != 2u)
+        return;
+    if (m_displayWritten || m_trxreg.rrh == 0u)
+        return;
+    if (rangeHitsDisplay(m_bitbltbuf.dbp, m_bitbltbuf.dbw, m_bitbltbuf.dpsm, m_trxpos.dsay,
+                         static_cast<uint32_t>(m_trxpos.dsay) + m_trxreg.rrh - 1u))
+    {
+        m_displayWritten = true;
+        if (g_presentStats)
+            std::snprintf(m_displayWrittenBy, sizeof(m_displayWrittenBy), "transfer dir=%u dbp=%u dbw=%u dpsm=%x y %u+%u",
+                      m_trxdir, m_bitbltbuf.dbp, unsigned(m_bitbltbuf.dbw), unsigned(m_bitbltbuf.dpsm),
+                      unsigned(m_trxpos.dsay), unsigned(m_trxreg.rrh));
+    }
+}
+
+namespace
+{
     std::mutex g_frameBufferPoolMutex;
     std::vector<std::vector<uint8_t>> g_frameBufferPool;
 }
@@ -883,9 +1017,77 @@ void GS::latchHostPresentationFrame()
         // is handed no frame, which it treats the same way). The backend may
         // still have a newer finished frame for it, though (below).
         repeat = inputSeq == m_hostPresentationInputSeq;
-        if (!repeat)
+        // GS input is not enough either: drawing the next picture often spans
+        // a VBlank (slow or few cores), and then the game is drawing into the
+        // hidden buffer while the displayed one is unchanged. Recompose only
+        // when the display setup changed or something wrote into a displayed
+        // buffer; at least every 30 presents regardless, as a safety net.
+        // PS2X_GS_PRESENT_ON_ANY_INPUT=1 restores the plain input test.
+        static const bool s_anyInput = []()
+        {
+            const char *env = std::getenv("PS2X_GS_PRESENT_ON_ANY_INPUT");
+            return env != nullptr && std::atoi(env) != 0;
+        }();
+        if (!repeat && !s_anyInput && m_hasLatchedRequest && !m_displayWritten && m_presentsSinceNew < 30u &&
+            m_hasHostPresentationFrame &&
+            // The CPU compose substitutes a context (draw) buffer for a black
+            // display at block 0: every draw may then change the picture.
+            (m_hostPresentationUsedPreferred || m_hostPresentationSourceFbp == m_hostPresentationDisplayFbp))
+        {
+            const GSPresentationRequest next = buildPresentationRequestUnlocked();
+            repeat = sameDisplaySetup(next, m_latchedRequest);
+        }
+        if (g_presentStats)
+        {
+            static uint32_t s_latches = 0, s_noInput = 0, s_written = 0, s_setup = 0, s_safety = 0, s_other = 0,
+                            s_repeatTest = 0;
+            ++s_latches;
+            if (inputSeq == m_hostPresentationInputSeq)
+                ++s_noInput;
+            else if (repeat)
+                ++s_repeatTest;
+            else if (!m_hasLatchedRequest || !m_hasHostPresentationFrame ||
+                     !(m_hostPresentationUsedPreferred || m_hostPresentationSourceFbp == m_hostPresentationDisplayFbp))
+                ++s_other;
+            else if (m_displayWritten)
+                ++s_written;
+            else if (m_presentsSinceNew >= 30u)
+                ++s_safety;
+            else
+                ++s_setup;
+            if (!repeat && m_displayWritten)
+            {
+                static uint32_t s_shown = 0;
+                if (s_shown < 12u)
+                {
+                    ++s_shown;
+                    std::fprintf(stderr, "[gs:present] written by %s; ranges:", m_displayWrittenBy);
+                    for (uint32_t i = 0; i < m_displayRangeCount; ++i)
+                        std::fprintf(stderr, " [%u,%u)", m_displayRanges[i].begin, m_displayRanges[i].end);
+                    std::fprintf(stderr, " dispfb1=%llx dispfb2=%llx pmode=%llx pref=%d/%u->%u\n",
+                                 (unsigned long long)m_privRegs->dispfb1, (unsigned long long)m_privRegs->dispfb2,
+                                 (unsigned long long)m_privRegs->pmode, m_hasPreferredDisplaySource ? 1 : 0,
+                                 m_preferredDisplaySourceFrame.fbp, m_preferredDisplayDestFbp);
+                }
+            }
+            if (s_latches % 300u == 0u)
+                std::fprintf(stderr,
+                             "[gs:present] 300 latches: no input %u, repeat by display test %u, new: written %u, "
+                             "setup %u, safety %u, other %u\n",
+                             s_noInput, s_repeatTest, s_written, s_setup, s_safety, s_other);
+            if (s_latches % 300u == 0u)
+                s_noInput = s_written = s_setup = s_safety = s_other = s_repeatTest = 0;
+        }
+        if (repeat)
+            ++m_presentsSinceNew;
+        else
         {
             request = buildPresentationRequestUnlocked();
+            m_latchedRequest = request;
+            m_hasLatchedRequest = true;
+            m_presentsSinceNew = 0u;
+            m_displayWritten = false;
+            setDisplayRangesUnlocked(request);
             ps2InterpEvent('L');
             if (m_hasDisplayCamera)
             {
@@ -1907,6 +2109,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             flushStagedDraws();
             m_backend->BeginTransfer(command);
         }
+        noteTransferWrite();
         recordTransferDebugEventUnlocked();
         break;
     }
@@ -2094,6 +2297,18 @@ void GS::vertexKick(bool drawing)
         // change hands the staged ones over inside refreshDrawState, with the
         // state they were drawn with.
         const bool stateChanged = refreshDrawState();
+        if (stateChanged || m_displayRangesChanged)
+            refreshDrawHitsDisplay();
+        if (m_drawHitsDisplay && !m_displayWritten)
+        {
+            m_displayWritten = true;
+            const GSContext &c = m_drawBatch.state.context;
+            if (g_presentStats)
+                std::snprintf(m_displayWrittenBy, sizeof(m_displayWrittenBy),
+                          "draw fbp=%u fbw=%u psm=%x fbmsk=%x zbp=%u zpsm=%x zmask=%d scissor y %u-%u prim=%u",
+                          c.frame.fbp, c.frame.fbw, c.frame.psm, c.frame.fbmsk, c.zbuf.zbp, c.zbuf.psm,
+                          c.zbuf.zmask ? 1 : 0, c.scissor.y0, c.scissor.y1, unsigned(m_drawBatch.state.prim.type));
+        }
         const uint8_t count = static_cast<uint8_t>(std::min(needed, 3));
         if (m_stagedPrimitives != 0u &&
             (count != m_stagedVertexCount || (m_stagedPrimitives + 1u) * count > kStagedVertices))

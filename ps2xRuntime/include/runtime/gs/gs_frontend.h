@@ -325,6 +325,30 @@ private:
     uint64_t m_gsInputSeq = 0;
     // Sentinel: the first latch always presents.
     uint64_t m_hostPresentationInputSeq = ~0ull;
+    // GS input alone does not make a new picture: when drawing the next frame
+    // spans a VBlank (slow or few cores), the game is drawing into the hidden
+    // buffer and the displayed one is unchanged. A latch is new only when the
+    // display setup changed or something wrote into a displayed buffer (or the
+    // preferred display source) since the last one. Ranges are local-memory
+    // blocks [begin, end), set at each latch; draws compare against them only
+    // when the draw state or the ranges change (m_drawHitsDisplay caches it).
+    struct BlockRange
+    {
+        uint32_t begin = 0, end = 0;
+    };
+    void setDisplayRangesUnlocked(const GSPresentationRequest &request);
+    bool rangeHitsDisplay(uint32_t baseBlock, uint32_t bufferWidth, uint8_t psm, uint32_t y0, uint32_t y1) const;
+    void refreshDrawHitsDisplay();
+    void noteTransferWrite();
+    std::array<BlockRange, 3> m_displayRanges{};
+    uint32_t m_displayRangeCount = 0;
+    bool m_displayRangesChanged = true;
+    bool m_drawHitsDisplay = true;
+    bool m_displayWritten = true;
+    bool m_hasLatchedRequest = false;
+    GSPresentationRequest m_latchedRequest{};
+    uint32_t m_presentsSinceNew = 0;
+    char m_displayWrittenBy[128] = ""; // PS2X_GS_PRESENT_STATS: the first write since the last latch
     std::atomic<uint64_t> m_hostPresentationFrameId{0};
     uint64_t m_nativeImageUploadCount = 0;
     uint64_t m_nativePackedGIFPacketCount = 0;
