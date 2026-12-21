@@ -508,6 +508,11 @@ static void observe(State &s, const GS &gs)
     // after its writes (a GPU-side wait, it does not block the host).
     if (pic.glFence != nullptr && s.waitSync != nullptr)
         s.waitSync(pic.glFence, 0u, ~0ull /* GL_TIMEOUT_IGNORED */);
+    // A different picture size (the internal scale changed): the older
+    // pictures were composed at the old size, and the draw samples one source
+    // rect for both, so start over rather than blend across the change.
+    if (!s.history.empty() && (s.history.back().width != pic.width || s.history.back().height != pic.height))
+        s.history.clear();
     if (!pic.hasCamera || !pic.camera.valid)
     {
         s.history.clear();

@@ -665,8 +665,12 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     // The renderer composed this frame into a texture it shares with us: draw
     // it directly (no readback, no upload).
     {
-        uint32_t glWidth = 0u, glHeight = 0u;
-        const uint32_t glTexture = rt->gs().latchedHostPresentationGlTexture(glWidth, glHeight);
+        // glWidth x glHeight is the texture; the picture is the usedWidth x
+        // usedHeight rect at its top-left (the renderer's present textures only
+        // grow, so after the internal scale drops the rest still holds an older,
+        // larger picture). The caller's source rect is the out size.
+        uint32_t glWidth = 0u, glHeight = 0u, usedWidth = 0u, usedHeight = 0u;
+        const uint32_t glTexture = rt->gs().latchedHostPresentationGlTexture(glWidth, glHeight, usedWidth, usedHeight);
         if (glTexture != 0u && glWidth != 0u && glHeight != 0u)
         {
             // Even picture holds. The game draws a picture every other VBlank,
@@ -696,8 +700,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                 {
                     // Look again next host frame, not at the next VBlank.
                     s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
-                    outWidth = s_lastWidth != 0u ? s_lastWidth : glWidth;
-                    outHeight = s_lastHeight != 0u ? s_lastHeight : glHeight;
+                    outWidth = s_lastWidth != 0u ? s_lastWidth : usedWidth;
+                    outHeight = s_lastHeight != 0u ? s_lastHeight : usedHeight;
                     return;
                 }
                 s_shownId = frameId;
@@ -713,10 +717,10 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             // "smooth filtering" setting (see updateSharedPresentFilter).
             s_lastDraw = s_shared;
             outDraw = s_lastDraw;
-            outWidth = glWidth;
-            outHeight = glHeight;
-            s_lastWidth = glWidth;
-            s_lastHeight = glHeight;
+            outWidth = usedWidth;
+            outHeight = usedHeight;
+            s_lastWidth = usedWidth;
+            s_lastHeight = usedHeight;
             s_hasUploadedFrame = true;
             return;
         }

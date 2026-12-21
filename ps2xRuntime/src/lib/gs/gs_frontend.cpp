@@ -1188,16 +1188,24 @@ bool GS::latchedHostPicture(HostPicture &out) const
     return true;
 }
 
-uint32_t GS::latchedHostPresentationGlTexture(uint32_t &outWidth, uint32_t &outHeight) const
+uint32_t GS::latchedHostPresentationGlTexture(uint32_t &outWidth, uint32_t &outHeight, uint32_t &outUsedWidth,
+                                              uint32_t &outUsedHeight) const
 {
     std::lock_guard<std::mutex> lock(m_presentationMutex);
     if (!m_hasHostPresentationFrame || m_hostPresentationGlTexture == 0u)
     {
-        outWidth = outHeight = 0u;
+        outWidth = outHeight = outUsedWidth = outUsedHeight = 0u;
         return 0u;
     }
     outWidth = m_hostPresentationGlWidth;
     outHeight = m_hostPresentationGlHeight;
+    outUsedWidth = std::min(m_hostPresentationWidth, m_hostPresentationGlWidth);
+    outUsedHeight = std::min(m_hostPresentationHeight, m_hostPresentationGlHeight);
+    if (outUsedWidth == 0u || outUsedHeight == 0u)
+    {
+        outUsedWidth = outWidth;
+        outUsedHeight = outHeight;
+    }
     return m_hostPresentationGlTexture;
 }
 

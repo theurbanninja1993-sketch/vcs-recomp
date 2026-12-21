@@ -145,7 +145,12 @@ public:
     // pixels. Returns 0 when the frame is a CPU one (then use
     // copyLatchedHostPresentationFrame). The texture belongs to the renderer
     // and stays valid until it is reused a couple of frames later.
-    uint32_t latchedHostPresentationGlTexture(uint32_t &outWidth, uint32_t &outHeight) const;
+    // outWidth/outHeight are the texture's size; the picture is the
+    // outUsedWidth x outUsedHeight rect at its top-left (the renderer's present
+    // textures only grow, so after the internal scale drops the rest of the
+    // texture still holds an older, larger picture).
+    uint32_t latchedHostPresentationGlTexture(uint32_t &outWidth, uint32_t &outHeight, uint32_t &outUsedWidth,
+                                              uint32_t &outUsedHeight) const;
     // Counts pictures the backend actually produced, not presents: a repeat
     // present (the game drawing slower than the host presents) does not move it.
     // Hosts use the difference to report what the player sees.
