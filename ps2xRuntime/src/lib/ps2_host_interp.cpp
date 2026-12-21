@@ -428,6 +428,37 @@ void main()
 }
 
 static bool g_interpDumpKey = false;
+
+// Orders the host context's next commands after the renderer's writes to a
+// shared present texture (a GPU-side wait: it does not block this thread).
+// The renderer composes in its own context and fences each slot; drawing the
+// slot without this wait relies on both contexts sharing one GPU queue, which
+// Mesa happens to give and NVIDIA does not (the host then samples a slot that
+// is still being composed and still holds the picture from 8 presents ago).
+void ps2HostWaitPictureFence(void *fence)
+{
+    using WaitSync = void(PS2X_GLAPI *)(void *, unsigned int, uint64_t);
+    using ClientWaitSync = unsigned int(PS2X_GLAPI *)(void *, unsigned int, uint64_t);
+    static const WaitSync s_waitSync = reinterpret_cast<WaitSync>(glfwGetProcAddress("glWaitSync"));
+    if (fence == nullptr || s_waitSync == nullptr)
+        return;
+    // PS2X_PRESENT_FENCE_STATS=1: how often the picture was not finished yet
+    // when the host first drew it (without the wait, those draws showed a
+    // partly composed slot).
+    static const bool s_stats = std::getenv("PS2X_PRESENT_FENCE_STATS") != nullptr;
+    if (s_stats)
+    {
+        static const ClientWaitSync s_clientWait =
+            reinterpret_cast<ClientWaitSync>(glfwGetProcAddress("glClientWaitSync"));
+        static uint64_t s_waits = 0, s_pending = 0;
+        constexpr unsigned int kTimeoutExpired = 0x911B; // GL_TIMEOUT_EXPIRED
+        if (s_clientWait != nullptr && s_clientWait(fence, 0u, 0u) == kTimeoutExpired)
+            ++s_pending;
+        if (++s_waits % 600u == 0u)
+            std::cerr << "[present:fence] pictures=" << s_waits << " unfinished-at-first-draw=" << s_pending << std::endl;
+    }
+    s_waitSync(fence, 0u, ~0ull /* GL_TIMEOUT_IGNORED */);
+}
 // PS2X_INTERP_DUMP=<dir>,<firstTick>,<count>: write pictures, their depth and
 // camera out (calibration of the depth mapping; tools/interp_depth_fit.py).
 static void dumpPicture(State &s, const Picture &p)

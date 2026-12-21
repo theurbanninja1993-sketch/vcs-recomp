@@ -673,6 +673,19 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         const uint32_t glTexture = rt->gs().latchedHostPresentationGlTexture(glWidth, glHeight, usedWidth, usedHeight);
         if (glTexture != 0u && glWidth != 0u && glHeight != 0u)
         {
+            // The renderer composed this texture in its own context: order our
+            // draws after its writes, once per new picture (see
+            // ps2HostWaitPictureFence). The interpolation path waits the same way.
+            {
+                static uint64_t s_fencedId = ~0ull;
+                HostPicture pic;
+                if (rt->gs().latchedHostPicture(pic) && pic.glTexture == glTexture && pic.frameId != s_fencedId)
+                {
+                    s_fencedId = pic.frameId;
+                    void ps2HostWaitPictureFence(void *fence);
+                    ps2HostWaitPictureFence(pic.glFence);
+                }
+            }
             // Even picture holds. The game draws a picture every other VBlank,
             // but the VBlank clock and the display's refresh are not locked, so
             // a picture that lands a little early is shown for 1 refresh and its
