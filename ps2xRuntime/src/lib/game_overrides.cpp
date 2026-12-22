@@ -9249,6 +9249,28 @@ namespace
         s_lastCpu = cpuNow;
     }
 
+    // The game's Widescreen option follows the port's aspect setting, as on VCS
+    // (vcsApplyWidescreen). It is one byte, 0x3D8B8A (0 = 4:3, 1 = 16:9), which
+    // the display menu's toggle (0x342DD8) flips and nothing else: the camera's
+    // aspect, the 2D scale (0x320B58) and the HUD layout read it live. This is
+    // the function that picks the frame's aspect (1.33333 / 1.77778) from it at
+    // the start of every frame, in play, menus and loading alike, so the byte is
+    // set just before it is read. The save and the settings load also write it.
+    PS2Runtime::RecompiledFunction g_lcsOrigFrameAspect = nullptr;
+
+    void lcsFrameAspect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        constexpr uint32_t kWidescreen = 0x003D8B8Au;
+        const uint8_t value = ps2HostSettings().aspect == PS2HostSettings::Aspect::Widescreen ? 1u : 0u;
+        if (rdram[kWidescreen] != value)
+        {
+            if (std::getenv("PS2X_WIDESCREEN_LOG") != nullptr)
+                std::cerr << "[ws] game option " << unsigned(rdram[kWidescreen]) << " -> " << unsigned(value) << std::endl;
+            rdram[kWidescreen] = value;
+        }
+        g_lcsOrigFrameAspect(rdram, ctx, runtime);
+    }
+
     void lcsSetFarClip(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (getRegU32(ctx, 31) == 0x001F5DE0u) // the scene camera, once per frame
@@ -9565,6 +9587,8 @@ namespace
         // Draw distance and the per-frame radio work (see lcsSetFarClip).
         if ((g_lcsOrigSetFarClip = runtime.lookupFunction(0x001006A0u)))
             runtime.replaceFunction(0x001006A0u, &lcsSetFarClip);
+        if ((g_lcsOrigFrameAspect = runtime.lookupFunction(0x002083A8u)))
+            runtime.replaceFunction(0x002083A8u, &lcsFrameAspect);
         LcsWorldLod<0x002E9258u, false>::install(runtime);
         LcsWorldLod<0x002E9340u, true>::install(runtime);
         if ((g_lcsOrigTransformPoints = runtime.lookupFunction(0x00144CF0u)))
