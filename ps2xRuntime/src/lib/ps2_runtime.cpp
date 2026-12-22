@@ -1,3 +1,4 @@
+#include "ps2_vif1_parallel.h"
 #include "runtime/gs/vk/vk_context.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_retry_screen.h"
@@ -1199,6 +1200,8 @@ bool PS2Runtime::isIopMemoryRange(uint32_t address, size_t size) const
     return m_iopSubsystem && m_iopWorker->runValue([&]() { return m_iopSubsystem->isMemoryRange(address, size); });
 }
 
+extern const VU1State *g_ps2Vu1CaptureState; // ps2_memory.cpp
+
 bool PS2Runtime::syncCoreSubsystems()
 {
     uint8_t *const rdram = m_memory.getRDRAM();
@@ -1249,6 +1252,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                             if (!context)
                                                 context = &m_cpuContext;
                                             context->vu0_vpu_stat = (context->vu0_vpu_stat & ~0x0600u) | (bits & 0x0600u); });
+    g_ps2Vu1CaptureState = &m_vu1.state();
     m_memory.setVu1MscalCallback([this, asyncVif1EeContext, setVu1StopBits](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
                                      ps2Vu1TraceMscal(m_memory.getVU1Data(), startPC, top, itop);
@@ -1380,6 +1384,9 @@ bool PS2Runtime::syncCoreSubsystems()
                                      }
                                      setVu1StopBits((m_vu1.state().stoppedByD ? 0x0200u : 0u) |
                                                     (m_vu1.state().stoppedByT ? 0x0400u : 0u), cpuContext); });
+    if (const unsigned helpers = Vif1Parallel::defaultHelpers(); helpers != 0u && std::getenv("PS2X_VU1_CAPTURE") == nullptr)
+        m_memory.setVif1ParallelFactory([this, helpers]()
+                                        { return std::make_unique<Vif1Parallel>(m_memory, m_vu1, m_gs, helpers); });
     m_memory.setVu1MscntCallback([this, asyncVif1EeContext, setVu1StopBits](uint32_t top, uint32_t itop)
                                  {
                                      // On the async VIF1 worker the EE context belongs to the

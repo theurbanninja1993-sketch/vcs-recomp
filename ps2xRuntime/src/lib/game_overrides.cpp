@@ -2764,8 +2764,43 @@ namespace
         "beretta", "python", "chromegun", "shotgspa", "buddyshot", "skorpion", "uzi", "ingramsl", "mplng", "m16",
         "ak47", "sniper", "laser", "rocketla", "flame", "m249", "minigun", "bomb", "", "camera", "binoculars"};
 
+    // PS2X_TELEPORT_TEST=<vsync>:<x>,<y>,<z>;... (scripted research, both
+    // games): put the player there at that vsync (the city loads around them).
+    void testTeleport(uint8_t *rdram, PS2Runtime *runtime, uint32_t ped)
+    {
+        struct Stop
+        {
+            unsigned long long tick;
+            float position[3];
+        };
+        static const std::vector<Stop> s_stops = []()
+        {
+            std::vector<Stop> stops;
+            const char *at = std::getenv("PS2X_TELEPORT_TEST");
+            while (at != nullptr && *at != '\0')
+            {
+                Stop stop{};
+                if (std::sscanf(at, "%llu:%f,%f,%f", &stop.tick, &stop.position[0], &stop.position[1], &stop.position[2]) == 4)
+                    stops.push_back(stop);
+                at = std::strchr(at, ';');
+                if (at != nullptr)
+                    ++at;
+            }
+            return stops;
+        }();
+        static size_t s_next = 0;
+        if (s_next >= s_stops.size() || runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed) < s_stops[s_next].tick)
+            return;
+        const float *position = s_stops[s_next++].position;
+        if (ped == 0u)
+            return;
+        std::memcpy(rdram + ped + 0x30u, position, 12);
+        std::cerr << "[teleport] " << position[0] << ", " << position[1] << ", " << position[2] << std::endl;
+    }
+
     void vcsFrameUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        testTeleport(rdram, runtime, vcsPlayerPed(rdram));
         // PS2X_WEAPON_SLOT_TEST=<vsync>:<slot> (research, weapon wheel): select
         // a weapon slot by the player's "selected slot" byte (+0xCC8); the
         // game's own switch (compared with current, +0x789) does the rest.
@@ -8897,36 +8932,7 @@ namespace
                 std::cerr << "[test] ped +0x" << std::hex << off << std::dec << " = " << val << std::endl;
             }
         }
-        // PS2X_TELEPORT_TEST=<vsync>:<x>,<y>,<z>;... (scripted research): put
-        // the player there at that vsync (the city loads around them).
-        if (static const char *s_tp = std::getenv("PS2X_TELEPORT_TEST"); s_tp != nullptr)
-        {
-            static size_t s_next = 0;
-            const uint64_t tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
-            const std::string all(s_tp);
-            size_t at = 0;
-            for (size_t k = 0; at < all.size(); ++k)
-            {
-                const size_t end = std::min(all.find(';', at), all.size());
-                if (k == s_next)
-                {
-                    unsigned long long v = 0;
-                    float q[3];
-                    if (std::sscanf(all.c_str() + at, "%llu:%f,%f,%f", &v, &q[0], &q[1], &q[2]) == 4 && tick >= v)
-                    {
-                        const uint32_t ped = lcsPlayerPed(rdram);
-                        if (ped != 0u)
-                        {
-                            std::memcpy(rdram + ped + 0x30u, q, 12);
-                            std::cerr << "[teleport] " << q[0] << ", " << q[1] << ", " << q[2] << std::endl;
-                        }
-                        ++s_next;
-                    }
-                    break;
-                }
-                at = end + 1;
-            }
-        }
+        testTeleport(rdram, runtime, lcsPlayerPed(rdram));
         missionRetryFrame(rdram, ctx, runtime, kLcsRetry);
         // A mission pass: the game records the passed mission's name key at
         // 0x3D9F18 (the save files are named after it). Loading a save sets it

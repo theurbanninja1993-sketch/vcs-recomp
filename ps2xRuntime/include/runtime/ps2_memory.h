@@ -1,6 +1,7 @@
 #ifndef PS2_MEMORY_H
 #define PS2_MEMORY_H
 
+#include <memory>
 #include <cstddef>
 #include "runtime/ps2_spinlock.h"
 #include <cstdint>
@@ -263,6 +264,9 @@ struct JumpTable
     std::vector<uint32_t> targets; // Jump targets
 };
 
+class Vif1Parallel;
+struct Vif1PacketBundle;
+
 class PS2Memory
 {
 public:
@@ -358,6 +362,21 @@ public:
     // EE side: blocks until the worker is idle, then applies completions.
     // `why` labels the call site for PS2X_SYNC_STATS.
     void waitForAsyncVif1(const char *why = "other");
+
+    // For Vif1Parallel.
+    struct Vif1LaneTag
+    {
+    };
+    explicit PS2Memory(Vif1LaneTag);
+    void setVif1ParallelFactory(std::function<std::unique_ptr<Vif1Parallel>()> factory);
+    void setVif1Front(Vif1Parallel *front) { m_vif1Front = front; }
+    [[nodiscard]] bool vif1CommandPending() const { return !m_vif1Carry.empty(); }
+    void saveVif1LaneState(VIFRegisters &vif, uint32_t &pendingImage, bool &pendingHl, bool &path3Masked) const;
+    void loadVif1LaneState(const VIFRegisters &vif, uint32_t pendingImage, bool pendingHl, bool path3Masked, const uint8_t *code,
+                           const uint8_t *data, Vif1PacketBundle *packets);
+    void endVif1LaneTask();
+    std::unique_ptr<Vif1PacketBundle> takeVif1Bundle();
+    void publishVif1Bundle(std::unique_ptr<Vif1PacketBundle> bundle); // any thread, in stream order
     // Setting up the next VIF1 DMA: wait only for a free queue slot (at most
     // one batch behind the one in flight), not for the whole pipeline.
     void waitForVif1KickSlot(const char *why);
@@ -446,7 +465,19 @@ public:
     std::vector<PendingTransfer> m_pendingVif0Transfers;
     std::vector<PendingTransfer> m_pendingVif1Transfers;
 
+    // VU1 on several threads (ps2_vif1_parallel.cpp). A lane is a PS2Memory with
+    // only the VIF1 / VU1 side, whose GIF packets go to a bundle.
+    friend class Vif1Parallel;
+    Vif1Parallel *m_vif1Front = nullptr;           // set during its walk of the stream
+    std::unique_ptr<Vif1Parallel> m_vif1Parallel; // made by the worker
+    std::function<std::unique_ptr<Vif1Parallel>()> m_vif1ParallelFactory;
+    bool m_vif1Lane = false;
+    uint64_t m_vif1BatchPos = 0; // t_streamPos of the batch the worker is on
+    Vif1PacketBundle *m_vif1LanePackets = nullptr;
+    std::vector<uint8_t> m_vif1Carry; // bytes of an incomplete trailing VIF1 command
+    std::vector<std::unique_ptr<Vif1PacketBundle>> m_gsFreeBundles; // guarded by m_gsQueueMutex
     void asyncVif1WorkerLoop();
+    void captureVif1Batch(const std::vector<PendingTransfer> &batch);
     void completeVif1Dma(bool latestKick);
 
     // GIF work produced on the VIF1 worker (PATH1 XGKICKs, PATH2 DIRECT,
@@ -458,6 +489,7 @@ public:
         enum class Kind : uint8_t
         {
             Packet,
+            Bundle, // a Vif1Parallel task's packets
             FlushMaskedPath3,
             BatchEnd
         };
@@ -466,6 +498,7 @@ public:
         bool drain = true;
         bool path2DirectHl = false;
         std::vector<uint8_t> data;
+        std::unique_ptr<Vif1PacketBundle> bundle; // Kind::Bundle
         uint64_t streamPos = ~0ull; // see t_streamPos (ps2_memory.cpp)
     };
     void gsFrontendLoop();
@@ -531,8 +564,16 @@ public:
 
     bool isAddressInRegion(uint32_t address, const CodeRegion &region);
     void markModified(uint32_t address, uint32_t size);
-    void markVU0CodeModified() { m_vu0CodeGeneration.fetch_add(1, std::memory_order_relaxed); }
-    void markVU1CodeModified() { m_vu1CodeGeneration.fetch_add(1, std::memory_order_relaxed); }
+    // Numbers are unique over all instances: compiled programs remember, per
+    // thread, which generation they checked, and a thread may serve several
+    // memories (see Vif1Parallel).
+    static uint64_t nextCodeGeneration()
+    {
+        static std::atomic<uint64_t> s_next{0};
+        return s_next.fetch_add(1, std::memory_order_relaxed) + 1u;
+    }
+    void markVU0CodeModified() { m_vu0CodeGeneration.store(nextCodeGeneration(), std::memory_order_relaxed); }
+    void markVU1CodeModified() { m_vu1CodeGeneration.store(nextCodeGeneration(), std::memory_order_relaxed); }
     bool isScratchpad(uint32_t address) const;
     uint8_t *mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit);
     const uint8_t *mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit) const;

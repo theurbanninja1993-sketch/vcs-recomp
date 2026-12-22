@@ -6,6 +6,7 @@
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_address.h"
 #include "runtime/ps2_vu1.h"
+#include "ps2_vif1_parallel.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include <atomic>
@@ -77,7 +78,6 @@ namespace
     }
 }
 
-std::vector<uint8_t> &vif1StreamCarry(const PS2Memory *memory);
 
 namespace
 {
@@ -330,6 +330,16 @@ PS2Memory::PS2Memory()
     // ... and GIF packets produced there are parsed on their own thread
     // (PS2X_SYNC_GS=1: on the VIF1 worker, as before).
     m_asyncGs = m_asyncVif1 && std::getenv("PS2X_SYNC_GS") == nullptr;
+}
+
+PS2Memory::PS2Memory(Vif1LaneTag)
+    : m_rdram(nullptr), m_scratchpad(nullptr), iop_ram(nullptr), m_seenGifCopy(false), m_gsVRAM(nullptr)
+{
+    m_vif1Lane = true;
+    std::memset(&vif1_regs, 0, sizeof(vif1_regs));
+    m_vu1Code = new uint8_t[PS2_VU1_CODE_SIZE]();
+    m_vu1Data = new uint8_t[PS2_VU1_DATA_SIZE]();
+    markVU1CodeModified();
 }
 
 PS2Memory::~PS2Memory()
@@ -1404,7 +1414,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
             {
                 const bool wasPath3Masked = m_path3Masked;
                 std::memset(&vif1_regs, 0, sizeof(vif1_regs));
-                vif1StreamCarry(this).clear(); // drop any partially received command
+                m_vif1Carry.clear(); // drop any partially received command
                 m_vif1PendingPath2ImageQwc = 0u;
                 m_vif1PendingPath2DirectHl = false;
                 m_path3Masked = false;
@@ -1941,6 +1951,48 @@ std::atomic<uint64_t> g_vif1CarryBytes{0};
 std::atomic<uint64_t> g_vif1CarryCalls{0};
 std::atomic<uint64_t> g_vif1OpcodeCounts[128];
 
+// PS2X_VIF1_CAPTURE=<file>,<startFrame>,<batches>: whole VIF1 batches as the
+// worker gets them, with the state they start from, for tools/vif1_replay.
+// Layout per batch: 'VIFB', data bytes, sizeof(VU1State), pending PATH2 image
+// qwords, then VIFRegisters, VU1State, VU1 code, VU1 data, the data.
+const VU1State *g_ps2Vu1CaptureState = nullptr;
+
+void PS2Memory::captureVif1Batch(const std::vector<PendingTransfer> &batch)
+{
+    static FILE *s_file = nullptr;
+    static uint64_t s_start = 0;
+    static uint32_t s_left = 0;
+    static const bool s_init = []()
+    {
+        if (const char *env = std::getenv("PS2X_VIF1_CAPTURE"))
+        {
+            const std::string spec(env);
+            const size_t c1 = spec.find(','), c2 = spec.rfind(',');
+            s_file = std::fopen(spec.substr(0, c1).c_str(), "wb");
+            s_start = std::strtoull(spec.c_str() + c1 + 1, nullptr, 10);
+            s_left = static_cast<uint32_t>(std::strtoul(spec.c_str() + c2 + 1, nullptr, 10));
+        }
+        return s_file != nullptr;
+    }();
+    if (!s_init || s_left == 0u || g_ps2Vu1CaptureState == nullptr ||
+        g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) < s_start)
+        return;
+    uint32_t bytes = 0;
+    for (const PendingTransfer &transfer : batch)
+        bytes += static_cast<uint32_t>(transfer.chainData.size());
+    const uint32_t header[4] = {0x42464956u, bytes, static_cast<uint32_t>(sizeof(VU1State)), m_vif1PendingPath2ImageQwc};
+    std::fwrite(header, sizeof(header), 1, s_file);
+    std::fwrite(&vif1_regs, sizeof(vif1_regs), 1, s_file);
+    std::fwrite(g_ps2Vu1CaptureState, sizeof(VU1State), 1, s_file);
+    std::fwrite(m_vu1Code, 1, PS2_VU1_CODE_SIZE, s_file);
+    std::fwrite(m_vu1Data, 1, PS2_VU1_DATA_SIZE, s_file);
+    for (const PendingTransfer &transfer : batch)
+        std::fwrite(transfer.chainData.data(), 1, transfer.chainData.size(), s_file);
+    std::fflush(s_file);
+    if (--s_left == 0u)
+        std::cerr << "[vif1:capture] done" << std::endl;
+}
+
 std::vector<uint8_t> PS2Memory::takeVif1ChainBuffer(size_t sizeHint, bool fromPool)
 {
     std::vector<uint8_t> buffer;
@@ -2030,6 +2082,7 @@ void PS2Memory::asyncVif1WorkerLoop()
         timerBatches = timerBytes = timerTransfers = 0;
     };
     std::vector<PendingTransfer> batch;
+    std::vector<Vif1Parallel::Segment> segments;
     for (;;)
     {
         const auto waitStart = s_timers ? Clock::now() : Clock::time_point();
@@ -2052,6 +2105,7 @@ void PS2Memory::asyncVif1WorkerLoop()
             m_vif1Batches.pop_front();
             static uint64_t s_popped = 0;
             t_streamPos = s_popped++; // batches are popped in commit order
+            m_vif1BatchPos = t_streamPos;
             m_vif1WorkerActive = true;
         }
         // A kick waiting for a queue slot (waitForVif1KickSlot) has one now.
@@ -2059,9 +2113,24 @@ void PS2Memory::asyncVif1WorkerLoop()
         const auto unpackStart = s_timers ? Clock::now() : Clock::time_point();
         if (s_timers)
             timerWait += ms(waitStart, unpackStart);
+        captureVif1Batch(batch);
+        if (!m_vif1Parallel && m_vif1ParallelFactory && m_asyncGs)
+        {
+            m_vif1Parallel = m_vif1ParallelFactory();
+            m_vif1ParallelFactory = nullptr;
+        }
+        bool ranParallel = false;
+        if (m_vif1Parallel)
+        {
+            segments.clear();
+            for (const PendingTransfer &transfer : batch)
+                if (!transfer.chainData.empty())
+                    segments.push_back({transfer.chainData.data(), static_cast<uint32_t>(transfer.chainData.size())});
+            ranParallel = m_vif1Parallel->run(segments);
+        }
         for (PendingTransfer &transfer : batch)
         {
-            if (!transfer.chainData.empty())
+            if (!transfer.chainData.empty() && !ranParallel)
             {
                 processVIF1Data(transfer.chainData.data(), static_cast<uint32_t>(transfer.chainData.size()));
                 if (s_timers)
@@ -2189,6 +2258,7 @@ void PS2Memory::gsFrontendLoop()
     // cost the VU1 worker and this thread a good part of their time on a laptop.
     std::vector<GsWorkItem> batch; // swapped with m_gsQueue: the two keep their capacity
     std::vector<std::vector<uint8_t>> spent;
+    std::vector<std::unique_ptr<Vif1PacketBundle>> spentBundles;
     for (;;)
     {
         const auto waitStart = s_stats ? Clock::now() : Clock::time_point{};
@@ -2199,6 +2269,9 @@ void PS2Memory::gsFrontendLoop()
                 if (m_gsFreeBuffers.size() < kGsFreeBuffers && buffer.capacity() <= kGsPooledBufferBytes)
                     m_gsFreeBuffers.push_back(std::move(buffer));
             spent.clear();
+            for (auto &bundle : spentBundles)
+                m_gsFreeBundles.push_back(std::move(bundle));
+            spentBundles.clear();
             while (m_gsQueue.empty() && !m_gsStop)
             {
                 // Timed: packets below the wake batch (enqueueGsWork) are picked up
@@ -2226,6 +2299,21 @@ void PS2Memory::gsFrontendLoop()
                 t_streamPos = item.streamPos;
                 submitGifPacketNow(item.path, item.data.data(), static_cast<uint32_t>(item.data.size()), item.drain,
                                    item.path2DirectHl);
+                break;
+            case GsWorkItem::Kind::Bundle:
+                t_streamPos = item.streamPos;
+                for (const Vif1PacketBundle::Entry &entry : item.bundle->entries)
+                    if (entry.flushMaskedPath3)
+                    {
+                        std::lock_guard<Ps2SpinLock> gifLock(m_gifArbiterMutex);
+                        flushMaskedPath3Packets();
+                    }
+                    else
+                        submitGifPacketNow(entry.path, item.bundle->data.data() + entry.offset, entry.size, entry.drain,
+                                           entry.path2DirectHl);
+                item.bundle->data.clear();
+                item.bundle->entries.clear();
+                spentBundles.push_back(std::move(item.bundle));
                 break;
             case GsWorkItem::Kind::FlushMaskedPath3:
             {
@@ -2287,6 +2375,13 @@ void PS2Memory::gsFrontendLoop()
 
 void PS2Memory::requestPath3Unmask()
 {
+    if (m_vif1Lane)
+    {
+        m_vif1LanePackets->entries.emplace_back().flushMaskedPath3 = true;
+        return;
+    }
+    if (m_vif1Front != nullptr)
+        return;
     if (deferGsWork())
     {
         GsWorkItem item;
@@ -2779,10 +2874,91 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
         m_gifArbiter->drain();
 }
 
+void PS2Memory::setVif1ParallelFactory(std::function<std::unique_ptr<Vif1Parallel>()> factory)
+{
+    m_vif1ParallelFactory = std::move(factory);
+}
+
+void PS2Memory::saveVif1LaneState(VIFRegisters &vif, uint32_t &pendingImage, bool &pendingHl, bool &path3Masked) const
+{
+    vif = vif1_regs;
+    pendingImage = m_vif1PendingPath2ImageQwc;
+    pendingHl = m_vif1PendingPath2DirectHl;
+    path3Masked = m_path3Masked;
+}
+
+void PS2Memory::loadVif1LaneState(const VIFRegisters &vif, uint32_t pendingImage, bool pendingHl, bool path3Masked,
+                                  const uint8_t *code, const uint8_t *data, Vif1PacketBundle *packets)
+{
+    vif1_regs = vif;
+    m_vif1PendingPath2ImageQwc = pendingImage;
+    m_vif1PendingPath2DirectHl = pendingHl;
+    m_path3Masked = path3Masked;
+    if (std::memcmp(m_vu1Code, code, PS2_VU1_CODE_SIZE) != 0)
+    {
+        std::memcpy(m_vu1Code, code, PS2_VU1_CODE_SIZE);
+        markVU1CodeModified();
+    }
+    std::memcpy(m_vu1Data, data, PS2_VU1_DATA_SIZE);
+    m_vif1LanePackets = packets;
+}
+
+void PS2Memory::endVif1LaneTask()
+{
+    m_vif1Carry.clear(); // the stream's own incomplete end is kept by the front
+    m_vif1LanePackets = nullptr;
+}
+
+std::unique_ptr<Vif1PacketBundle> PS2Memory::takeVif1Bundle()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_gsQueueMutex);
+        if (!m_gsFreeBundles.empty())
+        {
+            std::unique_ptr<Vif1PacketBundle> bundle = std::move(m_gsFreeBundles.back());
+            m_gsFreeBundles.pop_back();
+            return bundle;
+        }
+    }
+    return std::make_unique<Vif1PacketBundle>();
+}
+
+void PS2Memory::publishVif1Bundle(std::unique_ptr<Vif1PacketBundle> bundle)
+{
+    GsWorkItem item;
+    item.kind = GsWorkItem::Kind::Bundle;
+    item.bundle = std::move(bundle);
+    item.streamPos = m_vif1BatchPos;
+    bool wake = false;
+    {
+        std::lock_guard<std::mutex> lock(m_gsQueueMutex);
+        m_gsQueue.push_back(std::move(item));
+        if (!m_gsThread.joinable())
+            m_gsThread = std::thread([this]() { gsFrontendLoop(); });
+        wake = m_gsConsumerWaiting;
+    }
+    if (wake)
+        m_gsQueueCv.notify_one();
+}
+
 void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately, bool path2DirectHl)
 {
     if (!data || sizeBytes < 16)
         return;
+    if (m_vif1Lane)
+    {
+        Vif1PacketBundle &bundle = *m_vif1LanePackets;
+        Vif1PacketBundle::Entry &entry = bundle.entries.emplace_back();
+        entry.offset = static_cast<uint32_t>(bundle.data.size());
+        entry.size = sizeBytes;
+        entry.path = pathId;
+        entry.drain = drainImmediately;
+        entry.path2DirectHl = path2DirectHl;
+        bundle.data.insert(bundle.data.end(), data, data + sizeBytes);
+        return;
+    }
+    if (m_vif1Front != nullptr)
+        return; // the lanes send it
     if (deferGsWork())
     {
         // Built in place in the producer's list: moving a just-filled item there

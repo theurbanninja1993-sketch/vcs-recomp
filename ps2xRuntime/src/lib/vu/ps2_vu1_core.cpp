@@ -1237,7 +1237,7 @@ void VU1Interpreter::finishXgkick()
 
 namespace
 {
-    uint32_t g_vu1LastStartPc = 0; // research: which program kicked (PS2X_VU_LINE_LOG)
+    thread_local uint32_t g_vu1LastStartPc = 0; // research: which program kicked (PS2X_VU_LINE_LOG)
 }
 
 void VU1Interpreter::startXgkick(uint32_t qwordAddress)
@@ -2072,7 +2072,8 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     m_compiledEntry = !fastCommitEnabled() ? nullptr
                       : knownEntry != nullptr ? *knownEntry
                                               : lookupCompiled(vuCode, codeSize, memory, m_state.pc);
-    m_ranRegion = m_compiledEntry != nullptr && m_lastLookupRegion;
+    m_ranCompiled = m_compiledEntry != nullptr;
+    m_ranRegion = m_ranCompiled && m_lastLookupRegion;
     if (m_unit == Unit::VU1)
         (m_compiledEntry ? g_ps2Vu1CompiledCalls : g_ps2Vu1InterpretedCalls).fetch_add(1, std::memory_order_relaxed);
     // The VU's own cycles over this run, accumulated once per call. Read here

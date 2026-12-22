@@ -377,6 +377,7 @@ private:
     // (code generation, entry PC) -> program cache behind it.
     VU1CompiledFn m_compiledEntry = nullptr;
     bool m_leftCompiled = false; // see leftCompiledLastRun()
+    bool m_ranCompiled = false;   // the last execute() started in compiled code
     bool m_ranRegion = false;     // see ranRegionLastRun()
     bool m_lastLookupRegion = false;
     uint32_t m_leftCompiledAt = 0;
@@ -411,6 +412,7 @@ public:
     // compiled program at its target, so the rest ran interpreted. The runtime
     // records such runs, so the missing target can be compiled too.
     bool leftCompiledLastRun() const { return m_leftCompiled; }
+    bool ranCompiledLastRun() const { return m_ranCompiled; }
     // The last run used code compiled from the ELF (a region) somewhere: recorded
     // too, so the compile after play can make precise programs of it.
     bool ranRegionLastRun() const { return m_ranRegion; }

@@ -24,7 +24,8 @@ struct Ps2xVu1HostApi
     void (*reportReservedInstruction)(VU1Interpreter &, bool, uint32_t);
 };
 
-constexpr uint32_t kPs2xVu1PluginVersion = 1;
+// 2: programs keep their per-upload check per thread (VU1 runs on several).
+constexpr uint32_t kPs2xVu1PluginVersion = 2;
 // extern "C" entry: returns the plugin's program table (count in *count),
 // or null when the host table doesn't match.
 using Ps2xVu1PluginEntry = const VU1CompiledProgram *(*)(const Ps2xVu1HostApi *host, size_t *count);

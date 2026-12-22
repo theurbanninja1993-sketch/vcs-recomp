@@ -1108,7 +1108,7 @@ private:
     // A region's 256-byte chunk hashes (what regionChunks compares) and state.
     std::string regionPrologue() const
     {
-        std::string text = "    static uint64_t s_regionGeneration = ~0ull;\n    static uint64_t s_regionChunks = 0;\n"
+        std::string text = "    static thread_local uint64_t s_regionGeneration = ~0ull; // VU1 runs on several threads\n    static thread_local uint64_t s_regionChunks = 0;\n"
                            "    uint64_t intactChunks = 0;\n    static const uint64_t k_chunkHash[] = {";
         for (uint32_t from = m_regionStart; from < m_delayEnd; from += 256u)
         {

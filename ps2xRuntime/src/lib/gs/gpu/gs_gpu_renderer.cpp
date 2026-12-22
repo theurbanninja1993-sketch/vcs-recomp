@@ -2732,7 +2732,8 @@ void main()
                 }
                 std::fprintf(stderr,
                              "[gs:draw] n=%llu target=%dx%d %dx%d at (%d,%d) ztst=%u zw=%u tme=%d abe=%d tbp=%u tw=%u "
-                             "th=%u psm=%u fbp=%u q=%.4f..%.4f z=%u..%u st=(%.3f,%.3f)..(%.3f,%.3f) v=%zu\n",
+                             "th=%u psm=%u fbp=%u q=%.4f..%.4f z=%u..%u st=(%.3f,%.3f)..(%.3f,%.3f) v=%zu rgba=%08x alpha=%llx "
+                             "test=%llx fbmsk=%08x tfx=%u tcc=%u\n",
                              (unsigned long long)++m_frameDrawIndex, col ? static_cast<int>(col->width) : 0,
                              col ? static_cast<int>(col->height) : 0, m_batchX1 - m_batchX0 + 1,
                              m_batchY1 - m_batchY0 + 1, m_batchX0, m_batchY0, (c.test >> 17) & 3u, c.zbuf.zmask,
@@ -2740,7 +2741,9 @@ void main()
                              c.tex0.psm, c.frame.fbp, static_cast<double>(qmin), static_cast<double>(qmax),
                              static_cast<unsigned>(zmin), static_cast<unsigned>(zmax), static_cast<double>(smin),
                              static_cast<double>(tmin), static_cast<double>(smax), static_cast<double>(tmax),
-                             m_vertices.size());
+                             m_vertices.size(), static_cast<unsigned>(m_vertices[0].rgba), static_cast<unsigned long long>(c.alpha),
+                             static_cast<unsigned long long>(c.test), static_cast<unsigned>(c.frame.fbmsk),
+                             static_cast<unsigned>(c.tex0.tfx), static_cast<unsigned>(c.tex0.tcc));
             }
         }
         m_batchY0 = static_cast<int32_t>(std::floor(minY));

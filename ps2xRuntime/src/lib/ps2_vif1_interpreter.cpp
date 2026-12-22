@@ -12,6 +12,7 @@
 #include <iostream>
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
+#include "ps2_vif1_parallel.h"
 #include <algorithm>
 #include <map>
 
@@ -609,13 +610,6 @@ void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
     processVIF1Data(m_rdram + srcPhys, sizeBytes);
 }
 
-// Bytes of an incomplete trailing VIF1 command, per memory instance (see processVIF1Data).
-std::vector<uint8_t> &vif1StreamCarry(const PS2Memory *memory)
-{
-    static std::unordered_map<const PS2Memory *, std::vector<uint8_t>> s_carry;
-    return s_carry[memory];
-}
-
 extern std::atomic<uint64_t> g_vu1ExecNs;
 extern std::atomic<uint64_t> g_vu1ExecCalls;
 // Unpack shape, for the same PS2X_VU1_TIMERS report: how many VIF commands the
@@ -653,7 +647,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
     // later 128-bit FIFO writes. Keep an incomplete trailing command and resume it
     // when more data arrives, instead of dropping its payload and then decoding
     // that payload as VIFcodes (which desynchronizes everything after it).
-    std::vector<uint8_t> &carry = vif1StreamCarry(this);
+    std::vector<uint8_t> &carry = m_vif1Carry;
     std::vector<uint8_t> joined;
     if (!carry.empty())
     {
@@ -758,6 +752,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         else if (opcode == VIF_MSCAL || opcode == VIF_MSCALF)
         {
             uint32_t startPC = (uint32_t)imm * 8u;
+            if (m_vif1Front != nullptr)
+                m_vif1Front->beforeProgram(startPC, data + commandStart);
 
             const uint32_t runTop = vif1_regs.tops & 0x3FFu;
             const uint32_t runItop = vif1_regs.itops & 0x3FFu;
@@ -771,7 +767,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
-            if (m_vu1MscalCallback)
+            if (m_vif1Front != nullptr)
+                m_vif1Front->program(startPC, runTop, runItop);
+            else if (m_vu1MscalCallback)
             {
                 // PS2X_VU1_TIMERS: the program run is the bulk of this phase;
                 // the worker's report separates it from the unpacking.
@@ -865,8 +863,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     copyBytes = PS2_VU1_CODE_SIZE - destAddr;
                 if (pos + copyBytes <= sizeBytes)
                 {
-                    std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
-                    markVU1CodeModified();
+                    // The games send the same few overlays over and over: the
+                    // compiled-program lookups stay valid when nothing changes.
+                    if (std::memcmp(m_vu1Code + destAddr, data + pos, copyBytes) != 0)
+                    {
+                        std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
+                        markVU1CodeModified();
+                    }
                     logMicrocodeUpload(1u, destAddr, data + pos, copyBytes);
                 }
             }

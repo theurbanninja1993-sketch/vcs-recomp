@@ -493,6 +493,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_vfs.cpp
     src/lib/ps2_runtime.cpp
     src/lib/ps2_vif1_interpreter.cpp
+    src/lib/ps2_vif1_parallel.cpp
     src/lib/vu/ps2_vu1_core.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
@@ -918,6 +919,8 @@ install(DIRECTORY include/
 if(NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA)
     add_executable(vu1_replay EXCLUDE_FROM_ALL tools/vu1_replay.cpp)
     target_link_libraries(vu1_replay PRIVATE ps2_runtime)
+    add_executable(vif1_replay EXCLUDE_FROM_ALL tools/vif1_replay.cpp)
+    target_link_libraries(vif1_replay PRIVATE ps2_runtime)
 
     # VU1 microprogram recompiler (tools/vu1_recomp.cpp): generates C++ for
     # the programs in VU1 captures. PS2X_VU1_PROGRAMS names the generated
@@ -933,6 +936,7 @@ if(NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA)
         # Same float semantics as the interpreter (FE_TOWARDZERO at run time).
         target_compile_options(ps2_vu1_programs PRIVATE -ffp-contract=off -frounding-math -O2)
         target_link_libraries(vu1_replay PRIVATE ps2_vu1_programs)
+        target_link_libraries(vif1_replay PRIVATE ps2_vu1_programs)
         if(TARGET ps2EntryRunner)
             target_link_libraries(ps2EntryRunner PRIVATE ps2_vu1_programs)
         endif()
@@ -948,6 +952,7 @@ if(NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA)
             target_compile_definitions(ps2_vu1_programs_avx PRIVATE PS2X_VU1_AVX)
             target_compile_options(ps2_vu1_programs_avx PRIVATE -ffp-contract=off -frounding-math -O2)
             target_link_libraries(vu1_replay PRIVATE ps2_vu1_programs_avx)
+            target_link_libraries(vif1_replay PRIVATE ps2_vu1_programs_avx)
             if(TARGET ps2EntryRunner)
                 target_link_libraries(ps2EntryRunner PRIVATE ps2_vu1_programs_avx)
             endif()
