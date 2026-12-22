@@ -2244,13 +2244,23 @@ namespace
         std::memcpy(state.pos, rdram + kActiveCam + 0x000u, 12);
         std::memcpy(state.front, rdram + kActiveCam + 0x1C0u, 12);
         std::memcpy(state.up, rdram + kActiveCam + 0x1F0u, 12);
-        // The view's half-angle tangents. Measured, not read: with the 4:3
-        // defaults (0.7 / 0.525) frame interpolation moved the picture 27% too
-        // far per step on a steady turn (PS2X_HOST_RING, native 30 fps: even
-        // 1.8 px steps against 1.42 px of real motion); scaled by 1.27 the
-        // steps match. The CCam's own FOV is not read yet.
+        // The view's half-angle tangents: the view window of the RenderWare
+        // camera (*(TheCamera 0x43BBF0 + 0xBA0) + 0x60; 0.7 / 0.525 at 4:3),
+        // scaled by a measured 1.27: unscaled, frame interpolation moved the
+        // picture 27% too far per step on a steady turn (PS2X_HOST_RING, native
+        // 30 fps: even 1.8 px steps against 1.42 px of real motion).
         state.viewX = 0.889f;
         state.viewY = 0.667f;
+        if (const uint32_t rw = vcsRead32(rdram, 0x0043BBF0u + 0xBA0u) & PS2_RAM_MASK; rw >= 0x00100000u && rw + 0x68u <= PS2_RAM_SIZE)
+        {
+            float window[2];
+            std::memcpy(window, rdram + rw + 0x60u, sizeof(window));
+            if (window[0] > 0.01f && window[0] < 10.0f && window[1] > 0.01f && window[1] < 10.0f)
+            {
+                state.viewX = window[0] * 1.27f;
+                state.viewY = window[1] * 1.27f;
+            }
+        }
         const auto len3 = [](const float v[3])
         { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
         const auto finite3 = [](const float v[3])
@@ -2371,6 +2381,93 @@ namespace
         g_vcsOrigSetViewWindow(rdram, ctx, runtime);
     }
 
+    // CSimpleModelInfo: up to three atomics, most detailed first, each with a
+    // draw distance. flags & 3 is the index of the first damaged atomic (0:
+    // none), flags & 8 asks for the damaged ones.
+    struct StoriesModelLayout
+    {
+        uint32_t atomics, distances, count, flags, multiplier;
+    };
+    constexpr StoriesModelLayout kLcsModelLayout{0x24u, 0x28u, 0x34u, 0x36u, 0x0043BD60u};
+    constexpr StoriesModelLayout kVcsModelLayout{0x28u, 0x2Cu, 0x38u, 0x3Au, 0x006F4CACu};
+
+    // ---- Widescreen shows more at the sides (both games) ---------------------
+    // The games' own widescreen keeps the 4:3 width of view and cuts the top and
+    // bottom off (view window tan(FOV/2) by tan(FOV/2) / 1.7778). Here the frame's
+    // FOV is widened instead, so the height is the 4:3 one and the sides are new:
+    //   tan(wide / 2) = tan(FOV / 2) * (16/9) / (4/3).
+    // It is applied where CCamera::Process hands the active camera's FOV to
+    // CDraw::SetFOV, which everything about the picture reads: the view window,
+    // the culling frustum, the sprites. The camera's own FOV (+0xE8) is not
+    // touched, so nothing compounds and the camera logic sees the usual value.
+    // Two things followed the FOV and are put back to their 4:3 behaviour:
+    //  - the LOD multiplier (70 / FOV): models would switch sooner;
+    //  - CSprite::CalcScreenCoors' sizes (screen width and height * 70 / FOV).
+    // The particles' own projection and the on-foot aim angles divide or
+    // multiply by the aspect as if the width grew, so they are right with this
+    // and were not with the cropped view. Cutscenes keep the games' framing.
+    // PS2X_WIDE_VIEW=0 keeps the games' cropped view, for comparison.
+    constexpr float kWideAspectRatio = (16.0f / 9.0f) / (4.0f / 3.0f);
+
+    struct WideView
+    {
+        float fovRatio = 1.0f; // the frame's FOV / the camera's; 1: not widened
+        float lodWritten = 0.0f;
+        PS2Runtime::RecompiledFunction setFov = nullptr, spriteCoors = nullptr;
+    } g_wideView;
+
+    // CDraw::SetFOV(fov); only the camera's call is widened (the other two are
+    // start-up defaults).
+    template<uint32_t CameraReturn, uint32_t CutsceneFlag>
+    void wideSetFov(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const bool s_off = []()
+        {
+            const char *env = std::getenv("PS2X_WIDE_VIEW");
+            return env != nullptr && std::atoi(env) == 0;
+        }();
+        const float fov = ctx->f[12];
+        float ratio = 1.0f;
+        if (!s_off && getRegU32(ctx, 31) == CameraReturn && ps2HostSettings().aspect == PS2HostSettings::Aspect::Widescreen &&
+            std::isfinite(fov) && fov > 1.0f && fov < 150.0f && vcsRead32(rdram, CutsceneFlag) == 0u)
+        {
+            constexpr float kHalfDegree = 3.14159265f / 360.0f;
+            const float wide = std::atan(std::tan(fov * kHalfDegree) * kWideAspectRatio) / kHalfDegree;
+            ratio = wide / fov;
+            ctx->f[12] = wide;
+        }
+        g_wideView.fovRatio = ratio;
+        g_wideView.setFov(rdram, ctx, runtime);
+    }
+
+    // CSprite::CalcScreenCoors(in, out, &width, &height).
+    void wideSpriteCoors(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t width = getRegU32(ctx, 6) & PS2_RAM_MASK, height = getRegU32(ctx, 7) & PS2_RAM_MASK;
+        const uint32_t returnPc = getRegU32(ctx, 31);
+        g_wideView.spriteCoors(rdram, ctx, runtime);
+        const float ratio = g_wideView.fovRatio;
+        if (ratio == 1.0f || ctx->pc != returnPc || getRegU32(ctx, 2) == 0u || width + 4u > PS2_RAM_SIZE ||
+            height + 4u > PS2_RAM_SIZE)
+            return;
+        float size[2];
+        std::memcpy(&size[0], rdram + width, 4);
+        std::memcpy(&size[1], rdram + height, 4);
+        size[0] *= ratio / kWideAspectRatio;
+        size[1] *= ratio;
+        std::memcpy(rdram + width, &size[0], 4);
+        std::memcpy(rdram + height, &size[1], 4);
+    }
+
+    // Once a frame, after CCamera::Process wrote the multiplier (2 is its cap).
+    // The value written here is remembered, so a second call leaves it alone.
+    float wideKeepLod(float lod)
+    {
+        if (g_wideView.fovRatio == 1.0f || lod == g_wideView.lodWritten || !std::isfinite(lod) || lod <= 0.0f || lod > 100.0f)
+            return lod;
+        return std::max(lod, std::min(lod * g_wideView.fovRatio, 2.0f));
+    }
+
     // Draw distance (far part): RwCameraSetFarClipPlane(camera, far)
     // (0x18F400, far at camera + 0x7C) on the main camera gets the game's
     // value times the setting; kept for re-applying, like the FOV.
@@ -2401,6 +2498,16 @@ namespace
         const uint32_t camera = getRegU32(ctx, 4);
         if (camera != 0u && camera == g_vcsFov.camera && std::isfinite(ctx->f[12]) && ctx->f[12] > 0.0f)
         {
+            {
+                // TheCamera's LOD multiplier (0x6F44D0 + 0x7DC).
+                float lod = 0.0f;
+                std::memcpy(&lod, rdram + kVcsModelLayout.multiplier, sizeof(lod));
+                if (const float kept = wideKeepLod(lod); kept != lod)
+                {
+                    g_wideView.lodWritten = kept;
+                    std::memcpy(rdram + kVcsModelLayout.multiplier, &kept, sizeof(kept));
+                }
+            }
             g_vcsGameFarClip = ctx->f[12];
             g_vcsAppliedDrawDistance = vcsDrawDistanceSetting();
             ctx->f[12] = g_vcsGameFarClip * g_vcsAppliedDrawDistance;
@@ -2427,16 +2534,6 @@ namespace
         std::memcpy(rdram + kLodMultiplier, &value, sizeof(value));
         g_vcsLodWritten = value;
     }
-
-    // CSimpleModelInfo: up to three atomics, most detailed first, each with a
-    // draw distance. flags & 3 is the index of the first damaged atomic (0:
-    // none), flags & 8 asks for the damaged ones.
-    struct StoriesModelLayout
-    {
-        uint32_t atomics, distances, count, flags, multiplier;
-    };
-    constexpr StoriesModelLayout kLcsModelLayout{0x24u, 0x28u, 0x34u, 0x36u, 0x0043BD60u};
-    constexpr StoriesModelLayout kVcsModelLayout{0x28u, 0x2Cu, 0x38u, 0x3Au, 0x006F4CACu};
 
     // "Prefer high-detail models": the two selectors, GetAtomicFromDistance and
     // GetLastAtomic (Last), with the game's own visible / not visible decision,
@@ -3042,6 +3139,10 @@ namespace
             runtime.replaceFunction(0x0018F2D8u, &vcsSetViewWindow);
         if ((g_vcsOrigSetFarClip = runtime.lookupFunction(0x0018F400u)))
             runtime.replaceFunction(0x0018F400u, &vcsSetFarClip);
+        if ((g_wideView.setFov = runtime.lookupFunction(0x002653E0u)))
+            runtime.replaceFunction(0x002653E0u, &wideSetFov<0x0037ADDCu, 0x006F4D14u>);
+        if ((g_wideView.spriteCoors = runtime.lookupFunction(0x003FB610u)))
+            runtime.replaceFunction(0x003FB610u, &wideSpriteCoors);
         VcsWorldLod<0x003A52F8u, StoriesSelector::FromDistance>::install(runtime);
         VcsWorldLod<0x003A5380u, StoriesSelector::LargestDistance>::install(runtime);
         VcsWorldLod<0x003A53E0u, StoriesSelector::Last>::install(runtime);
@@ -9299,12 +9400,11 @@ namespace
             constexpr uint32_t kLodMultiplier = 0x0043BBF0u + 0x170u;
             float lod = 0.0f;
             std::memcpy(&lod, rdram + kLodMultiplier, sizeof(lod));
-            static float s_written = 0.0f;
-            if (scale != 1.0f && lod != s_written && std::isfinite(lod) && lod > 0.0f && lod < 100.0f)
+            const float kept = wideKeepLod(lod) * scale;
+            if (kept != lod && lod != g_wideView.lodWritten && std::isfinite(lod) && lod > 0.0f && lod < 100.0f)
             {
-                lod *= scale;
-                std::memcpy(rdram + kLodMultiplier, &lod, sizeof(lod));
-                s_written = lod;
+                std::memcpy(rdram + kLodMultiplier, &kept, sizeof(kept));
+                g_wideView.lodWritten = kept;
             }
             lcsRadioFrame(rdram);
             lcsWeaponWheelFrame(rdram, runtime);
@@ -9589,6 +9689,10 @@ namespace
             runtime.replaceFunction(0x001006A0u, &lcsSetFarClip);
         if ((g_lcsOrigFrameAspect = runtime.lookupFunction(0x002083A8u)))
             runtime.replaceFunction(0x002083A8u, &lcsFrameAspect);
+        if ((g_wideView.setFov = runtime.lookupFunction(0x002083A0u)))
+            runtime.replaceFunction(0x002083A0u, &wideSetFov<0x0029199Cu, kLcsCutsceneRunning>);
+        if ((g_wideView.spriteCoors = runtime.lookupFunction(0x00275318u)))
+            runtime.replaceFunction(0x00275318u, &wideSpriteCoors);
         LcsWorldLod<0x002E9258u, false>::install(runtime);
         LcsWorldLod<0x002E9340u, true>::install(runtime);
         if ((g_lcsOrigTransformPoints = runtime.lookupFunction(0x00144CF0u)))
