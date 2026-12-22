@@ -369,9 +369,11 @@ namespace
     PS2Runtime::RecompiledFunction g_vcsOrigMovieFinished = nullptr;
     void vcsMovieFinished(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const uint32_t player = getRegU32(ctx, 4);
+        const uint32_t player = getRegU32(ctx, 4), returnPc = getRegU32(ctx, 31);
         g_vcsOrigMovieFinished(rdram, ctx, runtime);
         ps2_stubs::pumpMpegAudio(rdram, ctx, runtime); // the soundtrack outlasts the demux calls
+        if (ctx->pc != returnPc)
+            return; // stopped at a checkpoint: $v0 is not the result yet
         if (getRegU32(ctx, 2) == 0u && ps2_stubs::isMpegStreamFinished(player, runtime))
         {
             setReturnS32(ctx, 1);
@@ -2426,18 +2428,107 @@ namespace
         g_vcsLodWritten = value;
     }
 
+    // CSimpleModelInfo: up to three atomics, most detailed first, each with a
+    // draw distance. flags & 3 is the index of the first damaged atomic (0:
+    // none), flags & 8 asks for the damaged ones.
+    struct StoriesModelLayout
+    {
+        uint32_t atomics, distances, count, flags, multiplier;
+    };
+    constexpr StoriesModelLayout kLcsModelLayout{0x24u, 0x28u, 0x34u, 0x36u, 0x0043BD60u};
+    constexpr StoriesModelLayout kVcsModelLayout{0x28u, 0x2Cu, 0x38u, 0x3Au, 0x006F4CACu};
+
+    // "Prefer high-detail models": the two selectors, GetAtomicFromDistance and
+    // GetLastAtomic (Last), with the game's own visible / not visible decision,
+    // but answering with the most detailed loaded atomic of the same group.
+    //
+    // Both selectors are decided here in one step rather than by running the
+    // original and replacing its result: a recompiled function can return at
+    // a loop's checkpoint before it is finished, with $v0 still its loop index
+    // and pc not at $ra. Replacing $v0 then made the game read an atomic from
+    // atomics[our pointer], take that garbage's "geometry" and count references
+    // in it, which wrote to random memory (the picture freezes of 2026-12).
+    template<bool Last>
+    bool storiesDetailedAtomic(const uint8_t *rdram, R5900Context *ctx, const StoriesModelLayout &layout, float scale)
+    {
+        const uint32_t info = getRegU32(ctx, 4);
+        if (info < 0x00100000u || info > PS2_RAM_SIZE - 0x40u)
+            return false;
+        uint32_t atomics = 0;
+        uint16_t flags = 0;
+        std::memcpy(&atomics, rdram + info + layout.atomics, sizeof(atomics));
+        std::memcpy(&flags, rdram + info + layout.flags, sizeof(flags));
+        const uint32_t count = rdram[info + layout.count], damaged = flags & 3u;
+        if (count == 0u || count > 3u || damaged >= count || atomics < 0x00100000u ||
+            atomics > PS2_RAM_SIZE - count * sizeof(uint32_t))
+            return false; // the original handles it
+        const bool wantDamaged = (flags & 8u) != 0u;
+        const uint32_t first = wantDamaged ? damaged : 0u;
+        const uint32_t end = !wantDamaged && damaged != 0u ? damaged : count;
+
+        float multiplier = 0.0f;
+        std::memcpy(&multiplier, rdram + layout.multiplier, sizeof(multiplier));
+        const auto inRange = [&](uint32_t index)
+        {
+            float distance = 0.0f;
+            std::memcpy(&distance, rdram + info + layout.distances + index * 4u, sizeof(distance));
+            return ctx->f[12] < distance * multiplier * scale;
+        };
+        const auto atomicAt = [&](uint32_t index)
+        {
+            uint32_t atomic = 0;
+            std::memcpy(&atomic, rdram + atomics + index * 4u, sizeof(atomic));
+            return atomic;
+        };
+
+        uint32_t selected = 0u;
+        if constexpr (Last)
+            selected = inRange(end - 1u) ? atomicAt(end - 1u) : 0u;
+        else
+        {
+            uint32_t index = first;
+            while (index < count && !inRange(index))
+                ++index;
+            if (index >= end && index < count)
+                return false; // past its own group: leave the game's choice
+            selected = index < count ? atomicAt(index) : 0u;
+        }
+        for (uint32_t index = first; selected != 0u && index < end; ++index)
+            if (const uint32_t atomic = atomicAt(index); atomic != 0u)
+            {
+                selected = atomic;
+                break;
+            }
+        setReturnU32(ctx, selected);
+        ctx->pc = getRegU32(ctx, 31);
+        return true;
+    }
+
     // The simple-model selectors serve world visibility and the distance-fade
     // path. VCS reads a second camera multiplier at 0x6F4CAC. Its native
     // camera also uses that field, so scale it only inside these leaf calls.
-    template<uint32_t Address>
+    // (The functions read it before their loop, so one that returns at a
+    // checkpoint keeps the scaled value when it resumes.)
+    enum class StoriesSelector
+    {
+        FromDistance,
+        Last,
+        LargestDistance, // no atomic to choose
+    };
+
+    template<uint32_t Address, StoriesSelector Kind>
     struct VcsWorldLod
     {
         static inline PS2Runtime::RecompiledFunction original = nullptr;
 
         static void run(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            constexpr uint32_t multiplierAddress = 0x006F4CACu;
+            constexpr uint32_t multiplierAddress = kVcsModelLayout.multiplier;
             const float scale = vcsDrawDistanceSetting();
+            if constexpr (Kind != StoriesSelector::LargestDistance)
+                if (ps2HostSettings().preferHighDetailModels &&
+                    storiesDetailedAtomic<Kind == StoriesSelector::Last>(rdram, ctx, kVcsModelLayout, scale))
+                    return;
             if (scale != 1.0f)
             {
                 float native = 0.0f;
@@ -2448,6 +2539,25 @@ namespace
                 std::memcpy(rdram + multiplierAddress, &native, sizeof(native));
             }
             else
+                original(rdram, ctx, runtime);
+        }
+
+        static void install(PS2Runtime &runtime)
+        {
+            if ((original = runtime.lookupFunction(Address)))
+                runtime.replaceFunction(Address, &run);
+        }
+    };
+
+    // LCS: its multiplier is already scaled (lcsSetFarClip).
+    template<uint32_t Address, bool Last>
+    struct LcsWorldLod
+    {
+        static inline PS2Runtime::RecompiledFunction original = nullptr;
+
+        static void run(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (!ps2HostSettings().preferHighDetailModels || !storiesDetailedAtomic<Last>(rdram, ctx, kLcsModelLayout, 1.0f))
                 original(rdram, ctx, runtime);
         }
 
@@ -2932,10 +3042,9 @@ namespace
             runtime.replaceFunction(0x0018F2D8u, &vcsSetViewWindow);
         if ((g_vcsOrigSetFarClip = runtime.lookupFunction(0x0018F400u)))
             runtime.replaceFunction(0x0018F400u, &vcsSetFarClip);
-        // Keep distance scaling, but use native atomic selection after the VCS driving stalls.
-        VcsWorldLod<0x003A52F8u>::install(runtime);
-        VcsWorldLod<0x003A5380u>::install(runtime);
-        VcsWorldLod<0x003A53E0u>::install(runtime);
+        VcsWorldLod<0x003A52F8u, StoriesSelector::FromDistance>::install(runtime);
+        VcsWorldLod<0x003A5380u, StoriesSelector::LargestDistance>::install(runtime);
+        VcsWorldLod<0x003A53E0u, StoriesSelector::Last>::install(runtime);
         if ((g_vcsOrigLineOfSight = runtime.lookupFunction(0x001908C0u)))
             runtime.replaceFunction(0x001908C0u, &vcsLineOfSightHook);
         runtime.padBackend().setFreeAimProbe(&vcsFreeAimWeapon, runtime.memory().getRDRAM());
@@ -3198,17 +3307,6 @@ namespace ps2_game_overrides
             return;
         }
         vcsPublishCamera(rdram, g_vcsViewWindowX, g_vcsViewWindowY);
-    }
-
-    // "Prefer high-detail models" replaced the model the game had chosen for the
-    // distance with the group's most detailed one. In LCS drawn objects then
-    // ended up with a garbage geometry pointer (atomic +0x14; 4 of 6 runs with
-    // it, 0 of 3 without) and the render loop could hang; VCS had unexplained
-    // picture freezes with it. The draw-distance setting keeps the detailed
-    // models in view instead. The saved setting is ignored.
-    bool supportsHighDetailModels()
-    {
-        return false;
     }
 
     bool readCamera(const uint8_t *rdram, Ps2CameraState &out)
@@ -9467,6 +9565,8 @@ namespace
         // Draw distance and the per-frame radio work (see lcsSetFarClip).
         if ((g_lcsOrigSetFarClip = runtime.lookupFunction(0x001006A0u)))
             runtime.replaceFunction(0x001006A0u, &lcsSetFarClip);
+        LcsWorldLod<0x002E9258u, false>::install(runtime);
+        LcsWorldLod<0x002E9340u, true>::install(runtime);
         if ((g_lcsOrigTransformPoints = runtime.lookupFunction(0x00144CF0u)))
             runtime.replaceFunction(0x00144CF0u, &lcsTransformPoints);
         if ((g_lcsOrigLargestLod = runtime.lookupFunction(0x002E92E0u)))

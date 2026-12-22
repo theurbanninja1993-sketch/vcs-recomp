@@ -2996,13 +2996,10 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 }
                 ImGui::TextDisabled("Keeps buildings and objects detailed farther away.\n"
                                     "Above 3x is experimental and can reduce performance.");
-                if (ps2_game_overrides::supportsHighDetailModels())
-                {
-                    changed |= ImGui::Checkbox("Prefer high-detail models (experimental)", &settings.preferHighDetailModels);
-                    if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("Uses the most detailed loaded variant of eligible world models.\n"
-                                          "Can increase GPU load.");
-                }
+                changed |= ImGui::Checkbox("Prefer high-detail models", &settings.preferHighDetailModels);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Draws world objects with their most detailed model at any distance.\n"
+                                      "Can increase CPU and GPU load.");
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }
