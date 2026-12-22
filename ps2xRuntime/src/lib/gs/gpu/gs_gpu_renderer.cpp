@@ -4107,6 +4107,8 @@ void main()
         {
             std::lock_guard lock(m_replMutex);
             m_replRequests.clear();
+            m_replPreload.clear();
+            m_replPreloadBytes = 0;
             m_replResults.clear();
             m_replResultCount.store(0u, std::memory_order_relaxed);
         }
@@ -4166,6 +4168,105 @@ void main()
                     replacementWorker();
                 });
         }
+        startReplacementPreload();
+    }
+
+    void Renderer::startReplacementPreload()
+    {
+        // PS2X_TEXREPL_PRELOAD_MB=<n>: the most pack data to preload (0: off).
+        // Default: a quarter of the GPU's memory where the driver says
+        // (NVX_gpu_memory_info, ATI_meminfo), else 1 GiB. Files past the limit
+        // load when first drawn, as before.
+        static const long long s_envMb = []()
+        {
+            const char *env = std::getenv("PS2X_TEXREPL_PRELOAD_MB");
+            return env ? std::strtoll(env, nullptr, 10) : -1ll;
+        }();
+        GL &gl = m_context.gl;
+        uint64_t limit = 1024ull << 20;
+        if (s_envMb >= 0)
+            limit = static_cast<uint64_t>(s_envMb) << 20;
+        else
+        {
+            while (gl.glGetError() != GL_NO_ERROR)
+            {
+            }
+            GLint kb[4] = {};
+            gl.glGetIntegerv(0x9048 /* GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX */, kb);
+            if (gl.glGetError() != GL_NO_ERROR || kb[0] <= 0)
+            {
+                kb[0] = 0;
+                gl.glGetIntegerv(0x87FC /* GL_TEXTURE_FREE_MEMORY_ATI */, kb);
+                if (gl.glGetError() != GL_NO_ERROR)
+                    kb[0] = 0;
+            }
+            if (kb[0] > 0)
+                limit = std::min<uint64_t>(limit, static_cast<uint64_t>(kb[0]) * 1024ull / 4u);
+        }
+        if (limit == 0u || !m_replIndex)
+            return;
+        uint64_t queued = 0, files = 0, skipped = 0;
+        std::deque<std::pair<gsrepl::Key, std::string>> preload;
+        for (const auto &[key, entry] : m_replIndex->files)
+        {
+            if (entry.inlineLoad)
+                continue; // the prompt art loads inline anyway
+            Replacement &replacement = m_replacements[key];
+            if (replacement.requested || replacement.texture != 0)
+                continue;
+            std::error_code ec;
+            const uint64_t bytes = std::filesystem::file_size(entry.path, ec);
+            if (ec || queued + bytes > limit)
+            {
+                ++skipped;
+                continue;
+            }
+            queued += bytes;
+            ++files;
+            replacement.requested = true;
+            replacement.preload = true;
+            replacement.stamp = entry.stamp;
+            preload.emplace_back(key, entry.path);
+        }
+        if (preload.empty())
+            return;
+        {
+            std::lock_guard lock(m_replMutex);
+            for (auto &item : preload)
+                m_replPreload.push_back(std::move(item));
+        }
+        m_replCv.notify_one();
+        std::cerr << "[gs:gpu] texture pack preload: " << files << " files, " << (queued >> 20) << " MiB"
+                  << (skipped ? " (" + std::to_string(skipped) + " left to load when drawn)" : std::string()) << std::endl;
+    }
+
+    bool Renderer::uploadReplacement(const gsrepl::Key &key, const gsrepl::Image &image)
+    {
+        auto it = m_replacements.find(key);
+        if (it == m_replacements.end() || image.levels.empty())
+            return false;
+        GL &gl = m_context.gl;
+        GLuint texture = 0;
+        gl.glCreateTextures(GL_TEXTURE_2D, 1, &texture);
+        gl.glTextureStorage2D(texture, static_cast<GLsizei>(image.levels.size()), image.glFormat,
+                              static_cast<GLsizei>(image.levels[0].width), static_cast<GLsizei>(image.levels[0].height));
+        for (size_t level = 0; level < image.levels.size(); ++level)
+        {
+            const auto &l = image.levels[level];
+            if (image.compressed)
+                gl.glCompressedTextureSubImage2D(texture, static_cast<GLint>(level), 0, 0, static_cast<GLsizei>(l.width),
+                                                 static_cast<GLsizei>(l.height), image.glFormat,
+                                                 static_cast<GLsizei>(l.data.size()), l.data.data());
+            else
+                gl.glTextureSubImage2D(texture, static_cast<GLint>(level), 0, 0, static_cast<GLsizei>(l.width),
+                                       static_cast<GLsizei>(l.height), GL_RGBA, GL_UNSIGNED_BYTE, l.data.data());
+            m_replUploadedThisFrame += l.data.size();
+        }
+        gl.glTextureParameteri(texture, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(image.levels.size()) - 1);
+        gl.glTextureParameterf(texture, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY */, replacementAniso());
+        it->second.texture = texture;
+        ++m_statReplLoaded;
+        return true;
     }
 
     void Renderer::stopReplacementWorker()
@@ -4184,14 +4285,32 @@ void main()
     {
         for (;;)
         {
+            // Loaded by the preload but not uploaded yet: past this the preload
+            // waits (the uploads drain within the per-frame budget).
+            constexpr size_t kPreloadAhead = 64u << 20;
             std::pair<gsrepl::Key, std::string> request;
+            bool preload = false;
             {
                 std::unique_lock lock(m_replMutex);
-                m_replCv.wait(lock, [this]() { return m_replStop || !m_replRequests.empty(); });
-                if (m_replStop)
-                    return;
-                request = std::move(m_replRequests.front());
-                m_replRequests.pop_front();
+                for (;;)
+                {
+                    if (m_replStop)
+                        return;
+                    if (!m_replRequests.empty())
+                        break;
+                    if (!m_replPreload.empty() && m_replPreloadBytes < kPreloadAhead)
+                    {
+                        preload = true;
+                        break;
+                    }
+                    if (m_replPreload.empty())
+                        m_replCv.wait(lock);
+                    else
+                        m_replCv.wait_for(lock, std::chrono::milliseconds(5));
+                }
+                auto &queue = preload ? m_replPreload : m_replRequests;
+                request = std::move(queue.front());
+                queue.pop_front();
             }
             auto image = std::make_unique<gsrepl::Image>();
             std::string error;
@@ -4201,9 +4320,83 @@ void main()
                 image.reset();
             }
             std::lock_guard lock(m_replMutex);
+            if (preload && image)
+                for (const auto &l : image->levels)
+                    m_replPreloadBytes += l.data.size();
             m_replResults.emplace_back(request.first, std::move(image));
             m_replResultCount.fetch_add(1u, std::memory_order_release);
         }
+    }
+
+    void Renderer::takeReplacementResults()
+    {
+        if (m_replResultCount.load(std::memory_order_acquire) == 0u)
+            return;
+        std::lock_guard lock(m_replMutex);
+        // What a draw asked for goes ahead of the preload's backlog.
+        for (auto &result : m_replResults)
+        {
+            const auto it = m_replacements.find(result.first);
+            if (it != m_replacements.end() && !it->second.preload)
+                m_replPendingUploads.push_front(std::move(result));
+            else
+                m_replPendingUploads.push_back(std::move(result));
+        }
+        m_replResults.clear();
+        m_replResultCount.store(0u, std::memory_order_relaxed);
+    }
+
+    void Renderer::uploadPending(std::pair<gsrepl::Key, std::unique_ptr<gsrepl::Image>> &result)
+    {
+        auto it = m_replacements.find(result.first);
+        if (it == m_replacements.end())
+            return; // index changed meanwhile
+        if (it->second.preload)
+        {
+            it->second.preload = false;
+            if (result.second)
+            {
+                size_t bytes = 0;
+                for (const auto &l : result.second->levels)
+                    bytes += l.data.size();
+                std::lock_guard lock(m_replMutex);
+                m_replPreloadBytes -= std::min(bytes, m_replPreloadBytes);
+            }
+            m_replCv.notify_one();
+        }
+        // A file that was loading while the index changed arrives twice.
+        if (result.second && it->second.texture == 0)
+            uploadReplacement(result.first, *result.second); // a failed file stays "requested"
+    }
+
+    GLuint Renderer::preloadedNow(const gsrepl::Key &key)
+    {
+        // A draw wants a texture the preload has not uploaded yet. Loaded: upload
+        // it now, over the frame's budget (one texture). Still queued: it moves to
+        // the front of the worker's queue, as a draw's request.
+        takeReplacementResults();
+        for (auto it = m_replPendingUploads.begin(); it != m_replPendingUploads.end(); ++it)
+            if (it->first == key)
+            {
+                auto result = std::move(*it);
+                m_replPendingUploads.erase(it);
+                uploadPending(result);
+                const auto found = m_replacements.find(key);
+                return found != m_replacements.end() ? found->second.texture : 0;
+            }
+        {
+            std::lock_guard lock(m_replMutex);
+            for (auto it = m_replPreload.begin(); it != m_replPreload.end(); ++it)
+                if (it->first == key)
+                {
+                    m_replRequests.push_front(std::move(*it));
+                    m_replPreload.erase(it);
+                    m_replacements[key].preload = false; // a draw's request now (no preload bytes)
+                    break;
+                }
+        }
+        m_replCv.notify_one();
+        return 0; // loading (or being loaded by the worker right now)
     }
 
     void Renderer::uploadLoadedReplacements()
@@ -4212,46 +4405,14 @@ void main()
         // finish dozens of replacements at once, and uploading them all in one
         // frame is a visible hitch (the originals show a few frames longer).
         constexpr size_t kUploadBytesPerFrame = 6u * 1024u * 1024u;
-        if (m_replResultCount.load(std::memory_order_acquire) != 0u)
-        {
-            std::lock_guard lock(m_replMutex);
-            for (auto &result : m_replResults)
-                m_replPendingUploads.push_back(std::move(result));
-            m_replResults.clear();
-            m_replResultCount.store(0u, std::memory_order_relaxed);
-        }
+        takeReplacementResults();
         if (m_replPendingUploads.empty() || m_replUploadedThisFrame >= kUploadBytesPerFrame)
             return;
-        GL &gl = m_context.gl;
         while (!m_replPendingUploads.empty() && m_replUploadedThisFrame < kUploadBytesPerFrame)
         {
             auto result = std::move(m_replPendingUploads.front());
             m_replPendingUploads.pop_front();
-            auto it = m_replacements.find(result.first);
-            if (it == m_replacements.end() || !result.second || result.second->levels.empty())
-                continue; // index changed meanwhile, or the file failed (stays "requested")
-            const gsrepl::Image &image = *result.second;
-            for (const auto &l : image.levels)
-                m_replUploadedThisFrame += l.data.size();
-            GLuint texture = 0;
-            gl.glCreateTextures(GL_TEXTURE_2D, 1, &texture);
-            gl.glTextureStorage2D(texture, static_cast<GLsizei>(image.levels.size()), image.glFormat,
-                                  static_cast<GLsizei>(image.levels[0].width), static_cast<GLsizei>(image.levels[0].height));
-            for (size_t level = 0; level < image.levels.size(); ++level)
-            {
-                const auto &l = image.levels[level];
-                if (image.compressed)
-                    gl.glCompressedTextureSubImage2D(texture, static_cast<GLint>(level), 0, 0, static_cast<GLsizei>(l.width),
-                                                     static_cast<GLsizei>(l.height), image.glFormat,
-                                                     static_cast<GLsizei>(l.data.size()), l.data.data());
-                else
-                    gl.glTextureSubImage2D(texture, static_cast<GLint>(level), 0, 0, static_cast<GLsizei>(l.width),
-                                           static_cast<GLsizei>(l.height), GL_RGBA, GL_UNSIGNED_BYTE, l.data.data());
-            }
-            gl.glTextureParameteri(texture, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(image.levels.size()) - 1);
-            gl.glTextureParameterf(texture, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY */, replacementAniso());
-            it->second.texture = texture;
-            ++m_statReplLoaded;
+            uploadPending(result);
         }
     }
 
@@ -4812,6 +4973,17 @@ void main()
             hashed.replacement = replacement.texture;
             return replacement.texture;
         }
+        if (replacement.requested && replacement.preload)
+        {
+            if (const GLuint texture = preloadedNow(key))
+            {
+                hashed.resolved = true;
+                hashed.replacement = texture;
+                return texture;
+            }
+            ++m_statReplWaiting;
+            return 0;
+        }
         if (!replacement.requested)
         {
             replacement.requested = true;
@@ -4863,13 +5035,14 @@ void main()
             }
             m_replCv.notify_one();
         }
+        ++m_statReplWaiting;
         return 0; // loading: the original texture this time
     }
 
     void Renderer::emitTexreplStats()
     {
         std::cerr << "[texrepl] draws=" << m_statReplDraws << " hits=" << m_statReplHits << " misses=" << m_statReplMisses
-                  << " loaded=" << m_statReplLoaded << " hashed=" << m_statReplHashes
+                  << " loaded=" << m_statReplLoaded << " waiting=" << m_statReplWaiting << " hashed=" << m_statReplHashes
                   << " textures=" << m_textureHashes.size() << " pendingUploads=" << m_replPendingUploads.size()
                   << " mirrorMs=" << static_cast<int>(g_texreplMirrorSecs * 1000.0)
                   << " hashMs=" << static_cast<int>(g_texreplHashSecs * 1000.0)

@@ -453,7 +453,8 @@ namespace gsgpu
         {
             GLuint texture = 0;
             bool requested = false;
-            uint64_t stamp = 0; // the file's stamp the texture was loaded from
+            bool preload = false; // queued by the preload (counted in m_replPreloadBytes until uploaded)
+            uint64_t stamp = 0;   // the file's stamp the texture was loaded from
         };
         struct HashedTexture
         {
@@ -550,6 +551,17 @@ namespace gsgpu
         std::condition_variable m_replCv;
         bool m_replStop = false;
         std::deque<std::pair<gsrepl::Key, std::string>> m_replRequests;
+        // Texture-pack preload: every pack file, loaded by the worker when it
+        // has no request from a draw (those come first), so a texture is on the
+        // GPU before the game first draws it. m_replPreloadBytes: loaded by the
+        // preload and not uploaded yet (the worker waits above a limit).
+        std::deque<std::pair<gsrepl::Key, std::string>> m_replPreload;
+        size_t m_replPreloadBytes = 0;
+        void startReplacementPreload();
+        bool uploadReplacement(const gsrepl::Key &key, const gsrepl::Image &image);
+        void takeReplacementResults();
+        void uploadPending(std::pair<gsrepl::Key, std::unique_ptr<gsrepl::Image>> &result);
+        GLuint preloadedNow(const gsrepl::Key &key);
         std::deque<std::pair<gsrepl::Key, std::unique_ptr<gsrepl::Image>>> m_replResults;
         std::atomic<uint32_t> m_replResultCount{0};
         // Loaded replacements waiting for their GPU upload (render thread only),
@@ -557,6 +569,7 @@ namespace gsgpu
         std::deque<std::pair<gsrepl::Key, std::unique_ptr<gsrepl::Image>>> m_replPendingUploads;
         size_t m_replUploadedThisFrame = 0;
         uint64_t m_statReplDraws = 0, m_statReplHits = 0, m_statReplMisses = 0, m_statReplLoaded = 0, m_statReplHashes = 0;
+        uint64_t m_statReplWaiting = 0; // draws of a pack texture that drew the original: its replacement was loading
         // PS2X_TEXREPL_STATS: prints the accumulated replacement-related
         // render-thread counters (called at the interval and at teardown).
         void emitTexreplStats();
