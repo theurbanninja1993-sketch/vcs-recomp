@@ -2963,10 +2963,9 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 // the owner still saw judder and warping (see the handoff). The
                 // code stays; PS2X_FRAME_RATE=<hz> turns it on for testing.
 
-                // The game's motion blur: it accumulates previous frames into a
-                // pair of 256x256 buffers and blends them over the display, so
-                // it smears badly on a modern panel. Off skips those draws
-                // entirely, which removes the look and its cost.
+                // The game's motion blur: the picture before is blended over
+                // each new one, so it smears badly on a modern panel. Off skips
+                // that draw; the tint and the glow have settings of their own.
                 // Parked: the Modern blur is withdrawn from the menu (it smears
                 // the HUD on frames where the game draws the HUD after the copy
                 // that carries the overlay mask to the display - see the note in
@@ -2981,12 +2980,24 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                     changed = true;
                 }
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("PS2 is the console's frame-accumulation blur.\n"
-                                      "Off skips it, which also removes its per-frame cost.");
+                    ImGui::SetTooltip("PS2 blends the previous picture over each new one, as the console did.\n"
+                                      "Off keeps the picture sharp. Colours are not affected.");
+                changed |= ImGui::Checkbox("Colour grading", &settings.colourGrading);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The game's own colour tint, which changes with the time of day and the weather.");
+                ImGui::SameLine();
+                changed |= ImGui::Checkbox("Glow (Vice City)", &settings.glow);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Vice City Stories' soft glow around bright areas. Off is a little faster.");
 
                 ImGui::SeparatorText("View");
                 // No FOV slider: the game has its own swappable FOVs (the
                 // in-game options), and overriding them here only fought them.
+                changed |= ImGui::Checkbox("No pop-in (ultra)", &settings.noPopIn);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Everything is drawn as far away as the game can manage, cars and pedestrians\n"
+                                      "included, and nothing fades in. For fast PCs.");
+                ImGui::BeginDisabled(settings.noPopIn);
                 changed |= ImGui::SliderFloat("Draw distance", &settings.drawDistance, 1.0f, 6.0f, "%.1fx");
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Reset##draw"))
@@ -2996,6 +3007,11 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 }
                 ImGui::TextDisabled("Keeps buildings and objects detailed farther away.\n"
                                     "Above 3x is experimental and can reduce performance.");
+                ImGui::EndDisabled();
+                changed |= ImGui::SliderFloat("Cars and pedestrians", &settings.trafficDistance, 1.0f, 3.0f, "%.1fx");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("How far away cars and pedestrians appear (No pop-in uses at least 2x).\n"
+                                      "At 3x the streets close by are emptier: the games allow only so many.");
                 changed |= ImGui::Checkbox("Prefer high-detail models", &settings.preferHighDetailModels);
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Draws world objects with their most detailed model at any distance.\n"

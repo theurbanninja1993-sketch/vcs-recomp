@@ -6,6 +6,7 @@
 #include "raylib.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_gpu_backend.h"
+#include "runtime/gs/gs_post_passes.h"
 
 #include <algorithm>
 #include <atomic>
@@ -379,6 +380,10 @@ void ps2HostSettingsLoad()
             // settings file from when it was in the menu could say 2, which must
             // not become an out-of-range value for a two-item combo.
             s.motionBlur = std::atoi(v) == 1 ? PS2HostSettings::MotionBlur::Off : PS2HostSettings::MotionBlur::PS2;
+        else if (key == "colour_grading")
+            s.colourGrading = std::atoi(v) != 0;
+        else if (key == "glow")
+            s.glow = std::atoi(v) != 0;
         else if (key == "motion_blur_strength")
             s.motionBlurStrength = std::clamp(std::strtof(v, nullptr), 0.0f, 1.5f);
         else if (key == "field_of_view")
@@ -387,6 +392,10 @@ void ps2HostSettingsLoad()
             s.drawDistance = std::clamp(std::strtof(v, nullptr), 0.5f, 6.0f);
         else if (key == "prefer_high_detail_models")
             s.preferHighDetailModels = std::atoi(v) != 0;
+        else if (key == "traffic_distance")
+            s.trafficDistance = std::clamp(std::strtof(v, nullptr), 1.0f, 3.0f);
+        else if (key == "no_pop_in")
+            s.noPopIn = std::atoi(v) != 0;
         else if (key == "mouse_turns_player")
             s.mouseTurnsPlayer = std::atoi(v) != 0;
         else if (key == "free_aim")
@@ -698,8 +707,15 @@ void ps2HostSettingsApplyRenderer()
     static const char *s_envStrength = std::getenv("PS2X_MODERN_BLUR_STRENGTH");
     const bool modern = s_envModern != nullptr && std::atoi(s_envModern) != 0;
     const float strength = s_envStrength != nullptr ? std::strtof(s_envStrength, nullptr) : g_settings.motionBlurStrength;
-    g_gsMotionBlurOff.store(modern || g_settings.motionBlur == PS2HostSettings::MotionBlur::Off,
-                            std::memory_order_relaxed);
+    const auto bit = [](GsPostPass pass) { return 1u << static_cast<uint32_t>(pass); };
+    uint32_t skip = 0u;
+    if (modern || g_settings.motionBlur == PS2HostSettings::MotionBlur::Off)
+        skip |= bit(GsPostPass::Trail) | bit(GsPostPass::Soften);
+    if (!g_settings.colourGrading)
+        skip |= bit(GsPostPass::Grade);
+    if (!g_settings.glow)
+        skip |= bit(GsPostPass::Glow);
+    g_gsSkipPostPasses.store(skip, std::memory_order_relaxed);
     g_gsModernBlur.store(modern, std::memory_order_relaxed);
     g_gsModernBlurStrength.store(modern ? strength : 0.0f, std::memory_order_relaxed);
 }
@@ -797,9 +813,13 @@ void ps2HostSettingsSave()
         << "frame_rate=" << static_cast<int>(s.frameRate) << "\n"
         << "motion_blur=" << static_cast<int>(s.motionBlur) << "\n"
         << "motion_blur_strength=" << s.motionBlurStrength << "\n"
+        << "colour_grading=" << (s.colourGrading ? 1 : 0) << "\n"
+        << "glow=" << (s.glow ? 1 : 0) << "\n"
 
         << "draw_distance=" << s.drawDistance << "\n"
         << "prefer_high_detail_models=" << (s.preferHighDetailModels ? 1 : 0) << "\n"
+        << "traffic_distance=" << s.trafficDistance << "\n"
+        << "no_pop_in=" << (s.noPopIn ? 1 : 0) << "\n"
         << "mouse_sensitivity=" << s.mouseSensitivity << "\n"
         << "mouse_invert_y=" << (s.mouseInvertY ? 1 : 0) << "\n"
         << "mouse_turns_player=" << (s.mouseTurnsPlayer ? 1 : 0) << "\n"

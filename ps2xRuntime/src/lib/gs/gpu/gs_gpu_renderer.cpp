@@ -8,6 +8,7 @@ extern int g_gifCurrentPath;
 
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_gpu_backend.h"
+#include "runtime/gs/gs_post_passes.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/gs_swizzle_tables.h"
 #include "runtime/ps2_camera.h"
@@ -55,11 +56,8 @@ std::atomic<float> g_gsInterpShownYaw{0.0f};    // the camera yaw the host is sh
         return s_aniso;
     }
 
-std::atomic<bool> g_gsMotionBlurOff{false};
-// The game's motion-blur buffers (TEX0 bases), set by its override: VCS's two
-// accumulation buffers by default; LCS uses 12288 plus the front-buffer trail.
-std::atomic<uint32_t> g_gsMotionBlurBase[2]{{13440u}, {14464u}};
-std::atomic<bool> g_gsMotionBlurFrontTrail{false};
+std::atomic<bool> g_gsStoriesPostPasses{false};
+std::atomic<uint32_t> g_gsSkipPostPasses{0};
 std::atomic<uint32_t> g_gsFrameRate{60};
 std::atomic<bool> g_gsFrameInterp{false};
 std::atomic<bool> g_gsModernBlur{false};
@@ -2546,60 +2544,20 @@ void main()
             m_haveKey = false;
             return;
         }
-        // Motion blur off: drop the draws that read the game's blur buffers.
-        //
-        // VCS's motion blur is not one feedback quad. It accumulates previous
-        // frames into two 256x256 buffers (adjacent in VRAM, TEX0 base 13440
-        // and 14464) in a ~9-pass ping-pong per frame, then blends the result
-        // over the display. Every pass - both the textured ones and the
-        // texture-less ones, which still carry the buffer in TEX0 - names one
-        // of those two as its texture base, so one test drops the whole effect
-        // and its cost. Skipping only the accumulation would leave the buffers
-        // stale and show a frozen ghost; skipping only the display blend would
-        // keep the cost. See PS2X_GS_TRACE_FULLSCREEN for the draw stream.
-        static const bool s_forceBlurOff = std::getenv("PS2X_MOTIONBLUR_OFF") != nullptr;
-        // Frame interpolation turns the game's blur off: the trail is blended
-        // over the display after the world is copied there, so the displayed
-        // picture stops matching the world the HUD split compares it with, and
-        // a smear of past pictures fights the interpolated motion anyway.
-        // PS2X_INTERP_KEEP_BLUR=1 keeps it.
+        // Full-screen passes the settings leave out (gs_post_passes.h). Frame
+        // interpolation leaves them all out: they change the display after the
+        // world is copied there, so it stops matching the world the HUD split
+        // compares it with. PS2X_INTERP_KEEP_BLUR=1 keeps them.
         static const bool s_keepBlur = std::getenv("PS2X_INTERP_KEEP_BLUR") != nullptr;
-        if (s_forceBlurOff || g_gsMotionBlurOff.load(std::memory_order_relaxed) ||
-            (!s_keepBlur && g_gsFrameInterp.load(std::memory_order_relaxed)))
+        const bool interpolating = !s_keepBlur && g_gsFrameInterp.load(std::memory_order_relaxed) &&
+                                   g_gsStoriesPostPasses.load(std::memory_order_relaxed);
+        if (gsSkipPostPass(m_keyState) || (interpolating && gsStoriesPostPass(m_keyState) != GsPostPass::None))
         {
-            static const uint32_t s_blurBase0 = []()
-            {
-                const char *env = std::getenv("PS2X_MOTIONBLUR_BUFS");
-                return env ? static_cast<uint32_t>(std::strtoul(env, nullptr, 10)) : g_gsMotionBlurBase[0].load(std::memory_order_relaxed);
-            }();
-            static const uint32_t s_blurBase1 = []()
-            {
-                const char *env = std::getenv("PS2X_MOTIONBLUR_BUFS");
-                if (!env)
-                    return g_gsMotionBlurBase[1].load(std::memory_order_relaxed);
-                const char *comma = std::strchr(env, ',');
-                return comma ? static_cast<uint32_t>(std::strtoul(comma + 1, nullptr, 10)) : g_gsMotionBlurBase[1].load(std::memory_order_relaxed);
-            }();
-            // The buffers are per game (g_gsMotionBlurBase, set by the game
-            // override; VCS's two accumulation buffers by default). LCS's trail is
-            // one full-screen blend, (Cs - Cd) * FIX + Cd, of an earlier picture
-            // over the display - from its 512x512 copy at TEX0 12288 or, in some
-            // scenes, straight from the front buffer at TEX0 0; with
-            // g_gsMotionBlurFrontTrail base 0 is matched together with that blend
-            // so ordinary textures there are left alone.
-            const uint32_t tbp = m_keyState.context.tex0.tbp0;
-            constexpr uint32_t kTrailBlend = 0u | (1u << 2) | (2u << 4) | (1u << 6); // A=Cs B=Cd C=FIX D=Cd
-            const bool trailFromFront = g_gsMotionBlurFrontTrail.load(std::memory_order_relaxed) && tbp == 0u && m_keyState.prim.tme && m_keyState.prim.abe &&
-                                        (m_keyState.context.alpha & 0xFFu) == kTrailBlend &&
-                                        m_keyState.context.frame.fbp == 140u;
-            if (tbp == s_blurBase0 || tbp == s_blurBase1 || trailFromFront)
-            {
-                m_vertices.clear();
-                m_shadowVertices.clear();
-                m_haveKey = false;
-                ++m_statBlurSkipped;
-                return;
-            }
+            m_vertices.clear();
+            m_shadowVertices.clear();
+            m_haveKey = false;
+            ++m_statBlurSkipped;
+            return;
         }
         float minY = m_vertices[0].y, maxY = m_vertices[0].y;
         float minX = m_vertices[0].x, maxX = m_vertices[0].x;

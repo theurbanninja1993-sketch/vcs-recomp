@@ -1,3 +1,4 @@
+#include "runtime/gs/gs_post_passes.h"
 #include "runtime/gs/vk/vk_backend.h"
 
 std::atomic<bool> g_gsVulkanActive{false};
@@ -660,23 +661,6 @@ namespace gsvk
             appendPrimitive(state, vertices, vertexCount, m_gpu->scale(), m_vertices);
         }
 
-        bool skipForMotionBlur() const
-        {
-            // Settings > Motion blur off: the draws that read the game's blur
-            // buffers are dropped, as in the GL renderer (see its flushBatch).
-            if (!g_gsMotionBlurOff.load(std::memory_order_relaxed))
-                return false;
-            const uint32_t base0 = g_gsMotionBlurBase[0].load(std::memory_order_relaxed);
-            const uint32_t base1 = g_gsMotionBlurBase[1].load(std::memory_order_relaxed);
-            const uint32_t tbp = m_keyState.context.tex0.tbp0;
-            constexpr uint32_t kTrailBlend = 0u | (1u << 2) | (2u << 4) | (1u << 6); // A=Cs B=Cd C=FIX D=Cd
-            const bool trailFromFront = g_gsMotionBlurFrontTrail.load(std::memory_order_relaxed) && tbp == 0u &&
-                                        m_keyState.prim.tme && m_keyState.prim.abe &&
-                                        (m_keyState.context.alpha & 0xFFu) == kTrailBlend &&
-                                        m_keyState.context.frame.fbp == 140u;
-            return tbp == base0 || tbp == base1 || trailFromFront;
-        }
-
         void flushBatch()
         {
             if (m_vertices.empty() || m_inFlush)
@@ -691,7 +675,7 @@ namespace gsvk
             const GSDrawState &state = m_keyState;
             const GSContext &ctx = state.context;
             const uint32_t ztst = static_cast<uint32_t>((ctx.test >> 17) & 3u);
-            if (ztst == 0u || skipForMotionBlur()) // ZTST NEVER draws nothing
+            if (ztst == 0u || gsSkipPostPass(state)) // ZTST NEVER draws nothing
             {
                 m_vertices.clear();
                 m_haveKey = false;

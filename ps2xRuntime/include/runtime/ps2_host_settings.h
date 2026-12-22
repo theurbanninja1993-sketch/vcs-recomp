@@ -126,9 +126,8 @@ struct PS2HostSettings
     };
     Renderer renderer = Renderer::OpenGL;
     bool flickerFilter = false;  // the game's interlace flicker filter (a vertical blur)
-    // The game's motion blur (VCS accumulates previous frames into a pair of
-    // 256x256 buffers and blends the result over the display). Off skips the
-    // draws that read those buffers, so the picture stays sharp. Modern replaces
+    // The game's motion blur: the picture before is blended over each new one
+    // (gs_post_passes.h). Off skips that, so the picture stays sharp. Modern replaces
     // it with a shutter blur along the camera's own motion, so the smear follows
     // the camera instead of sitting on the screen as a fixed ghost; screen-space
     // overlays (the HUD, the minimap) are left alone.
@@ -142,8 +141,12 @@ struct PS2HostSettings
     // How far the Modern smear reaches, in frames of camera motion (Modern only).
     // 0.5 is a half-frame shutter, 1.0 a full one.
     float motionBlurStrength = 0.5f;
+    bool colourGrading = true; // the games' time-of-day tint
+    bool glow = true;          // VCS's glow around bright areas
     float drawDistance = 1.0f;  // multiplier on view / detail distances (1 = original)
     bool preferHighDetailModels = false;
+    float trafficDistance = 1.0f; // how far away cars and pedestrians appear (1 = original, to 3)
+    bool noPopIn = false;         // every distance at its most, no fade-in (very demanding)
     float mouseSensitivity = 1.0f;
     bool mouseInvertY = false;
     bool mouseTurnsPlayer = true; // on foot, mouse turns also turn a moving player (no skid stops)

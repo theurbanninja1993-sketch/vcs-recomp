@@ -1,3 +1,4 @@
+#include "runtime/gs/gs_post_passes.h"
 #include "runtime/ps2_retry_screen.h"
 #include "runtime/ps2_music_station.h"
 #include "runtime/ee_scheduler.h" // beginHostCall (GPS guest queries)
@@ -2386,10 +2387,19 @@ namespace
     // none), flags & 8 asks for the damaged ones.
     struct StoriesModelLayout
     {
-        uint32_t atomics, distances, count, flags, multiplier;
+        uint32_t atomics, distances, count, alpha, flags, multiplier;
     };
-    constexpr StoriesModelLayout kLcsModelLayout{0x24u, 0x28u, 0x34u, 0x36u, 0x0043BD60u};
-    constexpr StoriesModelLayout kVcsModelLayout{0x28u, 0x2Cu, 0x38u, 0x3Au, 0x006F4CACu};
+    constexpr StoriesModelLayout kLcsModelLayout{0x24u, 0x28u, 0x34u, 0x35u, 0x36u, 0x0043BD60u};
+    constexpr StoriesModelLayout kVcsModelLayout{0x28u, 0x2Cu, 0x38u, 0x39u, 0x3Au, 0x006F4CACu};
+
+    // A model that has just been loaded fades in over 16 frames (its alpha goes
+    // up by 16 each time it is found visible, right after these selectors ran).
+    // "No pop-in" shows it at once.
+    void storiesNoFadeIn(uint8_t *rdram, uint32_t info, const StoriesModelLayout &layout)
+    {
+        if (ps2HostSettings().noPopIn && info >= 0x00100000u && info <= PS2_RAM_SIZE - 0x40u)
+            rdram[info + layout.alpha] = 0xFFu;
+    }
 
     // ---- Widescreen shows more at the sides (both games) ---------------------
     // The games' own widescreen keeps the 4:3 width of view and cuts the top and
@@ -2468,6 +2478,293 @@ namespace
         return std::max(lod, std::min(lod * g_wideView.fovRatio, 2.0f));
     }
 
+    // ---- How far things are drawn and spawned (both games) -------------------
+    // Settings > View. "No pop-in" is every distance at its most.
+    float storiesDrawDistance()
+    {
+        return ps2HostSettings().noPopIn ? 6.0f : std::clamp(ps2HostSettings().drawDistance, 0.5f, 6.0f);
+    }
+
+    float storiesTrafficDistance()
+    {
+        // "No pop-in" takes at least 2: cars then appear 220-280 units away, a few
+        // pixels high. At 3 the games' limits leave the streets nearby rather empty.
+        return std::clamp(ps2HostSettings().trafficDistance, ps2HostSettings().noPopIn ? 2.0f : 1.0f, 3.0f);
+    }
+
+    // The slider scales every model's own draw distance (the LOD multiplier),
+    // but the renderer has two fixed limits:
+    //  - ScanWorld looks for ordinary objects in the sectors within 300 units of
+    //    the camera. It builds the view's corner points, scaled to 300, and
+    //    transforms them; points 5 and 6 are that limit, moved out here before
+    //    the transform.
+    //  - SetupEntityVisibility: when 330 < distance < the model's largest LOD
+    //    distance, distance = that LOD distance, which is fully faded out. The
+    //    first of its two GetLargestLodDistance calls is that test: 0 skips it.
+    // ScanWorld's lists hold 2000 objects each and are not bounds checked.
+    struct StoriesRange
+    {
+        uint32_t transformReturn = 0, limitTestReturn = 0;
+        uint32_t listCounts[3] = {}; // of 2000 each
+        PS2Runtime::RecompiledFunction origTransformPoints = nullptr, origLargestLod = nullptr, origEntityVisibility = nullptr;
+    } g_range;
+
+    // PS2X_LCS_DRAW_RANGE=<n>: the range multiplier for testing (1: the games' own limits).
+    float storiesDrawRange()
+    {
+        static const char *const s_env = std::getenv("PS2X_LCS_DRAW_RANGE");
+        static const float s_forced = s_env != nullptr ? std::strtof(s_env, nullptr) : 0.0f;
+        if (s_forced > 0.0f)
+            return std::clamp(s_forced, 1.0f, 6.0f);
+        // Up to 900 units with the slider at 3x or more; past that it is mostly
+        // buildings a few pixels high, at a high cost in geometry.
+        return ps2HostSettings().noPopIn ? 6.0f : std::clamp(storiesDrawDistance(), 1.0f, 3.0f);
+    }
+
+    void rangeTransformPoints(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (getRegU32(ctx, 31) == g_range.transformReturn)
+        {
+            const uint32_t points = getRegU32(ctx, 5) & PS2_RAM_MASK;
+            const float range = storiesDrawRange();
+            if (range > 1.0f && points + 0x90u <= PS2_RAM_SIZE)
+                for (const uint32_t point : {0x50u, 0x60u})
+                {
+                    float v[3];
+                    std::memcpy(v, rdram + points + point, sizeof(v));
+                    for (float &c : v)
+                        c *= range;
+                    std::memcpy(rdram + points + point, v, sizeof(v));
+                }
+        }
+        g_range.origTransformPoints(rdram, ctx, runtime);
+    }
+
+    // A leaf without a loop: it always finishes.
+    void rangeLargestLod(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const bool limitTest = getRegU32(ctx, 31) == g_range.limitTestReturn && storiesDrawRange() > 1.0f;
+        g_range.origLargestLod(rdram, ctx, runtime);
+        if (limitTest)
+            ctx->f[0] = 0.0f;
+    }
+
+    // At SetupEntityVisibility's entry: no room left in a list, so the object
+    // is answered "not visible".
+    bool rangeListsFull(const uint8_t *rdram, R5900Context *ctx)
+    {
+        uint32_t most = 0;
+        for (const uint32_t address : g_range.listCounts)
+            if (address != 0u)
+                most = std::max(most, vcsRead32(rdram, address));
+        if (most < 1990u)
+            return false;
+        setReturnU32(ctx, 0u);
+        ctx->pc = getRegU32(ctx, 31);
+        return true;
+    }
+
+    void rangeEntityVisibility(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (!rangeListsFull(rdram, ctx))
+            g_range.origEntityVisibility(rdram, ctx, runtime);
+    }
+
+    void rangeInstall(PS2Runtime &runtime, const StoriesRange &addresses, uint32_t transformPoints, uint32_t largestLod,
+                      uint32_t entityVisibility, PS2Runtime::RecompiledFunction visibilityHook)
+    {
+        g_range = addresses;
+        if ((g_range.origTransformPoints = runtime.lookupFunction(transformPoints)))
+            runtime.replaceFunction(transformPoints, &rangeTransformPoints);
+        if ((g_range.origLargestLod = runtime.lookupFunction(largestLod)))
+            runtime.replaceFunction(largestLod, &rangeLargestLod);
+        if ((g_range.origEntityVisibility = runtime.lookupFunction(entityVisibility)))
+            runtime.replaceFunction(entityVisibility, visibilityHook);
+    }
+
+    // Cars and pedestrians. TheCamera's generation multiplier (70 / FOV, next to
+    // the LOD multiplier) scales how far ahead they are created (cars 110-140
+    // units, pedestrians 35-60), where they are removed, and how far they are
+    // drawn. Written by CCamera::Process every frame; scaled once after that. The
+    // wide view (above) must not shorten it.
+    void storiesScaleGeneration(uint8_t *rdram, uint32_t address)
+    {
+        static float s_written = 0.0f;
+        float value = 0.0f;
+        std::memcpy(&value, rdram + address, sizeof(value));
+        const float scaled = value * g_wideView.fovRatio * storiesTrafficDistance();
+        if (value == s_written || scaled == value || !std::isfinite(value) || value <= 0.0f || value > 100.0f)
+            return;
+        s_written = scaled;
+        std::memcpy(rdram + address, &scaled, sizeof(scaled));
+    }
+
+    // Spread over more road, the same number of cars and pedestrians would look
+    // sparse: the spawners (GenerateOneRandomCar, AddToPopulation) see a higher
+    // density and limit, within the pools (cars 70 / 40, pedestrians 70). They
+    // read both at their start; the values are put back after.
+    struct StoriesSpawner
+    {
+        uint32_t density;   // float multiplier, set by scripts
+        uint32_t limits[2]; // how many may exist
+        uint32_t most;      // below the pool's size, with room for missions
+        uint32_t attempts;  // a call, when there should be more than usual
+        uint32_t generation; // TheCamera's generation multiplier
+        // The function that looks for a place: where the spawner calls it, and
+        // the argument register with the address the place is written to.
+        uint32_t search, searchReturn, placeRegister;
+        uint32_t camera, forward; // TheCamera (position at +0x30) and its view direction (x, y)
+    };
+    constexpr StoriesSpawner kLcsCars{0x003D56A0u, {0x003D56E0u, 0u}, 50u, 6u, 0x0043BD64u,
+                                      0x00148670u, 0x00212FE8u, 6u, 0x0043BBF0u, 0x0043BD44u};
+    constexpr StoriesSpawner kLcsPeds{0x003D7CDCu, {0x003D7CE8u, 0x003D7CECu}, 55u, 3u, 0x0043BD64u,
+                                      0x00148C60u, 0x002EDE64u, 5u, 0x0043BBF0u, 0x0043BD44u};
+    constexpr StoriesSpawner kVcsCars{0x0048A968u, {0x0048A9A8u, 0u}, 30u, 3u, 0x006F4CA0u,
+                                      0x00267928u, 0x004308E0u, 6u, 0x006F44D0u, 0x006F4534u};
+    constexpr StoriesSpawner kVcsPeds{0x00487FF8u, {0x00488004u, 0x00488008u}, 55u, 3u, 0x006F4CA0u,
+                                      0x00268048u, 0x002B1E3Cu, 7u, 0x006F44D0u, 0x006F4534u};
+
+    // Whether buildings hide the line a..b (defined with the GPS).
+    bool gpsBlocked(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp, const float a[3], const float b[3],
+                    float hit[3]);
+
+    // VCS: the camera writes the generation multiplier before traffic and
+    // pedestrians are updated, and the far clip hook (above) runs after. Theirs
+    // is scaled at the start of each update: 0x433008 removes cars that are too
+    // far away, 0x2AFE80 and 0x2B0070 pedestrians.
+    template<uint32_t Function>
+    struct VcsScaleGenerationBefore
+    {
+        static inline PS2Runtime::RecompiledFunction original = nullptr;
+        static void run(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            storiesScaleGeneration(rdram, 0x006F4CA0u);
+            original(rdram, ctx, runtime);
+        }
+        static void install(PS2Runtime &runtime)
+        {
+            if ((original = runtime.lookupFunction(Function)))
+                runtime.replaceFunction(Function, &run);
+        }
+    };
+
+    template<const StoriesSpawner &Spawner>
+    struct StoriesSpawnHook
+    {
+        static inline PS2Runtime::RecompiledFunction original = nullptr, originalSearch = nullptr;
+        // This attempt is for a nearer place that nobody sees (below).
+        static inline bool hiddenOnly = false;
+
+        // With only the far places the streets around the player would empty:
+        // cars and pedestrians would have to come all the way. So of three
+        // attempts one is for the full distance; one for any distance up to it
+        // and one for the usual surroundings, both with the spawner's own rules
+        // for that distance, but only for a place that is out of view or behind
+        // a building. Only the last kind may use the whole limit.
+        static void attempt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const uint32_t (&limits)[2])
+        {
+            static uint32_t s_random = 0x9E3779B9u;
+            s_random = s_random * 1664525u + 1013904223u;
+            const uint32_t kind = (s_random >> 24) % 3u; // 0 full distance, 1 up to it, 2 near
+            for (int i = 0; i < 2; ++i)
+                if (Spawner.limits[i] != 0u)
+                {
+                    const uint32_t limit = kind == 2u ? limits[i] : limits[i] * 2u / 3u;
+                    std::memcpy(rdram + Spawner.limits[i], &limit, sizeof(limit));
+                }
+            if (kind == 0u)
+            {
+                original(rdram, ctx, runtime);
+                return;
+            }
+            float full = 0.0f;
+            std::memcpy(&full, rdram + Spawner.generation, sizeof(full));
+            const float u = static_cast<float>((s_random >> 8) & 0xFFFFu) / 65536.0f, distance = storiesTrafficDistance();
+            // From 0.6 (beyond 60 units, where the spawners' rules for places out
+            // of view end) to nearly the full distance.
+            const float farthest = kind == 2u ? 1.0f : std::max(distance * 0.85f, 1.0f);
+            const float shorter = full / distance * (0.6f + (farthest - 0.6f) * u);
+            std::memcpy(rdram + Spawner.generation, &shorter, sizeof(shorter));
+            hiddenOnly = true;
+            original(rdram, ctx, runtime);
+            hiddenOnly = false;
+            std::memcpy(rdram + Spawner.generation, &full, sizeof(full));
+        }
+
+        static void search(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t returnPc = getRegU32(ctx, 31), place = getRegU32(ctx, Spawner.placeRegister) & PS2_RAM_MASK;
+            originalSearch(rdram, ctx, runtime);
+            if (!hiddenOnly || returnPc != Spawner.searchReturn || ctx->pc != returnPc || getRegU32(ctx, 2) == 0u ||
+                place + 12u > PS2_RAM_SIZE)
+                return;
+            float at[3], eye[3], forward[2], hit[3];
+            std::memcpy(at, rdram + place, sizeof(at));
+            std::memcpy(eye, rdram + Spawner.camera + 0x30u, sizeof(eye));
+            std::memcpy(forward, rdram + Spawner.forward, sizeof(forward));
+            const float dx = at[0] - eye[0], dy = at[1] - eye[1], distance = std::hypot(dx, dy);
+            if (distance < 1.0f || dx * forward[0] + dy * forward[1] < 0.4f * distance * std::hypot(forward[0], forward[1]))
+                return; // out of view
+            const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & PS2_RAM_MASK & ~0xFu;
+            for (const float side : {0.0f, -3.0f, 3.0f})
+            {
+                const float to[3] = {at[0] - dy / distance * side, at[1] + dx / distance * side, at[2] + 1.6f};
+                if (!gpsBlocked(rdram, ctx, runtime, sp, eye, to, hit))
+                {
+                    setReturnU32(ctx, 0u); // in sight: no place found
+                    return;
+                }
+            }
+        }
+
+        static void run(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            // The camera may have written it again since it was last scaled.
+            storiesScaleGeneration(rdram, Spawner.generation);
+            // The area grows with the square of the distance.
+            const float more = storiesTrafficDistance() * storiesTrafficDistance();
+            if (more == 1.0f)
+            {
+                original(rdram, ctx, runtime);
+                return;
+            }
+            float density = 0.0f;
+            std::memcpy(&density, rdram + Spawner.density, sizeof(density));
+            const float denser = density * more;
+            std::memcpy(rdram + Spawner.density, &denser, sizeof(denser));
+            uint32_t limits[2] = {}, higher[2] = {};
+            for (int i = 0; i < 2; ++i)
+                if (Spawner.limits[i] != 0u)
+                {
+                    limits[i] = vcsRead32(rdram, Spawner.limits[i]);
+                    higher[i] = std::max(limits[i], std::min(Spawner.most, static_cast<uint32_t>(limits[i] * more)));
+                }
+            // Places far away fail more often (no road there, too close to
+            // another car), so there are more attempts. One that was
+            // stopped at a checkpoint is left to finish on its own.
+            const uint32_t returnPc = getRegU32(ctx, 31);
+            const R5900Context entry = *ctx;
+            attempt(rdram, ctx, runtime, higher);
+            for (uint32_t i = 1; i < Spawner.attempts && ctx->pc == returnPc; ++i)
+            {
+                *ctx = entry;
+                attempt(rdram, ctx, runtime, higher);
+            }
+            std::memcpy(rdram + Spawner.density, &density, sizeof(density));
+            for (int i = 0; i < 2; ++i)
+                if (Spawner.limits[i] != 0u)
+                    std::memcpy(rdram + Spawner.limits[i], &limits[i], sizeof(limits[i]));
+        }
+
+        static void install(PS2Runtime &runtime, uint32_t address)
+        {
+            if ((original = runtime.lookupFunction(address)))
+                runtime.replaceFunction(address, &run);
+            if ((originalSearch = runtime.lookupFunction(Spawner.search)))
+                runtime.replaceFunction(Spawner.search, &search);
+        }
+    };
+
     // Draw distance (far part): RwCameraSetFarClipPlane(camera, far)
     // (0x18F400, far at camera + 0x7C) on the main camera gets the game's
     // value times the setting; kept for re-applying, like the FOV.
@@ -2476,7 +2773,7 @@ namespace
 
     float vcsDrawDistanceSetting()
     {
-        return std::clamp(ps2HostSettings().drawDistance, 0.5f, 6.0f);
+        return storiesDrawDistance();
     }
 
     void vcsMissionRetryFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // below (shared retry)
@@ -2508,6 +2805,7 @@ namespace
                     std::memcpy(rdram + kVcsModelLayout.multiplier, &kept, sizeof(kept));
                 }
             }
+            storiesScaleGeneration(rdram, 0x006F4CA0u);
             g_vcsGameFarClip = ctx->f[12];
             g_vcsAppliedDrawDistance = vcsDrawDistanceSetting();
             ctx->f[12] = g_vcsGameFarClip * g_vcsAppliedDrawDistance;
@@ -2623,6 +2921,8 @@ namespace
             constexpr uint32_t multiplierAddress = kVcsModelLayout.multiplier;
             const float scale = vcsDrawDistanceSetting();
             if constexpr (Kind != StoriesSelector::LargestDistance)
+                storiesNoFadeIn(rdram, getRegU32(ctx, 4), kVcsModelLayout);
+            if constexpr (Kind != StoriesSelector::LargestDistance)
                 if (ps2HostSettings().preferHighDetailModels &&
                     storiesDetailedAtomic<Kind == StoriesSelector::Last>(rdram, ctx, kVcsModelLayout, scale))
                     return;
@@ -2654,6 +2954,7 @@ namespace
 
         static void run(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            storiesNoFadeIn(rdram, getRegU32(ctx, 4), kLcsModelLayout);
             if (!ps2HostSettings().preferHighDetailModels || !storiesDetailedAtomic<Last>(rdram, ctx, kLcsModelLayout, 1.0f))
                 original(rdram, ctx, runtime);
         }
@@ -3148,9 +3449,11 @@ namespace
     }
 
     void gpsInstallHooks(PS2Runtime &runtime, bool vcs); // GPS route (defined with the LCS overrides)
+    void vcsInstallRoadSearch(PS2Runtime &runtime);      // likewise
 
     void applyGtaVcsUs(PS2Runtime &runtime)
     {
+        g_gsStoriesPostPasses.store(true, std::memory_order_relaxed);
         gpsInstallHooks(runtime, true);
         vcsInstallAutosave(runtime);
         {
@@ -3181,6 +3484,15 @@ namespace
         VcsWorldLod<0x003A52F8u, StoriesSelector::FromDistance>::install(runtime);
         VcsWorldLod<0x003A5380u, StoriesSelector::LargestDistance>::install(runtime);
         VcsWorldLod<0x003A53E0u, StoriesSelector::Last>::install(runtime);
+        // After the LOD hooks: the limit test goes through the scaled distance.
+        rangeInstall(runtime, {.transformReturn = 0x0035EA18u, .limitTestReturn = 0x0035F5ECu, .listCounts = {0x004CD598u, 0x004CD59Cu, 0x004CD5A0u}},
+                     0x00175338u, 0x003A5380u, 0x0035EFD8u, &rangeEntityVisibility);
+        vcsInstallRoadSearch(runtime);
+        VcsScaleGenerationBefore<0x00433008u>::install(runtime);
+        VcsScaleGenerationBefore<0x002AFE80u>::install(runtime);
+        VcsScaleGenerationBefore<0x002B0070u>::install(runtime);
+        StoriesSpawnHook<kVcsCars>::install(runtime, 0x00430290u);
+        StoriesSpawnHook<kVcsPeds>::install(runtime, 0x002B17A8u);
         if ((g_vcsOrigLineOfSight = runtime.lookupFunction(0x001908C0u)))
             runtime.replaceFunction(0x001908C0u, &vcsLineOfSightHook);
         runtime.padBackend().setFreeAimProbe(&vcsFreeAimWeapon, runtime.memory().getRDRAM());
@@ -3584,6 +3896,189 @@ namespace
         const uint8_t *e = rdram + nodes + static_cast<uint32_t>(n) * g_gps->nodeSize;
         std::memcpy(&first, e + (g_gps->vcs ? 6 : 0xC), 2);
         count = e[g_gps->vcs ? 8 : 0x10] & 0xF;
+    }
+
+    // Where cars may be created: every 32 / 64 frames CPathFind lists up to 250
+    // car nodes within 340 (LCS) / 310 (VCS) units of the player, and the car
+    // spawner looks among them for a road that crosses the wanted distance: 40
+    // units, or 140 / 110 times the generation multiplier. Farther out than the
+    // list reaches there is never one, and 250 is few for a dense area. With a
+    // higher multiplier the list is made here, spread over the distances used.
+    //   FindNodesWithinDistance(paths, &centre, cars, most = 250, u16 *out,
+    //                           t1: disabled roads, 0, 1, radius) -> count
+    struct RoadSearch
+    {
+        uint32_t listReturn;
+        uint32_t generation; // TheCamera's generation multiplier
+        float wanted;         // units at a multiplier of 1
+        uint32_t flags;       // of a node (u16)
+        uint32_t never, disabled; // flag bits: not for cars here / a switched-off road
+        bool excludeDisabled; // what t1 != 0 means
+    };
+    constexpr RoadSearch kLcsRoads{0x00148780u, 0x0043BD64u, 140.0f, 0x10u, 0x0500u, 0x20u, true};
+    constexpr RoadSearch kVcsRoads{0x002679F0u, 0x006F4CA0u, 110.0f, 0x8u, 0x0300u, 0x20u, false};
+    PS2Runtime::RecompiledFunction g_origFindNodes = nullptr;
+
+    template<const RoadSearch &Search>
+    void storiesFindNodes(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // The full distance, also while an attempt uses a shorter one.
+        const float multiplier = storiesTrafficDistance();
+        const uint32_t paths = getRegU32(ctx, 4) & PS2_RAM_MASK, centre = getRegU32(ctx, 5) & PS2_RAM_MASK;
+        const uint32_t out = getRegU32(ctx, 8) & PS2_RAM_MASK, most = getRegU32(ctx, 7);
+        const uint32_t nodes = paths + g_gps->carCountOff + 4u <= PS2_RAM_SIZE ? vcsRead32(rdram, paths) & PS2_RAM_MASK : 0u;
+        const uint32_t count = nodes != 0u ? vcsRead32(rdram, paths + g_gps->carCountOff) : 0u;
+        // The stack argument asks for water nodes (boats): the game's own search.
+        const uint32_t stack = getRegU32(ctx, 29) & PS2_RAM_MASK;
+        const bool water = stack + 4u > PS2_RAM_SIZE || vcsRead32(rdram, stack) != 0u;
+        if (getRegU32(ctx, 31) != Search.listReturn || water || !(multiplier > 1.0f) || most != 250u || out + 500u > PS2_RAM_SIZE ||
+            centre + 8u > PS2_RAM_SIZE || count == 0u || count > 0x4000u || nodes + count * g_gps->nodeSize > PS2_RAM_SIZE)
+        {
+            g_origFindNodes(rdram, ctx, runtime);
+            return;
+        }
+        float at[2];
+        std::memcpy(at, rdram + centre, sizeof(at));
+        const float wanted = Search.wanted * multiplier;
+        const uint32_t skip = Search.never | (((getRegU32(ctx, 9) != 0u) == Search.excludeDisabled) ? Search.disabled : 0u);
+        // A random choice (reservoir) of up to 70 near the player, 90 at medium
+        // distance (places out of sight) and 90 around the full distance.
+        static uint32_t s_random = 0x2545F491u;
+        constexpr uint32_t kMost[3] = {70u, 90u, 90u};
+        uint16_t chosen[3][90];
+        uint32_t seen[3] = {};
+        for (uint32_t n = 0; n < count; ++n)
+        {
+            uint16_t flags = 0;
+            std::memcpy(&flags, rdram + nodes + n * g_gps->nodeSize + Search.flags, sizeof(flags));
+            if ((flags & skip) != 0u)
+                continue;
+            float position[3];
+            gpsNodePos(rdram, nodes, static_cast<int32_t>(n), position);
+            const float distance = std::hypot(position[0] - at[0], position[1] - at[1]);
+            int ring = -1;
+            if (distance < 100.0f)
+                ring = 0;
+            else if (distance < wanted - 70.0f)
+                ring = 1;
+            else if (distance < wanted + 70.0f)
+                ring = 2;
+            if (ring < 0)
+                continue;
+            const uint32_t index = seen[ring]++;
+            s_random = s_random * 1664525u + 1013904223u;
+            const uint32_t slot = index < kMost[ring] ? index : (s_random >> 8) % (index + 1u);
+            if (slot < kMost[ring])
+                chosen[ring][slot] = static_cast<uint16_t>(n);
+        }
+        uint32_t written = 0;
+        for (int ring = 0; ring < 3; ++ring)
+        {
+            const uint32_t have = std::min(seen[ring], kMost[ring]);
+            std::memcpy(rdram + out + written * 2u, chosen[ring], have * 2u);
+            written += have;
+        }
+        setReturnU32(ctx, written);
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    // LCS has the ground's collision in memory only near the player, so a car
+    // far away finds none: it is not created, and one already driving (on its
+    // road's curve, without physics) keeps the last height it found, 0 for a new
+    // one. There the road's own height serves for both. (In VCS nearly every
+    // spot tried at 330 units has its ground.)
+    //   ProcessVerticalLine(point, colpoint, entity**, .., f12 = lower z) -> found
+    PS2Runtime::RecompiledFunction g_origLcsVerticalLine = nullptr;
+
+    void lcsVerticalLine(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t returnPc = getRegU32(ctx, 31);
+        const bool create = returnPc == 0x00214180u;  // the second try, downwards
+        const bool front = returnPc == 0x0021A474u, rear = returnPc == 0x0021A5B4u; // likewise
+        const uint32_t point = getRegU32(ctx, 4) & PS2_RAM_MASK;
+        g_origLcsVerticalLine(rdram, ctx, runtime);
+        if (!(create || front || rear) || ctx->pc != returnPc || getRegU32(ctx, 2) != 0u || point + 12u > PS2_RAM_SIZE)
+            return;
+        float multiplier = 1.0f;
+        std::memcpy(&multiplier, rdram + kLcsRoads.generation, sizeof(multiplier));
+        if (!(multiplier > 1.0f))
+            return;
+        float at[3];
+        std::memcpy(at, rdram + point, sizeof(at));
+        if (create)
+        {
+            // $f20: the ground's height, 1e9 while none was found.
+            if (ctx->f[20] > 9e8f)
+                ctx->f[20] = at[2];
+            return;
+        }
+        // $s0: the vehicle. Its autopilot has the road nodes it goes by.
+        const uint32_t vehicle = getRegU32(ctx, 16) & PS2_RAM_MASK;
+        const uint32_t paths = vcsRead32(rdram, kGpsLcs.pathsPtr) & PS2_RAM_MASK;
+        if (vehicle + 0x294u > PS2_RAM_SIZE || paths == 0u || paths + 0x1Cu > PS2_RAM_SIZE)
+            return;
+        const uint32_t nodes = vcsRead32(rdram, paths) & PS2_RAM_MASK, count = vcsRead32(rdram, paths + kGpsLcs.carCountOff);
+        if (nodes == 0u || count > 0x4000u || nodes + count * kGpsLcs.nodeSize > PS2_RAM_SIZE)
+            return;
+        constexpr uint32_t kRoute[3] = {0x168u, 0x160u, 0x164u}; // previous, current, next
+        float road[3][3];
+        for (uint32_t i = 0; i < 3u; ++i)
+        {
+            const uint32_t node = vcsRead32(rdram, vehicle + kRoute[i]);
+            if (node >= count)
+                return;
+            gpsNodePos(rdram, nodes, static_cast<int32_t>(node), road[i]);
+        }
+        float nearest = 60.0f * 60.0f, height = 0.0f;
+        bool found = false;
+        for (uint32_t i = 0; i < 2u; ++i)
+        {
+            const float *a = road[i], *b = road[i + 1u];
+            const float dx = b[0] - a[0], dy = b[1] - a[1], length = dx * dx + dy * dy;
+            const float t = length > 0.0f ? std::clamp(((at[0] - a[0]) * dx + (at[1] - a[1]) * dy) / length, 0.0f, 1.0f) : 0.0f;
+            const float x = a[0] + dx * t - at[0], y = a[1] + dy * t - at[1], distance = x * x + y * y;
+            if (distance < nearest)
+            {
+                nearest = distance;
+                height = a[2] + (b[2] - a[2]) * t;
+                found = true;
+            }
+        }
+        if (found)
+            std::memcpy(rdram + vehicle + (front ? 0x28Cu : 0x290u), &height, sizeof(height));
+    }
+
+    // LCS accepts a place only if it is near the player along the roads: less
+    // than 180 units for a car, 100 for a pedestrian. That keeps them off roads
+    // close by that do not lead here, and rules out every place farther away.
+    //   TestCoorsCloseness(paths, &place, 0 car / 1 pedestrian, &player) -> bool
+    PS2Runtime::RecompiledFunction g_origLcsCoorsCloseness = nullptr;
+
+    void lcsCoorsCloseness(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        float multiplier = 1.0f;
+        std::memcpy(&multiplier, rdram + kLcsRoads.generation, sizeof(multiplier));
+        const uint32_t place = getRegU32(ctx, 5) & PS2_RAM_MASK, player = getRegU32(ctx, 7) & PS2_RAM_MASK;
+        if (multiplier > 1.0f && place + 8u <= PS2_RAM_SIZE && player + 8u <= PS2_RAM_SIZE)
+        {
+            float a[2], b[2];
+            std::memcpy(a, rdram + place, sizeof(a));
+            std::memcpy(b, rdram + player, sizeof(b));
+            const bool pedestrian = (getRegU32(ctx, 6) & 0xFFu) != 0u;
+            if (std::hypot(a[0] - b[0], a[1] - b[1]) > (pedestrian ? 60.0f : 140.0f))
+            {
+                setReturnU32(ctx, 1u);
+                ctx->pc = getRegU32(ctx, 31);
+                return;
+            }
+        }
+        g_origLcsCoorsCloseness(rdram, ctx, runtime);
+    }
+
+    void vcsInstallRoadSearch(PS2Runtime &runtime)
+    {
+        if ((g_origFindNodes = runtime.lookupFunction(0x00269228u)))
+            runtime.replaceFunction(0x00269228u, &storiesFindNodes<kVcsRoads>);
     }
 
     // The mission marker: radar blips are 75 entries of 0x50 bytes at
@@ -9185,60 +9680,7 @@ namespace
 
     float lcsDrawDistanceSetting()
     {
-        return std::clamp(ps2HostSettings().drawDistance, 0.5f, 6.0f);
-    }
-
-    // Draw range: the slider scales every model's own draw distance (the LOD
-    // multiplier in lcsSetFarClip), but the renderer has two fixed limits:
-    //  - ScanWorld (0x2CAA48) looks for ordinary objects in the sectors within
-    //    300 units of the camera. It builds the view's corner points, scaled to
-    //    300, and transforms them (0x144CF0, returning to 0x2CAE38); points 5
-    //    and 6 are that limit, moved out here before the transform.
-    //  - SetupEntityVisibility (0x2CB3A0): when 330 < distance < the model's
-    //    largest LOD distance, distance = that LOD distance, which is fully
-    //    faded out. The first of its two GetLargestLodDistance (0x2E92E0)
-    //    calls (returning to 0x2CB958) is that test: 0 there skips it.
-    // ScanWorld's lists hold 2000 objects each and are not bounds checked.
-    PS2Runtime::RecompiledFunction g_lcsOrigTransformPoints = nullptr;
-    PS2Runtime::RecompiledFunction g_lcsOrigLargestLod = nullptr;
-    PS2Runtime::RecompiledFunction g_lcsOrigEntityVisibility = nullptr;
-
-    // PS2X_LCS_DRAW_RANGE=<n>: the range multiplier for testing (1: the game's own limits).
-    float lcsDrawRange()
-    {
-        static const char *const s_env = std::getenv("PS2X_LCS_DRAW_RANGE");
-        static const float s_forced = s_env != nullptr ? std::strtof(s_env, nullptr) : 0.0f;
-        // Up to 900 units with the slider at 3x or more. Further out it is mostly
-        // buildings a few pixels high, and their geometry keeps the VU1 thread
-        // from holding 60 (47 fps at 6x, 1060 objects; steady at 3x).
-        return s_forced > 0.0f ? std::clamp(s_forced, 1.0f, 6.0f) : std::clamp(lcsDrawDistanceSetting(), 1.0f, 3.0f);
-    }
-
-    void lcsTransformPoints(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
-    {
-        if (getRegU32(ctx, 31) == 0x002CAE38u)
-        {
-            const uint32_t points = getRegU32(ctx, 5) & PS2_RAM_MASK;
-            const float range = lcsDrawRange();
-            if (range > 1.0f && points + 0x90u <= PS2_RAM_SIZE)
-                for (const uint32_t point : {0x50u, 0x60u})
-                {
-                    float v[3];
-                    std::memcpy(v, rdram + points + point, sizeof(v));
-                    for (float &c : v)
-                        c *= range;
-                    std::memcpy(rdram + points + point, v, sizeof(v));
-                }
-        }
-        g_lcsOrigTransformPoints(rdram, ctx, runtime);
-    }
-
-    void lcsLargestLod(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
-    {
-        const bool limitTest = getRegU32(ctx, 31) == 0x002CB958u && lcsDrawRange() > 1.0f;
-        g_lcsOrigLargestLod(rdram, ctx, runtime);
-        if (limitTest)
-            ctx->f[0] = 0.0f;
+        return storiesDrawDistance();
     }
 
     // PS2X_LCS_VIS_TRACE=1: per 60 scene frames, what the scan decided: objects
@@ -9252,19 +9694,13 @@ namespace
 
     void lcsEntityVisibility(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        constexpr uint32_t kVisibleCount = 0x003DA0E4u, kOtherCount = 0x003DA0E8u; // of 2000
         const uint32_t entity = getRegU32(ctx, 4) & PS2_RAM_MASK, ra = getRegU32(ctx, 31);
-        uint32_t counts[2];
-        std::memcpy(&counts[0], rdram + kVisibleCount, 4);
-        std::memcpy(&counts[1], rdram + kOtherCount, 4);
-        if (std::max(counts[0], counts[1]) >= 1990u)
+        if (rangeListsFull(rdram, ctx))
         {
             ++g_lcsVis.full;
-            setReturnU32(ctx, 0u); // not visible: the list has no room
-            ctx->pc = ra;
             return;
         }
-        g_lcsOrigEntityVisibility(rdram, ctx, runtime);
+        g_range.origEntityVisibility(rdram, ctx, runtime);
         static const bool s_trace = std::getenv("PS2X_LCS_VIS_TRACE") != nullptr;
         if (!s_trace || ctx->pc != ra || entity + 0x60u > PS2_RAM_SIZE)
             return;
@@ -9412,6 +9848,7 @@ namespace
                 std::memcpy(rdram + kLodMultiplier, &kept, sizeof(kept));
                 g_wideView.lodWritten = kept;
             }
+            storiesScaleGeneration(rdram, 0x0043BBF0u + 0x174u);
             lcsRadioFrame(rdram);
             lcsWeaponWheelFrame(rdram, runtime);
             lcsAutosaveFrame(rdram, ctx, runtime);
@@ -9452,15 +9889,11 @@ namespace
     void applyGtaLcsUs(PS2Runtime &runtime)
     {
         // The runtime's defaults are VCS's. LCS's movie player keeps one queued
-        // audio packet ahead (its logo and cutscene audio was tuned to that), and
-        // its motion-blur trail is one blend from the 512x512 copy at TEX0 12288
-        // or straight from the front buffer, rather than VCS's two buffers.
+        // audio packet ahead (its logo and cutscene audio was tuned to that).
         ps2_stubs::setMpegAudioThrottle(1u);
         ps2PromptArtSetTables(&kLcsPromptTables);
         g_lcsCamera = true; // the camera reader above; see lcsReadCamera
-        g_gsMotionBlurBase[0].store(12288u, std::memory_order_relaxed);
-        g_gsMotionBlurBase[1].store(12288u, std::memory_order_relaxed);
-        g_gsMotionBlurFrontTrail.store(true, std::memory_order_relaxed);
+        g_gsStoriesPostPasses.store(true, std::memory_order_relaxed);
         runtime.padBackend().setVehicleProbe(&ps2_game_overrides::detail::lcsPlayerInVehicle,
                                             runtime.memory().getRDRAM());
         // "In a menu": the pause menu (which is also LCS's start menu), or no
@@ -9701,12 +10134,16 @@ namespace
             runtime.replaceFunction(0x00275318u, &wideSpriteCoors);
         LcsWorldLod<0x002E9258u, false>::install(runtime);
         LcsWorldLod<0x002E9340u, true>::install(runtime);
-        if ((g_lcsOrigTransformPoints = runtime.lookupFunction(0x00144CF0u)))
-            runtime.replaceFunction(0x00144CF0u, &lcsTransformPoints);
-        if ((g_lcsOrigLargestLod = runtime.lookupFunction(0x002E92E0u)))
-            runtime.replaceFunction(0x002E92E0u, &lcsLargestLod);
-        if ((g_lcsOrigEntityVisibility = runtime.lookupFunction(0x002CB3A0u)))
-            runtime.replaceFunction(0x002CB3A0u, &lcsEntityVisibility);
+        rangeInstall(runtime, {.transformReturn = 0x002CAE38u, .limitTestReturn = 0x002CB958u, .listCounts = {0x003DA0E4u, 0x003DA0E8u, 0u}},
+                     0x00144CF0u, 0x002E92E0u, 0x002CB3A0u, &lcsEntityVisibility);
+        if ((g_origFindNodes = runtime.lookupFunction(0x00149F78u)))
+            runtime.replaceFunction(0x00149F78u, &storiesFindNodes<kLcsRoads>);
+        if ((g_origLcsCoorsCloseness = runtime.lookupFunction(0x001492C0u)))
+            runtime.replaceFunction(0x001492C0u, &lcsCoorsCloseness);
+        if ((g_origLcsVerticalLine = runtime.lookupFunction(0x00175CA8u)))
+            runtime.replaceFunction(0x00175CA8u, &lcsVerticalLine);
+        StoriesSpawnHook<kLcsCars>::install(runtime, 0x00212A08u);
+        StoriesSpawnHook<kLcsPeds>::install(runtime, 0x002ED880u);
         // Mouse-look port probe: identify the callers of candidate engine hooks.
         lcsInstallCallerTrace(runtime);
         // Alloc/InitIopHeap already use HLE bindings in the active LCS config.
