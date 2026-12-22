@@ -2429,81 +2429,26 @@ namespace
     // The simple-model selectors serve world visibility and the distance-fade
     // path. VCS reads a second camera multiplier at 0x6F4CAC. Its native
     // camera also uses that field, so scale it only inside these leaf calls.
-    template<uint32_t Address, bool Vcs, bool SelectAtomic>
-    struct StoriesWorldLod
+    template<uint32_t Address>
+    struct VcsWorldLod
     {
         static inline PS2Runtime::RecompiledFunction original = nullptr;
 
-        static void selectMostDetailed(uint8_t *rdram, R5900Context *ctx, uint32_t info)
-        {
-            constexpr uint32_t atomicsOffset = Vcs ? 0x28u : 0x24u;
-            constexpr uint32_t countOffset = Vcs ? 0x38u : 0x34u;
-            constexpr uint32_t flagsOffset = countOffset + 2u;
-            const uint32_t selected = getRegU32(ctx, 2);
-            if (selected == 0u || info < 0x00100000u || info > PS2_RAM_SIZE - flagsOffset - 2u)
-                return;
-
-            uint16_t flags = 0;
-            uint32_t atomics = 0;
-            std::memcpy(&flags, rdram + info + flagsOffset, sizeof(flags));
-            std::memcpy(&atomics, rdram + info + atomicsOffset, sizeof(atomics));
-            const uint32_t count = rdram[info + countOffset];
-            const uint32_t split = flags & 3u;
-            const uint32_t first = (flags & 8u) != 0u ? split : 0u;
-            const uint32_t end = first == 0u && split != 0u ? split : count;
-            if (count > 3u || end > count || first + 1u >= end ||
-                atomics < 0x00100000u || atomics > PS2_RAM_SIZE - count * sizeof(uint32_t))
-                return;
-
-            // Keep the original visibility result and model group. Choose the
-            // first available atomic in distance order inside that group.
-            for (uint32_t i = first; i < end; ++i)
-            {
-                uint32_t atomic = 0;
-                std::memcpy(&atomic, rdram + atomics + i * sizeof(atomic), sizeof(atomic));
-                if (atomic == 0u)
-                    continue;
-                if (atomic != selected)
-                {
-                    SET_GPR_U32(ctx, 2, atomic);
-                    static const bool trace = std::getenv("PS2X_WORLD_LOD_TRACE") != nullptr;
-                    static unsigned logged = 0;
-                    if (trace && logged < 8u)
-                    {
-                        ++logged;
-                        std::cerr << "[world-lod] preferred detailed atomic for model info 0x"
-                                  << std::hex << info << std::dec << std::endl;
-                    }
-                }
-                return;
-            }
-        }
-
         static void run(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            const uint32_t info = getRegU32(ctx, 4);
-            if constexpr (Vcs)
+            constexpr uint32_t multiplierAddress = 0x006F4CACu;
+            const float scale = vcsDrawDistanceSetting();
+            if (scale != 1.0f)
             {
-                constexpr uint32_t multiplierAddress = 0x006F4CACu;
-                const float scale = vcsDrawDistanceSetting();
-                if (scale != 1.0f)
-                {
-                    float native = 0.0f;
-                    std::memcpy(&native, rdram + multiplierAddress, sizeof(native));
-                    const float scaled = native * scale;
-                    std::memcpy(rdram + multiplierAddress, &scaled, sizeof(scaled));
-                    original(rdram, ctx, runtime);
-                    std::memcpy(rdram + multiplierAddress, &native, sizeof(native));
-                }
-                else
-                    original(rdram, ctx, runtime);
+                float native = 0.0f;
+                std::memcpy(&native, rdram + multiplierAddress, sizeof(native));
+                const float scaled = native * scale;
+                std::memcpy(rdram + multiplierAddress, &scaled, sizeof(scaled));
+                original(rdram, ctx, runtime);
+                std::memcpy(rdram + multiplierAddress, &native, sizeof(native));
             }
             else
                 original(rdram, ctx, runtime);
-
-            if constexpr (SelectAtomic)
-                if (ps2HostSettings().preferHighDetailModels)
-                    selectMostDetailed(rdram, ctx, info);
         }
 
         static void install(PS2Runtime &runtime)
@@ -2988,9 +2933,9 @@ namespace
         if ((g_vcsOrigSetFarClip = runtime.lookupFunction(0x0018F400u)))
             runtime.replaceFunction(0x0018F400u, &vcsSetFarClip);
         // Keep distance scaling, but use native atomic selection after the VCS driving stalls.
-        StoriesWorldLod<0x003A52F8u, true, false>::install(runtime);
-        StoriesWorldLod<0x003A5380u, true, false>::install(runtime);
-        StoriesWorldLod<0x003A53E0u, true, false>::install(runtime);
+        VcsWorldLod<0x003A52F8u>::install(runtime);
+        VcsWorldLod<0x003A5380u>::install(runtime);
+        VcsWorldLod<0x003A53E0u>::install(runtime);
         if ((g_vcsOrigLineOfSight = runtime.lookupFunction(0x001908C0u)))
             runtime.replaceFunction(0x001908C0u, &vcsLineOfSightHook);
         runtime.padBackend().setFreeAimProbe(&vcsFreeAimWeapon, runtime.memory().getRDRAM());
@@ -3255,9 +3200,15 @@ namespace ps2_game_overrides
         vcsPublishCamera(rdram, g_vcsViewWindowX, g_vcsViewWindowY);
     }
 
+    // "Prefer high-detail models" replaced the model the game had chosen for the
+    // distance with the group's most detailed one. In LCS drawn objects then
+    // ended up with a garbage geometry pointer (atomic +0x14; 4 of 6 runs with
+    // it, 0 of 3 without) and the render loop could hang; VCS had unexplained
+    // picture freezes with it. The draw-distance setting keeps the detailed
+    // models in view instead. The saved setting is ignored.
     bool supportsHighDetailModels()
     {
-        return g_lcsCamera;
+        return false;
     }
 
     bool readCamera(const uint8_t *rdram, Ps2CameraState &out)
@@ -9032,6 +8983,126 @@ namespace
         return std::clamp(ps2HostSettings().drawDistance, 0.5f, 6.0f);
     }
 
+    // Draw range: the slider scales every model's own draw distance (the LOD
+    // multiplier in lcsSetFarClip), but the renderer has two fixed limits:
+    //  - ScanWorld (0x2CAA48) looks for ordinary objects in the sectors within
+    //    300 units of the camera. It builds the view's corner points, scaled to
+    //    300, and transforms them (0x144CF0, returning to 0x2CAE38); points 5
+    //    and 6 are that limit, moved out here before the transform.
+    //  - SetupEntityVisibility (0x2CB3A0): when 330 < distance < the model's
+    //    largest LOD distance, distance = that LOD distance, which is fully
+    //    faded out. The first of its two GetLargestLodDistance (0x2E92E0)
+    //    calls (returning to 0x2CB958) is that test: 0 there skips it.
+    // ScanWorld's lists hold 2000 objects each and are not bounds checked.
+    PS2Runtime::RecompiledFunction g_lcsOrigTransformPoints = nullptr;
+    PS2Runtime::RecompiledFunction g_lcsOrigLargestLod = nullptr;
+    PS2Runtime::RecompiledFunction g_lcsOrigEntityVisibility = nullptr;
+
+    // PS2X_LCS_DRAW_RANGE=<n>: the range multiplier for testing (1: the game's own limits).
+    float lcsDrawRange()
+    {
+        static const char *const s_env = std::getenv("PS2X_LCS_DRAW_RANGE");
+        static const float s_forced = s_env != nullptr ? std::strtof(s_env, nullptr) : 0.0f;
+        // Up to 900 units with the slider at 3x or more. Further out it is mostly
+        // buildings a few pixels high, and their geometry keeps the VU1 thread
+        // from holding 60 (47 fps at 6x, 1060 objects; steady at 3x).
+        return s_forced > 0.0f ? std::clamp(s_forced, 1.0f, 6.0f) : std::clamp(lcsDrawDistanceSetting(), 1.0f, 3.0f);
+    }
+
+    void lcsTransformPoints(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (getRegU32(ctx, 31) == 0x002CAE38u)
+        {
+            const uint32_t points = getRegU32(ctx, 5) & PS2_RAM_MASK;
+            const float range = lcsDrawRange();
+            if (range > 1.0f && points + 0x90u <= PS2_RAM_SIZE)
+                for (const uint32_t point : {0x50u, 0x60u})
+                {
+                    float v[3];
+                    std::memcpy(v, rdram + points + point, sizeof(v));
+                    for (float &c : v)
+                        c *= range;
+                    std::memcpy(rdram + points + point, v, sizeof(v));
+                }
+        }
+        g_lcsOrigTransformPoints(rdram, ctx, runtime);
+    }
+
+    void lcsLargestLod(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const bool limitTest = getRegU32(ctx, 31) == 0x002CB958u && lcsDrawRange() > 1.0f;
+        g_lcsOrigLargestLod(rdram, ctx, runtime);
+        if (limitTest)
+            ctx->f[0] = 0.0f;
+    }
+
+    // PS2X_LCS_VIS_TRACE=1: per 60 scene frames, what the scan decided: objects
+    // drawn, and objects in range whose model is not loaded, by distance.
+    struct LcsVisTrace
+    {
+        uint32_t frames = 0, visible = 0, missing[5] = {}, full = 0, farthest = 0;
+        float nearestMissing = 1e9f;
+        uint32_t nearestModel = 0;
+    } g_lcsVis;
+
+    void lcsEntityVisibility(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        constexpr uint32_t kVisibleCount = 0x003DA0E4u, kOtherCount = 0x003DA0E8u; // of 2000
+        const uint32_t entity = getRegU32(ctx, 4) & PS2_RAM_MASK, ra = getRegU32(ctx, 31);
+        uint32_t counts[2];
+        std::memcpy(&counts[0], rdram + kVisibleCount, 4);
+        std::memcpy(&counts[1], rdram + kOtherCount, 4);
+        if (std::max(counts[0], counts[1]) >= 1990u)
+        {
+            ++g_lcsVis.full;
+            setReturnU32(ctx, 0u); // not visible: the list has no room
+            ctx->pc = ra;
+            return;
+        }
+        g_lcsOrigEntityVisibility(rdram, ctx, runtime);
+        static const bool s_trace = std::getenv("PS2X_LCS_VIS_TRACE") != nullptr;
+        if (!s_trace || ctx->pc != ra || entity + 0x60u > PS2_RAM_SIZE)
+            return;
+        float pos[3], camera[3];
+        std::memcpy(pos, rdram + entity + 0x30u, sizeof(pos));
+        std::memcpy(camera, rdram + 0x0060CF50u, sizeof(camera));
+        const float dist = std::hypot(pos[0] - camera[0], pos[1] - camera[1], pos[2] - camera[2]);
+        const uint32_t result = getRegU32(ctx, 2);
+        if (result == 1u)
+        {
+            ++g_lcsVis.visible;
+            if (dist < 1e5f)
+                g_lcsVis.farthest = std::max(g_lcsVis.farthest, static_cast<uint32_t>(dist));
+        }
+        else if (result == 3u)
+        {
+            ++g_lcsVis.missing[dist < 50.0f ? 0 : dist < 100.0f ? 1 : dist < 200.0f ? 2 : dist < 330.0f ? 3 : 4];
+            if (dist < g_lcsVis.nearestMissing)
+            {
+                g_lcsVis.nearestMissing = dist;
+                uint16_t model = 0;
+                std::memcpy(&model, rdram + entity + 0x58u, 2);
+                g_lcsVis.nearestModel = model;
+            }
+        }
+    }
+
+    void lcsVisTraceFrame(PS2Runtime *runtime)
+    {
+        static const bool s_trace = std::getenv("PS2X_LCS_VIS_TRACE") != nullptr;
+        if (!s_trace || ++g_lcsVis.frames < 60u)
+            return;
+        const LcsVisTrace &t = g_lcsVis;
+        std::fprintf(stderr,
+                     "[lcs:vis] vsync=%llu per frame: visible=%.0f farthest=%u not-loaded <50:%.1f <100:%.1f <200:%.1f <330:%.1f "
+                     "far:%.1f nearest=%.0f model=%u full=%u\n",
+                     static_cast<unsigned long long>(runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed)),
+                     t.visible / 60.0, t.farthest, t.missing[0] / 60.0, t.missing[1] / 60.0, t.missing[2] / 60.0,
+                     t.missing[3] / 60.0, t.missing[4] / 60.0, t.nearestMissing < 1e8f ? t.nearestMissing : -1.0f,
+                     t.nearestModel, t.full);
+        g_lcsVis = {};
+    }
+
     // Perf recording (PS2X_PERF_LOG or F2 > Debug): each game frame that took
     // 3+ VBlanks or over 50 ms, with the game thread's own CPU time in it -
     // near the wall time = the game thread was busy (its work), far below =
@@ -9085,6 +9156,7 @@ namespace
         if (getRegU32(ctx, 31) == 0x001F5DE0u) // the scene camera, once per frame
         {
             lcsFrameTiming(runtime);
+            lcsVisTraceFrame(runtime);
             // PS2X_FREEZE_TEST=<seconds>: stall the game thread once, ~20 s into
             // play, to test the freeze watchdog's log (ps2_log_capture.cpp).
             if (static const char *s_freeze = std::getenv("PS2X_FREEZE_TEST"); s_freeze != nullptr)
@@ -9395,8 +9467,12 @@ namespace
         // Draw distance and the per-frame radio work (see lcsSetFarClip).
         if ((g_lcsOrigSetFarClip = runtime.lookupFunction(0x001006A0u)))
             runtime.replaceFunction(0x001006A0u, &lcsSetFarClip);
-        StoriesWorldLod<0x002E9258u, false, true>::install(runtime);
-        StoriesWorldLod<0x002E9340u, false, true>::install(runtime);
+        if ((g_lcsOrigTransformPoints = runtime.lookupFunction(0x00144CF0u)))
+            runtime.replaceFunction(0x00144CF0u, &lcsTransformPoints);
+        if ((g_lcsOrigLargestLod = runtime.lookupFunction(0x002E92E0u)))
+            runtime.replaceFunction(0x002E92E0u, &lcsLargestLod);
+        if ((g_lcsOrigEntityVisibility = runtime.lookupFunction(0x002CB3A0u)))
+            runtime.replaceFunction(0x002CB3A0u, &lcsEntityVisibility);
         // Mouse-look port probe: identify the callers of candidate engine hooks.
         lcsInstallCallerTrace(runtime);
         // Alloc/InitIopHeap already use HLE bindings in the active LCS config.
