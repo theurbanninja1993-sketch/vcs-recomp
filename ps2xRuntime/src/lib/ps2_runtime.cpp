@@ -2836,6 +2836,98 @@ void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
 }
 
 
+namespace
+{
+    // LCS and VCS test a sphere against every triangle of a collision model with
+    // a VU0 program (vcallms 0x3A0): $vf12 centre and radius, $vf14-$vf16 corners
+    // (integers, 1/128), $vf17 plane (integers, 1/4096 and 1/128); $vi1 = touches.
+    // Millions of calls a second, nearly all "no": its first step is the distance
+    // to the plane, and most of the call is starting and ending a program. Here
+    // the clear cases are decided without it: farther from the plane, or from the
+    // triangle's box, than the radius and a margin far above the rounding. What
+    // else the program leaves in registers is only read when $vi1 is not 0.
+    bool vu0SphereMissesTriangle(const R5900Context *ctx)
+    {
+        constexpr float kMargin = 0.02f;
+        const __m128 sphere = ctx->vu0_vf[12];
+        alignas(16) float c[4], n[4];
+        _mm_store_ps(c, sphere);
+        // Collision models are a few hundred units; also false for a NaN.
+        if (!(std::fabs(c[0]) < 4096.0f && std::fabs(c[1]) < 4096.0f && std::fabs(c[2]) < 4096.0f && c[3] >= 0.0f && c[3] < 4096.0f))
+            return false;
+        _mm_store_ps(n, _mm_cvtepi32_ps(_mm_castps_si128(ctx->vu0_vf[17])));
+        const float reach = c[3] + kMargin;
+        const float distance = (c[0] * n[0] + c[1] * n[1] + c[2] * n[2]) * 0.00024413999f - n[3] * 0.0078125f;
+        if (std::fabs(distance) > reach)
+            return true;
+        const __m128 scale = _mm_set1_ps(0.0078125f), r = _mm_set1_ps(reach);
+        const __m128 v0 = _mm_mul_ps(_mm_cvtepi32_ps(_mm_castps_si128(ctx->vu0_vf[14])), scale);
+        const __m128 v1 = _mm_mul_ps(_mm_cvtepi32_ps(_mm_castps_si128(ctx->vu0_vf[15])), scale);
+        const __m128 v2 = _mm_mul_ps(_mm_cvtepi32_ps(_mm_castps_si128(ctx->vu0_vf[16])), scale);
+        const __m128 above = _mm_cmpgt_ps(_mm_sub_ps(sphere, r), _mm_max_ps(_mm_max_ps(v0, v1), v2));
+        const __m128 below = _mm_cmplt_ps(_mm_add_ps(sphere, r), _mm_min_ps(_mm_min_ps(v0, v1), v2));
+        return (_mm_movemask_ps(_mm_or_ps(above, below)) & 7) != 0;
+    }
+
+    // The same for its neighbour (vcallms 0x20): the line $vf12-$vf13 against the
+    // triangle. A "no" is clear when both ends are on one side of the plane, or
+    // the line's box is off the triangle's.
+    bool vu0LineMissesTriangle(const R5900Context *ctx)
+    {
+        constexpr float kMargin = 0.02f;
+        const __m128 from = ctx->vu0_vf[12], to = ctx->vu0_vf[13];
+        // The largest coordinate, also false for a NaN.
+        const __m128 size = _mm_andnot_ps(_mm_set1_ps(-0.0f), from), size2 = _mm_andnot_ps(_mm_set1_ps(-0.0f), to);
+        const __m128 most = _mm_set1_ps(4096.0f);
+        if ((_mm_movemask_ps(_mm_and_ps(_mm_cmplt_ps(size, most), _mm_cmplt_ps(size2, most))) & 7) != 7)
+            return false;
+        alignas(16) float a[4], b[4], n[4];
+        _mm_store_ps(a, from);
+        _mm_store_ps(b, to);
+        _mm_store_ps(n, _mm_cvtepi32_ps(_mm_castps_si128(ctx->vu0_vf[17])));
+        const float plane = n[3] * 0.0078125f;
+        const float da = (a[0] * n[0] + a[1] * n[1] + a[2] * n[2]) * 0.00024413999f - plane;
+        const float db = (b[0] * n[0] + b[1] * n[1] + b[2] * n[2]) * 0.00024413999f - plane;
+        if ((da > kMargin && db > kMargin) || (da < -kMargin && db < -kMargin))
+            return true;
+        const __m128 scale = _mm_set1_ps(0.0078125f), margin = _mm_set1_ps(kMargin);
+        const __m128 v0 = _mm_mul_ps(_mm_cvtepi32_ps(_mm_castps_si128(ctx->vu0_vf[14])), scale);
+        const __m128 v1 = _mm_mul_ps(_mm_cvtepi32_ps(_mm_castps_si128(ctx->vu0_vf[15])), scale);
+        const __m128 v2 = _mm_mul_ps(_mm_cvtepi32_ps(_mm_castps_si128(ctx->vu0_vf[16])), scale);
+        const __m128 above = _mm_cmpgt_ps(_mm_sub_ps(_mm_min_ps(from, to), margin), _mm_max_ps(_mm_max_ps(v0, v1), v2));
+        const __m128 below = _mm_cmplt_ps(_mm_add_ps(_mm_max_ps(from, to), margin), _mm_min_ps(_mm_min_ps(v0, v1), v2));
+        return (_mm_movemask_ps(_mm_or_ps(above, below)) & 7) != 0;
+    }
+
+    // Whether VU0 holds those programs (and the exit at 0 their branches go to).
+    bool vu0HasTriangleTests(const uint8_t *code, uint64_t generation)
+    {
+        static uint64_t s_generation = ~0ull;
+        static bool s_has = false;
+        if (generation != s_generation)
+        {
+            s_generation = generation;
+            uint64_t hash = 0xcbf29ce484222325ull;
+            const auto add = [&](uint32_t from, uint32_t to)
+            {
+                for (uint32_t at = from; at < to; at += 4u)
+                {
+                    uint32_t word = 0u;
+                    std::memcpy(&word, code + at, sizeof(word));
+                    hash = (hash ^ word) * 0x100000001b3ull;
+                }
+            };
+            add(0u, 0x20u);
+            add(0x3A0u, 0x7A0u);
+            s_has = hash == 0x744cd49e5db95200ull;
+            hash = 0xcbf29ce484222325ull;
+            add(0u, 0x228u);
+            s_has = s_has && hash == 0x6eae61fb10e97a5full;
+        }
+        return s_has;
+    }
+}
+
 void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
 {
     (void)rdram;
@@ -2848,6 +2940,25 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
     {
         seedVu0IdleSuccess(ctx);
         return;
+    }
+
+    // PS2X_VU0_EARLY_OUT=0: never; =check: run the program too and compare.
+    static const int s_earlyOut = []()
+    {
+        const char *env = std::getenv("PS2X_VU0_EARLY_OUT");
+        return env == nullptr ? 1 : std::strcmp(env, "check") == 0 ? 2 : std::atoi(env);
+    }();
+    bool expectMiss = false;
+    if (s_earlyOut != 0 && (startPC == 0x3A0u || startPC == 0x20u) &&
+        vu0HasTriangleTests(vu0Code, m_memory.getVU0CodeGeneration()) &&
+        (startPC == 0x3A0u ? vu0SphereMissesTriangle(ctx) : vu0LineMissesTriangle(ctx)))
+    {
+        if (s_earlyOut == 1)
+        {
+            ctx->vi[1] = 0u;
+            return;
+        }
+        expectMiss = true;
     }
 
     // reset() minus what the next two steps redo: copyVu0ContextToState clears
@@ -2891,6 +3002,21 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
         std::fflush(recordTo);
     }
     copyVu0StateToContext(m_vu0.state(), ctx);
+    if (s_earlyOut == 2)
+    {
+        struct Counts { uint64_t calls, early, touching, wrong; };
+        static Counts s_counts[3]{};
+        Counts &c = s_counts[startPC == 0x3A0u ? 0 : startPC == 0x20u ? 1 : 2];
+        ++c.calls;
+        c.early += expectMiss ? 1u : 0u;
+        c.touching += ctx->vi[1] != 0u ? 1u : 0u;
+        c.wrong += expectMiss && ctx->vi[1] != 0u ? 1u : 0u;
+        if (c.calls % 500'000u == 0u)
+            std::fprintf(stderr, "[vu0:early] %s: calls %llu, decided early %llu, touching %llu, WRONG %llu\n",
+                         startPC == 0x3A0u ? "sphere" : startPC == 0x20u ? "line" : "other",
+                         static_cast<unsigned long long>(c.calls), static_cast<unsigned long long>(c.early),
+                         static_cast<unsigned long long>(c.touching), static_cast<unsigned long long>(c.wrong));
+    }
 }
 
 void PS2Runtime::vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
