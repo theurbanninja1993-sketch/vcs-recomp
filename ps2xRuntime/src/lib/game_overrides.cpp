@@ -62,6 +62,8 @@ extern std::atomic<uint32_t> g_ps2DiscSpeed; // ps2_iop_host.cpp
 
 namespace ps2_game_overrides::detail
 {
+    void lcsTilesInstall(PS2Runtime &runtime); // stories_tiles.cpp
+
     bool lcsPlayerInVehicle(const uint8_t *rdram)
     {
         if (!rdram)
@@ -568,7 +570,7 @@ namespace
         uint8_t pat[sizeof(needle) * 2] = {};
         for (size_t i = 0; i + 1 < sizeof(needle); ++i)
             pat[i * 2] = static_cast<uint8_t>(needle[i]);
-        for (uint32_t a = 0x00100000u; a + sizeof(pat) < PS2_RAM_SIZE; ++a)
+        for (uint32_t a = 0x00100000u; a + sizeof(pat) < PS2_GUEST_RAM_SIZE; ++a)
         {
             if (std::memcmp(rdram + a, pat, sizeof(pat)) == 0)
             {
@@ -599,7 +601,7 @@ namespace
         if (g_vcsStationNames.found)
             return;
         // The loaded GXT keeps its key table as {char[8] key, uint32 text offset}.
-        for (uint32_t a = 0x00100000u; a + 12u < PS2_RAM_SIZE; ++a)
+        for (uint32_t a = 0x00100000u; a + 12u < PS2_GUEST_RAM_SIZE; ++a)
         {
             if (std::memcmp(rdram + a, "FEA_FM", 6u) != 0)
                 continue;
@@ -889,7 +891,7 @@ namespace
         // One uint16 load per step rather than two byte loads plus a shift: this
         // loop runs 16.7M times a pass, so it is the whole cost of the scan.
         const uint16_t *words = reinterpret_cast<const uint16_t *>(rdram);
-        for (uint32_t a = 0x00100000u; a + 128u < PS2_RAM_SIZE; a += 2u)
+        for (uint32_t a = 0x00100000u; a + 128u < PS2_GUEST_RAM_SIZE; a += 2u)
         {
             const uint16_t first = words[a >> 1];
             if (first == '~')
@@ -5462,7 +5464,7 @@ namespace
                 if (FILE *f = std::fopen(dump, "wb"))
                 {
                     s_dumped = true;
-                    std::fwrite(rdram, 1, PS2_RAM_SIZE, f);
+                    std::fwrite(rdram, 1, PS2_GUEST_RAM_SIZE, f);
                     std::fclose(f);
                     std::cerr << "[gps] dumped RAM, paths 0x" << std::hex << paths << std::dec << std::endl;
                 }
@@ -8167,7 +8169,7 @@ namespace
         if (s_cooldown-- > 0)
             return 0u;
         s_cooldown = 60;
-        for (uint32_t a = 0x00100000u; a + sizeof(pat) + 2u < PS2_RAM_SIZE; a += 2u)
+        for (uint32_t a = 0x00100000u; a + sizeof(pat) + 2u < PS2_GUEST_RAM_SIZE; a += 2u)
             if (std::memcmp(rdram + a, pat, sizeof(pat)) == 0 && rdram[a + sizeof(pat)] == 0u)
             {
                 s_addr = a;
@@ -10345,6 +10347,7 @@ namespace
         StoriesSpawnHook<kLcsPeds>::install(runtime, 0x002ED880u);
         KeepNearest<0x0021DB60u, 0x00215780u, 1u, 0x003D5AECu, 0x0043BBF0u, 0x0043BD44u>::install(runtime);
         KeepNearest<0x001E0D78u, 0x002ECFD8u, 0u, 0x003D5AE8u, 0x0043BBF0u, 0x0043BD44u>::install(runtime);
+        ps2_game_overrides::detail::lcsTilesInstall(runtime);
         // Mouse-look port probe: identify the callers of candidate engine hooks.
         lcsInstallCallerTrace(runtime);
         // Alloc/InitIopHeap already use HLE bindings in the active LCS config.

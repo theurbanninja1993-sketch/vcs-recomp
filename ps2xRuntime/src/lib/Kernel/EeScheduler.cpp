@@ -2456,7 +2456,7 @@ void EeScheduler::processEvent(const EeEvent &event)
                 const std::string path = "ram_v" + std::to_string(m_vsyncTick) + ".bin";
                 if (FILE *file = std::fopen(path.c_str(), "wb"))
                 {
-                    std::fwrite(m_rdram, 1, PS2_RAM_SIZE, file);
+                    std::fwrite(m_rdram, 1, PS2_GUEST_RAM_SIZE, file);
                     std::fclose(file);
                 }
                 std::cerr << "[ram:dump] vsync=" << m_vsyncTick << std::endl;

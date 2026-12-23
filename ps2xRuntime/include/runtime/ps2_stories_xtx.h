@@ -30,6 +30,9 @@ enum class Ps2StoriesLayout
     Lcs, // pixels at raster +0x0, flags +0x4; indices pre-swizzled for upload
 };
 
+// A whole zlib stream (GAME.DTZ, the maps' .LVZ); empty if it is not one.
+std::vector<uint8_t> ps2StoriesInflate(const std::vector<uint8_t> &packed);
+
 // Decodes the named textures from a streaming archive (MODELS/GTA3PS2.IMG,
 // GTA3PS2.IMG): its texture dictionaries start on 2 KB sectors, uncompressed.
 // Each name is taken from the first dictionary that has it.

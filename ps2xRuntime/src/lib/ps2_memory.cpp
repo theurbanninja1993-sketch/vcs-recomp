@@ -365,7 +365,7 @@ PS2Memory::~PS2Memory()
     }
     if (m_rdram)
     {
-        delete[] m_rdram;
+        std::free(m_rdram);
         m_rdram = nullptr;
     }
 
@@ -414,7 +414,7 @@ bool PS2Memory::initialize(size_t ramSize)
 {
     auto cleanup = [this]()
     {
-        delete[] m_rdram;
+        std::free(m_rdram);
         delete[] m_scratchpad;
         delete[] iop_ram;
         delete[] m_gsVRAM;
@@ -453,8 +453,10 @@ bool PS2Memory::initialize(size_t ramSize)
     try
     {
         // Allocate main RAM
-        m_rdram = new uint8_t[ramSize];
-        std::memset(m_rdram, 0, ramSize);
+        // calloc: the part above the game's 32 MB is mostly never touched.
+        m_rdram = static_cast<uint8_t *>(std::calloc(ramSize, 1u));
+        if (!m_rdram)
+            throw std::bad_alloc();
 
         // Allocate scratchpad
         m_scratchpad = new uint8_t[PS2_SCRATCHPAD_SIZE];

@@ -627,3 +627,8 @@ std::vector<Ps2StoriesTexture> ps2StoriesReadArchiveTextures(const std::filesyst
     }
     return found;
 }
+
+std::vector<uint8_t> ps2StoriesInflate(const std::vector<uint8_t> &packed)
+{
+    return inflateZlib(packed.data(), packed.size());
+}
