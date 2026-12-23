@@ -2269,8 +2269,11 @@ void PS2Memory::gsFrontendLoop()
                 if (m_gsFreeBuffers.size() < kGsFreeBuffers && buffer.capacity() <= kGsPooledBufferBytes)
                     m_gsFreeBuffers.push_back(std::move(buffer));
             spent.clear();
+            m_gsBundlesOut -= spentBundles.size();
             for (auto &bundle : spentBundles)
                 m_gsFreeBundles.push_back(std::move(bundle));
+            if (!spentBundles.empty() && m_gsProducersWaiting != 0u)
+                m_gsSpaceCv.notify_all();
             spentBundles.clear();
             while (m_gsQueue.empty() && !m_gsStop)
             {
@@ -2923,6 +2926,23 @@ std::unique_ptr<Vif1PacketBundle> PS2Memory::takeVif1Bundle()
     return std::make_unique<Vif1PacketBundle>();
 }
 
+// Without a limit the worker ran on while the GPU could not keep up, and the
+// packets of seconds of frames, gigabytes, waited in the queue.
+void PS2Memory::waitForVif1BundleSpace()
+{
+    // Few: work waiting here has left the CPU caches when its turn comes, and
+    // a frame that is late already then makes all the threads slower. Measured
+    // (LCS, 7800X3D + 2070 Super): 256 -> 24, with the shorter GSGpuBackend
+    // queue, took a heavy downtown route from 54.5 to 59 fps; 8 was no better.
+    constexpr size_t kMaxBundles = 24u;
+    std::unique_lock<std::mutex> lock(m_gsQueueMutex);
+    if (m_gsBundlesOut < kMaxBundles)
+        return;
+    ++m_gsProducersWaiting;
+    m_gsSpaceCv.wait(lock, [this]() { return m_gsBundlesOut < kMaxBundles || m_gsStop; });
+    --m_gsProducersWaiting;
+}
+
 void PS2Memory::publishVif1Bundle(std::unique_ptr<Vif1PacketBundle> bundle)
 {
     GsWorkItem item;
@@ -2932,6 +2952,7 @@ void PS2Memory::publishVif1Bundle(std::unique_ptr<Vif1PacketBundle> bundle)
     bool wake = false;
     {
         std::lock_guard<std::mutex> lock(m_gsQueueMutex);
+        ++m_gsBundlesOut;
         m_gsQueue.push_back(std::move(item));
         if (!m_gsThread.joinable())
             m_gsThread = std::thread([this]() { gsFrontendLoop(); });

@@ -94,10 +94,14 @@ namespace gsgpu
 
 namespace
 {
-    // Bound on queued commands so the producer can't run unboundedly ahead.
-    constexpr size_t kMaxQueuedCommands = 65536u;
-    // And on queued SubmitRun vertices (48 MB): a long run counts as one command.
-    constexpr size_t kMaxQueuedVertices = 1u << 20;
+    // Bounds on what is queued. Short (a frame is ~60k primitives): with a long
+    // backlog every vertex had left the CPU caches again when it was drawn, and
+    // a GPU thread that fell behind stayed behind (see waitForVif1BundleSpace).
+    // A SubmitRun counts as one command, so its vertices have their own bound.
+    constexpr size_t kMaxQueuedCommands = 8192u;
+    constexpr size_t kMaxQueuedVertices = 1u << 16;
+    // With geometry pairing each primitive is a command of its own.
+    constexpr size_t kMaxPairedCommands = 65536u;
 }
 
 GSGpuBackend::GSGpuBackend()
@@ -194,7 +198,7 @@ void GSGpuBackend::flushPendingLocked()
         {
             std::unique_lock<std::mutex> lock(m_pairMutex);
             m_pairSpace.wait(lock, [this]()
-                             { return m_pairIn.size() < kMaxQueuedCommands; });
+                             { return m_pairIn.size() < kMaxPairedCommands; });
             wasEmpty = m_pairIn.empty();
             if (wasEmpty)
                 m_pairIn.swap(m_pending);
@@ -253,7 +257,7 @@ void GSGpuBackend::toRenderQueue(std::vector<Command> &batch)
     {
         std::unique_lock<std::mutex> lock(m_mutex);
         m_space.wait(lock, [this]()
-                     { return m_queue.size() < kMaxQueuedCommands; });
+                     { return m_queue.size() < kMaxPairedCommands; });
         wasEmpty = m_queue.empty();
         if (wasEmpty)
             m_queue.swap(batch);

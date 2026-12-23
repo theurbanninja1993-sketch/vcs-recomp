@@ -376,6 +376,7 @@ public:
                            const uint8_t *data, Vif1PacketBundle *packets);
     void endVif1LaneTask();
     std::unique_ptr<Vif1PacketBundle> takeVif1Bundle();
+    void waitForVif1BundleSpace(); // the worker, between batches: not too far ahead of the GS
     void publishVif1Bundle(std::unique_ptr<Vif1PacketBundle> bundle); // any thread, in stream order
     // Setting up the next VIF1 DMA: wait only for a free queue slot (at most
     // one batch behind the one in flight), not for the whole pipeline.
@@ -476,6 +477,7 @@ public:
     Vif1PacketBundle *m_vif1LanePackets = nullptr;
     std::vector<uint8_t> m_vif1Carry; // bytes of an incomplete trailing VIF1 command
     std::vector<std::unique_ptr<Vif1PacketBundle>> m_gsFreeBundles; // guarded by m_gsQueueMutex
+    size_t m_gsBundlesOut = 0;                                      // published, not processed yet; same mutex
     void asyncVif1WorkerLoop();
     void captureVif1Batch(const std::vector<PendingTransfer> &batch);
     void completeVif1Dma(bool latestKick);

@@ -307,6 +307,7 @@ bool Vif1Parallel::run(const std::vector<Segment> &stream)
     if (m->memory.vif1CommandPending()) // a command split across batches
         return false;
     m->memory.publishGsWork(false); // what the worker gathered so far comes first
+    m->memory.waitForVif1BundleSpace();
     m->memory.setVif1Front(this);
     m->openTask();
     for (size_t i = 0; i < stream.size(); ++i)
