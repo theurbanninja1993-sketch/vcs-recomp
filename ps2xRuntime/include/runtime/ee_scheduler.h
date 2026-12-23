@@ -264,8 +264,17 @@ public:
     static constexpr int kLastThreadId = 255;
     static constexpr int kPriorityCount = 128;
     static constexpr uint64_t kEeClockHz = 294912000ull;
-    static constexpr uint32_t kGeneratedCheckpointCycles = 32u;
-    static constexpr uint32_t kGuestDispatchCycles = 8u;
+    // What a backward branch and a guest call are charged. The cycle count paces
+    // the guest: once it reaches the next VBlank, the guest sleeps until that
+    // VBlank's real time. So these must stay below what the code would cost a
+    // PS2, or busy frames wait for an imagined CPU while the real one is idle.
+    // At 32 and 8, loops of a few instructions (inflate, byte copies, lists of
+    // objects) were charged several times their cost, and Vice City's beach
+    // dropped to 41-58 fps with half of the game thread's time spent asleep.
+    // Too low is harmless: accountCycles skips the count ahead when real time
+    // is further on. Must match PS2Runtime::eeCheckpointDue's default.
+    static constexpr uint32_t kGeneratedCheckpointCycles = 8u;
+    static constexpr uint32_t kGuestDispatchCycles = 2u;
     static constexpr uint64_t kDefaultTimeSliceCycles = 65536ull;
 
     explicit EeScheduler(PS2Runtime &runtime);

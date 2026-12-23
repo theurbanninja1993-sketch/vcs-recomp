@@ -592,6 +592,9 @@ namespace GSMem
 	};
 	T4TileTables BuildT4TileTables(u32 srcRowBytes);
 	void WriteT4Tile(u8* data, u32 bp, u32 bw, u32 tileX, u32 tileY, const u8* src, const T4TileTables& tables);
+	// A whole T4 image of w x h pixels (rows of w / 2 bytes); x, y, w and h must
+	// be multiples of the 32x16 tile.
+	void WriteT4Tiles(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, const u8* src);
 
 	// Writes a w x h image of any shape and position (no wrap past 2048) from a
 	// tightly packed row-major source (4-bit: a nibble stream, low nibble

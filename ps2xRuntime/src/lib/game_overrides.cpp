@@ -57,6 +57,8 @@ extern std::atomic<bool> g_ps2Crosshair;
 // Set when the running game has the 60 FPS patch (the menu shows the option).
 std::atomic<bool> g_ps2Fps60Available{false};
 
+extern std::atomic<uint32_t> g_ps2DiscSpeed; // ps2_iop_host.cpp
+
 namespace ps2_game_overrides::detail
 {
     bool lcsPlayerInVehicle(const uint8_t *rdram)
@@ -3454,6 +3456,7 @@ namespace
     void applyGtaVcsUs(PS2Runtime &runtime)
     {
         g_gsStoriesPostPasses.store(true, std::memory_order_relaxed);
+        g_ps2DiscSpeed.store(100u, std::memory_order_relaxed); // districts load in one go, with the game stopped
         gpsInstallHooks(runtime, true);
         vcsInstallAutosave(runtime);
         {
@@ -9894,6 +9897,7 @@ namespace
         ps2PromptArtSetTables(&kLcsPromptTables);
         g_lcsCamera = true; // the camera reader above; see lcsReadCamera
         g_gsStoriesPostPasses.store(true, std::memory_order_relaxed);
+        g_ps2DiscSpeed.store(100u, std::memory_order_relaxed); // districts load in one go, with the game stopped
         runtime.padBackend().setVehicleProbe(&ps2_game_overrides::detail::lcsPlayerInVehicle,
                                             runtime.memory().getRDRAM());
         // "In a menu": the pause menu (which is also LCS's start menu), or no

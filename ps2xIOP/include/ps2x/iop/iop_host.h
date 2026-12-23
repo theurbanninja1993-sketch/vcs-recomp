@@ -119,6 +119,10 @@ namespace ps2x::iop
             return false;
         }
 
+        // How many times faster than a PS2's drive (4x DVD, 50 ms seeks) disc
+        // reads complete. They stay asynchronous at any speed.
+        virtual uint32_t discSpeed() const { return 1u; }
+
         // Mixed SPU2 output: interleaved stereo 16-bit frames at 48 kHz, produced
         // in emulated IOP time.
         virtual void submitAudio(const int16_t *stereoFrames, uint32_t frameCount)

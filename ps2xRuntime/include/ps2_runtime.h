@@ -435,7 +435,7 @@ public:
     // backward branch: its inline test (charge the cycles, compare with the
     // scheduler's fast-check limit) without EeScheduler's definition, so the
     // common case is no call - a call there also made loops spill registers.
-    [[nodiscard]] bool eeCheckpointDue(uint32_t cycles = 32u) noexcept
+    [[nodiscard]] bool eeCheckpointDue(uint32_t cycles = 8u) noexcept
     {
         const uint64_t cycle = *m_eeCheckCycle + (cycles != 0u ? cycles : 1u);
         if (cycle < m_eeCheckLimit->load(std::memory_order_relaxed)) [[likely]]
