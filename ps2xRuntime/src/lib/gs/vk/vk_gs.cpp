@@ -1,3 +1,4 @@
+#include "runtime/gs/gs_fog.h"
 #include "runtime/gs/vk/vk_gs.h"
 
 #if defined(PS2X_HAS_VULKAN)
@@ -196,7 +197,7 @@ namespace gsvk
                 o.t = v.t;
                 o.q = v.q;
             }
-            o.fog = static_cast<float>(v.fog) / 255.0f;
+            o.fog = gsVertexFog(v.fog);
             return o;
         };
 

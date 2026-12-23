@@ -146,6 +146,7 @@ struct PS2HostSettings
     float drawDistance = 1.0f;  // multiplier on view / detail distances (1 = original)
     bool preferHighDetailModels = false;
     float trafficDistance = 1.0f; // how far away cars and pedestrians appear (1 = original, to 3)
+    float haze = 0.5f;            // with a longer draw distance: 1 = the haze ends where the original's does, 0 = at the new distance
     bool noPopIn = false;         // every distance at its most, no fade-in (very demanding)
     float mouseSensitivity = 1.0f;
     bool mouseInvertY = false;

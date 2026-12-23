@@ -608,6 +608,41 @@ static FILE *ps2VuLearnFile(int unit)
 // `outDraw` is the texture the caller should draw: `tex` (the host's own, for
 // the CPU frames) or the renderer's shared display texture when it composes on
 // the GPU in the window's context - then there is nothing to upload at all.
+// Each picture on screen once. On a fast display the loop used to show the same
+// picture on every refresh (180 times a second for 60 pictures). Where the card
+// that renders is not the one the display is on, every one of those is a copy of
+// the whole window over PCIe: 2560x1440 on a card with 4 lanes went from 59 fps
+// to 47 with twice as many. So wait for the next VBlank, the only time the
+// picture can change. The display sync needs shows on every refresh to measure
+// the display; it gets them at the start, then its period is kept.
+namespace
+{
+    struct ShowOnce
+    {
+        bool active = false;
+        double refreshNs = 0.0; // measured; 0: not known
+        int refreshesPerVBlank = 0;
+        // While measuring:
+        int hz = 0;
+        bool want = false;
+        double sumNs = 0.0;
+        uint32_t onBeat = 0;
+        int64_t since = 0;
+    } g_showOnce;
+
+    // The game's VBlank, or nothing for longer than two of them (a stalled game
+    // still gets its window redrawn).
+    void waitForNextPicture(PS2Runtime &runtime)
+    {
+        static uint64_t s_shown = ~0ull;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(34);
+        while (runtime.eeScheduler().currentVSyncTick() == s_shown && !runtime.isStopRequested() &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::microseconds(300));
+        s_shown = runtime.eeScheduler().currentVSyncTick();
+    }
+}
+
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight, Texture2D &outDraw)
 {
     // The texture the caller draws persists between frames: a repeat present
@@ -708,7 +743,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             if (frameId != s_shownId)
             {
                 const uint32_t minHold = static_cast<uint32_t>(std::max(1.0, std::floor(s_arrivalAvg + 0.1)));
-                const bool hold = !s_pacingOff && ps2HostSettings().vsync && s_hasUploadedFrame &&
+                const bool hold = !s_pacingOff && !g_showOnce.active && ps2HostSettings().vsync && s_hasUploadedFrame &&
                                   s_shownId != ~0ull && s_shownFor + 1u == minHold;
                 if (hold)
                 {
@@ -4077,6 +4112,8 @@ void PS2Runtime::run()
                 g_gsGpuPresentHeight.store(windowHeight, std::memory_order_relaxed);
         }
         Texture2D presentDraw = frameTex;
+        if (g_showOnce.active && m_eeScheduler)
+            waitForNextPicture(*this);
         ps2LoopMark(1);
         UploadFrame(frameTex, this, presentWidth, presentHeight, presentDraw);
 
@@ -4778,7 +4815,8 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
                 const double iv = static_cast<double>(swapNs - s_lastSwap) / 1e6;
                 if (s_lastSwap != 0)
                     (iv < 7.0 ? s_short : iv < 13.0 ? s_mid : s_long)++;
-                if (want && g_ps2GenlockPeriodNs.load(std::memory_order_relaxed) == 0 && swapNs - s_diagAt > 10'000'000'000LL)
+                if (want && !g_showOnce.active && g_ps2GenlockPeriodNs.load(std::memory_order_relaxed) == 0 &&
+                    swapNs - s_diagAt > 10'000'000'000LL)
                 {
                     s_diagAt = swapNs;
                     std::fprintf(stderr, "[display] sync off: monitor reports %d Hz; swap intervals <7ms:%u 7-13ms:%u >13ms:%u;"
@@ -4793,7 +4831,7 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
             // one such interval apart, and N = how many make ~60 Hz.
             g_ps2GenlockWanted.store(want, std::memory_order_relaxed);
             const double interval = static_cast<double>(swapNs - s_lastSwap);
-            if (want && s_lastSwap != 0 && interval > 3e6 && interval < 50e6)
+            if (want && !g_showOnce.active && s_lastSwap != 0 && interval > 3e6 && interval < 50e6)
             {
                 if (s_refreshNs == 0.0)
                     s_refreshNs = interval;
@@ -4815,10 +4853,51 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
             const bool multiple = n >= 1 && std::fabs(measuredHz - 59.94 * n) <= tol;
             const bool tracking = want && multiple && s_onBeat > (s_tracking ? 0.7 : 0.85);
             s_tracking = tracking;
-            g_ps2GenlockSwapNs.store(swapNs, std::memory_order_relaxed);
-            g_ps2GenlockPeriodNs.store(tracking ? static_cast<int64_t>(s_refreshNs * n) : 0, std::memory_order_release);
+            // Each picture once (ShowOnce, above). PS2X_SHOW_ONCE=0/1 forces it off
+            // or on whatever the display's refresh.
+            ShowOnce &once = g_showOnce;
+            {
+                static const char *s_onceEnv = std::getenv("PS2X_SHOW_ONCE");
+                const bool eligible = !interp && g_gsFrameRate.load(std::memory_order_relaxed) <= 60u &&
+                                      (s_onceEnv != nullptr ? std::atoi(s_onceEnv) != 0 : hz >= 100);
+                if (!eligible || hz != once.hz || want != once.want)
+                {
+                    once = ShowOnce{};
+                    once.hz = hz;
+                    once.want = want;
+                    once.since = swapNs;
+                }
+                if (eligible && !once.active)
+                {
+                    if (tracking && n >= 2 && interval > s_refreshNs * 0.8 && interval < s_refreshNs * 1.2)
+                    {
+                        once.sumNs += interval;
+                        ++once.onBeat;
+                    }
+                    // 600 refreshes on the beat, or no beat to be found in 15 s.
+                    const bool measured = once.onBeat >= 600u;
+                    if (measured || !want || swapNs - once.since > 15'000'000'000LL)
+                    {
+                        once.active = true;
+                        once.refreshNs = measured ? once.sumNs / once.onBeat : 0.0;
+                        once.refreshesPerVBlank = measured ? n : 0;
+                        std::fprintf(stderr, "[display] each picture is shown once (monitor %d Hz, measured %.3f Hz)\n", hz,
+                                     measured ? 1e9 / once.refreshNs : 0.0);
+                    }
+                }
+            }
+            if (once.active)
+            {
+                g_ps2GenlockSwapNs.store(0, std::memory_order_relaxed);
+                g_ps2GenlockPeriodNs.store(static_cast<int64_t>(once.refreshNs * once.refreshesPerVBlank), std::memory_order_release);
+            }
+            else
+            {
+                g_ps2GenlockSwapNs.store(swapNs, std::memory_order_relaxed);
+                g_ps2GenlockPeriodNs.store(tracking ? static_cast<int64_t>(s_refreshNs * n) : 0, std::memory_order_release);
+            }
             static bool s_reported = false;
-            if (tracking != s_reported)
+            if (tracking != s_reported && !once.active)
             {
                 s_reported = tracking;
                 std::fprintf(stderr, "[display] sync %s: swaps at %.3f Hz (monitor reports %d Hz), VBlank every %d\n",

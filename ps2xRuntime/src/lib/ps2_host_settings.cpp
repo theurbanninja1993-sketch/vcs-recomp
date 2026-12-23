@@ -396,6 +396,8 @@ void ps2HostSettingsLoad()
             s.trafficDistance = std::clamp(std::strtof(v, nullptr), 1.0f, 3.0f);
         else if (key == "no_pop_in")
             s.noPopIn = std::atoi(v) != 0;
+        else if (key == "haze")
+            s.haze = std::clamp(std::strtof(v, nullptr), 0.0f, 1.0f);
         else if (key == "mouse_turns_player")
             s.mouseTurnsPlayer = std::atoi(v) != 0;
         else if (key == "free_aim")
@@ -820,6 +822,7 @@ void ps2HostSettingsSave()
         << "prefer_high_detail_models=" << (s.preferHighDetailModels ? 1 : 0) << "\n"
         << "traffic_distance=" << s.trafficDistance << "\n"
         << "no_pop_in=" << (s.noPopIn ? 1 : 0) << "\n"
+        << "haze=" << s.haze << "\n"
         << "mouse_sensitivity=" << s.mouseSensitivity << "\n"
         << "mouse_invert_y=" << (s.mouseInvertY ? 1 : 0) << "\n"
         << "mouse_turns_player=" << (s.mouseTurnsPlayer ? 1 : 0) << "\n"

@@ -3008,6 +3008,17 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 ImGui::TextDisabled("Keeps buildings and objects detailed farther away.\n"
                                     "Above 3x is experimental and can reduce performance.");
                 ImGui::EndDisabled();
+                {
+                    float percent = settings.haze * 100.0f;
+                    if (ImGui::SliderFloat("Distance haze", &percent, 0.0f, 100.0f, "%.0f%%"))
+                    {
+                        settings.haze = percent / 100.0f;
+                        changed = true;
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("With a longer draw distance: 100%% is as hazy as the original game, 0%% nearly clear.\n"
+                                          "The haze hides far parts of the city that the game leaves out.");
+                }
                 changed |= ImGui::SliderFloat("Cars and pedestrians", &settings.trafficDistance, 1.0f, 3.0f, "%.1fx");
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("How far away cars and pedestrians appear (No pop-in uses at least 2x).\n"

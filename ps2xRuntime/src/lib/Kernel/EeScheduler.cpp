@@ -2400,7 +2400,8 @@ void EeScheduler::processDueDeadlines()
                         err -= period;
                     else if (err < -period / 2)
                         err += period;
-                    at -= std::clamp<int64_t>(err / 8, -500'000, 500'000);
+                    if (swap != 0) // 0: the period is known, the phase is not (ShowOnce)
+                        at -= std::clamp<int64_t>(err / 8, -500'000, 500'000);
                     next = std::chrono::steady_clock::time_point(
                         std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(at)));
                 }

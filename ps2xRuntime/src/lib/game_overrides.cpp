@@ -1,3 +1,4 @@
+#include "runtime/gs/gs_fog.h"
 #include "runtime/gs/gs_post_passes.h"
 #include "runtime/ps2_retry_screen.h"
 #include "runtime/ps2_music_station.h"
@@ -2487,6 +2488,29 @@ namespace
         return ps2HostSettings().noPopIn ? 6.0f : std::clamp(ps2HostSettings().drawDistance, 0.5f, 6.0f);
     }
 
+    // The haze (see gs_fog.h), once a frame when the scene camera's far clip has
+    // been set: `far` is the game's own value, `applied` the one drawn with. The
+    // haze ends between the two, where the setting says (in proportion, so that
+    // half way is about 2.4 times the original distance at 6x).
+    void storiesHaze(const uint8_t *rdram, uint32_t camera, float far, float applied)
+    {
+        float scale = 1.0f, bias = 0.0f, start = 0.0f;
+        camera &= PS2_RAM_MASK;
+        if (camera != 0u && camera + 0x84u <= PS2_RAM_SIZE)
+            std::memcpy(&start, rdram + camera + 0x80u, sizeof(start));
+        if (std::isfinite(start) && std::isfinite(far) && far > 0.0f && applied > far)
+        {
+            const float end = std::max(far * std::pow(applied / far, 1.0f - std::clamp(ps2HostSettings().haze, 0.0f, 1.0f)), start + 1.0f);
+            if (end < applied)
+            {
+                scale = (applied - start) / (end - start);
+                bias = (end - applied) / (end - start);
+            }
+        }
+        g_gsFogBias.store(bias, std::memory_order_relaxed);
+        g_gsFogScale.store(scale, std::memory_order_relaxed);
+    }
+
     float storiesTrafficDistance()
     {
         // "No pop-in" takes at least 2: cars then appear 220-280 units away, a few
@@ -2589,8 +2613,27 @@ namespace
     // units, pedestrians 35-60), where they are removed, and how far they are
     // drawn. Written by CCamera::Process every frame; scaled once after that. The
     // wide view (above) must not shorten it.
+    // KeepPedestriansLonger (below) leaves its longer value while the function it
+    // is for has been stopped at a checkpoint; whoever is next puts this back.
+    struct
+    {
+        float longer = 0.0f, full = 0.0f; // longer is 0: nothing pending
+    } g_generationPending;
+
+    void storiesGenerationSettle(uint8_t *rdram, uint32_t address)
+    {
+        if (g_generationPending.longer == 0.0f)
+            return;
+        float value = 0.0f;
+        std::memcpy(&value, rdram + address, sizeof(value));
+        if (value == g_generationPending.longer) // else the camera has written it since
+            std::memcpy(rdram + address, &g_generationPending.full, sizeof(float));
+        g_generationPending.longer = 0.0f;
+    }
+
     void storiesScaleGeneration(uint8_t *rdram, uint32_t address)
     {
+        storiesGenerationSettle(rdram, address);
         static float s_written = 0.0f;
         float value = 0.0f;
         std::memcpy(&value, rdram + address, sizeof(value));
@@ -2616,32 +2659,69 @@ namespace
         // the argument register with the address the place is written to.
         uint32_t search, searchReturn, placeRegister;
         uint32_t camera, forward; // TheCamera (position at +0x30) and its view direction (x, y)
+        uint32_t pedPool, pedSize; // pedestrians only: pointer to their pool, bytes of one
     };
     constexpr StoriesSpawner kLcsCars{0x003D56A0u, {0x003D56E0u, 0u}, 50u, 6u, 0x0043BD64u,
-                                      0x00148670u, 0x00212FE8u, 6u, 0x0043BBF0u, 0x0043BD44u};
+                                      0x00148670u, 0x00212FE8u, 6u, 0x0043BBF0u, 0x0043BD44u, 0u, 0u};
     constexpr StoriesSpawner kLcsPeds{0x003D7CDCu, {0x003D7CE8u, 0x003D7CECu}, 55u, 3u, 0x0043BD64u,
-                                      0x00148C60u, 0x002EDE64u, 5u, 0x0043BBF0u, 0x0043BD44u};
+                                      0x00148C60u, 0x002EDE64u, 5u, 0x0043BBF0u, 0x0043BD44u, 0x003D5AE8u, 0xCD0u};
     constexpr StoriesSpawner kVcsCars{0x0048A968u, {0x0048A9A8u, 0u}, 30u, 3u, 0x006F4CA0u,
-                                      0x00267928u, 0x004308E0u, 6u, 0x006F44D0u, 0x006F4534u};
+                                      0x00267928u, 0x004308E0u, 6u, 0x006F44D0u, 0x006F4534u, 0u, 0u};
     constexpr StoriesSpawner kVcsPeds{0x00487FF8u, {0x00488004u, 0x00488008u}, 55u, 3u, 0x006F4CA0u,
-                                      0x00268048u, 0x002B1E3Cu, 7u, 0x006F44D0u, 0x006F4534u};
+                                      0x00268048u, 0x002B1E3Cu, 7u, 0x006F44D0u, 0x006F4534u, 0x00487A94u, 0xD20u};
 
     // Whether buildings hide the line a..b (defined with the GPS).
     bool gpsBlocked(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp, const float a[3], const float b[3],
                     float hit[3]);
 
-    // VCS: the camera writes the generation multiplier before traffic and
-    // pedestrians are updated, and the far clip hook (above) runs after. Theirs
-    // is scaled at the start of each update: 0x433008 removes cars that are too
-    // far away, 0x2AFE80 and 0x2B0070 pedestrians.
-    template<uint32_t Function>
-    struct VcsScaleGenerationBefore
+    // The camera writes the generation multiplier before traffic and pedestrians
+    // are updated, and the far clip hook (above) runs after. So it is scaled at
+    // the start of each update too, or what was placed far away is removed as too
+    // far: seen as cars and pedestrians that vanish on the way to them.
+    //   VCS: 0x433008 removes cars, 0x2AFE80 and 0x2B0070 pedestrians.
+    //   LCS: 0x215898 removes a car, 0x212938 creates them, 0x2EC290 does both
+    //   for pedestrians.
+    template<uint32_t Function, uint32_t Generation>
+    struct ScaleGenerationBefore
     {
         static inline PS2Runtime::RecompiledFunction original = nullptr;
         static void run(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            storiesScaleGeneration(rdram, 0x006F4CA0u);
+            storiesScaleGeneration(rdram, Generation);
             original(rdram, ctx, runtime);
+        }
+        static void install(PS2Runtime &runtime)
+        {
+            if ((original = runtime.lookupFunction(Function)))
+                runtime.replaceFunction(Function, &run);
+        }
+    };
+
+    // The games fade out pedestrians in view beyond 51 units times the multiplier,
+    // but create them up to 60 away. Close by that hardly shows; twice as far,
+    // the people straight ahead keep fading away as one walks up to them. So the
+    // function that removes them works with a longer limit.
+    template<uint32_t Function, uint32_t Generation>
+    struct KeepPedestriansLonger
+    {
+        static inline PS2Runtime::RecompiledFunction original = nullptr;
+        static void run(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            storiesGenerationSettle(rdram, Generation);
+            float full = 0.0f;
+            std::memcpy(&full, rdram + Generation, sizeof(full));
+            if (storiesTrafficDistance() <= 1.0f || !(full > 1.0f) || full > 100.0f)
+            {
+                original(rdram, ctx, runtime);
+                return;
+            }
+            const float longer = full * 1.5f;
+            const uint32_t returnPc = getRegU32(ctx, 31);
+            std::memcpy(rdram + Generation, &longer, sizeof(longer));
+            g_generationPending = {longer, full};
+            original(rdram, ctx, runtime);
+            if (ctx->pc == returnPc) // finished, not stopped at a checkpoint
+                storiesGenerationSettle(rdram, Generation);
         }
         static void install(PS2Runtime &runtime)
         {
@@ -2693,10 +2773,44 @@ namespace
             std::memcpy(rdram + Spawner.generation, &full, sizeof(full));
         }
 
+        // Four or more pedestrians within 12 units: the few places that are out of
+        // sight would otherwise be used again and again.
+        static bool crowded(const uint8_t *rdram, const float at[3])
+        {
+            const uint32_t pool = vcsRead32(rdram, Spawner.pedPool) & PS2_RAM_MASK;
+            if (pool == 0u || pool + 12u > PS2_RAM_SIZE)
+                return false;
+            const uint32_t entries = vcsRead32(rdram, pool) & PS2_RAM_MASK, flags = vcsRead32(rdram, pool + 4u) & PS2_RAM_MASK;
+            const uint32_t count = vcsRead32(rdram, pool + 8u);
+            if (count > 256u || flags + count > PS2_RAM_SIZE || entries + count * Spawner.pedSize > PS2_RAM_SIZE)
+                return false;
+            int near = 0;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                if ((rdram[flags + i] & 0x80u) != 0u)
+                    continue; // a free entry
+                float ped[2];
+                std::memcpy(ped, rdram + entries + i * Spawner.pedSize + 0x30u, sizeof(ped));
+                near += std::hypot(ped[0] - at[0], ped[1] - at[1]) < 12.0f ? 1 : 0;
+            }
+            return near >= 4;
+        }
+
         static void search(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t returnPc = getRegU32(ctx, 31), place = getRegU32(ctx, Spawner.placeRegister) & PS2_RAM_MASK;
             originalSearch(rdram, ctx, runtime);
+            if (Spawner.pedPool != 0u && storiesTrafficDistance() > 1.0f && returnPc == Spawner.searchReturn &&
+                ctx->pc == returnPc && getRegU32(ctx, 2) != 0u && place + 12u <= PS2_RAM_SIZE)
+            {
+                float at[3];
+                std::memcpy(at, rdram + place, sizeof(at));
+                if (crowded(rdram, at))
+                {
+                    setReturnU32(ctx, 0u);
+                    return;
+                }
+            }
             if (!hiddenOnly || returnPc != Spawner.searchReturn || ctx->pc != returnPc || getRegU32(ctx, 2) == 0u ||
                 place + 12u > PS2_RAM_SIZE)
                 return;
@@ -2811,6 +2925,7 @@ namespace
             g_vcsGameFarClip = ctx->f[12];
             g_vcsAppliedDrawDistance = vcsDrawDistanceSetting();
             ctx->f[12] = g_vcsGameFarClip * g_vcsAppliedDrawDistance;
+            storiesHaze(rdram, camera, g_vcsGameFarClip, ctx->f[12]);
         }
         g_vcsOrigSetFarClip(rdram, ctx, runtime);
         vcsAutosaveTail(rdram, ctx, runtime);
@@ -3491,9 +3606,10 @@ namespace
         rangeInstall(runtime, {.transformReturn = 0x0035EA18u, .limitTestReturn = 0x0035F5ECu, .listCounts = {0x004CD598u, 0x004CD59Cu, 0x004CD5A0u}},
                      0x00175338u, 0x003A5380u, 0x0035EFD8u, &rangeEntityVisibility);
         vcsInstallRoadSearch(runtime);
-        VcsScaleGenerationBefore<0x00433008u>::install(runtime);
-        VcsScaleGenerationBefore<0x002AFE80u>::install(runtime);
-        VcsScaleGenerationBefore<0x002B0070u>::install(runtime);
+        ScaleGenerationBefore<0x00433008u, 0x006F4CA0u>::install(runtime);
+        ScaleGenerationBefore<0x002AFE80u, 0x006F4CA0u>::install(runtime);
+        ScaleGenerationBefore<0x002B0070u, 0x006F4CA0u>::install(runtime);
+        KeepPedestriansLonger<0x002B0200u, 0x006F4CA0u>::install(runtime);
         StoriesSpawnHook<kVcsCars>::install(runtime, 0x00430290u);
         StoriesSpawnHook<kVcsPeds>::install(runtime, 0x002B17A8u);
         if ((g_vcsOrigLineOfSight = runtime.lookupFunction(0x001908C0u)))
@@ -9836,8 +9952,10 @@ namespace
                 }
             }
             const float scale = lcsDrawDistanceSetting();
+            const float gameFar = ctx->f[12];
             if (scale != 1.0f && std::isfinite(ctx->f[12]) && ctx->f[12] > 0.0f)
                 ctx->f[12] *= scale;
+            storiesHaze(rdram, getRegU32(ctx, 4), gameFar, ctx->f[12]);
             // Detail distance: CCamera::Process rewrote LODDistMultiplier
             // (TheCamera 0x43BBF0 + 0x170) earlier this frame; the scene is
             // built after this point, so scaling the fresh value here never
@@ -10146,6 +10264,10 @@ namespace
             runtime.replaceFunction(0x001492C0u, &lcsCoorsCloseness);
         if ((g_origLcsVerticalLine = runtime.lookupFunction(0x00175CA8u)))
             runtime.replaceFunction(0x00175CA8u, &lcsVerticalLine);
+        ScaleGenerationBefore<0x00215898u, 0x0043BD64u>::install(runtime);
+        ScaleGenerationBefore<0x00212938u, 0x0043BD64u>::install(runtime);
+        ScaleGenerationBefore<0x002EC290u, 0x0043BD64u>::install(runtime);
+        KeepPedestriansLonger<0x002EC5B0u, 0x0043BD64u>::install(runtime);
         StoriesSpawnHook<kLcsCars>::install(runtime, 0x00212A08u);
         StoriesSpawnHook<kLcsPeds>::install(runtime, 0x002ED880u);
         // Mouse-look port probe: identify the callers of candidate engine hooks.

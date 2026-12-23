@@ -8,6 +8,7 @@ extern int g_gifCurrentPath;
 
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_gpu_backend.h"
+#include "runtime/gs/gs_fog.h"
 #include "runtime/gs/gs_post_passes.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/gs_swizzle_tables.h"
@@ -58,6 +59,7 @@ std::atomic<float> g_gsInterpShownYaw{0.0f};    // the camera yaw the host is sh
 
 std::atomic<bool> g_gsStoriesPostPasses{false};
 std::atomic<uint32_t> g_gsSkipPostPasses{0};
+std::atomic<float> g_gsFogScale{1.0f}, g_gsFogBias{0.0f}; // gs_fog.h
 std::atomic<uint32_t> g_gsFrameRate{60};
 std::atomic<bool> g_gsFrameInterp{false};
 std::atomic<bool> g_gsModernBlur{false};
@@ -3079,7 +3081,7 @@ void main()
                 out.t = v.t;
                 out.q = v.q;
             }
-            out.fog = static_cast<float>(v.fog) / 255.0f;
+            out.fog = gsVertexFog(v.fog);
             return out;
         };
 
