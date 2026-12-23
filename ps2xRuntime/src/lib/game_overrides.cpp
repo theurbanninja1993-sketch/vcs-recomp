@@ -2660,15 +2660,72 @@ namespace
         uint32_t search, searchReturn, placeRegister;
         uint32_t camera, forward; // TheCamera (position at +0x30) and its view direction (x, y)
         uint32_t pedPool, pedSize; // pedestrians only: pointer to their pool, bytes of one
+        uint32_t pools[2];         // pointers to the pools of cars and of pedestrians (also drivers)
     };
     constexpr StoriesSpawner kLcsCars{0x003D56A0u, {0x003D56E0u, 0u}, 50u, 6u, 0x0043BD64u,
-                                      0x00148670u, 0x00212FE8u, 6u, 0x0043BBF0u, 0x0043BD44u, 0u, 0u};
+                                      0x00148670u, 0x00212FE8u, 6u, 0x0043BBF0u, 0x0043BD44u, 0u, 0u, {0x003D5AECu, 0x003D5AE8u}};
     constexpr StoriesSpawner kLcsPeds{0x003D7CDCu, {0x003D7CE8u, 0x003D7CECu}, 55u, 3u, 0x0043BD64u,
-                                      0x00148C60u, 0x002EDE64u, 5u, 0x0043BBF0u, 0x0043BD44u, 0x003D5AE8u, 0xCD0u};
+                                      0x00148C60u, 0x002EDE64u, 5u, 0x0043BBF0u, 0x0043BD44u, 0x003D5AE8u, 0xCD0u, {0u, 0x003D5AE8u}};
     constexpr StoriesSpawner kVcsCars{0x0048A968u, {0x0048A9A8u, 0u}, 30u, 3u, 0x006F4CA0u,
-                                      0x00267928u, 0x004308E0u, 6u, 0x006F44D0u, 0x006F4534u, 0u, 0u};
+                                      0x00267928u, 0x004308E0u, 6u, 0x006F44D0u, 0x006F4534u, 0u, 0u, {0x00487A98u, 0x00487A94u}};
     constexpr StoriesSpawner kVcsPeds{0x00487FF8u, {0x00488004u, 0x00488008u}, 55u, 3u, 0x006F4CA0u,
-                                      0x00268048u, 0x002B1E3Cu, 7u, 0x006F44D0u, 0x006F4534u, 0x00487A94u, 0xD20u};
+                                      0x00268048u, 0x002B1E3Cu, 7u, 0x006F44D0u, 0x006F4534u, 0x00487A94u, 0xD20u, {0u, 0x00487A94u}};
+
+    // Free entries of a pool (cars or pedestrians); `pointer` holds its address.
+    uint32_t storiesPoolFree(const uint8_t *rdram, uint32_t pointer)
+    {
+        const uint32_t pool = vcsRead32(rdram, pointer) & PS2_RAM_MASK;
+        if (pool == 0u || pool + 12u > PS2_RAM_SIZE)
+            return 0u;
+        const uint32_t flags = vcsRead32(rdram, pool + 4u) & PS2_RAM_MASK, count = vcsRead32(rdram, pool + 8u);
+        if (count > 256u || flags + count > PS2_RAM_SIZE)
+            return 0u;
+        uint32_t free = 0;
+        for (uint32_t i = 0; i < count; ++i)
+            free += (rdram[flags + i] & 0x80u) != 0u ? 1u : 0u;
+        return free;
+    }
+
+    // With fewer than 8 free entries in a pool the games delete the car or the
+    // pedestrian that is nearest to the camera, one every 8 frames. With the
+    // usual traffic that is rare; with more of it, cars vanished as one drove up
+    // to them. The spawners below leave more entries free than that, and when a
+    // pool gets full all the same, something out of view goes: the function asks
+    // of each candidate whether it may be deleted (Test, returning to TestReturn;
+    // Refuse is its answer for "no"), and those in view or close by may not.
+    template<uint32_t Test, uint32_t TestReturn, uint32_t Refuse, uint32_t Pool, uint32_t Camera, uint32_t Forward>
+    struct KeepNearest
+    {
+        static inline PS2Runtime::RecompiledFunction original = nullptr;
+        static void run(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t entity = getRegU32(ctx, 4) & PS2_RAM_MASK;
+            if (getRegU32(ctx, 31) == TestReturn && storiesTrafficDistance() > 1.0f && entity + 0x40u <= PS2_RAM_SIZE)
+            {
+                float at[2], eye[2], forward[2];
+                std::memcpy(at, rdram + entity + 0x30u, sizeof(at));
+                std::memcpy(eye, rdram + Camera + 0x30u, sizeof(eye));
+                std::memcpy(forward, rdram + Forward, sizeof(forward));
+                const float dx = at[0] - eye[0], dy = at[1] - eye[1], distance = std::hypot(dx, dy);
+                const bool inView = dx * forward[0] + dy * forward[1] > 0.4f * distance * std::hypot(forward[0], forward[1]);
+                // The last entries are for whatever the scripts create next.
+                const uint32_t free = storiesPoolFree(rdram, Pool);
+                const float nearest = inView ? (free < 3u ? 100.0f : 200.0f) : free < 5u ? 20.0f : 45.0f;
+                if (free > 0u && distance < nearest)
+                {
+                    setReturnU32(ctx, Refuse);
+                    ctx->pc = TestReturn;
+                    return;
+                }
+            }
+            original(rdram, ctx, runtime);
+        }
+        static void install(PS2Runtime &runtime)
+        {
+            if ((original = runtime.lookupFunction(Test)))
+                runtime.replaceFunction(Test, &run);
+        }
+    };
 
     // Whether buildings hide the line a..b (defined with the GPS).
     bool gpsBlocked(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp, const float a[3], const float b[3],
@@ -2844,6 +2901,21 @@ namespace
                 original(rdram, ctx, runtime);
                 return;
             }
+            const uint32_t returnPc = getRegU32(ctx, 31);
+            // Leave room in the pools (see KeepNearest).
+            const auto room = [&]()
+            {
+                for (const uint32_t pool : Spawner.pools)
+                    if (pool != 0u && storiesPoolFree(rdram, pool) < 10u)
+                        return false;
+                return true;
+            };
+            if (!room())
+            {
+                setReturnU32(ctx, 0u);
+                ctx->pc = returnPc;
+                return;
+            }
             float density = 0.0f;
             std::memcpy(&density, rdram + Spawner.density, sizeof(density));
             const float denser = density * more;
@@ -2858,10 +2930,9 @@ namespace
             // Places far away fail more often (no road there, too close to
             // another car), so there are more attempts. One that was
             // stopped at a checkpoint is left to finish on its own.
-            const uint32_t returnPc = getRegU32(ctx, 31);
             const R5900Context entry = *ctx;
             attempt(rdram, ctx, runtime, higher);
-            for (uint32_t i = 1; i < Spawner.attempts && ctx->pc == returnPc; ++i)
+            for (uint32_t i = 1; i < Spawner.attempts && ctx->pc == returnPc && room(); ++i)
             {
                 *ctx = entry;
                 attempt(rdram, ctx, runtime, higher);
@@ -3612,6 +3683,8 @@ namespace
         KeepPedestriansLonger<0x002B0200u, 0x006F4CA0u>::install(runtime);
         StoriesSpawnHook<kVcsCars>::install(runtime, 0x00430290u);
         StoriesSpawnHook<kVcsPeds>::install(runtime, 0x002B17A8u);
+        KeepNearest<0x0043B4A0u, 0x00433274u, 1u, 0x00487A98u, 0x006F44D0u, 0x006F4534u>::install(runtime);
+        KeepNearest<0x001FFA80u, 0x002B0CDCu, 0u, 0x00487A94u, 0x006F44D0u, 0x006F4534u>::install(runtime);
         if ((g_vcsOrigLineOfSight = runtime.lookupFunction(0x001908C0u)))
             runtime.replaceFunction(0x001908C0u, &vcsLineOfSightHook);
         runtime.padBackend().setFreeAimProbe(&vcsFreeAimWeapon, runtime.memory().getRDRAM());
@@ -10270,6 +10343,8 @@ namespace
         KeepPedestriansLonger<0x002EC5B0u, 0x0043BD64u>::install(runtime);
         StoriesSpawnHook<kLcsCars>::install(runtime, 0x00212A08u);
         StoriesSpawnHook<kLcsPeds>::install(runtime, 0x002ED880u);
+        KeepNearest<0x0021DB60u, 0x00215780u, 1u, 0x003D5AECu, 0x0043BBF0u, 0x0043BD44u>::install(runtime);
+        KeepNearest<0x001E0D78u, 0x002ECFD8u, 0u, 0x003D5AE8u, 0x0043BBF0u, 0x0043BD44u>::install(runtime);
         // Mouse-look port probe: identify the callers of candidate engine hooks.
         lcsInstallCallerTrace(runtime);
         // Alloc/InitIopHeap already use HLE bindings in the active LCS config.
