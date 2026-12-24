@@ -3005,7 +3005,7 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                         ImGui::SetTooltip("Ultra: everything is drawn as far away as the game can manage, cars and\n"
                                           "pedestrians included, with much less popping up. For fast PCs.\n"
                                           "High fidelity: Liberty City Stories also shows full detail much farther\n"
-                                          "away. For high-end PCs only.");
+                                          "away, most of all where you are heading. For high-end PCs only.");
                     // What each was tuned on, for 60 pictures a second at 1440p.
                     static constexpr const char *kTunedFor[] = {
                         "For any PC: start at 1x and raise the slider while it stays smooth.",

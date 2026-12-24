@@ -59,6 +59,7 @@ extern char **environ;
 
 extern std::atomic<uint64_t> g_ps2PresentedFrameCounter; // ps2_memory.cpp
 extern std::atomic<uint64_t> g_ps2AudioFramesUnderrun;   // ps2_audio.cpp
+extern std::atomic<bool> g_gsVulkanActive;               // vk_backend.cpp
 
 namespace
 {
@@ -883,7 +884,9 @@ std::string ps2WriteDebugReport(const std::string &displayInfo, std::string &err
     out << "CPU: " << cpuDescription() << "\n";
     out << "Memory: " << memoryDescription() << "\n";
     out << "GPU: " << ps2HostSettingsGpuInfo() << "\n";
-    out << "Renderer: " << (ps2HostSettingsGpuRenderer() ? "GPU" : "CPU (software)") << "\n";
+    out << "Renderer: " << (g_gsVulkanActive.load(std::memory_order_relaxed) ? "Vulkan (experimental)"
+                             : ps2HostSettingsGpuRenderer()                    ? "GPU"
+                                                                               : "CPU (software)") << "\n";
     out << displayInfo << "\n";
 
     out << "== Performance ==\n";
