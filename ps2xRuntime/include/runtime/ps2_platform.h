@@ -50,6 +50,16 @@ void ps2RaiseCurrentThreadPriority();
 // llvm-symbolizer against the same executable. No-op elsewhere.
 void ps2StartHostProfiler();
 
+// Linux: puts the program's own code (~90 MB, the translated game most of it)
+// and its large tables on 2 MB pages. The game's time is spread over thousands
+// of functions, more 4 KB pages than the CPU has room to remember; on 2 MB pages
+// they are ~20. First thing in main(), before any thread. PS2X_LARGE_PAGES=0
+// turns it off (perf then finds the symbols by itself). No-op elsewhere, and
+// where the system has large pages switched off.
+void ps2UseLargePages();
+// Asks for 2 MB pages for the whole ones inside this memory.
+void ps2PreferLargePages(void *memory, size_t bytes);
+
 // Resident memory of this process in MB (0 when unavailable). Reported in the
 // perf log: a footprint that keeps climbing over a session is a leak.
 size_t ps2ProcessResidentMb();

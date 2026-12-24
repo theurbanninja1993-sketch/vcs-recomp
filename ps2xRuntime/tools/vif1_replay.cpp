@@ -169,7 +169,7 @@ static void cutIntoPieces(const std::vector<uint8_t> &stream, PS2Memory::Pending
         const auto [it, fresh] = held.emplace(std::string(reinterpret_cast<const char *>(from), bytes),
                                               static_cast<uint32_t>(transfer.chainData.size()));
         if (fresh)
-            transfer.chainData.insert(transfer.chainData.end(), from, from + bytes);
+            transfer.chainData.append(from, bytes);
         else
             ++repeats;
         transfer.pieces.push_back({it->second, bytes});
@@ -230,7 +230,7 @@ int main(int argc, char **argv)
                     if (h != ~0u && std::getenv("VIF1_REPLAY_PIECES") != nullptr)
                         cutIntoPieces(b.stream, transfer);
                     else
-                        transfer.chainData = b.stream;
+                        transfer.chainData.append(b.stream.data(), b.stream.size());
                     m.memory->m_pendingVif1Transfers.push_back(std::move(transfer));
                     m.memory->processPendingTransfers();
                     m.memory->waitForAsyncVif1("replay");

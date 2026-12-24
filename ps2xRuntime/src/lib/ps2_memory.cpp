@@ -5,6 +5,7 @@
 #include <string>
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_address.h"
+#include "runtime/ps2_platform.h"
 #include "runtime/ps2_vu1.h"
 #include "ps2_vif1_parallel.h"
 #include "runtime/gs/gs_frontend.h"
@@ -457,6 +458,7 @@ bool PS2Memory::initialize(size_t ramSize)
         m_rdram = static_cast<uint8_t *>(std::calloc(ramSize, 1u));
         if (!m_rdram)
             throw std::bad_alloc();
+        ps2PreferLargePages(m_rdram, ramSize);
 
         // Allocate scratchpad
         m_scratchpad = new uint8_t[PS2_SCRATCHPAD_SIZE];
@@ -1511,11 +1513,11 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     pt.srcAddr = srcAddr;
                     pt.qwc = qwCount;
                     if (channelBase == 0x1000A000u)
-                        m_pendingGifTransfers.push_back(pt);
+                        m_pendingGifTransfers.push_back(std::move(pt));
                     else if (channelBase == 0x10009000u)
-                        m_pendingVif1Transfers.push_back(pt);
+                        m_pendingVif1Transfers.push_back(std::move(pt));
                     else if (channelBase == 0x10008000u)
-                        m_pendingVif0Transfers.push_back(pt);
+                        m_pendingVif0Transfers.push_back(std::move(pt));
                 };
 
                 uint32_t chcr = value;
@@ -1546,8 +1548,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     // come back to the VIF1 pool, so they do not drain it.
                     static std::atomic<size_t> s_chainSizeHint[3] = {};
                     const size_t chainSlot = channelBase == 0x10009000u ? 0u : channelBase == 0x1000A000u ? 1u : 2u;
-                    std::vector<uint8_t> chainBuf = takeVif1ChainBuffer(
-                        s_chainSizeHint[chainSlot].load(std::memory_order_relaxed), channelBase == 0x10009000u);
+                    const size_t sizeHint = s_chainSizeHint[chainSlot].load(std::memory_order_relaxed);
+                    // An eighth more: the next one is rarely the same size.
+                    Ps2ChainBytes chainBuf = takeVif1ChainBuffer(sizeHint + sizeHint / 8u, channelBase == 0x10009000u);
 
                     // The games send the same textures and palettes again for
                     // object after object: 26 MB a frame in a heavy LCS scene,
@@ -1569,16 +1572,36 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     }
                     const bool shareRepeats = channelBase == 0x10009000u && m_asyncVif1 && !t_onAsyncVif1Worker;
                     std::vector<PendingTransfer::Piece> pieces;
+                    static thread_local size_t t_lastPieces = 0u;
+                    if (shareRepeats)
+                        pieces.reserve(t_lastPieces);
                     size_t pieceStart = 0u;
                     uint64_t repeatedBytes = 0u;
+
+                    // Written through a pointer, with room for a copy to run over by
+                    // up to 64 bytes. chainBuf learns its size at the end.
+                    constexpr size_t kOverrun = 64u;
+                    chainBuf.reserve(64u * 1024u);
+                    uint8_t *out = chainBuf.data();
+                    size_t used = 0u, room = chainBuf.capacity();
+                    const auto makeRoom = [&](size_t bytes)
+                    {
+                        if (room - used >= bytes + kOverrun) [[likely]]
+                            return;
+                        chainBuf.setSize(used);
+                        chainBuf.reserve(std::max(room * 2u, used + bytes + kOverrun));
+                        out = chainBuf.data();
+                        room = chainBuf.capacity();
+                    };
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
                         const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
                         uint32_t bytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
-                        const bool scratch = isScratchpad(srcAddr);
-                        uint32_t src = 0;
-                        src = translateAddress(srcAddr);
+                        // An address in main memory, as nearly all are, is itself.
+                        const bool plain = srcAddr < PS2_RAM_SIZE;
+                        const bool scratch = !plain && isScratchpad(srcAddr);
+                        uint32_t src = plain ? srcAddr : translateAddress(srcAddr);
                         const uint8_t *base2;
                         uint32_t maxSz2;
                         if (scratch)
@@ -1598,14 +1621,35 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             SentBlock &sent = t_sentBlocks[slot % kSentBlocks];
                             if (sent.chain == t_chain && sent.src == src && sent.bytes == bytes)
                             {
-                                if (chainBuf.size() != pieceStart)
-                                    pieces.push_back({static_cast<uint32_t>(pieceStart), static_cast<uint32_t>(chainBuf.size() - pieceStart)});
-                                pieceStart = chainBuf.size();
+                                if (used != pieceStart)
+                                    pieces.push_back({static_cast<uint32_t>(pieceStart), static_cast<uint32_t>(used - pieceStart)});
+                                pieceStart = used;
                                 pieces.push_back({sent.offset, bytes});
                                 repeatedBytes += bytes;
                                 return;
                             }
-                            sent = {src, bytes, static_cast<uint32_t>(chainBuf.size()), t_chain};
+                            sent = {src, bytes, static_cast<uint32_t>(used), t_chain};
+                        }
+
+                        makeRoom(bytes);
+                        // Most are a few vertices: 64 bytes at a time, past the end.
+                        if (bytes <= 512u && src < maxSz2 && maxSz2 - src >= bytes + kOverrun) [[likely]]
+                        {
+                            const uint8_t *from = base2 + src;
+                            uint8_t *to = out + used;
+                            for (uint32_t at = 0u; at < bytes; at += 64u)
+                            {
+                                const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from + at));
+                                const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from + at + 16u));
+                                const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from + at + 32u));
+                                const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from + at + 48u));
+                                _mm_storeu_si128(reinterpret_cast<__m128i *>(to + at), a);
+                                _mm_storeu_si128(reinterpret_cast<__m128i *>(to + at + 16u), b);
+                                _mm_storeu_si128(reinterpret_cast<__m128i *>(to + at + 32u), c);
+                                _mm_storeu_si128(reinterpret_cast<__m128i *>(to + at + 48u), d);
+                            }
+                            used += bytes;
+                            return;
                         }
 
                         while (bytes > 0)
@@ -1617,7 +1661,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                 chunk = maxSz2 - src;
                             if (chunk == 0)
                                 break;
-                            chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
+                            std::memcpy(out + used, base2 + src, chunk);
+                            used += chunk;
                             bytes -= chunk;
                             src += chunk;
                         }
@@ -1626,8 +1671,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     auto appendVifTagData = [&](uint32_t localTagAddr)
                     {
                         uint32_t tagPhys = 0u;
-                        const bool tagScratch = isScratchpad(localTagAddr);
-                        tagPhys = translateAddress(localTagAddr);
+                        const bool plain = localTagAddr < PS2_RAM_SIZE;
+                        const bool tagScratch = !plain && isScratchpad(localTagAddr);
+                        tagPhys = plain ? localTagAddr : translateAddress(localTagAddr);
 
                         const uint8_t *localBase = tagScratch ? m_scratchpad : m_rdram;
                         const uint32_t localMax = tagScratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
@@ -1636,7 +1682,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                         // CHCR.TTE sends the DMAtag's upper 64 bits to the channel before
                         // the tag payload. VIF chains use those bytes for two VIFcodes.
-                        chainBuf.insert(chainBuf.end(), localBase + tagPhys + 8u, localBase + tagPhys + 16u);
+                        makeRoom(8u);
+                        std::memcpy(out + used, localBase + tagPhys + 8u, 8u);
+                        used += 8u;
                     };
 
                     const bool isVifChannel =
@@ -1649,15 +1697,19 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     while (tagsProcessed < kMaxChainTags)
                     {
                         const uint32_t currentTagAddr = tagAddr;
-                        const bool tagInSPR = isScratchpad(tagAddr);
-                        uint32_t physTag = 0;
-                        try
+                        const bool plainTag = tagAddr < PS2_RAM_SIZE;
+                        const bool tagInSPR = !plainTag && isScratchpad(tagAddr);
+                        uint32_t physTag = tagAddr;
+                        if (!plainTag)
                         {
-                            physTag = translateAddress(tagAddr);
-                        }
-                        catch (...)
-                        {
-                            break;
+                            try
+                            {
+                                physTag = translateAddress(tagAddr);
+                            }
+                            catch (...)
+                            {
+                                break;
+                            }
                         }
                         const uint8_t *tagBase;
                         uint32_t tagMax;
@@ -1779,13 +1831,13 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                         if (hasPayload)
                             appendData(dataAddr, tagQwc);
-                        if (chainBuf.size() + repeatedBytes > kMaxChainBytes)
+                        if (used + repeatedBytes > kMaxChainBytes)
                         {
                             static std::atomic<uint32_t> s_byteLogs{0};
                             if (s_byteLogs.fetch_add(1, std::memory_order_relaxed) < 8u)
                                 std::cerr << "[dma:chain-bytes] ch=0x" << std::hex << channelBase
                                           << " tadr=0x" << tagAddr << std::dec << " tags=" << tagsProcessed
-                                          << " bytes=" << chainBuf.size() + repeatedBytes << std::endl;
+                                          << " bytes=" << used + repeatedBytes << std::endl;
                             break;
                         }
                         if (irq && tieEnabled)
@@ -1793,6 +1845,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         if (endChain)
                             break;
                     }
+
+                    chainBuf.setSize(used);
+                    if (shareRepeats)
+                        t_lastPieces = std::max(pieces.size() + pieces.size() / 8u, t_lastPieces - t_lastPieces / 32u);
 
                     if (tagsProcessed >= kMaxChainTags)
                     {
@@ -2037,9 +2093,9 @@ void PS2Memory::captureVif1Batch(const std::vector<PendingTransfer> &batch)
         std::cerr << "[vif1:capture] done" << std::endl;
 }
 
-std::vector<uint8_t> PS2Memory::takeVif1ChainBuffer(size_t sizeHint, bool fromPool)
+Ps2ChainBytes PS2Memory::takeVif1ChainBuffer(size_t sizeHint, bool fromPool)
 {
-    std::vector<uint8_t> buffer;
+    Ps2ChainBytes buffer;
     if (fromPool)
     {
         std::lock_guard<std::mutex> lock(m_vif1QueueMutex);
@@ -2760,7 +2816,7 @@ void PS2Memory::processPendingTransfers()
                     const uint32_t chunk = static_cast<uint32_t>(std::min<uint64_t>(bytesLeft, limit - srcPhys));
                     if (chunk == 0)
                         break;
-                    p.chainData.insert(p.chainData.end(), base + srcPhys, base + srcPhys + chunk);
+                    p.chainData.append(base + srcPhys, chunk);
                     bytesLeft -= chunk;
                     srcPhys += chunk;
                 }

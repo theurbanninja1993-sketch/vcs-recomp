@@ -17,6 +17,10 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
+#if defined(__linux__) && !defined(__ANDROID__) && defined(__x86_64__)
+#include <link.h>
+#include <sys/mman.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include "ThreadNaming.h"
@@ -204,6 +208,93 @@ void ps2RaiseCurrentThreadPriority()
     // Lowering the nice value needs privileges; if it fails the thread simply
     // keeps the default, which is what happens today anyway.
     setpriority(PRIO_PROCESS, 0, -5);
+#endif
+}
+
+#if defined(__linux__) && !defined(__ANDROID__) && defined(__x86_64__)
+namespace
+{
+    constexpr uintptr_t kLargePage = 2u << 20;
+    uintptr_t largePageUp(uintptr_t at) { return (at + kLargePage - 1u) & ~(kLargePage - 1u); }
+
+    // Files cannot be mapped with large pages everywhere, so the code moves to
+    // ordinary memory: a copy, made executable, put in the place of the original
+    // in one step (mremap). The same bytes at the same address before and after.
+    void moveToLargePages(uintptr_t begin, uintptr_t end)
+    {
+        begin = largePageUp(begin);
+        end &= ~(kLargePage - 1u);
+        if (begin >= end)
+            return;
+        const size_t bytes = end - begin;
+        void *const memory = mmap(nullptr, bytes + kLargePage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (memory == MAP_FAILED)
+            return;
+        const uintptr_t from = reinterpret_cast<uintptr_t>(memory), copy = largePageUp(from);
+        madvise(reinterpret_cast<void *>(copy), bytes, MADV_HUGEPAGE);
+        std::memcpy(reinterpret_cast<void *>(copy), reinterpret_cast<const void *>(begin), bytes);
+        const bool moved = mprotect(reinterpret_cast<void *>(copy), bytes, PROT_READ | PROT_EXEC) == 0 &&
+                           mremap(reinterpret_cast<void *>(copy), bytes, bytes, MREMAP_MAYMOVE | MREMAP_FIXED,
+                                  reinterpret_cast<void *>(begin)) != MAP_FAILED;
+        if (moved)
+        {
+            if (copy != from)
+                munmap(memory, copy - from);
+            if (copy + bytes != from + bytes + kLargePage)
+                munmap(reinterpret_cast<void *>(copy + bytes), from + kLargePage - copy);
+        }
+        else
+            munmap(memory, bytes + kLargePage);
+    }
+}
+#endif
+
+void ps2PreferLargePages(void *memory, size_t bytes)
+{
+#if defined(__linux__) && !defined(__ANDROID__) && defined(__x86_64__)
+    const uintptr_t begin = largePageUp(reinterpret_cast<uintptr_t>(memory));
+    const uintptr_t end = (reinterpret_cast<uintptr_t>(memory) + bytes) & ~(kLargePage - 1u);
+    const char *setting = std::getenv("PS2X_LARGE_PAGES");
+    if (begin < end && (setting == nullptr || std::strcmp(setting, "0") != 0))
+        madvise(reinterpret_cast<void *>(begin), end - begin, MADV_HUGEPAGE);
+#else
+    (void)memory;
+    (void)bytes;
+#endif
+}
+
+void ps2UseLargePages()
+{
+#if defined(__linux__) && !defined(__ANDROID__) && defined(__x86_64__)
+    const char *setting = std::getenv("PS2X_LARGE_PAGES");
+    if (setting != nullptr && std::strcmp(setting, "0") == 0)
+        return;
+    char mode[64] = {};
+    if (FILE *file = std::fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r"))
+    {
+        if (std::fgets(mode, sizeof(mode), file) == nullptr)
+            mode[0] = '\0';
+        std::fclose(file);
+    }
+    if (std::strstr(mode, "[always]") == nullptr && std::strstr(mode, "[madvise]") == nullptr)
+        return;
+    dl_iterate_phdr(
+        [](dl_phdr_info *info, size_t, void *) -> int
+        {
+            for (int i = 0; i < info->dlpi_phnum; ++i)
+            {
+                const ElfW(Phdr) &part = info->dlpi_phdr[i];
+                const uintptr_t begin = info->dlpi_addr + part.p_vaddr, end = begin + part.p_memsz;
+                if (part.p_type != PT_LOAD)
+                    continue;
+                if ((part.p_flags & PF_X) != 0u)
+                    moveToLargePages(begin, end);
+                else if ((part.p_flags & PF_W) != 0u) // the tables (zero at the start, so not from the file)
+                    ps2PreferLargePages(reinterpret_cast<void *>(begin + part.p_filesz), end - begin - part.p_filesz);
+            }
+            return 1; // the program comes first; libraries stay as they are
+        },
+        nullptr);
 #endif
 }
 

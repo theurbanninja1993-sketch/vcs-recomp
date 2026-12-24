@@ -213,6 +213,7 @@ int main(int argc, char *argv[])
         if (argv[i] != nullptr && std::strcmp(argv[i], "--prepare") == 0)
             return ps2xPrepareDisc(argc, argv);
 #endif
+    ps2UseLargePages(); // before any thread starts
 #if defined(__linux__)
     // PS2X_ALLOW_PTRACE: let a non-parent profiler (eu-stack, gdb -p) attach.
     if (std::getenv("PS2X_ALLOW_PTRACE"))
