@@ -2490,17 +2490,23 @@ namespace
         return ps2HostSettings().noPopIn ? 6.0f : std::clamp(ps2HostSettings().drawDistance, 0.5f, 6.0f);
     }
 
-    // The haze (see gs_fog.h), once a frame when the scene camera's far clip has
-    // been set: `far` is the game's own value, `applied` the one drawn with. The
-    // haze ends between the two, where the setting says (in proportion, so that
-    // half way is about 2.4 times the original distance at 6x).
-    void storiesHaze(const uint8_t *rdram, uint32_t camera, float far, float applied)
+    // The haze (see gs_fog.h). The games set the scene camera's far clip once a
+    // frame, and we lengthen it there; indoors they first set a short one of
+    // their own (1000) for the camera's work and draw with that. So the haze is
+    // worked out where the fog's start and end go to the vertices: only an end
+    // that we lengthened is moved back, to between the two distances, where the
+    // setting says (in proportion: half way is about 2.4 times the original
+    // distance at 6x).
+    float g_storiesGameFar = 0.0f, g_storiesAppliedFar = 0.0f; // the scene camera's far clip: the game's, and ours
+
+    PS2Runtime::RecompiledFunction g_storiesOrigSetFog = nullptr;
+
+    void storiesSetFog(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        float scale = 1.0f, bias = 0.0f, start = 0.0f;
-        camera &= PS2_RAM_MASK;
-        if (camera != 0u && camera + 0x84u <= PS2_RAM_SIZE)
-            std::memcpy(&start, rdram + camera + 0x80u, sizeof(start));
-        if (std::isfinite(start) && std::isfinite(far) && far > 0.0f && applied > far)
+        const float start = ctx->f[12], applied = ctx->f[13];
+        const float far = applied == g_storiesAppliedFar ? g_storiesGameFar : applied;
+        float scale = 1.0f, bias = 0.0f;
+        if (std::isfinite(start) && std::isfinite(applied) && far > 0.0f && applied > far)
         {
             const float end = std::max(far * std::pow(applied / far, 1.0f - std::clamp(ps2HostSettings().haze, 0.0f, 1.0f)), start + 1.0f);
             if (end < applied)
@@ -2509,8 +2515,21 @@ namespace
                 bias = (end - applied) / (end - start);
             }
         }
+        // PS2X_HAZE_LOG: the distances, when they change noticeably.
+        if (static const bool s_log = std::getenv("PS2X_HAZE_LOG") != nullptr; s_log)
+        {
+            static float s_start = -1.0e9f, s_applied = 0.0f;
+            if (std::fabs(start - s_start) > 5.0f || std::fabs(applied - s_applied) > 5.0f)
+            {
+                s_start = start;
+                s_applied = applied;
+                std::cerr << "[haze] fog from " << start << ", far " << far << " -> " << applied << ": scale " << scale << " bias " << bias
+                          << std::endl;
+            }
+        }
         g_gsFogBias.store(bias, std::memory_order_relaxed);
         g_gsFogScale.store(scale, std::memory_order_relaxed);
+        g_storiesOrigSetFog(rdram, ctx, runtime);
     }
 
     float storiesTrafficDistance()
@@ -2998,7 +3017,8 @@ namespace
             g_vcsGameFarClip = ctx->f[12];
             g_vcsAppliedDrawDistance = vcsDrawDistanceSetting();
             ctx->f[12] = g_vcsGameFarClip * g_vcsAppliedDrawDistance;
-            storiesHaze(rdram, camera, g_vcsGameFarClip, ctx->f[12]);
+            g_storiesGameFar = g_vcsGameFarClip;
+            g_storiesAppliedFar = ctx->f[12];
         }
         g_vcsOrigSetFarClip(rdram, ctx, runtime);
         vcsAutosaveTail(rdram, ctx, runtime);
@@ -3679,6 +3699,8 @@ namespace
             runtime.replaceFunction(0x0018F2D8u, &vcsSetViewWindow);
         if ((g_vcsOrigSetFarClip = runtime.lookupFunction(0x0018F400u)))
             runtime.replaceFunction(0x0018F400u, &vcsSetFarClip);
+        if ((g_storiesOrigSetFog = runtime.lookupFunction(0x002F6008u)))
+            runtime.replaceFunction(0x002F6008u, &storiesSetFog);
         if ((g_wideView.setFov = runtime.lookupFunction(0x002653E0u)))
             runtime.replaceFunction(0x002653E0u, &wideSetFov<0x0037ADDCu, 0x006F4D14u>);
         if ((g_wideView.spriteCoors = runtime.lookupFunction(0x003FB610u)))
@@ -8354,6 +8376,22 @@ namespace
         return false;
     }
 
+    // Whether the autosave was made outdoors, and where: kept next to the saves
+    // (<card>/.lcs-autosave: 0 or 1, x y z), so that it goes along when they are
+    // copied to another PC. It used to be autosave_outside.txt in the settings
+    // folder, which a copied save left behind: it loaded without the radar and
+    // in the interior's lighting (owner's second PC, 2026-12-24).
+    std::filesystem::path lcsAutosaveNote() { return PS2Runtime::getIoPaths().mcRoot / ".lcs-autosave"; }
+    void lcsNoteAutosave(bool outside, const float *at)
+    {
+        std::ofstream out(lcsAutosaveNote(), std::ios::trunc);
+        out << (outside ? 1 : 0) << " " << at[0] << " " << at[1] << " " << at[2] << "\n";
+        out.close();
+        std::error_code ec;
+        if (out)
+            std::filesystem::remove(ps2ConfigDirectory() / "autosave_outside.txt", ec);
+    }
+
     // The end of the frame hook: when an autosave is due, continue into the
     // game's save 0x2D1D18(storage, slot 0) with this hook's own return
     // address, as if the game called it there; it returns to the game.
@@ -8385,9 +8423,11 @@ namespace
         // $gp+0x2F18 = 0x3D9E08, which hides the radar): a load sets it, and
         // only walking out of an interior clears it - so a load of an autosave
         // made outside clears it (lcsAutosaveLoaded) or the radar stays off.
+        if (const uint32_t ped = lcsPlayerPed(rdram); ped != 0u)
         {
-            std::ofstream out(ps2ConfigDirectory() / "autosave_outside.txt", std::ios::trunc);
-            out << (vcsRead32(rdram, 0x003D9E08u) == 0u ? 1 : 0) << "\n";
+            float at[3];
+            std::memcpy(at, rdram + ped + 0x30u, 12);
+            lcsNoteAutosave(vcsRead32(rdram, 0x003D9E08u) == 0u, at);
         }
         // Saved as if at the safehouse (owner idea, 2026-12-01): when the
         // safehouse's interior is known (remembered while the player was in
@@ -8410,10 +8450,7 @@ namespace
             if (std::getenv("PS2X_AUTOSAVE_SAFEHOUSE") != nullptr && (in >> h[0] >> h[1] >> h[2] >> area) && area != 0u && area < 32u && space >= 0x00100000u &&
                 space + 0x30u <= PS2_RAM_SIZE)
             {
-                {
-                    std::ofstream out(ps2ConfigDirectory() / "autosave_outside.txt", std::ios::trunc);
-                    out << 0 << "\n";
-                }
+                lcsNoteAutosave(false, h);
                 std::memcpy(g_lcsSavePointWas, rdram + space + 0x1Cu, 12);
                 g_lcsSavePointAt = space + 0x1Cu;
                 std::memcpy(rdram + g_lcsSavePointAt, h, 12);
@@ -8494,6 +8531,29 @@ namespace
             }
         }
         return s_doors;
+    }
+    // Whether the autosave just loaded, with the player at `at`, was made
+    // outdoors. By its note if that is this save's; by the old note; else by the
+    // place: outdoors unless it is in a safehouse (bed to door is 9 units).
+    bool lcsAutosaveWasOutside(const float *at)
+    {
+        const auto within = [at](const float *spot, float reach)
+        { return std::hypot(at[0] - spot[0], at[1] - spot[1]) < reach && std::fabs(at[2] - spot[2]) < 5.0f; };
+        int outside = 0;
+        float where[3] = {0.0f, 0.0f, 0.0f};
+        if (std::ifstream in(lcsAutosaveNote()); in >> outside >> where[0] >> where[1] >> where[2] && within(where, 5.0f))
+            return outside == 1;
+        if (std::ifstream in(ps2ConfigDirectory() / "autosave_outside.txt"); in >> outside)
+            return outside == 1;
+        bool safehouse = false;
+        for (const LcsDoor &d : lcsDoors())
+            safehouse = safehouse || within(d.at, 12.0f);
+        uint32_t area = 0u;
+        if (std::ifstream in(ps2ConfigDirectory() / "autosave_safehouse.txt"); in >> where[0] >> where[1] >> where[2] >> area)
+            safehouse = safehouse || within(where, 12.0f);
+        std::cerr << "[autosave] no note for this save: made " << (safehouse ? "in the safehouse" : "outdoors") << ", by its place"
+                  << std::endl;
+        return !safehouse;
     }
     int g_lcsDoorExitState = 0; // 0 none, 1 waiting for the exit, 2 settling outside, 3 back, settling
     float g_lcsDoorTarget[3] = {0.0f, 0.0f, 0.0f};
@@ -9675,14 +9735,14 @@ namespace
                     lcsRememberSafehouse(rdram, "load");
                 if (autosave)
                 {
-                    std::ifstream in(ps2ConfigDirectory() / "autosave_outside.txt");
-                    int outside = 0;
-                    in >> outside;
-                    if (outside == 1 && lcsStartDoorExit(rdram))
+                    float at[3];
+                    std::memcpy(at, rdram + ped + 0x30u, 12);
+                    const bool outside = lcsAutosaveWasOutside(at);
+                    if (outside && lcsStartDoorExit(rdram))
                     {
                         // The game's own exit is under way (lcsDoorExitFrame).
                     }
-                    else if (outside == 1)
+                    else if (outside)
                     {
                         const uint32_t zero = 0u;
                         std::memcpy(rdram + 0x003D9E08u, &zero, 4);
@@ -10042,7 +10102,8 @@ namespace
             const float gameFar = ctx->f[12];
             if (scale != 1.0f && std::isfinite(ctx->f[12]) && ctx->f[12] > 0.0f)
                 ctx->f[12] *= scale;
-            storiesHaze(rdram, getRegU32(ctx, 4), gameFar, ctx->f[12]);
+            g_storiesGameFar = gameFar;
+            g_storiesAppliedFar = ctx->f[12];
             // Detail distance: CCamera::Process rewrote LODDistMultiplier
             // (TheCamera 0x43BBF0 + 0x170) earlier this frame; the scene is
             // built after this point, so scaling the fresh value here never
@@ -10335,6 +10396,8 @@ namespace
         // Draw distance and the per-frame radio work (see lcsSetFarClip).
         if ((g_lcsOrigSetFarClip = runtime.lookupFunction(0x001006A0u)))
             runtime.replaceFunction(0x001006A0u, &lcsSetFarClip);
+        if ((g_storiesOrigSetFog = runtime.lookupFunction(0x0029DFD8u)))
+            runtime.replaceFunction(0x0029DFD8u, &storiesSetFog);
         if ((g_lcsOrigFrameAspect = runtime.lookupFunction(0x002083A8u)))
             runtime.replaceFunction(0x002083A8u, &lcsFrameAspect);
         if ((g_wideView.setFov = runtime.lookupFunction(0x002083A0u)))
