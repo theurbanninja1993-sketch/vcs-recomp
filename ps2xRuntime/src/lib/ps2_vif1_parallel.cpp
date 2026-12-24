@@ -186,7 +186,10 @@ struct Vif1Parallel::Impl
                                        task.data.data(), task.packets.get());
         lane.vu1->state() = task.vu;
         for (const Segment &segment : task.segments)
+        {
+            lane.memory->setVif1Stable(segment.data, segment.size);
             lane.memory->processVIF1Data(segment.data, segment.size);
+        }
         lane.memory->endVif1LaneTask();
     }
 

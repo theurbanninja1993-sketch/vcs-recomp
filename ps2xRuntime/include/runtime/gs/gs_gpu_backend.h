@@ -76,6 +76,8 @@ public:
     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
+    void UploadStableImage(const uint8_t *data, uint32_t sizeBytes) override;
+    void EndStableImages() override;
 
     void Flush() override;
     void TextureFlush() override;
@@ -114,34 +116,58 @@ private:
         LoadClut,
         BeginTransfer,
         UploadImage,
+        TransferImage, // a BeginTransfer and the UploadImage right after it
+        ReleaseChunks, // nothing before this needs the payload's chunks any more
         TextureFlush,
         Call,
     };
 
-    // Primitives carry only their vertices (the draw state, which rarely
-    // changes, is a separate State command); rarer commands use a payload.
+    // The big or rare parts of a command. Transfers, uploads and palette loads,
+    // tens of thousands a frame in LCS, do without: a payload each was a cache
+    // miss or two on either thread.
     struct Payload
     {
         GSDrawState state{};
+        std::vector<uint8_t> data; // an upload in several pieces, or a big one
+        std::vector<std::unique_ptr<uint8_t[]>> chunks; // ReleaseChunks
+        std::function<void()> call;
+    };
+    // Only with PS2X_INTERP_GEOM=1: the pairing thread matches primitives one
+    // command each.
+    struct PairedPrimitive
+    {
+        std::array<GSVertex, 3> vertices{};
+        std::array<GSVertex, 3> blended{}; // the in-between positions, if Command::hasBlend
+    };
+    struct Run // SubmitRun, SubmitIndexed
+    {
+        uint32_t begin = 0, vertices = 0;
+        uint32_t indexBegin = 0, indices = 0; // SubmitIndexed
+    };
+    struct ClutLoad
+    {
         GSTex0Reg tex0{};
         GSTexClutReg texclut{};
-        GSTransferCommand transfer{};
-        std::vector<uint8_t> data;
-        uint64_t dataHash = 0; // UploadImage: see finishUploadLocked
-        std::function<void()> call;
     };
     struct Command
     {
         CommandType type = CommandType::Call;
         uint8_t vertexCount = 0;
-        bool hasBlend = false; // lockstep interpolation: `blended` holds the in-between positions
-        std::array<GSVertex, 3> vertices{};
-        uint32_t runBegin = 0, runVertices = 0; // SubmitRun, SubmitIndexed
-        uint32_t indexBegin = 0, runIndices = 0; // SubmitIndexed
-        // Only with PS2X_INTERP_GEOM=1 (allocated by the pairing thread): inline it
-        // made every queued primitive 120 bytes bigger to zero and move.
-        std::unique_ptr<std::array<GSVertex, 3>> blended;
+        bool hasBlend = false;
+        uint32_t uploadBytes = 0; // UploadImage, TransferImage
+        union
+        {
+            Run run;
+            GSTransferCommand transfer; // BeginTransfer, TransferImage
+            ClutLoad clut;              // LoadClut
+        };
+        const uint8_t *uploadData = nullptr; // in a chunk; null: payload->data
+        uint64_t uploadHash = 0;             // see finishUploadLocked
+        std::unique_ptr<PairedPrimitive> paired; // Submit
         std::unique_ptr<Payload> payload;
+
+        Command() : run() {}
+        const uint8_t *upload() const { return uploadData != nullptr ? uploadData : payload ? payload->data.data() : nullptr; }
 
         static Command make(CommandType type)
         {
@@ -163,8 +189,29 @@ private:
     // waits for or must promptly reach the render thread).
     void enqueue(Command &&command, bool urgent = false);
     void enqueueLocked(Command &&command, bool urgent = false); // m_pendingMutex held
-    void flushPendingLocked(); // m_pendingMutex held
+    void flushPendingLocked(bool urgent = false); // m_pendingMutex held
     void finishUploadLocked(); // m_pendingMutex held
+    // Uploaded bytes on their way to the render thread: in chunks that go back
+    // with a ReleaseChunks behind the last command that points into them.
+    static constexpr uint32_t kChunkBytes = 1u << 20;
+    const uint8_t *keepLocked(const uint8_t *data, uint32_t sizeBytes); // at most kChunkBytes
+    void releaseChunksLocked();
+    void uploadLocked(const uint8_t *kept, const uint8_t *data, uint32_t sizeBytes, uint64_t hash);
+    // The images of the current EndStableImages period, by where they are: an
+    // image sent again needs neither a copy nor a look at its bytes.
+    struct StableImage
+    {
+        const uint8_t *data = nullptr, *kept = nullptr;
+        uint64_t hash = 0;
+        uint32_t bytes = 0, period = 0;
+    };
+    std::vector<StableImage> m_stableImages; // the rest under m_pendingMutex
+    uint32_t m_stablePeriod = 1;
+    std::vector<std::unique_ptr<uint8_t[]>> m_chunks, m_freeChunks;
+    uint32_t m_chunkUsed = 0;
+    std::vector<std::unique_ptr<uint8_t[]>> m_spentChunks; // under m_mutex
+    void takeSpentLocked(); // both mutexes held
+    std::unique_ptr<Payload> takePayloadLocked(); // m_pendingMutex held
     // A command with a payload from the recycled ones (m_pendingMutex held).
     // Payloads are freed on the render thread otherwise, and a free on another
     // thread than the malloc contends for the producer's heap lock: hundreds of
@@ -204,6 +251,10 @@ private:
 
     mutable std::mutex m_mutex;
     mutable std::condition_variable m_workAvailable;
+    // The render thread waits on it (under m_mutex): not, for a while (woken
+    // only for some work at once), or until there is anything to do.
+    enum class RenderWait : uint8_t { No, Briefly, ForAnything };
+    RenderWait m_renderWait = RenderWait::No;
     mutable std::condition_variable m_space;
     mutable std::vector<Command> m_queue;
     // SubmitRun vertices travel beside the commands, one stream per batch (no

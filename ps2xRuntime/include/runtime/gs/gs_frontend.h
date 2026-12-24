@@ -117,6 +117,10 @@ public:
     void setRasterBackend(std::unique_ptr<GSRasterBackend> backend);
 
     void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
+    // A packet of one IMAGE tag, by its data alone. The bytes stay where they
+    // are, unchanged, until endStableImages: an image sent again is known by that.
+    void processStableImage(const uint8_t *data, uint32_t sizeBytes);
+    void endStableImages();
     bool processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes);
     void uploadImageNative(uint64_t bitbltbuf,
                            uint64_t trxpos,
@@ -201,6 +205,8 @@ private:
     void writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi);
     void setCurrentColor(uint32_t rgba);
     uint32_t processPackedStRgbaqXyzf2(const uint8_t *data, uint32_t offset, uint32_t nloop);
+    void stageStripVertices(const uint8_t *qw, uint32_t count);
+    void beginTransferUnlocked(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg, uint64_t trxdir);
     void uploadImageNativeUnlocked(uint64_t bitbltbuf,
                                    uint64_t trxpos,
                                    uint64_t trxreg,
@@ -217,7 +223,7 @@ private:
     void recordTransferDebugEventUnlocked();
     void recordPresentDebugEventUnlocked(uint32_t displayFbp, uint32_t sourceFbp, uint32_t width, uint32_t height, bool usedPreferred);
 
-    void processImageData(const uint8_t *data, uint32_t sizeBytes);
+    void processImageData(const uint8_t *data, uint32_t sizeBytes, bool stable = false);
     bool tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeBytes);
     GSDrawState buildDrawState(bool halfFieldOffset) const;
     bool halfFieldOffsetActive() const;

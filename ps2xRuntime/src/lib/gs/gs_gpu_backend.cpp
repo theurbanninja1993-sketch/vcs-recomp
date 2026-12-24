@@ -164,11 +164,11 @@ void GSGpuBackend::enqueue(Command &&command, bool urgent)
 // thread, which has the most to do, then does not read the repeats at all.
 void GSGpuBackend::finishUploadLocked()
 {
-    if (m_pending.empty() || m_pending.back().type != CommandType::UploadImage)
+    if (m_pending.empty())
         return;
-    Payload &payload = *m_pending.back().payload;
-    if (payload.dataHash == 0u)
-        payload.dataHash = XXH3_64bits(payload.data.data(), payload.data.size());
+    Command &last = m_pending.back();
+    if (last.uploadBytes != 0u && last.uploadHash == 0u)
+        last.uploadHash = XXH3_64bits(last.upload(), last.uploadBytes);
 }
 
 void GSGpuBackend::enqueueLocked(Command &&command, bool urgent)
@@ -177,22 +177,47 @@ void GSGpuBackend::enqueueLocked(Command &&command, bool urgent)
     m_pending.push_back(std::move(command));
     if (!urgent && m_pending.size() < kBatchCommands)
         return;
-    flushPendingLocked();
+    flushPendingLocked(urgent);
 }
 
 GSGpuBackend::Command GSGpuBackend::makeLocked(CommandType type)
 {
-    if (m_freePayloads.empty())
-        return Command::make(type);
     Command command;
     command.type = type;
-    command.payload = std::move(m_freePayloads.back());
-    m_freePayloads.pop_back();
-    m_freePayloadsApprox.store(m_freePayloads.size(), std::memory_order_relaxed);
+    command.payload = takePayloadLocked();
     return command;
 }
 
-void GSGpuBackend::flushPendingLocked()
+std::unique_ptr<GSGpuBackend::Payload> GSGpuBackend::takePayloadLocked()
+{
+    if (m_freePayloads.empty())
+        return std::make_unique<Payload>();
+    std::unique_ptr<Payload> payload = std::move(m_freePayloads.back());
+    m_freePayloads.pop_back();
+    m_freePayloadsApprox.store(m_freePayloads.size(), std::memory_order_relaxed);
+    return payload;
+}
+
+// What the render thread is done with comes back for reuse.
+void GSGpuBackend::takeSpentLocked()
+{
+    if (m_freePayloads.empty())
+        m_freePayloads.swap(m_spentPayloads);
+    else if (!m_spentPayloads.empty())
+    {
+        for (auto &payload : m_spentPayloads)
+            m_freePayloads.push_back(std::move(payload));
+        m_spentPayloads.clear();
+    }
+    m_freePayloadsApprox.store(m_freePayloads.size(), std::memory_order_relaxed);
+    constexpr size_t kMaxSpareChunks = 32u;
+    for (auto &chunk : m_spentChunks)
+        if (m_freeChunks.size() < kMaxSpareChunks)
+            m_freeChunks.push_back(std::move(chunk));
+    m_spentChunks.clear();
+}
+
+void GSGpuBackend::flushPendingLocked(bool urgent)
 {
     finishUploadLocked();
     if (m_pairing)
@@ -201,15 +226,7 @@ void GSGpuBackend::flushPendingLocked()
         // queue). Spent payloads come back here as on the direct path.
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            if (m_freePayloads.empty())
-                m_freePayloads.swap(m_spentPayloads);
-            else if (!m_spentPayloads.empty())
-            {
-                for (auto &payload : m_spentPayloads)
-                    m_freePayloads.push_back(std::move(payload));
-                m_spentPayloads.clear();
-            }
-            m_freePayloadsApprox.store(m_freePayloads.size(), std::memory_order_relaxed);
+            takeSpentLocked();
         }
         bool wasEmpty = false;
         {
@@ -228,23 +245,14 @@ void GSGpuBackend::flushPendingLocked()
             m_pairWork.notify_one();
         return;
     }
-    bool wasEmpty = false;
+    bool wake = false;
     {
         std::unique_lock<std::mutex> lock(m_mutex);
         m_space.wait(lock, [this]()
                      { return m_queue.size() < kMaxQueuedCommands && m_queueVertices.size() < kMaxQueuedVertices &&
                               m_queueIndices.size() < kMaxQueuedVertices; });
-        if (m_freePayloads.empty())
-            m_freePayloads.swap(m_spentPayloads);
-        else if (!m_spentPayloads.empty())
-        {
-            for (auto &payload : m_spentPayloads)
-                m_freePayloads.push_back(std::move(payload));
-            m_spentPayloads.clear();
-        }
-        m_freePayloadsApprox.store(m_freePayloads.size(), std::memory_order_relaxed);
-        wasEmpty = m_queue.empty();
-        if (wasEmpty)
+        takeSpentLocked();
+        if (m_queue.empty())
         {
             m_queue.swap(m_pending);
             m_queueVertices.swap(m_pendingVertices); // empty with the queue
@@ -258,8 +266,10 @@ void GSGpuBackend::flushPendingLocked()
             for (Command &pending : m_pending)
             {
                 if (pending.type == CommandType::SubmitRun || pending.type == CommandType::SubmitIndexed)
-                    pending.runBegin += base;
-                pending.indexBegin += indexBase;
+                {
+                    pending.run.begin += base;
+                    pending.run.indexBegin += indexBase;
+                }
                 m_queue.push_back(std::move(pending));
             }
             m_queueVertices.insert(m_queueVertices.end(), m_pendingVertices.begin(), m_pendingVertices.end());
@@ -268,9 +278,15 @@ void GSGpuBackend::flushPendingLocked()
         m_pending.clear();
         m_pendingVertices.clear();
         m_pendingIndices.clear();
+        // A wake-up is a system call here and a sleep there, and the render
+        // thread is through a batch before the next one comes: woken for some
+        // work at once, or for what somebody waits for. It also looks by itself
+        // after a millisecond, and with nothing there sleeps until there is.
+        wake = m_renderWait == RenderWait::ForAnything ||
+               (m_renderWait == RenderWait::Briefly &&
+                (urgent || m_queue.size() >= 4u * kBatchCommands || m_queueVertices.size() >= 4u * kRunVertices));
     }
-    // The render thread only sleeps on an empty queue.
-    if (wasEmpty)
+    if (wake)
         m_workAvailable.notify_one();
 }
 
@@ -322,9 +338,8 @@ void GSGpuBackend::pairLoop()
             {
                 // Always set: unpaired primitives get their own positions, so
                 // the shadow batch stays the same size as the real one.
-                if (!command.blended)
-                    command.blended = std::make_unique<std::array<GSVertex, 3>>();
-                m_pairer->pair(state, command.vertices.data(), command.vertexCount, stateChanged, command.blended->data());
+                m_pairer->pair(state, command.paired->vertices.data(), command.vertexCount, stateChanged,
+                               command.paired->blended.data());
                 command.hasBlend = true;
                 stateChanged = false;
             }
@@ -414,6 +429,12 @@ void GSGpuBackend::renderLoop()
     {
         {
             std::unique_lock<std::mutex> lock(m_mutex);
+            for (auto &payload : spent)
+            {
+                for (auto &chunk : payload->chunks)
+                    m_spentChunks.push_back(std::move(chunk));
+                payload->chunks.clear();
+            }
             // Back to the producer for reuse (see makeLocked). Not capped: a cap
             // freed the excess here, and a heavy frame (thousands of uploads, CLUT
             // loads and state changes) was back to a malloc on one thread for a
@@ -429,8 +450,18 @@ void GSGpuBackend::renderLoop()
                         m_spentPayloads.push_back(std::move(payload));
                 spent.clear(); // the rest are freed here
             }
-            m_workAvailable.wait(lock, [this]()
-                                 { return m_stop || !m_queue.empty(); });
+            const auto ready = [this]()
+            { return m_stop || !m_queue.empty(); };
+            if (!ready())
+            {
+                m_renderWait = RenderWait::Briefly;
+                if (!m_workAvailable.wait_for(lock, std::chrono::milliseconds(1), ready))
+                {
+                    m_renderWait = RenderWait::ForAnything;
+                    m_workAvailable.wait(lock, ready);
+                }
+                m_renderWait = RenderWait::No;
+            }
             if (m_queue.empty() && m_stop)
                 break;
             batch.swap(m_queue);
@@ -490,30 +521,34 @@ void GSGpuBackend::execute(Command &command)
         break;
     case CommandType::Submit:
         // By reference: a primitive used to copy the whole draw state.
-        m_renderer->submitPrimitive(m_currentState, command.vertices.data(), command.vertexCount, m_stateChanged,
-                                    command.hasBlend && command.blended ? command.blended->data() : nullptr);
+        m_renderer->submitPrimitive(m_currentState, command.paired->vertices.data(), command.vertexCount, m_stateChanged,
+                                    command.hasBlend ? command.paired->blended.data() : nullptr);
         m_stateChanged = false;
         break;
     case CommandType::SubmitRun:
-        if (command.vertexCount != 0u && command.runVertices != 0u)
-            m_renderer->submitPrimitives(m_currentState, m_execVertices + command.runBegin, command.vertexCount,
-                                         command.runVertices / command.vertexCount, m_stateChanged);
+        if (command.vertexCount != 0u && command.run.vertices != 0u)
+            m_renderer->submitPrimitives(m_currentState, m_execVertices + command.run.begin, command.vertexCount,
+                                         command.run.vertices / command.vertexCount, m_stateChanged);
         m_stateChanged = false;
         break;
     case CommandType::SubmitIndexed:
-        m_renderer->submitIndexed(m_currentState, m_execVertices + command.runBegin, command.runVertices,
-                                  m_execIndices + command.indexBegin, command.runIndices, m_stateChanged);
+        m_renderer->submitIndexed(m_currentState, m_execVertices + command.run.begin, command.run.vertices,
+                                  m_execIndices + command.run.indexBegin, command.run.indices, m_stateChanged);
         m_stateChanged = false;
         break;
     case CommandType::LoadClut:
-        m_renderer->loadClut(command.payload->tex0, command.payload->texclut);
+        m_renderer->loadClut(command.clut.tex0, command.clut.texclut);
         break;
     case CommandType::BeginTransfer:
-        m_renderer->beginTransfer(command.payload->transfer);
+        m_renderer->beginTransfer(command.transfer);
+        break;
+    case CommandType::TransferImage:
+        m_renderer->transferImage(command.transfer, command.upload(), command.uploadBytes, command.uploadHash);
         break;
     case CommandType::UploadImage:
-        m_renderer->uploadImage(command.payload->data.data(), static_cast<uint32_t>(command.payload->data.size()),
-                                command.payload->dataHash);
+        m_renderer->uploadImage(command.upload(), command.uploadBytes, command.uploadHash);
+        break;
+    case CommandType::ReleaseChunks: // renderLoop hands them back
         break;
     case CommandType::TextureFlush:
         m_renderer->textureFlush();
@@ -563,7 +598,8 @@ void GSGpuBackend::SubmitDraw(const GSPrimitiveBatch &batch, bool stateChanged)
         Command &command = m_pending.emplace_back();
         command.type = CommandType::Submit;
         command.vertexCount = batch.vertexCount;
-        command.vertices = batch.vertices;
+        command.paired = std::make_unique<PairedPrimitive>();
+        command.paired->vertices = batch.vertices;
         if (m_pending.size() >= kBatchCommands)
             flushPendingLocked();
         return;
@@ -586,13 +622,13 @@ void GSGpuBackend::SubmitDraw(const GSPrimitiveBatch &batch, bool stateChanged)
         run = &m_pending.emplace_back();
         run->type = CommandType::SubmitRun;
         run->vertexCount = batch.vertexCount;
-        run->runBegin = static_cast<uint32_t>(m_pendingVertices.size());
+        run->run.begin = static_cast<uint32_t>(m_pendingVertices.size());
     }
     // One at a time, not a range insert (a libc memmove call per primitive), and
     // with gsCopyVertex: the batch was written that way just before.
     for (uint8_t i = 0; i < batch.vertexCount; ++i)
         gsCopyVertex(m_pendingVertices.emplace_back(), batch.vertices[i]);
-    run->runVertices += batch.vertexCount;
+    run->run.vertices += batch.vertexCount;
     if (m_pendingVertices.size() >= kRunVertices || m_pending.size() >= kBatchCommands)
         flushPendingLocked();
 }
@@ -632,11 +668,11 @@ void GSGpuBackend::SubmitDrawRun(const GSDrawState &state, uint8_t vertexCount, 
         run = &m_pending.emplace_back();
         run->type = CommandType::SubmitRun;
         run->vertexCount = vertexCount;
-        run->runBegin = static_cast<uint32_t>(m_pendingVertices.size());
+        run->run.begin = static_cast<uint32_t>(m_pendingVertices.size());
     }
     const uint32_t count = static_cast<uint32_t>(vertexCount) * primitiveCount;
     m_pendingVertices.insert(m_pendingVertices.end(), vertices, vertices + count);
-    run->runVertices += count;
+    run->run.vertices += count;
     if (m_pendingVertices.size() >= kRunVertices || m_pending.size() >= kBatchCommands)
         flushPendingLocked();
 }
@@ -667,18 +703,18 @@ void GSGpuBackend::SubmitIndexedTriangles(const GSDrawState &state, const GSVert
     {
         run = &m_pending.emplace_back();
         run->type = CommandType::SubmitIndexed;
-        run->runBegin = static_cast<uint32_t>(m_pendingVertices.size());
-        run->indexBegin = static_cast<uint32_t>(m_pendingIndices.size());
+        run->run.begin = static_cast<uint32_t>(m_pendingVertices.size());
+        run->run.indexBegin = static_cast<uint32_t>(m_pendingIndices.size());
     }
     const size_t indexCount = static_cast<size_t>(triangleCount) * 3u, first = m_pendingIndices.size();
     m_pendingVertices.insert(m_pendingVertices.end(), vertices, vertices + vertexCount);
     m_pendingIndices.resize(first + indexCount);
     uint16_t *to = m_pendingIndices.data() + first;
-    const uint16_t base = static_cast<uint16_t>(run->runVertices); // a run is far below 65536 vertices (kRunVertices)
+    const uint16_t base = static_cast<uint16_t>(run->run.vertices); // a run is far below 65536 vertices (kRunVertices)
     for (size_t i = 0; i < indexCount; ++i)
         to[i] = static_cast<uint16_t>(indices[i] + base);
-    run->runVertices += vertexCount;
-    run->runIndices += static_cast<uint32_t>(indexCount);
+    run->run.vertices += vertexCount;
+    run->run.indices += static_cast<uint32_t>(indexCount);
     if (m_pendingIndices.size() >= kRunVertices || m_pendingVertices.size() >= kRunVertices || m_pending.size() >= kBatchCommands)
         flushPendingLocked();
 }
@@ -686,38 +722,138 @@ void GSGpuBackend::SubmitIndexedTriangles(const GSDrawState &state, const GSVert
 void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
     std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
-    Command command = makeLocked(CommandType::LoadClut);
-    command.payload->tex0 = tex0;
-    command.payload->texclut = texclut;
+    Command command;
+    command.type = CommandType::LoadClut;
+    command.clut = ClutLoad{tex0, texclut};
     enqueueLocked(std::move(command));
 }
 
 void GSGpuBackend::BeginTransfer(const GSTransferCommand &transfer)
 {
     std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
-    Command command = makeLocked(CommandType::BeginTransfer);
-    command.payload->transfer = transfer;
+    // Not handed over by itself: the image that follows joins it (uploadLocked).
+    finishUploadLocked();
+    Command &command = m_pending.emplace_back();
+    command.type = CommandType::BeginTransfer;
+    command.transfer = transfer;
+    if (transfer.direction != 0u && m_pending.size() >= kBatchCommands)
+        flushPendingLocked();
+}
+
+const uint8_t *GSGpuBackend::keepLocked(const uint8_t *data, uint32_t sizeBytes)
+{
+    if (m_chunks.empty() || kChunkBytes - m_chunkUsed < sizeBytes)
+    {
+        // A bound for images that come without EndStableImages (PATH3).
+        constexpr size_t kMaxChunks = 16u;
+        if (m_chunks.size() >= kMaxChunks)
+            releaseChunksLocked();
+        if (m_freeChunks.empty())
+            m_chunks.emplace_back(new uint8_t[kChunkBytes]);
+        else
+        {
+            m_chunks.push_back(std::move(m_freeChunks.back()));
+            m_freeChunks.pop_back();
+        }
+        m_chunkUsed = 0u;
+    }
+    uint8_t *const kept = m_chunks.back().get() + m_chunkUsed;
+    std::memcpy(kept, data, sizeBytes);
+    m_chunkUsed = std::min(kChunkBytes, (m_chunkUsed + sizeBytes + 15u) & ~15u);
+    return kept;
+}
+
+void GSGpuBackend::releaseChunksLocked()
+{
+    ++m_stablePeriod; // m_stableImages point into them
+    if (m_chunks.empty())
+        return;
+    Command command = makeLocked(CommandType::ReleaseChunks);
+    command.payload->chunks.swap(m_chunks);
     enqueueLocked(std::move(command));
+}
+
+void GSGpuBackend::uploadLocked(const uint8_t *kept, const uint8_t *data, uint32_t sizeBytes, uint64_t hash)
+{
+    // The frontend hands an image over one GIF packet at a time: LCS sent ~8000
+    // pieces a frame, each paying for a command and the renderer's per-upload
+    // work. A piece right after another of the same transfer (a new transfer
+    // always has its BeginTransfer between them) joins it instead.
+    if (!m_pending.empty() && m_pending.back().uploadBytes != 0u)
+    {
+        Command &last = m_pending.back();
+        if (!last.payload)
+        {
+            last.payload = takePayloadLocked();
+            last.payload->data.assign(last.uploadData, last.uploadData + last.uploadBytes);
+            last.uploadData = nullptr;
+        }
+        last.payload->data.insert(last.payload->data.end(), data, data + sizeBytes);
+        last.uploadBytes += sizeBytes;
+        last.uploadHash = 0u;
+        return;
+    }
+    Command alone;
+    alone.type = CommandType::UploadImage;
+    const bool joins = !m_pending.empty() && m_pending.back().type == CommandType::BeginTransfer &&
+                       m_pending.back().transfer.direction == 0u;
+    Command &command = joins ? m_pending.back() : alone;
+    if (joins)
+        command.type = CommandType::TransferImage;
+    if (kept == nullptr)
+    {
+        command.payload = takePayloadLocked();
+        command.payload->data.assign(data, data + sizeBytes);
+    }
+    command.uploadData = kept;
+    command.uploadBytes = sizeBytes;
+    command.uploadHash = hash;
+    if (!joins)
+        m_pending.push_back(std::move(alone));
+    // An image may go on with the next packet: handed over with what follows
+    // it, unless a lot waits already.
+    if (m_pending.size() >= kBatchCommands)
+        flushPendingLocked();
 }
 
 void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
+    if (sizeBytes == 0u)
+        return; // an IMAGE tag whose data comes in the next packet
     std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
-    // The frontend hands an image over one GIF packet at a time: LCS sent ~8000
-    // pieces a frame, each paying for a command, a payload and the renderer's
-    // per-upload work. A piece right after another of the same transfer (a new
-    // transfer always has its BeginTransfer between them) joins it instead.
-    if (!m_pending.empty() && m_pending.back().type == CommandType::UploadImage)
+    const bool joins = !m_pending.empty() && m_pending.back().uploadBytes != 0u;
+    const uint8_t *const kept = !joins && sizeBytes <= kChunkBytes ? keepLocked(data, sizeBytes) : nullptr;
+    uploadLocked(kept, data, sizeBytes, 0u);
+}
+
+void GSGpuBackend::UploadStableImage(const uint8_t *data, uint32_t sizeBytes)
+{
+    // Below, a copy costs no more than the lookup, and a repeat is likely a copy
+    // of its own anyway (PS2Memory::writeIORegister shares bigger blocks only).
+    constexpr uint32_t kMinShared = 512u;
+    if (sizeBytes < kMinShared || sizeBytes > kChunkBytes)
     {
-        auto &pending = m_pending.back().payload->data;
-        m_pending.back().payload->dataHash = 0u;
-        pending.insert(pending.end(), data, data + sizeBytes);
+        UploadImage(data, sizeBytes);
         return;
     }
-    Command command = makeLocked(CommandType::UploadImage);
-    command.payload->data.assign(data, data + sizeBytes);
-    command.payload->dataHash = 0u;
-    enqueueLocked(std::move(command));
+    std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
+    constexpr size_t kSlots = 8192u;
+    if (m_stableImages.empty())
+        m_stableImages.resize(kSlots);
+    const uint64_t mixed = (reinterpret_cast<uintptr_t>(data) >> 4) * 0x9E3779B97F4A7C15ull;
+    StableImage &slot = m_stableImages[(mixed >> 32) % kSlots];
+    if (slot.period != m_stablePeriod || slot.data != data || slot.bytes != sizeBytes)
+    {
+        const uint8_t *const kept = keepLocked(data, sizeBytes); // may start a new period
+        slot = StableImage{data, kept, XXH3_64bits(kept, sizeBytes), sizeBytes, m_stablePeriod};
+    }
+    uploadLocked(slot.kept, data, sizeBytes, slot.hash);
+}
+
+void GSGpuBackend::EndStableImages()
+{
+    std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
+    releaseChunksLocked();
 }
 
 void GSGpuBackend::Flush()

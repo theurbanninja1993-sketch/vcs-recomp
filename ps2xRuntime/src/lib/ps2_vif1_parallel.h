@@ -19,6 +19,8 @@ struct Vif1PacketBundle
         bool drain = true;
         bool path2DirectHl = false;
         bool flushMaskedPath3 = false; // no packet: a MSKPATH3 that lifts the mask
+        bool last = false;              // image: its end
+        const uint8_t *image = nullptr; // PS2Memory::submitGifImage: `size` bytes there, none in `data`
     };
     std::vector<uint8_t> data;
     std::vector<Entry> entries;

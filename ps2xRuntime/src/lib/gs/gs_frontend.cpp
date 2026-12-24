@@ -1435,6 +1435,30 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     }
 }
 
+void GS::processStableImage(const uint8_t *data, uint32_t sizeBytes)
+{
+    std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+    const StagedDrawFlush stagedDrawFlush{*this};
+    ++m_gsInputSeq;
+    if (!data || sizeBytes == 0u || !m_backend)
+        return;
+    if (gsCaptureActive(m_backend.get(), m_localMemoryStorage != nullptr))
+    {
+        const uint64_t tag[2] = {(sizeBytes / 16u) | (1ull << 15) | (static_cast<uint64_t>(GIF_FMT_IMAGE) << 58), 0u};
+        gsCaptureRecord(1u, tag, sizeof(tag), data, sizeBytes);
+    }
+    m_curQ = 1.0f;
+    recordGifTagDebugEventUnlocked(sizeBytes + 16u, sizeBytes / 16u, GIF_FMT_IMAGE, 16u);
+    processImageData(data, sizeBytes, true);
+}
+
+void GS::endStableImages()
+{
+    std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+    if (m_backend)
+        m_backend->EndStableImages();
+}
+
 bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
@@ -1486,6 +1510,15 @@ void GS::uploadImageNative(uint64_t bitbltbuf,
     uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
 }
 
+// The four registers that start a transfer, in the order the games write them.
+void GS::beginTransferUnlocked(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg, uint64_t trxdir)
+{
+    writeRegisterUnlocked(GS_REG_BITBLTBUF, bitbltbuf);
+    writeRegisterUnlocked(GS_REG_TRXPOS, trxpos);
+    writeRegisterUnlocked(GS_REG_TRXREG, trxreg);
+    writeRegisterUnlocked(GS_REG_TRXDIR, trxdir);
+}
+
 void GS::uploadImageNativeUnlocked(uint64_t bitbltbuf,
                                    uint64_t trxpos,
                                    uint64_t trxreg,
@@ -1496,10 +1529,7 @@ void GS::uploadImageNativeUnlocked(uint64_t bitbltbuf,
     if (!data || sizeBytes == 0 || !m_backend)
         return;
 
-    writeRegisterUnlocked(GS_REG_BITBLTBUF, bitbltbuf);
-    writeRegisterUnlocked(GS_REG_TRXPOS, trxpos);
-    writeRegisterUnlocked(GS_REG_TRXREG, trxreg);
-    writeRegisterUnlocked(GS_REG_TRXDIR, trxdir);
+    beginTransferUnlocked(bitbltbuf, trxpos, trxreg, trxdir);
     processImageData(data, sizeBytes);
     ++m_nativeImageUploadCount;
 }
@@ -1567,6 +1597,16 @@ bool GS::tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeByt
     if (imageBytes64 > 0xFFFFFFFFull)
         return false;
     const uint32_t imageBytes = static_cast<uint32_t>(imageBytes64);
+    if (offset == sizeBytes && ((setupTagLo | imageTagLo) & (1ull << 46)) == 0u)
+    {
+        // Its data comes in the next packet (processStableImage, or an IMAGE
+        // tag of its own): how LCS sends all its textures.
+        m_curQ = 1.0f;
+        recordGifTagDebugEventUnlocked(sizeBytes, kSetupRegisters, GIF_FMT_PACKED, 1u);
+        beginTransferUnlocked(regs[0], regs[1], regs[2], regs[3]);
+        recordGifTagDebugEventUnlocked(sizeBytes, imageNloop, GIF_FMT_IMAGE, 16u);
+        return true;
+    }
     if (offset + imageBytes != sizeBytes)
         return false;
 
@@ -1582,6 +1622,15 @@ uint32_t GS::processPackedStRgbaqXyzf2(const uint8_t *data, uint32_t offset, uin
     m_gsInputSeq += 3ull * nloop;
     for (uint32_t loop = 0; loop < nloop; ++loop, offset += 48u)
     {
+        // Once a strip has drawn a triangle (which has seen to the draw state),
+        // the rest of the packet's vertices only add to it.
+        if (m_vtxCount == 2 && m_stagedPrimitives != 0u && m_prim.type == GS_PRIM_TRISTRIP && m_stagedVertexCount == 3u &&
+            m_vtxStagedAt[0] >= 0 && m_vtxStagedAt[1] >= 0 && !m_drawStateDirty && m_debugHistoryPaused &&
+            halfFieldOffsetActive() == m_drawHalfField)
+        {
+            stageStripVertices(data + offset, nloop - loop);
+            return offset + 48u * (nloop - loop);
+        }
         const uint8_t *qw = data + offset;
         const uint64_t stLo = loadLE64(qw), stHi = loadLE64(qw + 8);
         const uint64_t colorLo = loadLE64(qw + 16), colorHi = loadLE64(qw + 24);
@@ -1611,6 +1660,79 @@ uint32_t GS::processPackedStRgbaqXyzf2(const uint8_t *data, uint32_t offset, uin
         vertexKick(!adk);
     }
     return offset;
+}
+
+// The vertices of a triangle strip that is under way, straight to where
+// flushStagedDraws takes them: what storeQueuedVertex and vertexKick do for each,
+// without the queue. Moving a strip's last two vertices along it was a third of
+// the frontend's work in LCS.
+void GS::stageStripVertices(const uint8_t *qw, uint32_t count)
+{
+    const __m128i low16 = _mm_set1_epi32(0xFFFF), low24 = _mm_set1_epi32(0xFFFFFF);
+    const __m128 sixteenth = _mm_set1_ps(1.0f / 16.0f), one = _mm_set1_ps(1.0f), none = _mm_setzero_ps();
+    const __m128 onlyQ = _mm_castsi128_ps(_mm_setr_epi32(0, -1, 0, 0));
+    const __m128i colorBytes = _mm_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    const uint64_t uv = static_cast<uint64_t>(m_curU) | (static_cast<uint64_t>(m_curV) << 16);
+    uint32_t a = static_cast<uint32_t>(m_vtxStagedAt[0]), b = static_cast<uint32_t>(m_vtxStagedAt[1]);
+    uint32_t corners = m_stagedCorners, primitives = m_stagedPrimitives;
+    for (uint32_t i = 0; i < count; ++i, qw += 48u)
+    {
+        if (corners == kStagedVertices || primitives == kStagedVertices)
+        {
+            GSVertex last[2];
+            gsCopyVertex(last[0], m_stagedVertices[a]);
+            gsCopyVertex(last[1], m_stagedVertices[b]);
+            m_stagedCorners = corners;
+            m_stagedPrimitives = primitives;
+            flushStagedDraws();
+            m_stagedStateChanged = false;
+            gsCopyVertex(m_stagedVertices[0], last[0]);
+            gsCopyVertex(m_stagedVertices[1], last[1]);
+            a = 0u;
+            b = 1u;
+            corners = 2u;
+            primitives = 0u;
+        }
+        const __m128 stq = _mm_loadu_ps(reinterpret_cast<const float *>(qw));
+        const __m128i color = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qw + 16));
+        const __m128i xyzf = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qw + 32));
+        const uint32_t high = static_cast<uint32_t>(_mm_extract_epi32(xyzf, 3));
+
+        const __m128 xy = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(xyzf, low16)), sixteenth);
+        const __m128i z = _mm_and_si128(_mm_srli_epi32(_mm_shuffle_epi32(xyzf, _MM_SHUFFLE(2, 2, 2, 2)), 4), low24);
+        __m128 middle = _mm_shuffle_ps(stq, stq, _MM_SHUFFLE(1, 0, 2, 3)); // -, q, s, t
+        middle = _mm_blendv_ps(middle, one, _mm_and_ps(_mm_cmpeq_ps(middle, none), onlyQ));
+        const uint64_t tail = uv | (static_cast<uint64_t>((high >> 4) & 0xFFu) << 32);
+
+        auto *to = reinterpret_cast<unsigned char *>(&m_stagedVertices[corners]); // as storeQueuedVertex
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(to),
+                         _mm_unpacklo_epi64(_mm_castps_si128(xy), _mm_castpd_si128(_mm_cvtepi32_pd(z))));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(to + 16),
+                         _mm_blend_epi16(_mm_castps_si128(middle), _mm_shuffle_epi8(color, colorBytes), 0x03));
+        std::memcpy(to + 32, &tail, 8);
+
+        // Written either way; kept unless XYZF2's ADC bit says not to draw.
+        uint16_t *indices = &m_stagedIndices[primitives * 3u];
+        indices[0] = static_cast<uint16_t>(a);
+        indices[1] = static_cast<uint16_t>(b);
+        indices[2] = static_cast<uint16_t>(corners);
+        primitives += ((high >> 15) & 1u) ^ 1u;
+        a = b;
+        b = corners++;
+    }
+    const GSVertex &last = m_stagedVertices[b];
+    m_curS = last.s;
+    m_curT = last.t;
+    m_curQ = last.q;
+    std::memcpy(&m_curR, &last.r, 4); // setCurrentColor
+    m_vtxIndex += static_cast<int>(count);
+    gsCopyVertex(m_vtxQueue[0], m_stagedVertices[a]);
+    gsCopyVertex(m_vtxQueue[1], last);
+    // Nothing drawn since a flush above: nothing staged, the queue has the two.
+    m_stagedPrimitives = primitives;
+    m_stagedCorners = primitives != 0u ? corners : 0u;
+    m_vtxStagedAt[0] = primitives != 0u ? static_cast<int16_t>(a) : int16_t{-1};
+    m_vtxStagedAt[1] = primitives != 0u ? static_cast<int16_t>(b) : int16_t{-1};
 }
 
 // RGBAQ's colour, stored as one 32-bit write: the vertex that follows reads the
@@ -1868,6 +1990,11 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     case GS_REG_XYZ3:
     case GS_REG_FOG:
     case GS_REG_HWREG:
+    case GS_REG_BITBLTBUF:
+    case GS_REG_TRXPOS:
+    case GS_REG_TRXREG:
+    case GS_REG_TRXDIR:
+    case GS_REG_TEXFLUSH:
         break;
     default:
         m_drawStateDirty = true;
@@ -2385,11 +2512,15 @@ void GS::vertexKick(bool drawing)
     }
 }
 
-void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
+void GS::processImageData(const uint8_t *data, uint32_t sizeBytes, bool stable)
 {
     ++m_gsInputSeq;
     flushStagedDraws();
-    if (m_backend)
+    if (!m_backend)
+        return;
+    if (stable)
+        m_backend->UploadStableImage(data, sizeBytes);
+    else
         m_backend->UploadImage(data, sizeBytes);
 }
 

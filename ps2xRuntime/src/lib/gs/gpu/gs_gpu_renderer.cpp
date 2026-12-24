@@ -1948,6 +1948,7 @@ void main()
         }
         uint32_t begin = 0, end = 0;
         rowsToBytes(target, y0, y1, begin, end);
+        touchTargetPages(begin, end);
         m_syncReason = "stale";
         resolveRange(begin, end); // other targets' data there
         loadRows(target, y0, y1 - y0 + 1u);
@@ -2023,6 +2024,7 @@ void main()
         resolveRange(begin, end);
         target.usedRows = newRows;
         bufferRange(target.block, target.bw, newRows, target.psm, target.beginByte, target.endByte);
+        touchTargetPages(begin, end);
         loadRows(target, oldRows, newRows - oldRows);
     }
 
@@ -2832,8 +2834,15 @@ void main()
             if (!target)
                 return;
             target->drawSeq = ++m_drawSeq;
-            target->dirtyY0 = std::min<uint32_t>(target->dirtyY0, static_cast<uint32_t>(std::max(0, m_drawY0)));
-            target->dirtyY1 = std::max<uint32_t>(target->dirtyY1, static_cast<uint32_t>(std::max(0, m_drawY1)));
+            const uint32_t y0 = static_cast<uint32_t>(std::max(0, m_drawY0)), y1 = static_cast<uint32_t>(std::max(0, m_drawY1));
+            if (y0 < target->dirtyY0 || y1 > target->dirtyY1)
+            {
+                uint32_t begin = 0, end = 0;
+                target->dirtyY0 = std::min(target->dirtyY0, y0);
+                target->dirtyY1 = std::max(target->dirtyY1, y1);
+                rowsToBytes(*target, target->dirtyY0, target->dirtyY1, begin, end);
+                touchTargetPages(begin, end);
+            }
         };
         markDirty(m_drawColor);
         if (m_drawDepth && !m_keyState.context.zbuf.zmask)
@@ -3419,7 +3428,7 @@ void main()
 
         flushBatch();
         m_cpu->Reset();
-        m_lastUploads.clear();
+        forgetUploads();
         m_lastClutValid = false;
         resetClutPool();
         m_clutCbp[0] = m_clutCbp[1] = 0u;
@@ -3841,6 +3850,181 @@ void main()
         }
     }
 
+    namespace
+    {
+        // What is in the i-th block of an image that fills its blocks.
+        uint64_t imageHash(uint64_t dataHash, const GSTransferCommand &transfer)
+        {
+            return XXH3_64bits_withSeed(&dataHash, sizeof(dataHash),
+                                        (static_cast<uint64_t>(transfer.bitbltbuf.dpsm) << 32) | transfer.trxreg.rrw);
+        }
+        uint64_t imageBlockHash(uint64_t image, size_t i)
+        {
+            return (image ^ (i * 0x9E3779B97F4A7C15ull)) * 0xD6E8FEB86659FD93ull;
+        }
+    }
+
+    void Renderer::touchTargetPages(uint32_t beginByte, uint32_t endByte)
+    {
+        for (uint32_t page = beginByte / kPageBytes; page < 512u && page * kPageBytes < endByte; ++page)
+            m_targetPages[page] = 1u;
+    }
+
+    void Renderer::updateTargetPages()
+    {
+        std::memset(m_targetPages, 0, sizeof(m_targetPages));
+        for (const auto &target : m_targets)
+        {
+            uint32_t y0 = 0, y1 = 0;
+            for (uint32_t page = target->beginByte / kPageBytes; page * kPageBytes < target->endByte; ++page)
+                if (bytesToRows(*target, page * kPageBytes, (page + 1u) * kPageBytes, y0, y1) &&
+                    (y0 < target->staleY0 || y1 > target->staleY1))
+                    m_targetPages[page] = 1u;
+            if (target->gpuDirty())
+            {
+                uint32_t begin = 0, end = 0;
+                rowsToBytes(*target, target->dirtyY0, target->dirtyY1, begin, end);
+                touchTargetPages(begin, end);
+            }
+        }
+    }
+
+    void Renderer::forgetUploads()
+    {
+        m_lastUploads.clear();
+        for (UploadPlace &place : m_uploadPlaces)
+            place.hash = 0u;
+    }
+
+    Renderer::UploadPlace &Renderer::uploadPlace(const GSTransferCommand &command)
+    {
+        const GSBitBltBuf &buf = command.bitbltbuf;
+        const uint64_t where = static_cast<uint64_t>(buf.dbp & 0x3FFFu) | (static_cast<uint64_t>(buf.dbw & 0x3Fu) << 14) |
+                               (static_cast<uint64_t>(buf.dpsm & 0x3Fu) << 20) |
+                               (static_cast<uint64_t>(command.trxpos.dsax & 0x7FFu) << 26) |
+                               (static_cast<uint64_t>(command.trxpos.dsay & 0x7FFu) << 37);
+        const uint32_t size = command.trxreg.rrw | (static_cast<uint32_t>(command.trxreg.rrh) << 16);
+        if (m_uploadPlaces.empty())
+            m_uploadPlaces.resize(kUploadPlaces);
+        uint32_t slot = static_cast<uint32_t>(((where ^ (static_cast<uint64_t>(size) << 21)) * 0x9E3779B97F4A7C15ull) >> 51); // 13 bits
+        for (;; slot = (slot + 1u) % kUploadPlaces)
+        {
+            UploadPlace &place = m_uploadPlaces[slot];
+            if (place.where == where && place.size == size)
+                return place;
+            if (place.where == ~0ull)
+                break;
+        }
+        if (m_uploadPlaceCount >= kUploadPlaces / 2u)
+        {
+            m_uploadPlaces.assign(kUploadPlaces, UploadPlace{});
+            m_uploadPlaceCount = 0u;
+            m_placeBlocks.clear();
+            return uploadPlace(command);
+        }
+        ++m_uploadPlaceCount;
+        UploadPlace &place = m_uploadPlaces[slot];
+        place.where = where;
+        place.size = size;
+        const uint64_t bits = static_cast<uint64_t>(command.trxreg.rrw) * command.trxreg.rrh * bitsPerPixel(buf.dpsm);
+        uint32_t begin = 0, end = 0;
+        bufferRange(buf.dbp, buf.dbw, static_cast<uint32_t>(command.trxpos.dsay) + command.trxreg.rrh, buf.dpsm, begin, end);
+        std::vector<uint32_t> blocks;
+        if (bits == 0u || (bits & 7u) != 0u || bits / 8u > kLocalMemoryBytes || begin >= end ||
+            !rectBlocks(buf.dpsm, buf.dbp, buf.dbw, command.trxpos.dsax, command.trxpos.dsay, command.trxreg.rrw,
+                        command.trxreg.rrh, blocks))
+            return place;
+        place.bytes = static_cast<uint32_t>(bits / 8u);
+        place.firstPage = static_cast<uint16_t>(begin / kPageBytes);
+        place.lastPage = static_cast<uint16_t>(std::min<uint32_t>((end - 1u) / kPageBytes, 511u));
+        place.fills = uploadFillsBlocks(command);
+        place.firstBlock = static_cast<uint32_t>(m_placeBlocks.size());
+        place.blockCount = static_cast<uint32_t>(blocks.size());
+        for (const uint32_t block : blocks)
+            m_placeBlocks.push_back(block & 16383u);
+        return place;
+    }
+
+    // An image that comes whole, into memory that no render target cares about
+    // and that both copies of VRAM hold: nearly all of LCS's. What beginTransfer
+    // and uploadImage do for it, less what cannot matter then - and nothing at
+    // all when it is there already, so that the draws before and after it can
+    // stay one batch and the palette need not be read again.
+    bool Renderer::transferWholeImage(const GSTransferCommand &command, const uint8_t *data, uint32_t sizeBytes, uint64_t hash)
+    {
+        if (!m_gpu || command.direction != 0u || hash == 0u || !m_vram || !replacementsActive() || !overlayEnabled())
+            return false;
+        // The diagnostics uploadImage knows, and the recording for the
+        // in-between pictures (geomMode 2), which wants every upload.
+        static const bool s_off = []()
+        {
+            const char *merge = std::getenv("PS2X_GS_MERGE_TEST");
+            return std::getenv("PS2X_GS_GPU_COMPUTE_TRANSFERS") != nullptr ||
+                   std::getenv("PS2X_GS_NO_REPEAT_SKIP") != nullptr || (merge && std::atoi(merge) >= 2);
+        }();
+        if (s_off || (!m_isGeomWorker && geomMode() == 2))
+            return false;
+        UploadPlace &place = uploadPlace(command);
+        if (place.bytes == 0u || place.bytes != sizeBytes)
+            return false;
+        const auto clear = [&]()
+        {
+            for (uint32_t page = place.firstPage; page <= place.lastPage; ++page)
+                if ((m_targetPages[page] | m_pageCpuStale[page]) != 0u)
+                    return false;
+            return true;
+        };
+        if (!clear())
+            return false;
+        const uint32_t *const blocks = m_placeBlocks.data() + place.firstBlock;
+        uint64_t written = 0;
+        for (uint32_t i = 0; i < place.blockCount; ++i)
+            written = std::max(written, m_blockWriteSeq[blocks[i]]);
+        if (place.hash == hash && written <= place.seq)
+            ++m_statRepeatUploads;
+        else
+        {
+            flushBatch(); // the draws so far read what was there
+            if (!clear() || !m_cpu->WriteWholeImage(command, data, sizeBytes))
+                return false;
+            ++m_writeSeq;
+            for (uint32_t page = place.firstPage; page <= place.lastPage; ++page)
+                ++m_pageGeneration[page];
+            const uint64_t image = place.fills ? imageHash(hash, command) : 0u;
+            for (uint32_t i = 0; i < place.blockCount; ++i)
+            {
+                const uint32_t block = blocks[i];
+                m_blockWriteSeq[block] = m_writeSeq;
+                markLazyBlock(block);
+                if (place.fills)
+                {
+                    m_blockHash[block] = imageBlockHash(image, i);
+                    m_blockHashSeq[block] = m_writeSeq + 1u;
+                }
+            }
+            m_lazyUpload = true;
+            place.hash = hash;
+            place.seq = m_writeSeq;
+        }
+        ++m_statTransfers;
+        m_transfer = command;
+        m_cpuTransfer = false;
+        m_transferState = {};
+        m_transferState.direction = 3u; // done
+        return true;
+    }
+
+    void Renderer::transferImage(const GSTransferCommand &command, const uint8_t *data, uint32_t sizeBytes, uint64_t dataHash)
+    {
+        if (transferWholeImage(command, data, sizeBytes, dataHash))
+            return;
+        beginTransfer(command);
+        uploadImage(data, sizeBytes, dataHash);
+        // What a target had there is resolved and stale now: the next image
+        // for the place need not come this way.
+        updateTargetPages();
+    }
+
     void Renderer::uploadImage(const uint8_t *data, uint32_t sizeBytes, uint64_t dataHash)
     {
         const Ps2SamplerPhase samplerPhase{"upload"};
@@ -4001,14 +4185,14 @@ void main()
                 m_lastUploads.erase(key);
             else
             {
-                if (uploadFillsBlocks())
+                if (uploadFillsBlocks(m_transfer))
                 {
                     // Known without reading them back.
-                    const uint64_t image = XXH3_64bits_withSeed(&hash, sizeof(hash), (static_cast<uint64_t>(buf.dpsm) << 32) | m_transfer.trxreg.rrw);
+                    const uint64_t image = imageHash(hash, m_transfer);
                     for (size_t i = 0; i < m_uploadBlocks.size(); ++i)
                     {
                         const uint32_t block = m_uploadBlocks[i] & 16383u;
-                        m_blockHash[block] = (image ^ (i * 0x9E3779B97F4A7C15ull)) * 0xD6E8FEB86659FD93ull;
+                        m_blockHash[block] = imageBlockHash(image, i);
                         m_blockHashSeq[block] = m_writeSeq + 1u;
                     }
                 }
@@ -4110,12 +4294,8 @@ void main()
     {
         if (!overlayEnabled())
             return false;
-        for (uint32_t block : m_uploadBlocks)
-        {
-            block &= 16383u;
-            m_lazyBlocks[block >> 6] |= uint64_t{1} << (block & 63u);
-            m_lazyBlockWords[block >> 12] |= uint64_t{1} << ((block >> 6) & 63u);
-        }
+        for (const uint32_t block : m_uploadBlocks)
+            markLazyBlock(block);
         m_lazyUpload = true;
         return true;
     }
@@ -4299,10 +4479,10 @@ void main()
                           m_transfer.trxreg.rrw, m_transfer.trxreg.rrh, out);
     }
 
-    bool Renderer::uploadFillsBlocks() const
+    bool Renderer::uploadFillsBlocks(const GSTransferCommand &transfer)
     {
         uint32_t bw = 0, bh = 0;
-        switch (m_transfer.bitbltbuf.dpsm & 0x3Fu)
+        switch (transfer.bitbltbuf.dpsm & 0x3Fu)
         {
         case PSM_CT32: bw = 8u; bh = 8u; break;
         case PSM_CT16: case PSM_CT16S: bw = 16u; bh = 8u; break;
@@ -4310,8 +4490,8 @@ void main()
         case PSM_T4: bw = 32u; bh = 16u; break;
         default: return false; // some write only part of each word
         }
-        return m_transfer.trxpos.dsax % bw == 0u && m_transfer.trxreg.rrw % bw == 0u && m_transfer.trxpos.dsay % bh == 0u &&
-               m_transfer.trxreg.rrh % bh == 0u;
+        return transfer.trxpos.dsax % bw == 0u && transfer.trxreg.rrw % bw == 0u && transfer.trxpos.dsay % bh == 0u &&
+               transfer.trxreg.rrh % bh == 0u;
     }
 
     bool Renderer::rectBlocks(uint8_t psm, uint32_t bp, uint32_t bufferWidth, uint32_t x0, uint32_t y0, uint32_t w,
@@ -4425,7 +4605,7 @@ void main()
             // it up to date; uploads keep it so from here on.
             readbackVram();
             std::fill(m_pageGeneration.begin(), m_pageGeneration.end(), 0u);
-            m_lastUploads.clear(); // page writes were not tracked while inactive
+            forgetUploads(); // page writes were not tracked while inactive
         }
         if (!m_replThread.joinable())
         {
@@ -6363,7 +6543,7 @@ namespace gsgpu
         const auto tCopied = GeomClock::now();
         double waitChunks = 0.0, tUpload = 0.0, tClut = 0.0;
         std::fill(m_pageCpuStale.begin(), m_pageCpuStale.end(), uint8_t{0});
-        m_lastUploads.clear();
+        forgetUploads();
         m_lastClutValid = false;
         m_transferState = {};
         m_transferState.direction = 3u;
@@ -8826,6 +9006,7 @@ namespace gsgpu
             }
         }
         m_targets.clear();
+        updateTargetPages();
         // m_overlayTarget points into m_targets, so it dangles the moment the
         // targets are destroyed. The interpolation samples it, so a stale
         // pointer there would be a read of freed memory.

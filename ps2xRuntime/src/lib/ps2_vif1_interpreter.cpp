@@ -955,14 +955,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             if (m_vif1PendingPath2ImageQwc != 0u)
             {
                 const uint32_t chunkQw = std::min<uint32_t>(m_vif1PendingPath2ImageQwc, payloadQw);
-                std::vector<uint8_t> imagePacket(16u + static_cast<size_t>(chunkQw) * 16u, 0u);
-                const uint64_t imageTag =
-                    static_cast<uint64_t>(chunkQw & 0x7FFFu) |
-                    ((m_vif1PendingPath2ImageQwc == chunkQw) ? (1ull << 15) : 0ull) |
-                    (static_cast<uint64_t>(kGifFmtImage) << 58);
-                std::memcpy(imagePacket.data(), &imageTag, sizeof(imageTag));
-                std::memcpy(imagePacket.data() + 16u, payload, static_cast<size_t>(chunkQw) * 16u);
-                submitGifPacket(GifPathId::Path2, imagePacket.data(), static_cast<uint32_t>(imagePacket.size()), true, m_vif1PendingPath2DirectHl);
+                submitGifImage(payload, chunkQw * 16u, m_vif1PendingPath2ImageQwc == chunkQw, m_vif1PendingPath2DirectHl);
                 m_vif1PendingPath2ImageQwc -= chunkQw;
                 if (m_vif1PendingPath2ImageQwc == 0u)
                     m_vif1PendingPath2DirectHl = false;

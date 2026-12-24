@@ -1652,6 +1652,41 @@ void GSCpuBackend::CompleteUploadUnchanged()
     m_transferState.totalPixels = 0u;
 }
 
+// Whole images go block by block (256-byte GS blocks): a texture's or palette's
+// pixels one by one walked page, block and column for each, thousands of images
+// a frame while a texture pack is active (the CPU copy textures are hashed from).
+bool GSCpuBackend::WriteWholeImage(const GSTransferCommand &transfer, const uint8_t *data, uint32_t sizeBytes)
+{
+    if (!m_vram)
+        return false;
+    const uint32_t dbp = transfer.bitbltbuf.dbp, dbw = std::max<uint32_t>(transfer.bitbltbuf.dbw, 1u);
+    const uint8_t dpsm = transfer.bitbltbuf.dpsm;
+    const uint32_t x = transfer.trxpos.dsax, y = transfer.trxpos.dsay;
+    const uint32_t w = transfer.trxreg.rrw, h = transfer.trxreg.rrh;
+    uint32_t bits = 0u;
+    switch (dpsm & 0x3Fu)
+    {
+    case GS_PSM_CT32: bits = 32u; break;
+    case GS_PSM_CT16:
+    case GS_PSM_CT16S: bits = 16u; break;
+    case GS_PSM_T8: bits = 8u; break;
+    case GS_PSM_T4: bits = 4u; break;
+    default: return false;
+    }
+    if (sizeBytes < (static_cast<uint64_t>(w) * h * bits + 7u) / 8u)
+        return false;
+    // On 32x16 tile boundaries, as all of VCS's T4 textures are.
+    if (bits == 4u && (x & 31u) == 0u && (y & 15u) == 0u && (w & 31u) == 0u && (h & 15u) == 0u)
+    {
+        GSMem::WriteT4Tiles(m_vram, dbp, dbw, x, y, w, h, data);
+        return true;
+    }
+    // The other formats on block boundaries, then any rectangle with fixed
+    // in-block offsets (small textures, 8x2 palettes, partial blocks).
+    return (bits != 4u && GSMem::WriteBlocks(dpsm, m_vram, dbp, dbw, x, y, w, h, data, w * bits / 8u)) ||
+           GSMem::WriteRect(dpsm, m_vram, dbp, dbw, x, y, w, h, data);
+}
+
 void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -1666,69 +1701,13 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     const uint32_t dsax = m_transfer.trxpos.dsax;
     const uint32_t xEnd = dsax + m_transfer.trxreg.rrw;
     const uint32_t total = m_transferState.totalPixels;
-    const uint32_t rrw = m_transfer.trxreg.rrw;
-    const uint32_t rrh = m_transfer.trxreg.rrh;
     const bool writes = m_uploadWrites;
-    // Whole-image 4-bit (T4) uploads that land on 32x16 tile boundaries - all
-    // of VCS's T4 texture uploads do - are mirrored tile by tile (256-byte GS
-    // blocks) instead of pixel by pixel: ~3x faster, and this is the mirror
-    // path that costs the most while a texture pack is active. The fallback
-    // below handles every other shape, unchanged.
-    if (writes && (dpsm & 0x3Fu) == GS_PSM_T4 && m_transferState.copiedPixels == 0u && sizeBytes >= (total + 1u) / 2u &&
-        (dsax & 31u) == 0u && (m_transfer.trxpos.dsay & 15u) == 0u && (rrw & 31u) == 0u && (rrh & 15u) == 0u)
+    if (writes && m_transferState.copiedPixels == 0u && WriteWholeImage(m_transfer, data, sizeBytes))
     {
-        GSMem::WriteT4Tiles(m_vram, dbp, dbw, dsax, m_transfer.trxpos.dsay, rrw, rrh, data);
         m_transferState.copiedPixels = total;
         m_transferState.direction = 3u;
         m_transferState.totalPixels = 0u;
         return;
-    }
-    // Whole-image CT32/CT16/T8 uploads on block boundaries go block by block
-    // too (LCS mirrors hundreds of MB of CT16 a minute).
-    if (writes && m_transferState.copiedPixels == 0u)
-    {
-        uint32_t bytesPerPixel = 0u;
-        switch (dpsm & 0x3Fu)
-        {
-        case GS_PSM_CT32: bytesPerPixel = 4u; break;
-        case GS_PSM_CT16:
-        case GS_PSM_CT16S: bytesPerPixel = 2u; break;
-        case GS_PSM_T8: bytesPerPixel = 1u; break;
-        default: break;
-        }
-        if (bytesPerPixel != 0u && sizeBytes >= static_cast<uint64_t>(total) * bytesPerPixel &&
-            GSMem::WriteBlocks(dpsm, m_vram, dbp, dbw, dsax, m_transfer.trxpos.dsay, rrw, rrh, data, rrw * bytesPerPixel))
-        {
-            m_transferState.copiedPixels = total;
-            m_transferState.direction = 3u;
-            m_transferState.totalPixels = 0u;
-            return;
-        }
-    }
-    // Any other whole image of those formats or T4 (small textures, 8x2
-    // palettes, partial blocks) goes block by block with fixed in-block
-    // offsets: LCS sends thousands of 16x16 / 8x8 T4 and 8x2 CT32 images a
-    // frame, and the per-pixel path below walked page/block/column for each pixel.
-    if (writes && m_transferState.copiedPixels == 0u)
-    {
-        uint32_t bits = 0u;
-        switch (dpsm & 0x3Fu)
-        {
-        case GS_PSM_CT32: bits = 32u; break;
-        case GS_PSM_CT16:
-        case GS_PSM_CT16S: bits = 16u; break;
-        case GS_PSM_T8: bits = 8u; break;
-        case GS_PSM_T4: bits = 4u; break;
-        default: break;
-        }
-        if (bits != 0u && sizeBytes >= (static_cast<uint64_t>(total) * bits + 7u) / 8u &&
-            GSMem::WriteRect(dpsm, m_vram, dbp, dbw, dsax, m_transfer.trxpos.dsay, rrw, rrh, data))
-        {
-            m_transferState.copiedPixels = total;
-            m_transferState.direction = 3u;
-            m_transferState.totalPixels = 0u;
-            return;
-        }
     }
     // Row-wise: x/y advance incrementally (no divide per pixel) and the
     // format's writer is looked up once - this runs for every texture upload

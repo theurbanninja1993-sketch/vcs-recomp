@@ -5,6 +5,8 @@
 // for identical output.
 //
 // usage: gs_replay <capture.bin> [passes]
+// GS_REPLAY_WARM=1: one GS for all passes, the first not counted: what a frame
+// costs in a running game, whose caches are full (the final hash is another).
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/ps2_memory.h"
@@ -24,6 +26,8 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 // The runtime library references the generated function table; no guest code runs here.
@@ -182,6 +186,30 @@ int main(int argc, char **argv)
             profileThread(CLOCK_THREAD_CPUTIME_ID, static_cast<pid_t>(syscall(SYS_gettid)));
     }
 
+    // The images as the game's VIF1 path sends them (PS2Memory::submitGifImage):
+    // by their data alone, the same in a frame from one place.
+    // GS_REPLAY_COPIED_IMAGES=1: as packets like everything else.
+    std::vector<const uint8_t *> stableImages;
+    if (std::getenv("GS_REPLAY_COPIED_IMAGES") == nullptr)
+    {
+        stableImages.resize(records.size());
+        std::unordered_map<std::string_view, const uint8_t *> sent;
+        for (size_t i = 0; i < records.size(); ++i)
+        {
+            const Record &r = records[i];
+            if (r.type == 3u)
+                sent.clear();
+            uint64_t tag = 0;
+            if (r.type != 1u || r.data.size() <= 16u)
+                continue;
+            std::memcpy(&tag, r.data.data(), sizeof(tag));
+            if (((tag >> 58) & 3u) != 2u || (tag & 0x7FFFu) * 16u != r.data.size() - 16u)
+                continue;
+            const std::string_view bytes(reinterpret_cast<const char *>(r.data.data()) + 16u, r.data.size() - 16u);
+            stableImages[i] = sent.try_emplace(bytes, r.data.data() + 16u).first->second;
+        }
+    }
+
     // CPU time of the two threads a GPU replay runs on: this one (GIF parsing,
     // the frontend) and the render thread.
     extern std::atomic<int> g_ps2GsGpuWorkerClock, g_ps2GsGpuWorkerTid;
@@ -193,16 +221,36 @@ int main(int argc, char **argv)
     };
     double total = 0.0;
     uint64_t hash = 0;
+    const bool warm = std::getenv("GS_REPLAY_WARM") != nullptr && passes > 1;
+    std::vector<uint8_t> vram;
+    std::unique_ptr<GSRegisters> regs;
+    std::unique_ptr<GS> gs;
     for (int pass = 0; pass < passes; ++pass)
     {
-        std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
-        if (!initialVram.empty())
-            std::memcpy(vram.data(), initialVram.data(), std::min(vram.size(), initialVram.size()));
-        GSRegisters regs{};
-        auto gs = std::make_unique<GS>();
-        gs->init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+        if (!gs)
+        {
+            vram.assign(PS2_GS_VRAM_SIZE, 0u);
+            if (!initialVram.empty())
+                std::memcpy(vram.data(), initialVram.data(), std::min(vram.size(), initialVram.size()));
+            regs = std::make_unique<GSRegisters>();
+            gs = std::make_unique<GS>();
+            gs->init(vram.data(), static_cast<uint32_t>(vram.size()), regs.get());
+        }
+        double renderBefore = 0.0; // a new thread each pass, unless warm
+        if (warm && pass == 1)
+        {
+            total = frontendCpu = renderCpu = 0.0;
+            if (profilePath && profiledThread && std::strcmp(profiledThread, "frontend") == 0)
+                g_sampleCount.store(0u);
+        }
+        if (warm && pass != 0)
+        {
+            gs->ReadVram(0u, 0u, 1u, 0u, 0u);
+            renderBefore = cpuSeconds(static_cast<clockid_t>(g_ps2GsGpuWorkerClock.load()));
+        }
 
-        const bool profileRender = profilePath && profiledThread && std::strcmp(profiledThread, "render") == 0;
+        const bool profileRender = profilePath && profiledThread && std::strcmp(profiledThread, "render") == 0 &&
+                                   (!warm || pass == 1);
         if (profileRender)
         {
             gs->ReadVram(0u, 0u, 1u, 0u, 0u); // the thread runs: its id is known
@@ -225,7 +273,10 @@ int main(int argc, char **argv)
             switch (r.type)
             {
             case 1u:
-                gs->processGIFPacket(r.data.data(), static_cast<uint32_t>(r.data.size()));
+                if (!stableImages.empty() && stableImages[replayed - 1u] != nullptr)
+                    gs->processStableImage(stableImages[replayed - 1u], static_cast<uint32_t>(r.data.size()) - 16u);
+                else
+                    gs->processGIFPacket(r.data.data(), static_cast<uint32_t>(r.data.size()));
                 g_framePacketBytes += r.data.size();
                 ++g_framePackets;
                 break;
@@ -249,7 +300,9 @@ int main(int argc, char **argv)
                     gs->reset();
                 ++presentIndex;
                 if (r.data.size() == sizeof(GSRegisters))
-                    std::memcpy(static_cast<void *>(&regs), r.data.data(), sizeof(GSRegisters));
+                    std::memcpy(static_cast<void *>(regs.get()), r.data.data(), sizeof(GSRegisters));
+                if (!stableImages.empty())
+                    gs->endStableImages();
                 gs->latchHostPresentationFrame();
                 g_ps2PresentedFrameCounter.fetch_add(1, std::memory_order_relaxed);
                 // GS_REPLAY_FRAMES=<dir>: save every presented frame as raw RGBA
@@ -280,9 +333,10 @@ int main(int argc, char **argv)
         if (const int clock = g_ps2GsGpuWorkerClock.load(); clock != 0)
         {
             gs->ReadVram(0u, 0u, 1u, 0u, 0u); // the render thread has caught up
-            renderCpu += cpuSeconds(static_cast<clockid_t>(clock)); // a new thread each pass
+            renderCpu += cpuSeconds(static_cast<clockid_t>(clock)) - renderBefore;
         }
-        gs.reset(); // workers finish every queued command before exiting
+        if (!warm || pass == passes - 1)
+            gs.reset(); // workers finish every queued command before exiting
         total += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         hash = fnv1a(vram.data(), vram.size());
         if (const char *dump = std::getenv("GS_REPLAY_DUMP"))
@@ -320,6 +374,7 @@ int main(int argc, char **argv)
                         static_cast<unsigned long long>(g_gsGpuMemBarriers.load()));
         }
     }
+    const int counted = warm ? passes - 1 : passes;
     if (profilePath)
     {
         itimerval off{};
@@ -351,11 +406,11 @@ int main(int argc, char **argv)
             std::fclose(f);
         }
     }
-    std::printf("time=%.3fs per pass=%.3fs (%.2f ms/present)\n", total, total / passes,
-                presents ? 1000.0 * total / passes / static_cast<double>(presents) : 0.0);
+    std::printf("time=%.3fs per pass=%.3fs (%.2f ms/present)\n", total, total / counted,
+                presents ? 1000.0 * total / counted / static_cast<double>(presents) : 0.0);
     if (presents)
         std::printf("cpu per present: frontend %.2f ms, render thread %.2f ms\n",
-                    1000.0 * frontendCpu / passes / static_cast<double>(presents),
-                    1000.0 * renderCpu / passes / static_cast<double>(presents));
+                    1000.0 * frontendCpu / counted / static_cast<double>(presents),
+                    1000.0 * renderCpu / counted / static_cast<double>(presents));
     return 0;
 }

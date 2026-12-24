@@ -3,6 +3,7 @@
 #include "ps2_runtime.h"
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
+#include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_memory.h"
@@ -12,10 +13,13 @@
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -87,6 +91,41 @@ namespace
         appendU64(dst, value);
         appendU64(dst, reg);
     }
+
+    // Keeps what the frontend hands over; nothing is drawn.
+    class RecordingBackend final : public GSRasterBackend
+    {
+    public:
+        struct Drawn
+        {
+            GSPrimitiveBatch batch;
+            bool stateChanged;
+        };
+        explicit RecordingBackend(std::vector<Drawn> &drawn) : m_drawn(drawn) {}
+        void Initialize(uint8_t *, uint32_t) override {}
+        void Reset() override {}
+        void Submit(const GSPrimitiveBatch &batch) override { SubmitDraw(batch, true); }
+        void SubmitDraw(const GSPrimitiveBatch &batch, bool stateChanged) override
+        {
+            m_drawn.push_back(Drawn{batch, stateChanged});
+        }
+        void LoadClut(const GSTex0Reg &, const GSTexClutReg &) override {}
+        void BeginTransfer(const GSTransferCommand &) override {}
+        void UploadImage(const uint8_t *, uint32_t) override {}
+        void Flush() override {}
+        void TextureFlush() override {}
+        void Sync(GSSyncReason) override {}
+        PresentationFrame Present(const GSPresentationRequest &) override { return {}; }
+        bool ClearFramebuffer(const GSContext &, uint32_t) override { return false; }
+        uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { return 0u; }
+        uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { return 0u; }
+        void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
+        void SnapshotVram(std::vector<uint8_t> &out) const override { out.clear(); }
+        GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
+
+    private:
+        std::vector<Drawn> &m_drawn;
+    };
 
     template <typename Predicate>
     bool waitUntil(Predicate pred, std::chrono::milliseconds timeout)
@@ -4633,6 +4672,174 @@ void register_ps2_gs_tests()
             }
             t.IsTrue(pattern2Ok,
                      "second T4HL transfer to a different DBP should be byte-correct, proving the discarded excess bytes from the first transfer did not leak into subsequent transfer state");
+        });
+
+        tc.Run("GS triangle strips staged in one go match the ones kicked vertex by vertex", [](TestCase &t)
+        {
+            // The debug history keeps a GS on the path that queues each vertex.
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            std::vector<RecordingBackend::Drawn> quick, plain;
+            GS quickGs, plainGs;
+            quickGs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+            plainGs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+            quickGs.setRasterBackend(std::make_unique<RecordingBackend>(quick));
+            plainGs.setRasterBackend(std::make_unique<RecordingBackend>(plain));
+            quickGs.setDebugHistoryPaused(true);
+            plainGs.setDebugHistoryPaused(false);
+
+            std::mt19937 random(20261224u);
+            const auto upTo = [&](uint32_t n) { return static_cast<uint32_t>(random() % (n + 1u)); };
+            const auto send = [&](const std::vector<uint8_t> &packet)
+            {
+                quickGs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+                plainGs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+            };
+            const auto appendFloats = [](std::vector<uint8_t> &packet, float a, float b, float c)
+            {
+                const float values[4] = {a, b, c, 7.0f};
+                const size_t at = packet.size();
+                packet.resize(at + 16u);
+                std::memcpy(packet.data() + at, values, 16u);
+            };
+            for (uint32_t round = 0; round < 200u; ++round)
+            {
+                std::vector<uint8_t> packet;
+                // Now and then a new state, or a single vertex by A+D (which
+                // takes colour, ST and Q from the vertex before it).
+                if (upTo(3u) == 0u)
+                {
+                    appendU64(packet, makeGifTag(2u, GIF_FMT_PACKED, 1u, false));
+                    appendU64(packet, 0x0Eull);
+                    appendGifAd(packet, random() & 0xFFull, GS_REG_ALPHA_1);
+                    appendGifAd(packet, (static_cast<uint64_t>(random()) << 32) | random(), GS_REG_XYZF2);
+                }
+                // A strip of any length (the staging holds 384 vertices), with a
+                // new PRIM or carrying on; mostly strips, sometimes a list.
+                const uint32_t nloop = 1u + (upTo(9u) == 0u ? 300u + upTo(900u) : upTo(40u));
+                uint64_t tag = makeGifTag(static_cast<uint16_t>(nloop), GIF_FMT_PACKED, 3u, true);
+                if (upTo(2u) != 0u || round == 0u)
+                    tag |= (1ull << 46) | (static_cast<uint64_t>((upTo(7u) == 0u ? 3u : 4u) | 0x18u) << 47);
+                appendU64(packet, tag);
+                appendU64(packet, 0x412ull); // ST, RGBAQ, XYZF2
+                const uint32_t skipped = upTo(4u); // in 4 vertices: none to all
+                for (uint32_t i = 0; i < nloop; ++i)
+                {
+                    const float q = upTo(5u) == 0u ? (upTo(1u) ? 0.0f : -0.0f) : static_cast<float>(upTo(1000u)) / 64.0f;
+                    appendFloats(packet, static_cast<float>(upTo(4096u)) / 256.0f - 8.0f, static_cast<float>(upTo(4096u)) / 256.0f, q);
+                    for (uint32_t c = 0; c < 4u; ++c) // each byte's word has bits above it
+                    {
+                        const uint32_t word = random();
+                        const size_t at = packet.size();
+                        packet.resize(at + 4u);
+                        std::memcpy(packet.data() + at, &word, 4u);
+                    }
+                    appendU64(packet, (static_cast<uint64_t>(random()) << 32) | random());
+                    const uint64_t adc = upTo(3u) < skipped ? 1ull << 47 : 0ull;
+                    appendU64(packet, (((static_cast<uint64_t>(random()) << 32) | random()) & ~(1ull << 47)) | adc);
+                }
+                send(packet);
+            }
+            t.Equals(quick.size(), plain.size(), "the same number of triangles");
+            t.IsTrue(plain.size() > 5000u, "sanity: there were triangles to compare");
+            size_t different = 0;
+            for (size_t i = 0; i < std::min(quick.size(), plain.size()); ++i)
+            {
+                const GSPrimitiveBatch &a = quick[i].batch, &b = plain[i].batch;
+                bool same = a.vertexCount == b.vertexCount && a.state == b.state && quick[i].stateChanged == plain[i].stateChanged;
+                for (uint32_t v = 0; same && v < a.vertexCount; ++v)
+                {
+                    const GSVertex &p = a.vertices[v], &q = b.vertices[v];
+                    same = p.x == q.x && p.y == q.y && p.z == q.z && p.r == q.r && p.g == q.g && p.b == q.b && p.a == q.a &&
+                           p.q == q.q && p.s == q.s && p.t == q.t && p.u == q.u && p.v == q.v && p.fog == q.fog;
+                }
+                different += same ? 0u : 1u;
+            }
+            t.Equals(different, static_cast<size_t>(0), "every triangle's state and corners are the same");
+        });
+
+        tc.Run("GS whole images written at once match images uploaded in pieces", [](TestCase &t)
+        {
+            std::mt19937 random(1224u);
+            const auto upTo = [&](uint32_t n) { return static_cast<uint32_t>(random() % (n + 1u)); };
+            std::vector<uint8_t> atOnce(PS2_GS_VRAM_SIZE), pieces(PS2_GS_VRAM_SIZE);
+            for (uint8_t &byte : atOnce)
+                byte = static_cast<uint8_t>(random());
+            pieces = atOnce;
+            GSCpuBackend first, second;
+            first.Initialize(atOnce.data(), static_cast<uint32_t>(atOnce.size()));
+            second.Initialize(pieces.data(), static_cast<uint32_t>(pieces.size()));
+            constexpr uint8_t kFormats[] = {GS_PSM_CT32, GS_PSM_CT16, GS_PSM_CT16S, GS_PSM_T8, GS_PSM_T4};
+            constexpr uint32_t kBits[] = {32u, 16u, 16u, 8u, 4u};
+            uint32_t written = 0, different = 0;
+            for (uint32_t round = 0; round < 600u; ++round)
+            {
+                const uint32_t format = upTo(4u);
+                GSTransferCommand command{};
+                command.bitbltbuf.dbp = upTo(8191u);
+                command.bitbltbuf.dbw = static_cast<uint8_t>(1u + upTo(9u));
+                command.bitbltbuf.dpsm = kFormats[format];
+                // Textures (whole blocks), palettes and mip levels (anything).
+                const bool aligned = upTo(1u) != 0u;
+                command.trxpos.dsax = static_cast<uint16_t>(aligned ? upTo(3u) * 32u : upTo(40u) * 2u);
+                command.trxpos.dsay = static_cast<uint16_t>(aligned ? upTo(3u) * 16u : upTo(40u));
+                command.trxreg.rrw = static_cast<uint16_t>(aligned ? (1u + upTo(3u)) * 32u : (1u + upTo(20u)) * 2u);
+                command.trxreg.rrh = static_cast<uint16_t>(aligned ? (1u + upTo(3u)) * 16u : 1u + upTo(20u));
+                command.direction = 0u;
+                const uint32_t bytes = (static_cast<uint32_t>(command.trxreg.rrw) * command.trxreg.rrh * kBits[format] + 7u) / 8u;
+                std::vector<uint8_t> image(bytes);
+                for (uint8_t &byte : image)
+                    byte = static_cast<uint8_t>(random());
+                if (bytes < 8u || !first.WriteWholeImage(command, image.data(), bytes))
+                    continue;
+                ++written;
+                const uint32_t head = 4u * (1u + upTo(bytes / 4u - 2u)); // whole pixels
+                second.BeginTransfer(command);
+                second.UploadImage(image.data(), head);
+                second.UploadImage(image.data() + head, bytes - head);
+                if (atOnce != pieces)
+                {
+                    ++different;
+                    pieces = atOnce;
+                }
+            }
+            t.IsTrue(written > 300u, "sanity: most of these shapes are written at once");
+            t.Equals(different, 0u, "both leave the same local memory");
+        });
+
+        tc.Run("GS images sent apart from their setup, by reference, reach local memory", [](TestCase &t)
+        {
+            // How LCS sends textures: four registers and an IMAGE tag, then the
+            // data in a packet of its own.
+            std::mt19937 random(7u);
+            std::vector<uint8_t> joinedVram(PS2_GS_VRAM_SIZE, 0u), apartVram(PS2_GS_VRAM_SIZE, 0u);
+            GS joined, apart;
+            joined.init(joinedVram.data(), static_cast<uint32_t>(joinedVram.size()), nullptr);
+            apart.init(apartVram.data(), static_cast<uint32_t>(apartVram.size()), nullptr);
+            std::vector<uint8_t> image(64u * 32u);
+            for (uint32_t round = 0; round < 40u; ++round)
+            {
+                if (round % 3u != 2u) // every third: the same image again
+                    for (uint8_t &byte : image)
+                        byte = static_cast<uint8_t>(random());
+                std::vector<uint8_t> packet;
+                appendU64(packet, makeGifTag(4u, GIF_FMT_PACKED, 1u, false));
+                appendU64(packet, 0x0Eull);
+                appendGifAd(packet, (static_cast<uint64_t>(random() % 4096u) << 32) | (1ull << 48) | (static_cast<uint64_t>(GS_PSM_T8) << 56),
+                            GS_REG_BITBLTBUF);
+                appendGifAd(packet, 0ull, GS_REG_TRXPOS);
+                appendGifAd(packet, 64ull | (32ull << 32), GS_REG_TRXREG);
+                appendGifAd(packet, 0ull, GS_REG_TRXDIR);
+                appendU64(packet, makeGifTag(static_cast<uint16_t>(image.size() / 16u), GIF_FMT_IMAGE, 0u, true));
+                appendU64(packet, 0ull);
+                apart.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+                apart.processStableImage(image.data(), static_cast<uint32_t>(image.size()));
+                apart.endStableImages();
+                packet.insert(packet.end(), image.begin(), image.end());
+                joined.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+            }
+            t.IsTrue(joinedVram == apartVram, "the same local memory as with both in one packet");
+            t.IsTrue(std::any_of(apartVram.begin(), apartVram.end(), [](uint8_t byte) { return byte != 0u; }),
+                     "sanity: the images were written");
         });
     });
 }

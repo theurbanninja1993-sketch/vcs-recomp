@@ -62,6 +62,10 @@ public:
 
     virtual void BeginTransfer(const GSTransferCommand &command) = 0;
     virtual void UploadImage(const uint8_t *data, uint32_t sizeBytes) = 0;
+    // UploadImage of bytes that stay where they are, unchanged, until
+    // EndStableImages: the same pointer and size again are the same image.
+    virtual void UploadStableImage(const uint8_t *data, uint32_t sizeBytes) { UploadImage(data, sizeBytes); }
+    virtual void EndStableImages() {}
 
     virtual void Flush() = 0;
     virtual void TextureFlush() = 0;

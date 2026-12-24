@@ -19,6 +19,9 @@ public:
     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
+    // A whole image into local memory, outside the transfer registers' state.
+    // False (nothing written): a format or shape only UploadImage handles.
+    bool WriteWholeImage(const GSTransferCommand &transfer, const uint8_t *data, uint32_t sizeBytes);
 
     void Flush() override;
     void TextureFlush() override;

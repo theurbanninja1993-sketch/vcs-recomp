@@ -335,6 +335,13 @@ public:
     using GifPacketCallback = std::function<void(const uint8_t *, uint32_t)>;
     void setGifPacketCallback(GifPacketCallback cb) { m_gifPacketCallback = std::move(cb); }
     void setGifArbiter(GifArbiter *arbiter) { m_gifArbiter = arbiter; }
+    // PATH2 image data that stays where it is until `end` (GS::processStableImage).
+    // Without these it goes as packets like everything else.
+    void setStableImageCallbacks(GifPacketCallback image, std::function<void()> end)
+    {
+        m_stableImageCallback = std::move(image);
+        m_stableImagesEndCallback = std::move(end);
+    }
 
     using Vu1MscalCallback = std::function<void(uint32_t startPC, uint32_t top, uint32_t itop)>;
     void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }
@@ -355,6 +362,8 @@ public:
     void flushMaskedPath3Packets(bool drainImmediately = true);
 
     void submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately = true, bool path2DirectHl = false);
+    // The data of a PATH2 image whose tag came before it, as a packet of its own.
+    void submitGifImage(const uint8_t *data, uint32_t sizeBytes, bool last, bool path2DirectHl);
     void processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount);
     void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
     bool tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr);
@@ -518,6 +527,7 @@ public:
         enum class Kind : uint8_t
         {
             Packet,
+            Image,  // submitGifImage
             Bundle, // a Vif1Parallel task's packets
             FlushMaskedPath3,
             BatchEnd
@@ -526,8 +536,12 @@ public:
         GifPathId path = GifPathId::Path1;
         bool drain = true;
         bool path2DirectHl = false;
+        bool last = false;              // Kind::Image: its end
         std::vector<uint8_t> data;
+        const uint8_t *image = nullptr; // Kind::Image: in the batch's chain buffers
+        uint32_t imageBytes = 0;
         std::unique_ptr<Vif1PacketBundle> bundle; // Kind::Bundle
+        std::vector<Ps2ChainBytes> chains; // Kind::BatchEnd: the batch's, not needed any more
         uint64_t streamPos = ~0ull; // see t_streamPos (ps2_memory.cpp)
     };
     void gsFrontendLoop();
@@ -535,6 +549,17 @@ public:
     void publishGsWork(bool urgent);
     bool deferGsWork() const;
     void submitGifPacketNow(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately, bool path2DirectHl);
+    void submitGifImageNow(const uint8_t *data, uint32_t sizeBytes, bool last, bool path2DirectHl);
+    // The stretch of a batch's chain buffer being unpacked (VU1 worker, lanes):
+    // it stays until the GS has processed the batch.
+    const uint8_t *m_vif1StableBegin = nullptr, *m_vif1StableEnd = nullptr;
+    void setVif1Stable(const uint8_t *data, uint32_t sizeBytes)
+    {
+        m_vif1StableBegin = data;
+        m_vif1StableEnd = data + sizeBytes;
+    }
+    GifPacketCallback m_stableImageCallback;
+    std::function<void()> m_stableImagesEndCallback;
     bool m_asyncGs = false;
     std::thread m_gsThread;
     std::mutex m_gsQueueMutex;
@@ -571,6 +596,7 @@ public:
     // to what the pool keeps). Only VIF1 chains come back to the pool (the
     // worker returns them), so only they should take from it.
     Ps2ChainBytes takeVif1ChainBuffer(size_t sizeHint = 0u, bool fromPool = true);
+    void returnVif1ChainBuffer(Ps2ChainBytes &&buffer); // m_vif1QueueMutex held
     bool m_vif1WorkerActive = false; // guarded by m_vif1QueueMutex
     bool m_vif1Stop = false;          // guarded by m_vif1QueueMutex
     std::atomic<uint32_t> m_vif1Finished{0};

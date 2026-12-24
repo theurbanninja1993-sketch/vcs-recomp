@@ -1262,6 +1262,8 @@ bool PS2Runtime::syncCoreSubsystems()
     m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                     { m_gs.processGIFPacket(data, size); });
     m_memory.setGifArbiter(&m_gifArbiter);
+    m_memory.setStableImageCallbacks([this](const uint8_t *data, uint32_t size) { m_gs.processStableImage(data, size); },
+                                     [this]() { m_gs.endStableImages(); });
     auto asyncVif1EeContext = [this]() -> R5900Context *
     {
         if (PS2Memory::onAsyncVif1Worker())

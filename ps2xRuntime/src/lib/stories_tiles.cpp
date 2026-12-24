@@ -176,7 +176,7 @@ namespace ps2_game_overrides::detail
                 const char *value = std::getenv("PS2X_TILE_AHEAD");
                 return value ? std::clamp(std::atoi(value), 0, 6) : -1;
             }();
-            return env >= 0 ? env : 0;
+            return env >= 0 ? env : ps2HostSettings().highFidelity ? 2 : 0;
         }
 
         // Frames of the fade between two hexagons: the game's own is 15, half a

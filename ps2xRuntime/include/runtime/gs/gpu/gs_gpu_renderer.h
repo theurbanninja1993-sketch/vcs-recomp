@@ -133,6 +133,8 @@ namespace gsgpu
         void beginTransfer(const GSTransferCommand &command);
         // hash: XXH3 of the data if the caller has it, else 0.
         void uploadImage(const uint8_t *data, uint32_t sizeBytes, uint64_t hash = 0u);
+        // beginTransfer and uploadImage of the image's first piece in one.
+        void transferImage(const GSTransferCommand &command, const uint8_t *data, uint32_t sizeBytes, uint64_t dataHash);
         void textureFlush();
 
         // Brings CPU local memory up to date with the GPU.
@@ -1064,6 +1066,34 @@ namespace gsgpu
             uint64_t hash = 0, seq = 0;
         };
         std::unordered_map<UploadKey, UploadRecord, UploadKeyHash> m_lastUploads;
+        // The same for the usual case (transferWholeImage), with what follows from
+        // the destination alone worked out once: LCS sends 20,000 images a frame
+        // to a few hundred places. Open addressing, by the transfer's registers.
+        struct UploadPlace
+        {
+            uint64_t where = ~0ull; // dbp, dbw, dpsm, dsax, dsay; ~0: a free slot
+            uint32_t size = 0;      // rrw, rrh
+            uint32_t bytes = 0;     // of the image; 0: not for transferWholeImage
+            uint32_t firstBlock = 0, blockCount = 0; // in m_placeBlocks
+            uint16_t firstPage = 0, lastPage = 0;    // of the buffer, as bufferRange gives it
+            bool fills = false;                      // uploadFillsBlocks
+            uint64_t hash = 0, seq = 0;              // the last image, as in UploadRecord
+        };
+        static constexpr uint32_t kUploadPlaces = 8192u;
+        std::vector<UploadPlace> m_uploadPlaces;
+        uint32_t m_uploadPlaceCount = 0;
+        std::vector<uint32_t> m_placeBlocks;
+        UploadPlace &uploadPlace(const GSTransferCommand &command);
+        void forgetUploads(); // m_lastUploads and the places' images
+        bool transferWholeImage(const GSTransferCommand &command, const uint8_t *data, uint32_t sizeBytes, uint64_t hash);
+        // Pages where a write matters to some render target: it has drawn rows
+        // there, or mirrors them and they are not marked stale yet. Set as soon as
+        // that becomes so (touchTargetPages), cleared by updateTargetPages. A
+        // target drawn once stays for good: LCS has one of 1 MB where it streams
+        // its textures, stale from the first upload on.
+        uint8_t m_targetPages[512] = {};
+        void touchTargetPages(uint32_t beginByte, uint32_t endByte);
+        void updateTargetPages();
         // Write sequence of each 256-byte block (markPagesWritten). Blocks, not
         // pages: many small textures share a page, and each would otherwise
         // count as a write to all the others.
@@ -1072,7 +1102,7 @@ namespace gsgpu
         std::vector<uint32_t> m_uploadBlocks; // the current image's blocks (uploadBlocks)
         // The current image fills every byte of its blocks: what is in them then
         // follows from the image's hash and each block's place in it.
-        bool uploadFillsBlocks() const;
+        static bool uploadFillsBlocks(const GSTransferCommand &transfer);
         // The blocks of a texture, by where and what it is (decodedTexture).
         std::unordered_map<uint64_t, std::vector<uint32_t>> m_textureBlocks;
         // The blocks the current host->local image covers; false for a format
@@ -1168,6 +1198,12 @@ namespace gsgpu
         std::vector<uint32_t> m_lazyList;
         void listLazyBlocks(); // into m_lazyList, and forgets them
         bool lazyUpload();     // m_uploadBlocks
+        void markLazyBlock(uint32_t block)
+        {
+            block &= 16383u;
+            m_lazyBlocks[block >> 6] |= uint64_t{1} << (block & 63u);
+            m_lazyBlockWords[block >> 12] |= uint64_t{1} << ((block >> 6) & 63u);
+        }
         void lazyUploadNeeded();
         bool overlayUpload(const std::vector<uint32_t> &blocks); // (already in the CPU copy) into the overlay
         void syncOverlayHome();
