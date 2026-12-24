@@ -19,7 +19,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libgl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev pkg-config libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev
+          sudo apt-get install -y ninja-build libgl-dev libegl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev pkg-config libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev
 
       - name: Configure
         run: |
@@ -32,49 +32,68 @@ jobs:
           fi
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-msse4.1 -DCMAKE_CXX_FLAGS=-msse4.1
 
+      # -k 0: list every error of a run, not only the first one.
       - name: Build
-        run: cmake --build build --config Release
+        run: cmake --build build -- -k 0
 
       - name: Tests
         run: ./build/ps2xTest/ps2x_tests
 
-  windows-msvc:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            arch: x64
-            target_arch: x86_64
-    
-    name: windows-msvc-${{ matrix.target_arch }}
-    runs-on: ${{ matrix.os }}
+      - name: GS cache tests
+        run: ctest --test-dir build/ps2xTest --output-on-failure
+
+  # The Windows program is built the way releases are: on Linux, with llvm-mingw.
+  # MSVC is not supported. The tests then run on Windows itself.
+  windows-build:
+    name: windows-llvm-mingw
+    runs-on: ubuntu-latest
+    env:
+      LLVM_MINGW: llvm-mingw-20241217-ucrt-ubuntu-20.04-x86_64
+      LLVM_MINGW_SHA256: cfe4aac3d245a77d8cd0c41bdcd7971b1002c771d3bba2ac39702733b0fb0c12
     steps:
       - uses: actions/checkout@v6
-        with:
-          submodules: recursive
-      
-      - uses: lukka/get-cmake@latest
 
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: ${{ matrix.arch }}
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          curl -fsSL -o /tmp/llvm-mingw.tar.xz "https://github.com/mstorsjo/llvm-mingw/releases/download/20241217/$LLVM_MINGW.tar.xz"
+          echo "$LLVM_MINGW_SHA256  /tmp/llvm-mingw.tar.xz" | sha256sum -c
+          tar -xf /tmp/llvm-mingw.tar.xz -C "$RUNNER_TEMP"
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/llvm-mingw-x86_64.cmake \
+            -DLLVM_MINGW_ROOT="$RUNNER_TEMP/$LLVM_MINGW"
 
       - name: Build
-        shell: cmd
-        run: |
-          cmake -B build
-          cmake --build build --config Release
+        run: cmake --build build -- -k 0
 
-      - name: Tests
-        shell: cmd
-        run: |
-          .\build\ps2xTest\Release\ps2x_tests.exe
       - name: Upload artifact
         uses: actions/upload-artifact@v6
         with:
           name: PS2Recomp - Windows
+          if-no-files-found: error
           path: |
-            build/ps2xAnalyzer/Release/*.exe
-            build/ps2xRecomp/Release/*.exe
-            build/ps2xTest/Release/*.exe
+            build/ps2xAnalyzer/*.exe
+            build/ps2xRecomp/*.exe
+            build/ps2xTest/*.exe
+            build/ps2xTest/*.dll
+
+  windows-tests:
+    name: windows-tests
+    needs: windows-build
+    runs-on: windows-latest
+    steps:
+      # The tests also read some source files.
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: PS2Recomp - Windows
+          path: build
+
+      - name: Tests
+        shell: cmd
+        run: .\build\ps2xTest\ps2x_tests.exe

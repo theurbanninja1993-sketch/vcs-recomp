@@ -8,32 +8,31 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(FetchContent)
 
+# Fixed versions: the newest ones break the build whenever they rename something.
+# imgui is the version ps2xRuntime uses.
 FetchContent_Declare(
     imgui
     GIT_REPOSITORY https://github.com/ocornut/imgui.git
-    GIT_TAG        docking
+    GIT_TAG        v1.92.7-docking
     GIT_SHALLOW    TRUE
 )
 
 FetchContent_Declare(
     imgui_colortextedit
     GIT_REPOSITORY https://github.com/BalazsJako/ImGuiColorTextEdit.git
-    GIT_TAG        master
-    GIT_SHALLOW    TRUE
+    GIT_TAG        ca2f9f1462e3b60e56351bc466acda448c5ea50d
 )
 
 FetchContent_Declare(
     imgui_club
     GIT_REPOSITORY https://github.com/ocornut/imgui_club.git
-    GIT_TAG        main
-    GIT_SHALLOW    TRUE
+    GIT_TAG        b083116866e05e0d4bccb2c7f28d94a76ee4965e
 )
 
 FetchContent_Declare(
     imgui_file_dialog
     GIT_REPOSITORY https://github.com/aiekick/ImGuiFileDialog.git
-    GIT_TAG        master
-    GIT_SHALLOW    TRUE
+    GIT_TAG        ee77f190861193a995435c388682f1512f6fd29a # v0.6.8
 )
 
 set(SDL_TEST OFF CACHE BOOL "" FORCE)

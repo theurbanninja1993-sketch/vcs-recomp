@@ -12,6 +12,7 @@ option(PS2_GS_CACHE_BUILD_MEMORY_TESTS "Build tests for the new shared cached-re
 
 find_package(Threads REQUIRED)
 add_library(ps2_gs_cache_backend_under_test STATIC
+    default_backend.cpp
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_cpu_backend.cpp"
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_frontend.cpp"
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/ps2_gs_memory.cpp"
@@ -57,3 +58,14 @@ if(PS2_GS_CACHE_BUILD_MEMORY_TESTS)
         ct32 ct24 ct16 ct16s t8 t4 t8h t4hl t4hh z32 z24 z16 z16s
         alias_lanes physical_tag_aliases)
 endif()
+
+# The runtime reads textures straight from GS memory (gs_texture_page_cache.h).
+# These tests are about the PS2's texture page buffer, which this switch restores.
+set(PS2_GS_PAGE_BUFFER_TESTS
+    gs_cache.texture.flush_visibility gs_cache.texture.upload_visibility
+    gs_cache.texture.local_copy_visibility gs_cache.texture.raster_visibility
+    gs_cache.clut.clut_uses_page_cache)
+if(PS2_GS_CACHE_BUILD_MEMORY_TESTS)
+    list(APPEND PS2_GS_PAGE_BUFFER_TESTS gs_cache.memory.alias_lanes gs_cache.memory.physical_tag_aliases)
+endif()
+set_tests_properties(${PS2_GS_PAGE_BUFFER_TESTS} PROPERTIES ENVIRONMENT "PS2X_GS_TEXCACHE=1")

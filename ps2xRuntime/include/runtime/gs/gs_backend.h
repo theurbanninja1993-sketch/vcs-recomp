@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_types.h"
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 class GSRasterBackend
@@ -132,3 +133,6 @@ public:
     // their transfer bookkeeping still advances.
     virtual void SetUploadWrites(bool enabled) { (void)enabled; }
 };
+
+// The renderer picked in the settings or by PS2X_GS_* (gs_default_backend.cpp).
+std::unique_ptr<GSRasterBackend> gsMakeDefaultBackend();
