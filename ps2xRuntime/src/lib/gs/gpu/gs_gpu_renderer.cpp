@@ -2132,6 +2132,7 @@ void main()
         GLuint textureSource = 0;
         GLuint replacement = 0;
         GLuint decoded = 0;
+        bool readsVram = false; // the draw shader reads the texture from local memory
         m_textureSourceTarget = nullptr;
         m_textureSourceWidth = m_textureSourceHeight = 0;
         if (state.prim.tme)
@@ -2195,6 +2196,9 @@ void main()
                 m_syncReason = "texture";
                 resolveRange(begin, end);
                 decoded = decodedTexture(state, begin, end);
+                readsVram = decoded == 0;
+                if (readsVram)
+                    lazyUploadNeeded();
             }
         }
 
@@ -2358,7 +2362,8 @@ void main()
             gl.glBindTextureUnit(5, decoded);
         }
         params.clut[0] = static_cast<int32_t>(m_currentClutSlot * 512u);
-        overlayParams(params);
+        if (readsVram)
+            overlayParams(params);
         setDrawParams(params);
         if (replacement != 0)
         {
@@ -2430,7 +2435,7 @@ void main()
         // No barrier after: the mask is only ever sampled by later draws, which
         // GL orders after this render without one. (It used to issue
         // glMemoryBarrier here for every overlay draw.)
-        gl.glDrawArrays(GL_TRIANGLES, m_firstVertex, static_cast<GLsizei>(m_vertices.size()));
+        drawBatch(0, static_cast<GLsizei>(m_indices.empty() ? m_vertices.size() : m_indices.size()));
     }
 
     // A screen-space pass that reads one target and writes another is a copy of
@@ -2455,27 +2460,35 @@ void main()
         setBlend(false);
         setDepthTest(false);
         setColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        gl.glDrawArrays(GL_TRIANGLES, m_firstVertex, static_cast<GLsizei>(m_vertices.size()));
+        drawBatch(0, static_cast<GLsizei>(m_indices.empty() ? m_vertices.size() : m_indices.size()));
     }
 
-    void Renderer::drawAlphaBatch(GLint first, const VertexList &vertices)
+    void Renderer::drawAlphaBatch(GLint first, const VertexList &vertices, const std::vector<uint16_t> &indices)
     {
         auto &gl = m_context.gl;
         const uint64_t test = m_keyState.context.test;
         const unsigned comparison = (test >> 1) & 7u;
-        const GLsizei count = static_cast<GLsizei>(vertices.size());
+        const GLsizei count = static_cast<GLsizei>(indices.empty() ? vertices.size() : indices.size());
+        const GLint batchFirst = m_firstVertex; // the shadow batch is somewhere else
+        m_firstVertex = first;
+        struct Restore
+        {
+            GLint &to;
+            GLint value;
+            ~Restore() { to = value; }
+        } restore{m_firstVertex, batchFirst};
         if (!g_gsFixTreeTransparency.load(std::memory_order_relaxed) ||
             (test & 1u) == 0u || ((test >> 12) & 3u) != 1u || comparison == 1u ||
             !m_glState.depthTest || m_glState.depthMask != GL_TRUE)
         {
-            gl.glDrawArrays(GL_TRIANGLES, first, count);
+            drawBatch(0, count);
             return;
         }
 
         if (comparison == 0u) // Every fragment fails.
         {
             setDepthMask(GL_FALSE);
-            gl.glDrawArrays(GL_TRIANGLES, first, count);
+            drawBatch(0, count);
             setDepthMask(GL_TRUE);
             return;
         }
@@ -2495,10 +2508,10 @@ void main()
         if (foliageState && !orderedAlphaFail)
         {
             gl.glProgramUniform1i(m_draw.id, alphaPass, 1);
-            gl.glDrawArrays(GL_TRIANGLES, first, count);
+            drawBatch(0, count);
             setDepthMask(GL_FALSE);
             gl.glProgramUniform1i(m_draw.id, alphaPass, 2);
-            gl.glDrawArrays(GL_TRIANGLES, first, count);
+            drawBatch(0, count);
             gl.glProgramUniform1i(m_draw.id, alphaPass, 0);
             setDepthMask(GL_TRUE);
             return;
@@ -2512,7 +2525,9 @@ void main()
         };
         const auto boundsAt = [&](GLsizei i)
         {
-            const Vertex &a = vertices[i], &b = vertices[i + 1], &c = vertices[i + 2];
+            const auto corner = [&](GLsizei n) -> const Vertex &
+            { return vertices[indices.empty() ? static_cast<size_t>(n) : indices[static_cast<size_t>(n)]]; };
+            const Vertex &a = corner(i), &b = corner(i + 1), &c = corner(i + 2);
             return Bounds{std::min({a.x, b.x, c.x}), std::max({a.x, b.x, c.x}),
                           std::min({a.y, b.y, c.y}), std::max({a.y, b.y, c.y})};
         };
@@ -2531,10 +2546,10 @@ void main()
             }
             setDepthMask(GL_TRUE);
             gl.glProgramUniform1i(m_draw.id, alphaPass, 1);
-            gl.glDrawArrays(GL_TRIANGLES, first + begin, end - begin);
+            drawBatch(begin, end - begin);
             setDepthMask(GL_FALSE);
             gl.glProgramUniform1i(m_draw.id, alphaPass, 2);
-            gl.glDrawArrays(GL_TRIANGLES, first + begin, end - begin);
+            drawBatch(begin, end - begin);
             begin = end;
         }
         gl.glProgramUniform1i(m_draw.id, alphaPass, 0);
@@ -2546,15 +2561,13 @@ void main()
         const Ps2SamplerPhase samplerPhase{"flushBatch"};
         if (!m_gpu || m_vertices.empty())
         {
-            m_vertices.clear();
-            m_shadowVertices.clear();
+            clearBatch();
             m_haveKey = false;
             return;
         }
         if (((m_keyState.context.test >> 17) & 3u) == 0u) // ZTST NEVER: nothing drawn
         {
-            m_vertices.clear();
-            m_shadowVertices.clear();
+            clearBatch();
             m_haveKey = false;
             return;
         }
@@ -2567,8 +2580,7 @@ void main()
                                    g_gsStoriesPostPasses.load(std::memory_order_relaxed);
         if (gsSkipPostPass(m_keyState) || (interpolating && gsStoriesPostPass(m_keyState) != GsPostPass::None))
         {
-            m_vertices.clear();
-            m_shadowVertices.clear();
+            clearBatch();
             m_haveKey = false;
             ++m_statBlurSkipped;
             return;
@@ -2741,17 +2753,24 @@ void main()
         m_inFlush = false;
 
         ScopeTimer timer{m_timeDraw};
-        const size_t bytes = m_vertices.size() * sizeof(Vertex);
+        size_t bytes = m_vertices.size() * sizeof(Vertex);
+        const size_t indexBytes = m_indices.size() * sizeof(uint16_t);
         size_t ringOffset = SIZE_MAX;
         if (m_streamRing)
         {
             bool recreated = false;
-            ringOffset = ringAlloc(m_vertexRing, bytes, sizeof(Vertex), 64u << 20, recreated);
+            ringOffset = ringAlloc(m_vertexRing, bytes + indexBytes, sizeof(Vertex), 64u << 20, recreated);
             if (ringOffset != SIZE_MAX)
             {
                 if (recreated)
+                {
                     gl.glVertexArrayVertexBuffer(m_vao, 0, m_vertexRing.buffer, 0, sizeof(Vertex));
+                    gl.glVertexArrayElementBuffer(m_vao, m_vertexRing.buffer);
+                }
                 std::memcpy(m_vertexRing.base + ringOffset, m_vertices.data(), bytes);
+                m_indexOffset = ringOffset + bytes;
+                if (indexBytes != 0u)
+                    std::memcpy(m_vertexRing.base + m_indexOffset, m_indices.data(), indexBytes);
                 m_firstVertex = static_cast<GLint>(ringOffset / sizeof(Vertex));
             }
             else
@@ -2759,6 +2778,16 @@ void main()
         }
         if (ringOffset == SIZE_MAX)
         {
+            if (!m_indices.empty()) // this path has no index buffer
+            {
+                m_expanded.clear();
+                m_expanded.reserve(m_indices.size());
+                for (const uint16_t index : m_indices)
+                    m_expanded.push_back(m_vertices[index]);
+                m_vertices.swap(m_expanded);
+                m_indices.clear();
+                bytes = m_vertices.size() * sizeof(Vertex);
+            }
             if (bytes > m_vboCapacity)
             {
                 if (m_vbo)
@@ -2772,7 +2801,7 @@ void main()
             m_firstVertex = 0;
         }
         gpuMark(GpuWork::Draw);
-        drawAlphaBatch(m_firstVertex, m_vertices);
+        drawAlphaBatch(m_firstVertex, m_vertices, m_indices);
         // The in-between frame's copy of this batch, while the GL state is
         // still the draw's (the overlay mask passes below change the program,
         // colour mask and blending).
@@ -2810,9 +2839,42 @@ void main()
         if (m_drawDepth && !m_keyState.context.zbuf.zmask)
             markDirty(m_drawDepth);
 
-        m_vertices.clear();
-        m_shadowVertices.clear();
+        clearBatch();
         m_haveKey = false;
+    }
+
+    void Renderer::clearBatch()
+    {
+        m_vertices.clear();
+        m_indices.clear();
+        m_shadowVertices.clear();
+    }
+
+    void Renderer::drawBatch(GLsizei begin, GLsizei count)
+    {
+        GL &gl = m_context.gl;
+        if (m_indices.empty())
+            gl.glDrawArrays(GL_TRIANGLES, m_firstVertex + begin, count);
+        else
+            gl.glDrawElementsBaseVertex(GL_TRIANGLES, count, GL_UNSIGNED_SHORT,
+                                        reinterpret_cast<const void *>(m_indexOffset + static_cast<size_t>(begin) * sizeof(uint16_t)),
+                                        m_firstVertex);
+    }
+
+    void Renderer::indexedRoom(const GSDrawState &state, size_t count)
+    {
+        if (m_vertices.size() + count <= 65536u)
+            return;
+        flushBatch();
+        prepareSubmitKey(state, false);
+    }
+
+    void Renderer::indexInOrder(size_t first)
+    {
+        if (m_indices.empty())
+            return;
+        for (size_t i = first; i < m_vertices.size(); ++i)
+            m_indices.push_back(static_cast<uint16_t>(i));
     }
 
     void Renderer::submit(const GSPrimitiveBatch &batch)
@@ -2911,7 +2973,11 @@ void main()
             geomRecordPrim(state, vertices, vertexCount, stateChanged);
 
         prepareSubmitKey(state, stateChanged);
+        if (!m_indices.empty())
+            indexedRoom(state, 6u);
+        const size_t first = m_vertices.size();
         appendPrimitive(state, vertices, vertexCount);
+        indexInOrder(first);
         if (lockstep)
             appendPrimitiveTo(state, blended, vertexCount, m_shadowVertices);
     }
@@ -2957,9 +3023,13 @@ void main()
         // flushed only on a key change, and the CLUT and scale only change
         // through other commands.
         prepareSubmitKey(state, stateChanged);
+        if (!m_indices.empty())
+            indexedRoom(state, count * 6u); // a run is far below 65536 / 6 primitives (kRunVertices)
+        const size_t first = m_vertices.size();
         if (triangles && perPrimitive >= 3u)
         {
             appendTriangles(state, vertices, perPrimitive, count, m_vertices);
+            indexInOrder(first);
             return;
         }
         // Doubling: reserve() alone grows to the exact size, a copy per run.
@@ -2968,6 +3038,40 @@ void main()
             m_vertices.reserve(std::max(needed, m_vertices.capacity() * 2u));
         for (size_t i = 0; i < count; ++i)
             appendPrimitiveTo(state, vertices + i * perPrimitive, perPrimitive, m_vertices);
+        indexInOrder(first);
+    }
+
+    void Renderer::submitIndexed(const GSDrawState &state, const GSVertex *vertices, uint32_t vertexCount,
+                                 const uint16_t *indices, uint32_t indexCount, bool stateChanged)
+    {
+        if (!m_gpu || m_isGeomWorker || geomMode() != 0)
+        {
+            GSVertex corners[3];
+            for (uint32_t i = 0; i + 3u <= indexCount; i += 3u)
+            {
+                for (uint32_t corner = 0; corner < 3u; ++corner)
+                    gsCopyVertex(corners[corner], vertices[indices[i + corner]]);
+                submitPrimitive(state, corners, 3u, stateChanged && i == 0u);
+            }
+            return;
+        }
+        const Ps2SamplerPhase samplerPhase{"submit"};
+        prepareSubmitKey(state, stateChanged);
+        if (m_vertices.size() + vertexCount > 65536u)
+        {
+            flushBatch();
+            prepareSubmitKey(state, false);
+        }
+        const size_t base = m_vertices.size();
+        if (m_indices.empty())
+            for (size_t i = 0; i < base; ++i) // sprites and such before it
+                m_indices.push_back(static_cast<uint16_t>(i));
+        appendCorners(state, vertices, vertexCount, m_vertices);
+        const size_t first = m_indices.size();
+        m_indices.resize(first + indexCount);
+        uint16_t *to = m_indices.data() + first;
+        for (uint32_t i = 0; i < indexCount; ++i)
+            to[i] = static_cast<uint16_t>(indices[i] + base);
     }
 
     Renderer::DrawKey Renderer::buildDrawKey(const GSDrawState &state) const
@@ -3091,50 +3195,84 @@ void main()
         return m_fogTable;
     }
 
-    // appendPrimitiveTo for runs of triangles, the bulk of every frame: the same
-    // values, 16 bytes at a time into room made once.
+    namespace
+    {
+        // appendPrimitiveTo's makeVertex, 16 bytes at a time.
+        struct CornerWriter
+        {
+            __m128 offset;
+            float texW, texH;
+            const float *fogs;
+            bool fst;
+
+            template <typename Vertex>
+            void write(Vertex &to, const GSVertex &v, uint32_t rgba) const
+            {
+                static_assert(sizeof(Vertex) == 32 && offsetof(Vertex, z) == 8 && offsetof(Vertex, rgba) == 12 &&
+                              offsetof(Vertex, s) == 16 && offsetof(Vertex, fog) == 28);
+                const __m128d z = _mm_min_sd(_mm_max_sd(_mm_add_sd(_mm_load_sd(&v.z), _mm_set_sd(0.5)), _mm_setzero_pd()),
+                                             _mm_set_sd(4294967295.0));
+                const uint64_t zColor = static_cast<uint32_t>(_mm_cvttsd_si64(z)) | (static_cast<uint64_t>(rgba) << 32);
+                const __m128 xy = _mm_sub_ps(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(&v.x))), offset);
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(&to.x),
+                                 _mm_unpacklo_epi64(_mm_castps_si128(xy), _mm_cvtsi64_si128(static_cast<long long>(zColor))));
+                const float fog = fogs[v.fog];
+                if (fst)
+                {
+                    _mm_storeu_ps(&to.s, _mm_setr_ps((static_cast<float>(v.u) / 16.0f) / texW,
+                                                     (static_cast<float>(v.v) / 16.0f) / texH, 1.0f, fog));
+                }
+                else
+                {
+                    const __m128 colorQst = _mm_loadu_ps(reinterpret_cast<const float *>(&v.r));
+                    const __m128 qFog = _mm_shuffle_ps(colorQst, _mm_set_ss(fog), _MM_SHUFFLE(0, 0, 1, 1));
+                    _mm_storeu_ps(&to.s, _mm_shuffle_ps(colorQst, qFog, _MM_SHUFFLE(2, 0, 3, 2)));
+                }
+            }
+        };
+        static_assert(offsetof(GSVertex, z) == 8 && offsetof(GSVertex, r) == 16 && offsetof(GSVertex, q) == 20 &&
+                      offsetof(GSVertex, s) == 24 && offsetof(GSVertex, t) == 28);
+
+        CornerWriter cornerWriter(const GSDrawState &state, uint32_t scale, const float *fogs)
+        {
+            const float halfPixel = 0.5f / static_cast<float>(scale); // see appendPrimitiveTo
+            return {_mm_setr_ps(static_cast<float>(state.context.xyoffset.ofx) / 16.0f - halfPixel,
+                                static_cast<float>(state.context.xyoffset.ofy) / 16.0f - halfPixel, 0.0f, 0.0f),
+                    static_cast<float>(state.textureWidth), static_cast<float>(state.textureHeight), fogs, state.prim.fst};
+        }
+    }
+
+    // appendPrimitiveTo for runs of triangles: the same values, into room made once.
     void Renderer::appendTriangles(const GSDrawState &state, const GSVertex *vertices, uint8_t perPrimitive, size_t count,
                                    VertexList &out)
     {
-        static_assert(offsetof(GSVertex, z) == 8 && offsetof(GSVertex, r) == 16 && offsetof(GSVertex, q) == 20 &&
-                      offsetof(GSVertex, s) == 24 && offsetof(GSVertex, t) == 28);
-        static_assert(sizeof(Vertex) == 32 && offsetof(Vertex, z) == 8 && offsetof(Vertex, rgba) == 12 &&
-                      offsetof(Vertex, s) == 16 && offsetof(Vertex, fog) == 28);
-        const GSContext &ctx = state.context;
-        const float halfPixel = 0.5f / static_cast<float>(m_scale); // see appendPrimitiveTo
-        const __m128 offset = _mm_setr_ps(static_cast<float>(ctx.xyoffset.ofx) / 16.0f - halfPixel,
-                                          static_cast<float>(ctx.xyoffset.ofy) / 16.0f - halfPixel, 0.0f, 0.0f);
-        const __m128d half = _mm_set_sd(0.5), zero = _mm_setzero_pd(), maxZ = _mm_set_sd(4294967295.0);
-        const float texW = static_cast<float>(state.textureWidth), texH = static_cast<float>(state.textureHeight);
-        const float *const fogs = fogTable();
-        const bool fst = state.prim.fst, gouraud = state.prim.iip;
+        const CornerWriter writer = cornerWriter(state, m_scale, fogTable());
+        const bool gouraud = state.prim.iip;
         const size_t first = out.size();
         out.resize(first + count * 3u);
         Vertex *to = out.data() + first;
         for (size_t i = 0; i < count; ++i, vertices += perPrimitive)
             for (uint32_t corner = 0; corner < 3u; ++corner, ++to)
             {
-                const GSVertex &v = vertices[corner];
                 uint32_t rgba;
-                std::memcpy(&rgba, gouraud ? &v.r : &vertices[2].r, 4); // flat: the last vertex's colour
-                const __m128d z = _mm_min_sd(_mm_max_sd(_mm_add_sd(_mm_load_sd(&v.z), half), zero), maxZ);
-                const uint64_t zColor = static_cast<uint32_t>(_mm_cvttsd_si64(z)) | (static_cast<uint64_t>(rgba) << 32);
-                const __m128 xy = _mm_sub_ps(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(&v.x))), offset);
-                _mm_storeu_si128(reinterpret_cast<__m128i *>(&to->x),
-                                 _mm_unpacklo_epi64(_mm_castps_si128(xy), _mm_cvtsi64_si128(static_cast<long long>(zColor))));
-                const float fog = fogs[v.fog];
-                if (fst)
-                {
-                    _mm_storeu_ps(&to->s, _mm_setr_ps((static_cast<float>(v.u) / 16.0f) / texW,
-                                                      (static_cast<float>(v.v) / 16.0f) / texH, 1.0f, fog));
-                }
-                else
-                {
-                    const __m128 colorQst = _mm_loadu_ps(reinterpret_cast<const float *>(&v.r));
-                    const __m128 qFog = _mm_shuffle_ps(colorQst, _mm_set_ss(fog), _MM_SHUFFLE(0, 0, 1, 1));
-                    _mm_storeu_ps(&to->s, _mm_shuffle_ps(colorQst, qFog, _MM_SHUFFLE(2, 0, 3, 2)));
-                }
+                std::memcpy(&rgba, gouraud ? &vertices[corner].r : &vertices[2].r, 4); // flat: the last vertex's colour
+                writer.write(*to, vertices[corner], rgba);
             }
+    }
+
+    // Vertices that triangles share, each once (the bulk of every frame).
+    void Renderer::appendCorners(const GSDrawState &state, const GSVertex *vertices, size_t count, VertexList &out)
+    {
+        const CornerWriter writer = cornerWriter(state, m_scale, fogTable());
+        const size_t first = out.size();
+        out.resize(first + count);
+        Vertex *to = out.data() + first;
+        for (size_t i = 0; i < count; ++i)
+        {
+            uint32_t rgba;
+            std::memcpy(&rgba, &vertices[i].r, 4);
+            writer.write(to[i], vertices[i], rgba);
+        }
     }
 
     void Renderer::appendPrimitiveTo(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount,
@@ -3269,6 +3407,7 @@ void main()
         std::fill(m_blockHashSeq.begin(), m_blockHashSeq.end(), uint64_t{0});
         std::fill(std::begin(m_ovlEntry), std::end(m_ovlEntry), 0u); // new contents: nothing overlaid
         m_ovlCount = 0u;
+        listLazyBlocks(); // forgotten: all of it is sent below
         m_ovlDirty = true;
         if (m_gpu && m_vram)
             m_context.gl.glNamedBufferSubData(m_vramBuffer, 0, std::min(vramSize, kLocalMemoryBytes), m_vram);
@@ -3825,9 +3964,9 @@ void main()
             const uint32_t tightBegin = std::max<uint32_t>(
                 begin, static_cast<uint32_t>(std::min<uint64_t>(rowsBegin, end)) & ~(kPageBytes - 1u));
             const uint32_t lastPage = std::min<uint32_t>((end - 1u) / kPageBytes, 511u);
-            if (wholeImage && overlayUpload())
+            if (wholeImage && lazyUpload())
             {
-                // In the overlay: the draws read it there, VRAM gets it later.
+                // Goes to the overlay if a draw reads it, VRAM gets it later.
             }
             else
             {
@@ -3862,6 +4001,17 @@ void main()
                 m_lastUploads.erase(key);
             else
             {
+                if (uploadFillsBlocks())
+                {
+                    // Known without reading them back.
+                    const uint64_t image = XXH3_64bits_withSeed(&hash, sizeof(hash), (static_cast<uint64_t>(buf.dpsm) << 32) | m_transfer.trxreg.rrw);
+                    for (size_t i = 0; i < m_uploadBlocks.size(); ++i)
+                    {
+                        const uint32_t block = m_uploadBlocks[i] & 16383u;
+                        m_blockHash[block] = (image ^ (i * 0x9E3779B97F4A7C15ull)) * 0xD6E8FEB86659FD93ull;
+                        m_blockHashSeq[block] = m_writeSeq + 1u;
+                    }
+                }
                 if (m_lastUploads.size() >= 16384u)
                     m_lastUploads.clear();
                 m_lastUploads[key] = UploadRecord{hash, m_writeSeq};
@@ -3956,19 +4106,63 @@ void main()
         return !s_off && m_gpu && m_streamRing && !m_isGeomWorker && geomMode() == 0;
     }
 
-    bool Renderer::overlayUpload()
+    bool Renderer::lazyUpload()
     {
-        if (m_uploadBlocks.empty() || !overlayEnabled())
+        if (!overlayEnabled())
+            return false;
+        for (uint32_t block : m_uploadBlocks)
+        {
+            block &= 16383u;
+            m_lazyBlocks[block >> 6] |= uint64_t{1} << (block & 63u);
+            m_lazyBlockWords[block >> 12] |= uint64_t{1} << ((block >> 6) & 63u);
+        }
+        m_lazyUpload = true;
+        return true;
+    }
+
+    void Renderer::listLazyBlocks()
+    {
+        m_lazyList.clear();
+        if (!m_lazyUpload)
+            return;
+        m_lazyUpload = false;
+        for (uint32_t group = 0; group < 4u; ++group)
+            for (uint64_t words = std::exchange(m_lazyBlockWords[group], 0u); words != 0u; words &= words - 1u)
+            {
+                const uint32_t word = group * 64u + static_cast<uint32_t>(std::countr_zero(words));
+                for (uint64_t bits = std::exchange(m_lazyBlocks[word], 0u); bits != 0u; bits &= bits - 1u)
+                    m_lazyList.push_back(word * 64u + static_cast<uint32_t>(std::countr_zero(bits)));
+            }
+    }
+
+    // The next draw's shader reads local memory. Before its useProgram, which
+    // sends what the overlay cannot take.
+    void Renderer::lazyUploadNeeded()
+    {
+        if (!m_lazyUpload)
+            return;
+        listLazyBlocks();
+        if (overlayUpload(m_lazyList))
+            return;
+        syncOverlayHome(); // the overlay must not hide what this writes
+        for (const uint32_t block : m_lazyList)
+            markPendingBlock(block);
+        m_pendingUpload = true;
+    }
+
+    bool Renderer::overlayUpload(const std::vector<uint32_t> &blocks)
+    {
+        if (blocks.empty() || !overlayEnabled())
             return false;
         uint32_t lo = ~0u, hi = 0u;
-        for (const uint32_t block : m_uploadBlocks)
+        for (const uint32_t block : blocks)
         {
             lo = std::min(lo, block & 16383u);
             hi = std::max(hi, block & 16383u);
         }
         if (hi - lo >= kOverlayBlocks / 2u)
             return false; // a big image: the plain path
-        const size_t bytes = m_uploadBlocks.size() * 256u;
+        const size_t bytes = blocks.size() * 256u;
         // Blocks still named must not be reached by the ring coming round again
         // (its fences only cover commands already submitted): send them home
         // well before a lap.
@@ -3994,9 +4188,9 @@ void main()
             }
         }
         const uint32_t firstUnit = static_cast<uint32_t>(offset / 256u);
-        for (size_t i = 0; i < m_uploadBlocks.size(); ++i)
+        for (size_t i = 0; i < blocks.size(); ++i)
         {
-            const uint32_t block = m_uploadBlocks[i] & 16383u;
+            const uint32_t block = blocks[i] & 16383u;
             std::memcpy(m_ovlRing.base + offset + i * 256u, m_vram + static_cast<size_t>(block) * 256u, 256u);
             const uint32_t rel = block - m_ovlBase;
             m_ovlEntry[rel] = firstUnit + static_cast<uint32_t>(i) + 1u;
@@ -4010,11 +4204,17 @@ void main()
 
     void Renderer::syncOverlayHome()
     {
-        if (m_ovlCount == 0u)
+        if (m_ovlCount == 0u && !m_lazyUpload)
             return;
         // The CPU copy holds the newest data of every named block: each came
         // from it, and nothing on the GPU wrote them since (that would have
         // come through here first).
+        if (m_lazyUpload)
+        {
+            listLazyBlocks();
+            for (const uint32_t block : m_lazyList)
+                markPendingBlock(block);
+        }
         for (uint32_t rel = 0; rel < m_ovlCount; ++rel)
             if (m_ovlEntry[rel] != 0u)
             {
@@ -4097,6 +4297,21 @@ void main()
         const auto &buf = m_transfer.bitbltbuf;
         return rectBlocks(buf.dpsm, buf.dbp, buf.dbw, m_transfer.trxpos.dsax, m_transfer.trxpos.dsay,
                           m_transfer.trxreg.rrw, m_transfer.trxreg.rrh, out);
+    }
+
+    bool Renderer::uploadFillsBlocks() const
+    {
+        uint32_t bw = 0, bh = 0;
+        switch (m_transfer.bitbltbuf.dpsm & 0x3Fu)
+        {
+        case PSM_CT32: bw = 8u; bh = 8u; break;
+        case PSM_CT16: case PSM_CT16S: bw = 16u; bh = 8u; break;
+        case PSM_T8: bw = 16u; bh = 16u; break;
+        case PSM_T4: bw = 32u; bh = 16u; break;
+        default: return false; // some write only part of each word
+        }
+        return m_transfer.trxpos.dsax % bw == 0u && m_transfer.trxreg.rrw % bw == 0u && m_transfer.trxpos.dsay % bh == 0u &&
+               m_transfer.trxreg.rrh % bh == 0u;
     }
 
     bool Renderer::rectBlocks(uint8_t psm, uint32_t bp, uint32_t bufferWidth, uint32_t x0, uint32_t y0, uint32_t w,
@@ -4790,9 +5005,21 @@ void main()
             clutKey = m_clutSlotHash[m_currentClutSlot];
         }
         // The bytes: per-block hashes, refreshed for blocks written since.
+        // Of the texture's own blocks: its pages hold others too, and one of
+        // those changing is not a new texture.
+        const uint64_t place = static_cast<uint64_t>(tex0.tbp0) | (static_cast<uint64_t>(tex0.tbw) << 16) |
+                               (static_cast<uint64_t>(psm) << 24) | (static_cast<uint64_t>(width) << 32) |
+                               (static_cast<uint64_t>(height) << 48);
+        if (m_textureBlocks.size() >= 8192u)
+            m_textureBlocks.clear();
+        const auto [blocks, isNew] = m_textureBlocks.try_emplace(place);
+        if (isNew && !rectBlocks(psm, tex0.tbp0, tex0.tbw, 0u, 0u, width, height, blocks->second))
+            for (uint32_t block = begin / 256u; block < end / 256u; ++block)
+                blocks->second.push_back(block);
         m_decodeHashes.clear();
-        for (uint32_t block = begin / 256u; block < end / 256u; ++block)
+        for (uint32_t block : blocks->second)
         {
+            block &= 16383u;
             if (m_blockHashSeq[block] == 0u || m_blockWriteSeq[block] >= m_blockHashSeq[block])
             {
                 m_blockHash[block] = XXH3_64bits(m_vram + static_cast<size_t>(block) * 256u, 256u);
@@ -6928,7 +7155,10 @@ namespace gsgpu
             if (ringOffset != SIZE_MAX)
             {
                 if (recreated)
+                {
                     gl.glVertexArrayVertexBuffer(m_vao, 0, m_vertexRing.buffer, 0, sizeof(Vertex));
+                    gl.glVertexArrayElementBuffer(m_vao, m_vertexRing.buffer);
+                }
                 std::memcpy(m_vertexRing.base + ringOffset, m_shadowVertices.data(), bytes);
                 first = static_cast<GLint>(ringOffset / sizeof(Vertex));
             }
@@ -6947,7 +7177,7 @@ namespace gsgpu
             gl.glNamedBufferSubData(m_vbo, 0, static_cast<GLsizeiptr>(bytes), m_shadowVertices.data());
             gl.glVertexArrayVertexBuffer(m_vao, 0, m_vbo, 0, sizeof(Vertex));
         }
-        drawAlphaBatch(first, m_shadowVertices);
+        drawAlphaBatch(first, m_shadowVertices, m_indices); // no indices with a shadow batch (submitIndexed)
         ++m_lsShadowDraws;
     }
 

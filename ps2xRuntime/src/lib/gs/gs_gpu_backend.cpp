@@ -232,7 +232,8 @@ void GSGpuBackend::flushPendingLocked()
     {
         std::unique_lock<std::mutex> lock(m_mutex);
         m_space.wait(lock, [this]()
-                     { return m_queue.size() < kMaxQueuedCommands && m_queueVertices.size() < kMaxQueuedVertices; });
+                     { return m_queue.size() < kMaxQueuedCommands && m_queueVertices.size() < kMaxQueuedVertices &&
+                              m_queueIndices.size() < kMaxQueuedVertices; });
         if (m_freePayloads.empty())
             m_freePayloads.swap(m_spentPayloads);
         else if (!m_spentPayloads.empty())
@@ -247,21 +248,26 @@ void GSGpuBackend::flushPendingLocked()
         {
             m_queue.swap(m_pending);
             m_queueVertices.swap(m_pendingVertices); // empty with the queue
+            m_queueIndices.swap(m_pendingIndices);
         }
         else
         {
             // Runs index the vertex stream they arrived with: rebase them.
             const uint32_t base = static_cast<uint32_t>(m_queueVertices.size());
+            const uint32_t indexBase = static_cast<uint32_t>(m_queueIndices.size());
             for (Command &pending : m_pending)
             {
-                if (pending.type == CommandType::SubmitRun)
+                if (pending.type == CommandType::SubmitRun || pending.type == CommandType::SubmitIndexed)
                     pending.runBegin += base;
+                pending.indexBegin += indexBase;
                 m_queue.push_back(std::move(pending));
             }
             m_queueVertices.insert(m_queueVertices.end(), m_pendingVertices.begin(), m_pendingVertices.end());
+            m_queueIndices.insert(m_queueIndices.end(), m_pendingIndices.begin(), m_pendingIndices.end());
         }
         m_pending.clear();
         m_pendingVertices.clear();
+        m_pendingIndices.clear();
     }
     // The render thread only sleeps on an empty queue.
     if (wasEmpty)
@@ -402,6 +408,7 @@ void GSGpuBackend::renderLoop()
 #endif
     std::vector<Command> batch;
     std::vector<GSVertex> batchVertices;
+    std::vector<uint16_t> batchIndices;
     std::vector<std::unique_ptr<Payload>> spent;
     for (;;)
     {
@@ -428,10 +435,13 @@ void GSGpuBackend::renderLoop()
                 break;
             batch.swap(m_queue);
             batchVertices.swap(m_queueVertices);
+            batchIndices.swap(m_queueIndices);
         }
-        if (batch.size() >= kMaxQueuedCommands || batchVertices.size() >= kMaxQueuedVertices)
+        if (batch.size() >= kMaxQueuedCommands || batchVertices.size() >= kMaxQueuedVertices ||
+            batchIndices.size() >= kMaxQueuedVertices)
             m_space.notify_all(); // a producer may be waiting for room
         m_execVertices = batchVertices.data();
+        m_execIndices = batchIndices.data();
         const Ps2SamplerPhase dispatchPhase{"dispatch"};
         for (Command &command : batch)
         {
@@ -451,7 +461,9 @@ void GSGpuBackend::renderLoop()
         }
         batch.clear();
         batchVertices.clear();
+        batchIndices.clear();
         m_execVertices = nullptr;
+        m_execIndices = nullptr;
     }
     m_hostRenderer.store(nullptr);
     m_renderer.reset(); // GL objects die with the context, on this thread
@@ -486,6 +498,11 @@ void GSGpuBackend::execute(Command &command)
         if (command.vertexCount != 0u && command.runVertices != 0u)
             m_renderer->submitPrimitives(m_currentState, m_execVertices + command.runBegin, command.vertexCount,
                                          command.runVertices / command.vertexCount, m_stateChanged);
+        m_stateChanged = false;
+        break;
+    case CommandType::SubmitIndexed:
+        m_renderer->submitIndexed(m_currentState, m_execVertices + command.runBegin, command.runVertices,
+                                  m_execIndices + command.indexBegin, command.runIndices, m_stateChanged);
         m_stateChanged = false;
         break;
     case CommandType::LoadClut:
@@ -621,6 +638,48 @@ void GSGpuBackend::SubmitDrawRun(const GSDrawState &state, uint8_t vertexCount, 
     m_pendingVertices.insert(m_pendingVertices.end(), vertices, vertices + count);
     run->runVertices += count;
     if (m_pendingVertices.size() >= kRunVertices || m_pending.size() >= kBatchCommands)
+        flushPendingLocked();
+}
+
+void GSGpuBackend::SubmitIndexedTriangles(const GSDrawState &state, const GSVertex *vertices, uint32_t vertexCount,
+                                          const uint16_t *indices, uint32_t triangleCount, bool stateChanged)
+{
+    if (triangleCount == 0u)
+        return;
+    // Flat triangles take the colour of their own last corner: not shared.
+    if (m_pairing || !state.prim.iip)
+    {
+        GSRasterBackend::SubmitIndexedTriangles(state, vertices, vertexCount, indices, triangleCount, stateChanged);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(m_pendingMutex);
+    finishUploadLocked();
+    if ((stateChanged || !m_haveLastState) && (!m_haveLastState || !(m_lastState == state)))
+    {
+        Command stateCommand = makeLocked(CommandType::State);
+        stateCommand.payload->state = state;
+        m_pending.push_back(std::move(stateCommand));
+        m_lastState = state;
+        m_haveLastState = true;
+    }
+    Command *run = m_pending.empty() ? nullptr : &m_pending.back();
+    if (run == nullptr || run->type != CommandType::SubmitIndexed)
+    {
+        run = &m_pending.emplace_back();
+        run->type = CommandType::SubmitIndexed;
+        run->runBegin = static_cast<uint32_t>(m_pendingVertices.size());
+        run->indexBegin = static_cast<uint32_t>(m_pendingIndices.size());
+    }
+    const size_t indexCount = static_cast<size_t>(triangleCount) * 3u, first = m_pendingIndices.size();
+    m_pendingVertices.insert(m_pendingVertices.end(), vertices, vertices + vertexCount);
+    m_pendingIndices.resize(first + indexCount);
+    uint16_t *to = m_pendingIndices.data() + first;
+    const uint16_t base = static_cast<uint16_t>(run->runVertices); // a run is far below 65536 vertices (kRunVertices)
+    for (size_t i = 0; i < indexCount; ++i)
+        to[i] = static_cast<uint16_t>(indices[i] + base);
+    run->runVertices += vertexCount;
+    run->runIndices += static_cast<uint32_t>(indexCount);
+    if (m_pendingIndices.size() >= kRunVertices || m_pendingVertices.size() >= kRunVertices || m_pending.size() >= kBatchCommands)
         flushPendingLocked();
 }
 

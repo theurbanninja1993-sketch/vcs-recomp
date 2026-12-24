@@ -2936,6 +2936,202 @@ namespace
     }
 }
 
+namespace
+{
+    // The visibility programs of LCS and VCS (VU0 code 0xC00-0xFA7), several
+    // thousand calls a frame in a city: a sphere (0xC00, 0xC10) or a box (0xCE8,
+    // 0xCF8) against the twelve planes at $vi15 + 12 or + 24, and the planes put
+    // through a matrix (0xE98, 0xEB8). Starting and ending a program costs about
+    // as much as these do. Same arithmetic in the same order, and every register
+    // the program leaves except the MAC and status flags, which nothing reads
+    // after it. False: not decided here (an operand far out of range, or a sum
+    // that cancels out, where the VU's rules differ from the CPU's), nothing
+    // changed, run the program.
+    struct Vu0Flow
+    {
+        __m128 bad = _mm_setzero_ps();
+        // The value as the VU reads it: a denormal is zero (the matrices carry
+        // flag bits in their unused fourth column). Zero, or of a size no
+        // product or sum of a few can overflow or vanish.
+        __m128 operand(__m128 v)
+        {
+            const __m128i bits = _mm_castps_si128(v);
+            const __m128i tiny = _mm_cmpeq_epi32(_mm_and_si128(bits, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
+            v = _mm_castsi128_ps(_mm_andnot_si128(_mm_and_si128(tiny, _mm_set1_epi32(0x7FFFFFFF)), bits));
+            const __m128 size = _mm_andnot_ps(_mm_set1_ps(-0.0f), v);
+            const __m128 fits = _mm_and_ps(_mm_cmple_ps(size, _mm_set1_ps(0x1p40f)), _mm_cmpge_ps(size, _mm_set1_ps(0x1p-40f)));
+            bad = _mm_or_ps(bad, _mm_andnot_ps(_mm_or_ps(fits, _mm_cmpeq_ps(size, _mm_setzero_ps())), _mm_castsi128_ps(_mm_set1_epi32(-1))));
+            return v;
+        }
+        // sum = acc + product: a zero that is no plain 0 + 0 is not decided here.
+        __m128 sum(__m128 acc, __m128 product)
+        {
+            const __m128 r = _mm_add_ps(acc, product);
+            bad = _mm_or_ps(bad, _mm_and_ps(_mm_cmpeq_ps(r, _mm_setzero_ps()), _mm_cmpneq_ps(product, _mm_setzero_ps())));
+            return r;
+        }
+        bool ok() const { return _mm_movemask_ps(bad) == 0; }
+    };
+    template <int Lane>
+    inline __m128 vu0Lane(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(Lane, Lane, Lane, Lane)); }
+    // The sign bits as FMAND with 0xF0 gives them: x highest.
+    inline uint32_t vu0Signs(__m128 v)
+    {
+        const __m128 reversed = _mm_shuffle_ps(v, v, _MM_SHUFFLE(0, 1, 2, 3));
+        return static_cast<uint32_t>(_mm_movemask_ps(reversed)) << 4;
+    }
+
+    bool vu0RunVisibility(R5900Context *ctx, uint8_t *data, uint32_t startPC)
+    {
+        constexpr uint32_t kMask = PS2_VU0_DATA_SIZE / 16u - 1u;
+        const auto load = [&](uint32_t at) { return _mm_loadu_ps(reinterpret_cast<const float *>(data + (at & kMask) * 16u)); };
+        const uint32_t base = ctx->vi[15];
+        Vu0Flow flow;
+        const __m128 v1 = flow.operand(ctx->vu0_vf[1]);
+        uint32_t endPc = 0u;
+        if (startPC == 0xC00u || startPC == 0xC10u)
+        {
+            uint32_t at = (base + (startPC == 0xC00u ? 12u : 24u)) & 0xFFFFu;
+            const __m128 x = vu0Lane<0>(v1), y = vu0Lane<1>(v1), z = vu0Lane<2>(v1), radius = vu0Lane<3>(v1);
+            __m128 raw[4], distance, outside, inside;
+            uint32_t out = 0u, in = 0u, last = 0u;
+            for (int group = 0; group < 3; ++group, at += 4u)
+            {
+                raw[0] = load(at), raw[1] = load(at + 1u), raw[2] = load(at + 2u), raw[3] = load(at + 3u);
+                const __m128 p0 = flow.operand(raw[0]), p1 = flow.operand(raw[1]), p2 = flow.operand(raw[2]), p3 = flow.operand(raw[3]);
+                distance = flow.sum(flow.sum(flow.sum(_mm_mul_ps(p0, x), _mm_mul_ps(p1, y)), _mm_mul_ps(p2, z)), p3);
+                outside = _mm_sub_ps(radius, distance);
+                flow.bad = _mm_or_ps(flow.bad, _mm_and_ps(_mm_cmpeq_ps(outside, _mm_setzero_ps()), _mm_cmpneq_ps(distance, _mm_setzero_ps())));
+                inside = flow.sum(distance, radius);
+                out = (out << 4) | vu0Signs(outside);
+                last = vu0Signs(inside);
+                in = (in << 4) | last;
+            }
+            if (!flow.ok())
+                return false;
+            ctx->vu0_vf[2] = raw[0], ctx->vu0_vf[3] = raw[1], ctx->vu0_vf[4] = raw[2], ctx->vu0_vf[5] = raw[3];
+            ctx->vu0_vf[6] = distance, ctx->vu0_vf[7] = outside, ctx->vu0_vf[8] = inside;
+            ctx->vu0_vf[31] = _mm_set1_ps(1.0f);
+            ctx->vu0_acc = distance;
+            ctx->vi[1] = static_cast<uint16_t>(out), ctx->vi[2] = static_cast<uint16_t>(in), ctx->vi[3] = 0u;
+            ctx->vi[4] = static_cast<uint16_t>(at), ctx->vi[5] = 0xF0u, ctx->vi[6] = static_cast<uint16_t>(last);
+            endPc = 0xCE8u;
+        }
+        else if (startPC == 0xCE8u || startPC == 0xCF8u)
+        {
+            uint32_t at = (base + (startPC == 0xCE8u ? 12u : 24u)) & 0xFFFFu;
+            const __m128 v2 = flow.operand(ctx->vu0_vf[2]);
+            const __m128 xyz = _mm_castsi128_ps(_mm_set_epi32(0, -1, -1, -1)), zero = _mm_setzero_ps();
+            const __m128 size = _mm_or_ps(_mm_and_ps(xyz, _mm_sub_ps(v2, v1)), _mm_andnot_ps(xyz, ctx->vu0_vf[2]));
+            const __m128 x = vu0Lane<0>(v1), y = vu0Lane<1>(v1), z = vu0Lane<2>(v1);
+            const __m128 sx = vu0Lane<0>(size), sy = vu0Lane<1>(size), sz = vu0Lane<2>(size);
+            __m128 raw[4] = {load(at), load(at + 1u), load(at + 2u), load(at + 3u)};
+            __m128 corner, ex, ey, ez, lx, ly, lz, hx, hy, hz, low, high, acc;
+            uint32_t out = 0u, in = 0u, lastLow = 0u, lastHigh = 0u;
+            for (int group = 0; group < 3; ++group)
+            {
+                const __m128 p0 = flow.operand(raw[0]), p1 = flow.operand(raw[1]), p2 = flow.operand(raw[2]), p3 = flow.operand(raw[3]);
+                corner = flow.sum(flow.sum(flow.sum(_mm_mul_ps(p0, x), _mm_mul_ps(p1, y)), _mm_mul_ps(p2, z)), p3);
+                ex = _mm_mul_ps(p0, sx), ey = _mm_mul_ps(p1, sy), ez = _mm_mul_ps(p2, sz);
+                lx = _mm_min_ps(ex, zero), ly = _mm_min_ps(ey, zero), lz = _mm_min_ps(ez, zero);
+                hx = _mm_max_ps(ex, zero), hy = _mm_max_ps(ey, zero), hz = _mm_max_ps(ez, zero);
+                at += 4u;
+                raw[0] = load(at), raw[1] = load(at + 1u), raw[2] = load(at + 2u), raw[3] = load(at + 3u);
+                low = flow.sum(flow.sum(flow.sum(corner, lx), ly), lz);
+                acc = flow.sum(flow.sum(corner, hx), hy);
+                high = flow.sum(acc, hz);
+                lastLow = vu0Signs(low), lastHigh = vu0Signs(high);
+                out = (out << 4) | lastLow;
+                in = (in << 4) | lastHigh;
+            }
+            if (!flow.ok())
+                return false;
+            ctx->vu0_vf[2] = size, ctx->vu0_vf[3] = raw[0], ctx->vu0_vf[4] = raw[1], ctx->vu0_vf[5] = raw[2], ctx->vu0_vf[6] = raw[3];
+            ctx->vu0_vf[7] = corner, ctx->vu0_vf[8] = ex, ctx->vu0_vf[9] = ey, ctx->vu0_vf[10] = ez;
+            ctx->vu0_vf[11] = lx, ctx->vu0_vf[12] = ly, ctx->vu0_vf[13] = lz;
+            ctx->vu0_vf[14] = hx, ctx->vu0_vf[15] = hy, ctx->vu0_vf[16] = hz;
+            ctx->vu0_vf[17] = low, ctx->vu0_vf[18] = high, ctx->vu0_vf[31] = zero;
+            ctx->vu0_acc = acc;
+            ctx->vi[1] = static_cast<uint16_t>(out), ctx->vi[2] = static_cast<uint16_t>(in), ctx->vi[3] = 0u;
+            ctx->vi[4] = static_cast<uint16_t>(at + 4u), ctx->vi[5] = 0xF0u;
+            ctx->vi[6] = static_cast<uint16_t>(lastLow), ctx->vi[7] = static_cast<uint16_t>(lastHigh);
+            endPc = 0xE30u;
+        }
+        else // 0xE98, 0xEB8
+        {
+            uint32_t from = (base + (startPC == 0xE98u ? 0u : 12u)) & 0xFFFFu, to = (base + (startPC == 0xE98u ? 12u : 24u)) & 0xFFFFu;
+            const __m128 rows[4] = {v1, flow.operand(ctx->vu0_vf[2]), flow.operand(ctx->vu0_vf[3]), flow.operand(ctx->vu0_vf[4])};
+            __m128 raw[4], p[4], r[12], acc = _mm_setzero_ps();
+            // The program writes a group before it reads the next: the same only
+            // while the twelve it reads and the twelve it writes stay apart (they
+            // follow each other, and may not run round the end of memory).
+            if ((from & kMask) + 24u > PS2_VU0_DATA_SIZE / 16u)
+                return false;
+            for (uint32_t group = 0; group < 3u; ++group)
+            {
+                for (uint32_t i = 0; i < 4u; ++i)
+                {
+                    raw[i] = load(from + group * 4u + i);
+                    p[i] = flow.operand(raw[i]);
+                }
+                for (uint32_t i = 0; i < 4u; ++i)
+                {
+                    acc = flow.sum(flow.sum(_mm_mul_ps(p[0], vu0Lane<0>(rows[i])), _mm_mul_ps(p[1], vu0Lane<1>(rows[i]))), _mm_mul_ps(p[2], vu0Lane<2>(rows[i])));
+                    r[group * 4u + i] = flow.sum(acc, _mm_mul_ps(p[3], vu0Lane<3>(rows[i])));
+                }
+            }
+            if (!flow.ok())
+                return false;
+            for (uint32_t i = 0; i < 12u; ++i)
+                _mm_storeu_ps(reinterpret_cast<float *>(data + ((to + i) & kMask) * 16u), r[i]);
+            for (uint32_t i = 0; i < 4u; ++i)
+            {
+                ctx->vu0_vf[5u + i] = raw[i];
+                ctx->vu0_vf[13u + i] = r[8u + i];
+            }
+            ctx->vu0_acc = acc;
+            ctx->vi[1] = static_cast<uint16_t>(from + 12u), ctx->vi[2] = static_cast<uint16_t>(to + 12u), ctx->vi[3] = 0u;
+            endPc = 0xFA8u;
+        }
+        // What ending any program does (copyVu0StateToContext).
+        ctx->vu0_vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);
+        ctx->vi[0] = 0u;
+        ctx->vu0_clip_flags2 = ctx->vu0_clip_flags;
+        ctx->vu0_pc = ctx->vu0_tpc = endPc;
+        ctx->vu0_vpu_stat &= 0xFF00u;
+        ctx->vu0_vpu_stat2 = 0;
+        return true;
+    }
+
+    // Whether VU0 holds that code now.
+    bool vu0HasVisibility(const uint8_t *code, uint64_t generation)
+    {
+        static uint64_t s_generation = ~0ull;
+        static bool s_has = false;
+        if (generation != s_generation)
+        {
+            s_generation = generation;
+            uint64_t hash = 0xcbf29ce484222325ull;
+            for (uint32_t at = 0xC00u; at < 0xFA8u; at += 4u)
+            {
+                uint32_t word = 0u;
+                std::memcpy(&word, code + at, sizeof(word));
+                hash = (hash ^ word) * 0x100000001b3ull;
+            }
+            s_has = hash == 0x8b194fbb85eff0c4ull;
+        }
+        return s_has;
+    }
+
+    // The VU rounds towards zero.
+    struct Vu0Rounding
+    {
+        const unsigned int saved = _mm_getcsr();
+        Vu0Rounding() { if ((saved & 0x6000u) != 0x6000u) _mm_setcsr(saved | 0x6000u); }
+        ~Vu0Rounding() { if ((saved & 0x6000u) != 0x6000u) _mm_setcsr(saved); }
+    };
+}
+
 void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
 {
     (void)rdram;
@@ -2967,6 +3163,33 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
             return;
         }
         expectMiss = true;
+    }
+
+    // PS2X_VU0_NATIVE=0: always the programs; =check: run them too and compare.
+    static const int s_native = []()
+    {
+        const char *env = std::getenv("PS2X_VU0_NATIVE");
+        return env == nullptr ? 1 : std::strcmp(env, "check") == 0 ? 2 : std::atoi(env);
+    }();
+    static R5900Context s_expected; // =check only
+    static uint8_t s_expectedData[PS2_VU0_DATA_SIZE];
+    bool compare = false;
+    if (s_native != 0 &&
+        (startPC == 0xC00u || startPC == 0xC10u || startPC == 0xCE8u || startPC == 0xCF8u || startPC == 0xE98u || startPC == 0xEB8u) &&
+        vu0HasVisibility(vu0Code, m_memory.getVU0CodeGeneration()))
+    {
+        const Vu0Rounding rounding;
+        if (s_native == 1)
+        {
+            if (vu0RunVisibility(ctx, vu0Data, startPC))
+                return;
+        }
+        else
+        {
+            s_expected = *ctx;
+            std::memcpy(s_expectedData, vu0Data, sizeof(s_expectedData));
+            compare = vu0RunVisibility(&s_expected, s_expectedData, startPC);
+        }
     }
 
     // reset() minus what the next two steps redo: copyVu0ContextToState clears
@@ -3010,6 +3233,45 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
         std::fflush(recordTo);
     }
     copyVu0StateToContext(m_vu0.state(), ctx);
+    if (s_native == 2 && startPC >= 0xC00u)
+    {
+        static uint64_t s_runs[2] = {}, s_undecided = 0, s_wrong = 0;
+        ++s_runs[startPC >= 0xE30u ? 1 : 0];
+        if (!compare)
+        {
+            if (s_undecided++ % 100'000u == 0u)
+                std::fprintf(stderr, "[vu0:native] left at 0x%x, $vi15 %u\n", startPC, ctx->vi[15]);
+        }
+        else
+        {
+            const char *what = nullptr;
+            int which = 0;
+            for (int i = 0; i < 32; ++i)
+                if (std::memcmp(&ctx->vu0_vf[i], &s_expected.vu0_vf[i], 16) != 0)
+                    what = "vf", which = i;
+            for (int i = 0; i < 16; ++i)
+                if (ctx->vi[i] != s_expected.vi[i])
+                    what = "vi", which = i;
+            if (std::memcmp(&ctx->vu0_acc, &s_expected.vu0_acc, 16) != 0)
+                what = "acc";
+            if (ctx->vu0_q != s_expected.vu0_q || ctx->vu0_p != s_expected.vu0_p || ctx->vu0_i != s_expected.vu0_i)
+                what = "qpi";
+            if (ctx->vu0_clip_flags != s_expected.vu0_clip_flags || ctx->vu0_clip_flags2 != s_expected.vu0_clip_flags2)
+                what = "clip";
+            if (ctx->vu0_pc != s_expected.vu0_pc || ctx->vu0_tpc != s_expected.vu0_tpc)
+                what = "pc", which = static_cast<int>(ctx->vu0_pc);
+            if (ctx->vu0_vpu_stat != s_expected.vu0_vpu_stat || ctx->vu0_vpu_stat2 != s_expected.vu0_vpu_stat2 || ctx->vu0_itop != s_expected.vu0_itop)
+                what = "stat";
+            if (std::memcmp(vu0Data, s_expectedData, sizeof(s_expectedData)) != 0)
+                what = "data";
+            if (what != nullptr && s_wrong++ < 20u)
+                std::fprintf(stderr, "[vu0:native] WRONG at 0x%x: %s %d\n", startPC, what, which);
+        }
+        if ((s_runs[0] + s_runs[1]) % 200'000u == 0u)
+            std::fprintf(stderr, "[vu0:native] tests %llu, matrices %llu, left to the program %llu, WRONG %llu\n",
+                         static_cast<unsigned long long>(s_runs[0]), static_cast<unsigned long long>(s_runs[1]),
+                         static_cast<unsigned long long>(s_undecided), static_cast<unsigned long long>(s_wrong));
+    }
     if (s_earlyOut == 2)
     {
         struct Counts { uint64_t calls, early, touching, wrong; };

@@ -41,6 +41,23 @@ public:
             SubmitDraw(batch, p == 0u && stateChanged);
         }
     }
+    // SubmitDrawRun for triangles that share corners, as those of a strip do:
+    // three `indices` into `vertices` each. Default: written out in full.
+    virtual void SubmitIndexedTriangles(const GSDrawState &state, const GSVertex *vertices, uint32_t vertexCount,
+                                        const uint16_t *indices, uint32_t triangleCount, bool stateChanged)
+    {
+        (void)vertexCount;
+        constexpr uint32_t kChunk = 64u;
+        GSVertex corners[kChunk * 3u];
+        for (uint32_t done = 0; done < triangleCount;)
+        {
+            const uint32_t count = triangleCount - done < kChunk ? triangleCount - done : kChunk;
+            for (uint32_t i = 0; i < count * 3u; ++i)
+                gsCopyVertex(corners[i], vertices[indices[done * 3u + i]]);
+            SubmitDrawRun(state, 3u, corners, count, done == 0u && stateChanged);
+            done += count;
+        }
+    }
     virtual void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) = 0;
 
     virtual void BeginTransfer(const GSTransferCommand &command) = 0;

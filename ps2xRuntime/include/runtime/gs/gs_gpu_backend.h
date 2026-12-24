@@ -71,6 +71,8 @@ public:
     void SubmitDraw(const GSPrimitiveBatch &batch, bool stateChanged) override;
     void SubmitDrawRun(const GSDrawState &state, uint8_t vertexCount, const GSVertex *vertices,
                        uint32_t primitiveCount, bool stateChanged) override;
+    void SubmitIndexedTriangles(const GSDrawState &state, const GSVertex *vertices, uint32_t vertexCount,
+                                const uint16_t *indices, uint32_t triangleCount, bool stateChanged) override;
     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
@@ -108,6 +110,7 @@ private:
         State, // draw state for the following Submits
         Submit,    // one primitive in `vertices` (the interpolation pairing path)
         SubmitRun, // runVertices vertices of the batch's vertex stream from runBegin: primitives of vertexCount each
+        SubmitIndexed, // those vertices once each, and runIndices indices into them from indexBegin: triangles
         LoadClut,
         BeginTransfer,
         UploadImage,
@@ -133,7 +136,8 @@ private:
         uint8_t vertexCount = 0;
         bool hasBlend = false; // lockstep interpolation: `blended` holds the in-between positions
         std::array<GSVertex, 3> vertices{};
-        uint32_t runBegin = 0, runVertices = 0; // SubmitRun
+        uint32_t runBegin = 0, runVertices = 0; // SubmitRun, SubmitIndexed
+        uint32_t indexBegin = 0, runIndices = 0; // SubmitIndexed
         // Only with PS2X_INTERP_GEOM=1 (allocated by the pairing thread): inline it
         // made every queued primitive 120 bytes bigger to zero and move.
         std::unique_ptr<std::array<GSVertex, 3>> blended;
@@ -208,6 +212,10 @@ private:
     mutable std::vector<GSVertex> m_queueVertices;
     std::vector<GSVertex> m_pendingVertices; // under m_pendingMutex
     const GSVertex *m_execVertices = nullptr; // render thread
+    // SubmitIndexed's indices, the same way. Relative to their run's first vertex.
+    mutable std::vector<uint16_t> m_queueIndices;
+    std::vector<uint16_t> m_pendingIndices;
+    const uint16_t *m_execIndices = nullptr;
     mutable std::vector<std::unique_ptr<Payload>> m_spentPayloads; // under m_mutex: render thread is done with them
     std::mutex m_pendingMutex;
     std::vector<Command> m_pending;

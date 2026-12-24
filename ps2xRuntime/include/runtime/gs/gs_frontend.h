@@ -291,7 +291,13 @@ private:
     // Primitives kicked but not yet handed to the backend: all drawn with
     // m_drawBatch.state, m_stagedVertexCount vertices each.
     static constexpr uint32_t kStagedVertices = 384u;
+    // Triangles (m_stagedVertexCount 3) go as indices: each corner is in
+    // m_stagedVertices once, however many triangles of a strip use it.
     GSVertex m_stagedVertices[kStagedVertices];
+    uint16_t m_stagedIndices[kStagedVertices * 3u];
+    uint32_t m_stagedCorners = 0u; // of m_stagedVertices in use, for triangles
+    // Where m_vtxQueue's vertices are in m_stagedVertices (-1: not staged).
+    int16_t m_vtxStagedAt[kMaxVerts] = {-1, -1, -1, -1, -1, -1};
     uint32_t m_stagedPrimitives = 0u;
     uint8_t m_stagedVertexCount = 0u;
     bool m_stagedStateChanged = false;

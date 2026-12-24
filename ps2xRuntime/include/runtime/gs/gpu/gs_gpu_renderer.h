@@ -125,6 +125,9 @@ namespace gsgpu
         // the same as that many submitPrimitive calls (stateChanged on the first).
         void submitPrimitives(const GSDrawState &state, const GSVertex *vertices, uint8_t perPrimitive, size_t count,
                               bool stateChanged);
+        // Triangles as indices into vertices given once each (Gouraud only).
+        void submitIndexed(const GSDrawState &state, const GSVertex *vertices, uint32_t vertexCount, const uint16_t *indices,
+                           uint32_t indexCount, bool stateChanged);
         void appendPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount);
         void loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
         void beginTransfer(const GSTransferCommand &command);
@@ -308,7 +311,17 @@ namespace gsgpu
         // frame; returns its framebuffer (0 if the target cannot have one).
         GLuint ensureTargetMask(GL &gl, Target &target);
         // Draws the pending batch into the target's overlay mask.
-        void drawAlphaBatch(GLint first, const VertexList &vertices);
+        void drawAlphaBatch(GLint first, const VertexList &vertices, const std::vector<uint16_t> &indices);
+        // Corners `begin`.. of the batch in the vertex buffer: m_vertices in
+        // order, or by m_indices when there are any.
+        void drawBatch(GLsizei begin, GLsizei count);
+        void clearBatch();
+        // Batches with indices hold at most 65536 vertices: starts another one
+        // (same key) if `count` more do not fit.
+        void indexedRoom(const GSDrawState &state, size_t count);
+        // Vertices from `first` on were added in drawing order: their indices,
+        // if the batch has any.
+        void indexInOrder(size_t first);
         void drawOverlayMask(GL &gl, Target &target);
         // Draws the pending batch into the destination's overlay mask, sampling
         // the source's mask: a screen-space copy of one target into another
@@ -381,6 +394,7 @@ namespace gsgpu
         GLuint shadowFeedbackCopy(Target &target);
         void drawShadowBatch();
         void appendTriangles(const GSDrawState &state, const GSVertex *vertices, uint8_t perPrimitive, size_t count, VertexList &out);
+        void appendCorners(const GSDrawState &state, const GSVertex *vertices, size_t count, VertexList &out);
         const float *fogTable(); // gsVertexFog of 0..255
         float m_fogTable[256] = {};
         float m_fogTableScale = -1.0f, m_fogTableBias = 0.0f;
@@ -878,6 +892,9 @@ namespace gsgpu
         // + clampS*2 + clampT) rather than texture parameters changed per draw.
         GLuint m_replSamplers[8] = {};
         VertexList m_vertices;
+        std::vector<uint16_t> m_indices; // empty: m_vertices are the corners in drawing order
+        size_t m_indexOffset = 0;        // of the batch's indices in the vertex ring
+        VertexList m_expanded;
         bool m_haveKey = false;
         bool m_inFlush = false; // applyDrawState may resolve memory mid-flush
         // resolveTarget issues the two glMemoryBarrier calls a resolve needs,
@@ -922,7 +939,7 @@ namespace gsgpu
         }
         void useProgram(GLuint program)
         {
-            if (m_ovlCount != 0u && programReadsVram(program))
+            if ((m_ovlCount != 0u || m_lazyUpload) && programReadsVram(program))
                 syncOverlayHome(); // only the draw program reads through the overlay
             if (m_pendingUpload)
                 flushPendingUpload(); // everything run with a program can read VRAM
@@ -1053,6 +1070,11 @@ namespace gsgpu
         std::vector<uint64_t> m_blockWriteSeq = std::vector<uint64_t>(16384, 0u);
         uint64_t m_writeSeq = 0;
         std::vector<uint32_t> m_uploadBlocks; // the current image's blocks (uploadBlocks)
+        // The current image fills every byte of its blocks: what is in them then
+        // follows from the image's hash and each block's place in it.
+        bool uploadFillsBlocks() const;
+        // The blocks of a texture, by where and what it is (decodedTexture).
+        std::unordered_map<uint64_t, std::vector<uint32_t>> m_textureBlocks;
         // The blocks the current host->local image covers; false for a format
         // without a known block shape.
         bool uploadBlocks(std::vector<uint32_t> &out) const;
@@ -1136,7 +1158,18 @@ namespace gsgpu
         GLuint m_ovlBound = 0; // buffer bound at SSBO binding 4
         uint64_t m_statOvlUploads = 0, m_statOvlSyncs = 0, m_statOvlSnapshots = 0;
         bool overlayEnabled() const;
-        bool overlayUpload(); // m_uploadBlocks (already in the CPU copy) into the overlay
+        // Uploaded blocks (already in the CPU copy) on their way to the overlay.
+        // They only go there when a draw reads local memory in its shader:
+        // nearly every draw has its texture ready (decodedTexture), and most
+        // uploads are overwritten by the next one before anything reads them.
+        uint64_t m_lazyBlocks[256] = {};
+        uint64_t m_lazyBlockWords[4] = {};
+        bool m_lazyUpload = false;
+        std::vector<uint32_t> m_lazyList;
+        void listLazyBlocks(); // into m_lazyList, and forgets them
+        bool lazyUpload();     // m_uploadBlocks
+        void lazyUploadNeeded();
+        bool overlayUpload(const std::vector<uint32_t> &blocks); // (already in the CPU copy) into the overlay
         void syncOverlayHome();
         void overlayParams(DrawParams &params);
         bool programReadsVram(GLuint program) const

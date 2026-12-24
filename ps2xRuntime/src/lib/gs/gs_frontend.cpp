@@ -2253,6 +2253,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 
 void GS::vertexKick(bool drawing)
 {
+    m_vtxStagedAt[m_vtxCount % kMaxVerts] = -1; // just stored there
     ++m_vtxCount;
     ++m_vtxIndex;
 
@@ -2318,19 +2319,39 @@ void GS::vertexKick(bool drawing)
                           c.zbuf.zmask ? 1 : 0, c.scissor.y0, c.scissor.y1, unsigned(m_drawBatch.state.prim.type));
         }
         const uint8_t count = static_cast<uint8_t>(std::min(needed, 3));
+        // (Never more triangles than vertices there is room for: what the
+        // index list holds.)
         if (m_stagedPrimitives != 0u &&
-            (count != m_stagedVertexCount || (m_stagedPrimitives + 1u) * count > kStagedVertices))
+            (count != m_stagedVertexCount ||
+             (count == 3u ? m_stagedCorners + 3u > kStagedVertices || m_stagedPrimitives == kStagedVertices
+                          : (m_stagedPrimitives + 1u) * count > kStagedVertices)))
             flushStagedDraws();
         if (m_stagedPrimitives == 0u)
         {
             m_stagedVertexCount = count;
             m_stagedStateChanged = stateChanged;
         }
-        GSVertex *staged = &m_stagedVertices[m_stagedPrimitives * count];
-        for (uint8_t i = 0; i < count; ++i)
-            gsCopyVertex(staged[i], m_vtxQueue[i]);
+        if (count == 3u)
+        {
+            uint16_t *indices = &m_stagedIndices[m_stagedPrimitives * 3u];
+            for (int i = 0; i < 3; ++i)
+            {
+                if (m_vtxStagedAt[i] < 0)
+                {
+                    gsCopyVertex(m_stagedVertices[m_stagedCorners], m_vtxQueue[i]);
+                    m_vtxStagedAt[i] = static_cast<int16_t>(m_stagedCorners++);
+                }
+                indices[i] = static_cast<uint16_t>(m_vtxStagedAt[i]);
+            }
+        }
+        else
+        {
+            GSVertex *staged = &m_stagedVertices[m_stagedPrimitives * count];
+            for (uint8_t i = 0; i < count; ++i)
+                gsCopyVertex(staged[i], m_vtxQueue[i]);
+        }
         ++m_stagedPrimitives;
-        updatePreferredDisplaySourceForDraw(m_drawBatch.state, count, staged);
+        updatePreferredDisplaySourceForDraw(m_drawBatch.state, count, m_vtxQueue);
         recordDrawDebugEventUnlocked(needed);
     }
 
@@ -2349,10 +2370,13 @@ void GS::vertexKick(bool drawing)
     case GS_PRIM_TRISTRIP:
         gsCopyVertex(m_vtxQueue[0], m_vtxQueue[1]);
         gsCopyVertex(m_vtxQueue[1], m_vtxQueue[2]);
+        m_vtxStagedAt[0] = m_vtxStagedAt[1];
+        m_vtxStagedAt[1] = m_vtxStagedAt[2];
         m_vtxCount = 2;
         break;
     case GS_PRIM_TRIFAN:
         gsCopyVertex(m_vtxQueue[1], m_vtxQueue[2]);
+        m_vtxStagedAt[1] = m_vtxStagedAt[2];
         m_vtxCount = 2;
         break;
     default:
@@ -2496,9 +2520,14 @@ void GS::flushStagedDraws()
 {
     if (m_stagedPrimitives == 0u)
         return;
-    const uint32_t primitives = m_stagedPrimitives;
+    const uint32_t primitives = m_stagedPrimitives, corners = m_stagedCorners;
     m_stagedPrimitives = 0u;
-    if (m_backend)
+    m_stagedCorners = 0u;
+    std::fill(std::begin(m_vtxStagedAt), std::end(m_vtxStagedAt), int16_t{-1});
+    if (m_backend && m_stagedVertexCount == 3u)
+        m_backend->SubmitIndexedTriangles(m_drawBatch.state, m_stagedVertices, corners, m_stagedIndices, primitives,
+                                          m_stagedStateChanged);
+    else if (m_backend)
         m_backend->SubmitDrawRun(m_drawBatch.state, m_stagedVertexCount, m_stagedVertices, primitives,
                                  m_stagedStateChanged);
 }

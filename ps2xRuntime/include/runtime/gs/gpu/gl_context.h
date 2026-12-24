@@ -38,6 +38,8 @@ namespace gsgpu
     X(PFNGLPIXELSTOREIPROC, glPixelStorei)                                 \
     X(PFNGLREADPIXELSPROC, glReadPixels)                                   \
     X(PFNGLDRAWARRAYSPROC, glDrawArrays)                                   \
+    X(PFNGLDRAWELEMENTSBASEVERTEXPROC, glDrawElementsBaseVertex)           \
+    X(PFNGLVERTEXARRAYELEMENTBUFFERPROC, glVertexArrayElementBuffer)       \
     X(PFNGLTEXTUREBARRIERPROC, glTextureBarrier)                           \
     X(PFNGLDEBUGMESSAGECALLBACKPROC, glDebugMessageCallback)               \
     X(PFNGLCREATETEXTURESPROC, glCreateTextures)                           \

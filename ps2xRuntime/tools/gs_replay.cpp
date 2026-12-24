@@ -13,7 +13,9 @@
 #include "ps2_runtime.h"
 
 #include <csignal>
+#include <sys/syscall.h>
 #include <sys/time.h>
+#include <unistd.h>
 #include <ucontext.h>
 #include <chrono>
 #include <atomic>
@@ -34,15 +36,34 @@ namespace
 {
     // GS_REPLAY_PROFILE=<file>: process-wide SIGPROF samples of the host RIP
     // (all rasterizer workers), as "offset from profileHandler" u32s.
-    std::vector<uint32_t> g_samples;
+    // GS_REPLAY_PROFILE_THREAD=render|frontend: of that thread's CPU time only.
+    // <file>.callers: what is on top of the stack (a leaf function's caller).
+    std::vector<uint32_t> g_samples, g_sampleCallers;
     std::atomic<uint32_t> g_sampleCount{0};
     void profileHandler(int, siginfo_t *, void *contextPtr)
     {
         const auto *context = static_cast<const ucontext_t *>(contextPtr);
         const uint32_t index = g_sampleCount.fetch_add(1u, std::memory_order_relaxed);
         if (index < g_samples.size())
+        {
             g_samples[index] = static_cast<uint32_t>(context->uc_mcontext.gregs[REG_RIP] -
                                                      reinterpret_cast<uint64_t>(&profileHandler));
+            g_sampleCallers[index] = static_cast<uint32_t>(
+                *reinterpret_cast<const uint64_t *>(context->uc_mcontext.gregs[REG_RSP]) -
+                reinterpret_cast<uint64_t>(&profileHandler));
+        }
+    }
+    timer_t profileThread(clockid_t clock, pid_t tid)
+    {
+        sigevent event{};
+        event.sigev_notify = SIGEV_THREAD_ID;
+        event.sigev_signo = SIGPROF;
+        event._sigev_un._tid = tid;
+        timer_t timer{};
+        const itimerspec spec{{0, 100000}, {0, 100000}};
+        if (timer_create(clock, &event, &timer) == 0)
+            timer_settime(timer, 0, &spec, nullptr);
+        return timer;
     }
 
     struct Record
@@ -145,17 +166,31 @@ int main(int argc, char **argv)
                 presents, initialVram.size());
 
     const char *profilePath = std::getenv("GS_REPLAY_PROFILE");
+    const char *profiledThread = std::getenv("GS_REPLAY_PROFILE_THREAD");
     if (profilePath)
     {
         g_samples.assign(1u << 22, 0u);
+        g_sampleCallers.assign(1u << 22, 0u);
         struct sigaction action{};
         action.sa_sigaction = profileHandler;
         action.sa_flags = SA_SIGINFO | SA_RESTART;
         sigaction(SIGPROF, &action, nullptr);
         itimerval timer{{0, 200}, {0, 200}};
-        setitimer(ITIMER_PROF, &timer, nullptr);
+        if (profiledThread == nullptr)
+            setitimer(ITIMER_PROF, &timer, nullptr);
+        else if (std::strcmp(profiledThread, "frontend") == 0)
+            profileThread(CLOCK_THREAD_CPUTIME_ID, static_cast<pid_t>(syscall(SYS_gettid)));
     }
 
+    // CPU time of the two threads a GPU replay runs on: this one (GIF parsing,
+    // the frontend) and the render thread.
+    extern std::atomic<int> g_ps2GsGpuWorkerClock, g_ps2GsGpuWorkerTid;
+    double frontendCpu = 0.0, renderCpu = 0.0;
+    const auto cpuSeconds = [](clockid_t clock)
+    {
+        timespec t{};
+        return clock_gettime(clock, &t) == 0 ? static_cast<double>(t.tv_sec) + t.tv_nsec * 1e-9 : 0.0;
+    };
     double total = 0.0;
     uint64_t hash = 0;
     for (int pass = 0; pass < passes; ++pass)
@@ -167,7 +202,15 @@ int main(int argc, char **argv)
         auto gs = std::make_unique<GS>();
         gs->init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
 
+        const bool profileRender = profilePath && profiledThread && std::strcmp(profiledThread, "render") == 0;
+        if (profileRender)
+        {
+            gs->ReadVram(0u, 0u, 1u, 0u, 0u); // the thread runs: its id is known
+            profileThread(static_cast<clockid_t>(g_ps2GsGpuWorkerClock.load()), static_cast<pid_t>(g_ps2GsGpuWorkerTid.load()));
+        }
+
         const auto t0 = std::chrono::steady_clock::now();
+        const double cpu0 = cpuSeconds(CLOCK_THREAD_CPUTIME_ID);
         // GS_REPLAY_LIMIT=<n>: replay only the first n records (divergence bisection).
         static const size_t s_limit = std::getenv("GS_REPLAY_LIMIT") ? std::strtoull(std::getenv("GS_REPLAY_LIMIT"), nullptr, 10) : records.size();
         size_t replayed = 0;
@@ -233,6 +276,12 @@ int main(int argc, char **argv)
                 break;
             }
         }
+        frontendCpu += cpuSeconds(CLOCK_THREAD_CPUTIME_ID) - cpu0;
+        if (const int clock = g_ps2GsGpuWorkerClock.load(); clock != 0)
+        {
+            gs->ReadVram(0u, 0u, 1u, 0u, 0u); // the render thread has caught up
+            renderCpu += cpuSeconds(static_cast<clockid_t>(clock)); // a new thread each pass
+        }
         gs.reset(); // workers finish every queued command before exiting
         total += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         hash = fnv1a(vram.data(), vram.size());
@@ -280,6 +329,11 @@ int main(int argc, char **argv)
             std::fwrite(g_samples.data(), sizeof(uint32_t), std::min<size_t>(g_sampleCount.load(), g_samples.size()), f);
             std::fclose(f);
         }
+        if (FILE *f = std::fopen((std::string(profilePath) + ".callers").c_str(), "wb"))
+        {
+            std::fwrite(g_sampleCallers.data(), sizeof(uint32_t), std::min<size_t>(g_sampleCount.load(), g_samples.size()), f);
+            std::fclose(f);
+        }
         // <file>.maps: this process's mappings, with profileHandler's address on
         // the first line, so samples in shared libraries (driver, libc) can be
         // attributed too.
@@ -299,5 +353,9 @@ int main(int argc, char **argv)
     }
     std::printf("time=%.3fs per pass=%.3fs (%.2f ms/present)\n", total, total / passes,
                 presents ? 1000.0 * total / passes / static_cast<double>(presents) : 0.0);
+    if (presents)
+        std::printf("cpu per present: frontend %.2f ms, render thread %.2f ms\n",
+                    1000.0 * frontendCpu / passes / static_cast<double>(presents),
+                    1000.0 * renderCpu / passes / static_cast<double>(presents));
     return 0;
 }
