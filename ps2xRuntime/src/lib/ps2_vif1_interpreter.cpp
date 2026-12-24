@@ -1047,8 +1047,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 // destination lane (only to preserve masked fields, which are off
                 // here) and writes 16 bytes per vector; copy the whole run in at
                 // most two pieces instead, splitting at the 4 KiB VU-address wrap.
+                // Not in skip mode (CL > WL): that leaves vectors between untouched.
                 const uint32_t writeMode = vif1_regs.mode & 3u;
-                if (vl == 0u && components == 4 && !maskEnable && cl >= wl && (writeMode == 0u || writeMode == 3u) &&
+                if (vl == 0u && components == 4 && !maskEnable && cl == wl && (writeMode == 0u || writeMode == 3u) &&
                     totalBytes == writeVectorCount * 16u)
                 {
                     if (s_unpackStats)
