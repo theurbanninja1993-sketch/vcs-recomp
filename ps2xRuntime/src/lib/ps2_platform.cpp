@@ -246,6 +246,9 @@ std::filesystem::path ps2ConfigDirectory()
 {
     static const std::filesystem::path s_dir = []()
     {
+        // PS2X_CONFIG_DIR=<folder>: test runs with settings of their own.
+        if (const char *own = std::getenv("PS2X_CONFIG_DIR"); own && *own)
+            return std::filesystem::path(own);
         std::error_code ec;
         const bool portable = std::getenv("PS2X_PORTABLE") != nullptr ||
                               std::filesystem::exists(ps2ExecutableDirectory() / "portable.txt", ec);

@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
+#include <utility>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -126,7 +128,8 @@ namespace gsgpu
         void appendPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount);
         void loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
         void beginTransfer(const GSTransferCommand &command);
-        void uploadImage(const uint8_t *data, uint32_t sizeBytes);
+        // hash: XXH3 of the data if the caller has it, else 0.
+        void uploadImage(const uint8_t *data, uint32_t sizeBytes, uint64_t hash = 0u);
         void textureFlush();
 
         // Brings CPU local memory up to date with the GPU.
@@ -220,6 +223,24 @@ namespace gsgpu
             float s, t, q;
             float fog;
         };
+        // Vertices are written right after the list grows: growing does not zero them.
+        template <typename T>
+        struct UninitializedAllocator : std::allocator<T>
+        {
+            template <typename U>
+            struct rebind
+            {
+                using other = UninitializedAllocator<U>;
+            };
+            UninitializedAllocator() = default;
+            template <typename U>
+            UninitializedAllocator(const UninitializedAllocator<U> &) noexcept {}
+            template <typename U>
+            void construct(U *p) noexcept { ::new (static_cast<void *>(p)) U; }
+            template <typename U, typename... Args>
+            void construct(U *p, Args &&...args) { ::new (static_cast<void *>(p)) U(std::forward<Args>(args)...); }
+        };
+        using VertexList = std::vector<Vertex, UninitializedAllocator<Vertex>>;
 
         // Everything that selects GL state / uniforms for a draw.
         struct DrawKey
@@ -287,7 +308,7 @@ namespace gsgpu
         // frame; returns its framebuffer (0 if the target cannot have one).
         GLuint ensureTargetMask(GL &gl, Target &target);
         // Draws the pending batch into the target's overlay mask.
-        void drawAlphaBatch(GLint first, const std::vector<Vertex> &vertices);
+        void drawAlphaBatch(GLint first, const VertexList &vertices);
         void drawOverlayMask(GL &gl, Target &target);
         // Draws the pending batch into the destination's overlay mask, sampling
         // the source's mask: a screen-space copy of one target into another
@@ -359,7 +380,11 @@ namespace gsgpu
         GLuint shadowFramebufferFor(Target &color, Target *depth);
         GLuint shadowFeedbackCopy(Target &target);
         void drawShadowBatch();
-        void appendPrimitiveTo(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount, std::vector<Vertex> &out);
+        void appendTriangles(const GSDrawState &state, const GSVertex *vertices, uint8_t perPrimitive, size_t count, VertexList &out);
+        const float *fogTable(); // gsVertexFog of 0..255
+        float m_fogTable[256] = {};
+        float m_fogTableScale = -1.0f, m_fogTableBias = 0.0f;
+        void appendPrimitiveTo(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount, VertexList &out);
         // The batch key part of submitPrimitive: flushes the batch when the key changes.
         void prepareSubmitKey(const GSDrawState &state, bool stateChanged);
         uint64_t m_lsShadowDraws = 0; // shadow batches drawn since the last picture change
@@ -371,7 +396,7 @@ namespace gsgpu
             uint32_t width = 0, height = 0;
             double pairTime = 0.0, interval = 1.0 / 60.0;
         } m_geomHost;
-        std::vector<Vertex> m_shadowVertices;
+        VertexList m_shadowVertices;
         std::unordered_map<uint64_t, GLuint> m_shadowFramebuffers;
         GLuint m_shadowFeedback = 0;
         uint32_t m_shadowFeedbackWidth = 0, m_shadowFeedbackHeight = 0;
@@ -852,7 +877,7 @@ namespace gsgpu
         // Replacement texture filtering/wrap as sampler objects (index: linear*4
         // + clampS*2 + clampT) rather than texture parameters changed per draw.
         GLuint m_replSamplers[8] = {};
-        std::vector<Vertex> m_vertices;
+        VertexList m_vertices;
         bool m_haveKey = false;
         bool m_inFlush = false; // applyDrawState may resolve memory mid-flush
         // resolveTarget issues the two glMemoryBarrier calls a resolve needs,

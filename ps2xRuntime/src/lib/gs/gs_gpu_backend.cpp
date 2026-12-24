@@ -19,6 +19,9 @@ std::atomic<int> g_ps2GsGpuWorkerTid{0}, g_ps2GsGpuWorkerClock{0};
 
 #include "runtime/gs/gpu/gs_gpu_renderer.h"
 
+#define XXH_INLINE_ALL
+#include "xxhash.h"
+
 #include <future>
 #include <iostream>
 #include <utility>
@@ -156,8 +159,21 @@ void GSGpuBackend::enqueue(Command &&command, bool urgent)
     enqueueLocked(std::move(command), urgent);
 }
 
+// The renderer knows a texture sent again by its hash (Renderer::uploadImage).
+// Hashed here, once its last piece is in: thousands a frame, and the render
+// thread, which has the most to do, then does not read the repeats at all.
+void GSGpuBackend::finishUploadLocked()
+{
+    if (m_pending.empty() || m_pending.back().type != CommandType::UploadImage)
+        return;
+    Payload &payload = *m_pending.back().payload;
+    if (payload.dataHash == 0u)
+        payload.dataHash = XXH3_64bits(payload.data.data(), payload.data.size());
+}
+
 void GSGpuBackend::enqueueLocked(Command &&command, bool urgent)
 {
+    finishUploadLocked();
     m_pending.push_back(std::move(command));
     if (!urgent && m_pending.size() < kBatchCommands)
         return;
@@ -178,6 +194,7 @@ GSGpuBackend::Command GSGpuBackend::makeLocked(CommandType type)
 
 void GSGpuBackend::flushPendingLocked()
 {
+    finishUploadLocked();
     if (m_pairing)
     {
         // Through the pairing thread (it hands the batch on to the render
@@ -478,7 +495,8 @@ void GSGpuBackend::execute(Command &command)
         m_renderer->beginTransfer(command.payload->transfer);
         break;
     case CommandType::UploadImage:
-        m_renderer->uploadImage(command.payload->data.data(), static_cast<uint32_t>(command.payload->data.size()));
+        m_renderer->uploadImage(command.payload->data.data(), static_cast<uint32_t>(command.payload->data.size()),
+                                command.payload->dataHash);
         break;
     case CommandType::TextureFlush:
         m_renderer->textureFlush();
@@ -509,6 +527,7 @@ void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
 void GSGpuBackend::SubmitDraw(const GSPrimitiveBatch &batch, bool stateChanged)
 {
     std::lock_guard<std::mutex> lock(m_pendingMutex);
+    finishUploadLocked();
     // Member-wise: a memcmp also compared GSDrawState's padding, which the Windows
     // build leaves undefined, so nearly every primitive looked like a state change
     // (a State command, a 177-byte copy and a new draw key per primitive).
@@ -575,6 +594,7 @@ void GSGpuBackend::SubmitDrawRun(const GSDrawState &state, uint8_t vertexCount, 
     // command and one copy of the vertices (the frontend's per-primitive calls
     // were ~20% of its thread in lock, unlock and per-call work).
     std::lock_guard<std::mutex> lock(m_pendingMutex);
+    finishUploadLocked();
     if ((stateChanged || !m_haveLastState) && (!m_haveLastState || !(m_lastState == state)))
     {
         Command stateCommand = makeLocked(CommandType::State);
@@ -631,11 +651,13 @@ void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     if (!m_pending.empty() && m_pending.back().type == CommandType::UploadImage)
     {
         auto &pending = m_pending.back().payload->data;
+        m_pending.back().payload->dataHash = 0u;
         pending.insert(pending.end(), data, data + sizeBytes);
         return;
     }
     Command command = makeLocked(CommandType::UploadImage);
     command.payload->data.assign(data, data + sizeBytes);
+    command.payload->dataHash = 0u;
     enqueueLocked(std::move(command));
 }
 

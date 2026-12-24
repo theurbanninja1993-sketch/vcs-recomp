@@ -25,12 +25,21 @@ extern int g_gifCurrentPath;
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <string>
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(USE_SSE2NEON)
+#include "sse2neon.h"
+#else
+#include <emmintrin.h>
+#endif
 
 #include "../../ps2_narrow.h"
 namespace fs = std::filesystem;
@@ -2134,6 +2143,9 @@ void main()
             // v = t / q * height). Unknown (wrapping, region modes, q <= 0):
             // the whole texture.
             uint32_t needY0 = 0u, needY1 = state.textureHeight - 1u;
+            // Only for formats a target can be sampled in (textureSourceTarget):
+            // nearly every texture is palettized, and this divides per vertex.
+            if (key.tpsm == PSM_CT32 || key.tpsm == PSM_CT24 || key.tpsm == PSM_CT16 || key.tpsm == PSM_CT16S)
             {
                 const uint32_t wmt = static_cast<uint32_t>((ctx.clamp >> 2) & 3u);
                 const float texH = static_cast<float>(state.textureHeight);
@@ -2446,7 +2458,7 @@ void main()
         gl.glDrawArrays(GL_TRIANGLES, m_firstVertex, static_cast<GLsizei>(m_vertices.size()));
     }
 
-    void Renderer::drawAlphaBatch(GLint first, const std::vector<Vertex> &vertices)
+    void Renderer::drawAlphaBatch(GLint first, const VertexList &vertices)
     {
         auto &gl = m_context.gl;
         const uint64_t test = m_keyState.context.test;
@@ -2570,13 +2582,28 @@ void main()
         // itself, not an overlay. Width tells them apart: the frame is full width
         // and an overlay never is (the widest HUD draw measured is 557 of 640).
         bool overlay = true;
-        for (const Vertex &v : m_vertices)
         {
-            minY = std::min(minY, v.y);
-            maxY = std::max(maxY, v.y);
-            minX = std::min(minX, v.x);
-            maxX = std::max(maxX, v.x);
-            overlay = overlay && std::fabs(v.q - 1.0f) < 1e-4f;
+            // x, y in the low two lanes (the z and colour bits above are ignored).
+            __m128 low = _mm_loadu_ps(&m_vertices[0].x), high = low;
+            for (const Vertex &v : m_vertices)
+            {
+                const __m128 xy = _mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(&v.x)));
+                low = _mm_min_ps(xy, low);
+                high = _mm_max_ps(xy, high);
+            }
+            float lowXy[4], highXy[4];
+            _mm_storeu_ps(lowXy, low);
+            _mm_storeu_ps(highXy, high);
+            minX = lowXy[0];
+            minY = lowXy[1];
+            maxX = highXy[0];
+            maxY = highXy[1];
+            for (const Vertex &v : m_vertices) // the world's first vertex ends this
+                if (!(std::fabs(v.q - 1.0f) < 1e-4f))
+                {
+                    overlay = false;
+                    break;
+                }
         }
         if (m_drawColor != nullptr && m_drawColor->width != 0 &&
             maxX - minX >= static_cast<float>(m_drawColor->width) * 0.95f)
@@ -2930,6 +2957,11 @@ void main()
         // flushed only on a key change, and the CLUT and scale only change
         // through other commands.
         prepareSubmitKey(state, stateChanged);
+        if (triangles && perPrimitive >= 3u)
+        {
+            appendTriangles(state, vertices, perPrimitive, count, m_vertices);
+            return;
+        }
         // Doubling: reserve() alone grows to the exact size, a copy per run.
         const size_t needed = m_vertices.size() + count * (type == GS_PRIM_SPRITE ? 6u : 3u);
         if (needed > m_vertices.capacity())
@@ -3046,8 +3078,67 @@ void main()
         appendPrimitiveTo(state, vertices, vertexCount, m_vertices);
     }
 
+    const float *Renderer::fogTable()
+    {
+        const float scale = g_gsFogScale.load(std::memory_order_relaxed), bias = g_gsFogBias.load(std::memory_order_relaxed);
+        if (scale != m_fogTableScale || bias != m_fogTableBias)
+        {
+            for (uint32_t fog = 0; fog < 256u; ++fog)
+                m_fogTable[fog] = gsVertexFog(fog);
+            m_fogTableScale = scale;
+            m_fogTableBias = bias;
+        }
+        return m_fogTable;
+    }
+
+    // appendPrimitiveTo for runs of triangles, the bulk of every frame: the same
+    // values, 16 bytes at a time into room made once.
+    void Renderer::appendTriangles(const GSDrawState &state, const GSVertex *vertices, uint8_t perPrimitive, size_t count,
+                                   VertexList &out)
+    {
+        static_assert(offsetof(GSVertex, z) == 8 && offsetof(GSVertex, r) == 16 && offsetof(GSVertex, q) == 20 &&
+                      offsetof(GSVertex, s) == 24 && offsetof(GSVertex, t) == 28);
+        static_assert(sizeof(Vertex) == 32 && offsetof(Vertex, z) == 8 && offsetof(Vertex, rgba) == 12 &&
+                      offsetof(Vertex, s) == 16 && offsetof(Vertex, fog) == 28);
+        const GSContext &ctx = state.context;
+        const float halfPixel = 0.5f / static_cast<float>(m_scale); // see appendPrimitiveTo
+        const __m128 offset = _mm_setr_ps(static_cast<float>(ctx.xyoffset.ofx) / 16.0f - halfPixel,
+                                          static_cast<float>(ctx.xyoffset.ofy) / 16.0f - halfPixel, 0.0f, 0.0f);
+        const __m128d half = _mm_set_sd(0.5), zero = _mm_setzero_pd(), maxZ = _mm_set_sd(4294967295.0);
+        const float texW = static_cast<float>(state.textureWidth), texH = static_cast<float>(state.textureHeight);
+        const float *const fogs = fogTable();
+        const bool fst = state.prim.fst, gouraud = state.prim.iip;
+        const size_t first = out.size();
+        out.resize(first + count * 3u);
+        Vertex *to = out.data() + first;
+        for (size_t i = 0; i < count; ++i, vertices += perPrimitive)
+            for (uint32_t corner = 0; corner < 3u; ++corner, ++to)
+            {
+                const GSVertex &v = vertices[corner];
+                uint32_t rgba;
+                std::memcpy(&rgba, gouraud ? &v.r : &vertices[2].r, 4); // flat: the last vertex's colour
+                const __m128d z = _mm_min_sd(_mm_max_sd(_mm_add_sd(_mm_load_sd(&v.z), half), zero), maxZ);
+                const uint64_t zColor = static_cast<uint32_t>(_mm_cvttsd_si64(z)) | (static_cast<uint64_t>(rgba) << 32);
+                const __m128 xy = _mm_sub_ps(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(&v.x))), offset);
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(&to->x),
+                                 _mm_unpacklo_epi64(_mm_castps_si128(xy), _mm_cvtsi64_si128(static_cast<long long>(zColor))));
+                const float fog = fogs[v.fog];
+                if (fst)
+                {
+                    _mm_storeu_ps(&to->s, _mm_setr_ps((static_cast<float>(v.u) / 16.0f) / texW,
+                                                      (static_cast<float>(v.v) / 16.0f) / texH, 1.0f, fog));
+                }
+                else
+                {
+                    const __m128 colorQst = _mm_loadu_ps(reinterpret_cast<const float *>(&v.r));
+                    const __m128 qFog = _mm_shuffle_ps(colorQst, _mm_set_ss(fog), _MM_SHUFFLE(0, 0, 1, 1));
+                    _mm_storeu_ps(&to->s, _mm_shuffle_ps(colorQst, qFog, _MM_SHUFFLE(2, 0, 3, 2)));
+                }
+            }
+    }
+
     void Renderer::appendPrimitiveTo(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount,
-                                     std::vector<Vertex> &out)
+                                     VertexList &out)
     {
         const GSContext &ctx = state.context;
         const GSPrimType type = state.prim.type;
@@ -3611,7 +3702,7 @@ void main()
         }
     }
 
-    void Renderer::uploadImage(const uint8_t *data, uint32_t sizeBytes)
+    void Renderer::uploadImage(const uint8_t *data, uint32_t sizeBytes, uint64_t dataHash)
     {
         const Ps2SamplerPhase samplerPhase{"upload"};
         if (!m_gpu)
@@ -3671,7 +3762,7 @@ void main()
         {
             key = UploadKey{buf.dbp, buf.dbw, buf.dpsm, m_transfer.trxpos.dsax, m_transfer.trxpos.dsay,
                             m_transfer.trxreg.rrw, m_transfer.trxreg.rrh};
-            hash = XXH3_64bits(data, streamBytes);
+            hash = dataHash != 0u && streamBytes == sizeBytes ? dataHash : XXH3_64bits(data, streamBytes);
             const auto it = m_lastUploads.find(key);
             if (it != m_lastUploads.end() && it->second.hash == hash && maxBlockWriteSeq(m_uploadBlocks) <= it->second.seq)
             {
@@ -8365,9 +8456,26 @@ namespace gsgpu
             size_t size = initialSize;
             while (bytes > size / kSegments)
                 size *= 2u;
-            const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+            // Where the ring lives. Without the client-storage and read bits
+            // Mesa puts it in video memory: each write goes over PCIe, and the
+            // next locked instruction waits until they have all arrived (~10%
+            // of this thread on an RX 9070 XT). With them it is ordinary memory
+            // the GPU reads. NVIDIA must not: the 2070 Super fell from 59.5 to
+            // 53 fps, the GPU at 100%. Windows AMD drivers: not measured yet.
+            static const bool s_cached = [&gl]()
+            {
+                if (const char *env = std::getenv("PS2X_GS_RING_CACHED"))
+                    return std::atoi(env) != 0;
+                const auto *vendor = reinterpret_cast<const char *>(gl.glGetString(GL_VENDOR));
+                const auto *version = reinterpret_cast<const char *>(gl.glGetString(GL_VERSION));
+                return vendor != nullptr && version != nullptr && std::strstr(vendor, "AMD") != nullptr &&
+                       std::strstr(version, "Mesa") != nullptr;
+            }();
+            const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT |
+                                     (s_cached ? GL_MAP_READ_BIT : 0u);
             gl.glCreateBuffers(1, &ring.buffer);
-            gl.glNamedBufferStorage(ring.buffer, static_cast<GLsizeiptr>(size), nullptr, flags);
+            gl.glNamedBufferStorage(ring.buffer, static_cast<GLsizeiptr>(size), nullptr,
+                                    flags | (s_cached ? GL_CLIENT_STORAGE_BIT : 0u));
             ring.base = static_cast<uint8_t *>(gl.glMapNamedBufferRange(ring.buffer, 0, static_cast<GLsizeiptr>(size), flags));
             if (ring.base == nullptr)
             {

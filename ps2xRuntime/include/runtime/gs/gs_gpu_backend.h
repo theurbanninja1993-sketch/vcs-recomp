@@ -124,6 +124,7 @@ private:
         GSTexClutReg texclut{};
         GSTransferCommand transfer{};
         std::vector<uint8_t> data;
+        uint64_t dataHash = 0; // UploadImage: see finishUploadLocked
         std::function<void()> call;
     };
     struct Command
@@ -159,6 +160,7 @@ private:
     void enqueue(Command &&command, bool urgent = false);
     void enqueueLocked(Command &&command, bool urgent = false); // m_pendingMutex held
     void flushPendingLocked(); // m_pendingMutex held
+    void finishUploadLocked(); // m_pendingMutex held
     // A command with a payload from the recycled ones (m_pendingMutex held).
     // Payloads are freed on the render thread otherwise, and a free on another
     // thread than the malloc contends for the producer's heap lock: hundreds of

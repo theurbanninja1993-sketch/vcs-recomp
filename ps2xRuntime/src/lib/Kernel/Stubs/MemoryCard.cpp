@@ -249,7 +249,8 @@ namespace ps2_stubs
             std::filesystem::path resolved = getMcRootPath(port);
             if (guestPath.size() > 1u)
             {
-                resolved /= std::filesystem::path(guestPath.substr(1));
+                for (const std::string &part : splitMcPathComponents(guestPath.substr(1)))
+                    resolved /= memoryCardHostName(part);
             }
             return resolved.lexically_normal();
         }
@@ -478,6 +479,61 @@ namespace ps2_stubs
 
             return std::fopen(hostPath.string().c_str(), mode);
         }
+    }
+
+    namespace
+    {
+        bool mcSafeNames()
+        {
+#ifdef _WIN32
+            return true;
+#else
+            static const bool s_on = std::getenv("PS2X_MC_SAFE_NAMES") != nullptr;
+            return s_on;
+#endif
+        }
+    }
+
+    std::string memoryCardHostName(const std::string &cardName)
+    {
+        if (!mcSafeNames())
+            return cardName;
+        std::string out;
+        for (size_t i = 0; i < cardName.size(); ++i)
+        {
+            const unsigned char c = static_cast<unsigned char>(cardName[i]);
+            // Windows also drops a dot or space at the end of a name.
+            const bool trimmed = i + 1u == cardName.size() && (c == '.' || c == ' ');
+            if (c < 0x20u || trimmed || std::strchr("<>:\"|?*%", c) != nullptr)
+            {
+                static const char kHex[] = "0123456789ABCDEF";
+                out += {'%', kHex[c >> 4], kHex[c & 15u]};
+            }
+            else
+                out += static_cast<char>(c);
+        }
+        return out;
+    }
+
+    std::string memoryCardName(const std::filesystem::path &hostPath)
+    {
+        const std::string name = hostPath.filename().string();
+        if (!mcSafeNames())
+            return name;
+        const auto digit = [](char c)
+        { return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+        std::string out;
+        for (size_t i = 0; i < name.size(); ++i)
+        {
+            if (name[i] == '%' && i + 2u < name.size() && digit(name[i + 1u]) >= 0 && digit(name[i + 2u]) >= 0)
+            {
+                out += static_cast<char>(digit(name[i + 1u]) * 16 + digit(name[i + 2u]));
+                i += 2u;
+            }
+            else
+                out += name[i];
+        }
+        return out;
     }
 
     MemoryCardDebugSnapshot getMemoryCardDebugSnapshot()
@@ -806,8 +862,8 @@ namespace ps2_stubs
                                   {
                                       const auto numbered = [](const std::string &name)
                                       { return !name.empty() && name[0] >= '0' && name[0] <= '9'; };
-                                      const std::string l = toLowerAscii(lhs.path().filename().string());
-                                      const std::string r = toLowerAscii(rhs.path().filename().string());
+                                      const std::string l = toLowerAscii(memoryCardName(lhs.path()));
+                                      const std::string r = toLowerAscii(memoryCardName(rhs.path()));
                                       if (numbered(l) != numbered(r))
                                           return !numbered(l);
                                       return l < r;
@@ -815,7 +871,7 @@ namespace ps2_stubs
 
                         for (const auto &entry : dirEntries)
                         {
-                            const std::string name = entry.path().filename().string();
+                            const std::string name = memoryCardName(entry.path());
                             if (!wildcardMatch(pattern, name))
                             {
                                 continue;

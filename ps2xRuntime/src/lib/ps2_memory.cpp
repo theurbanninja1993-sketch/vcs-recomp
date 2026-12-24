@@ -1549,6 +1549,29 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     std::vector<uint8_t> chainBuf = takeVif1ChainBuffer(
                         s_chainSizeHint[chainSlot].load(std::memory_order_relaxed), channelBase == 0x10009000u);
 
+                    // The games send the same textures and palettes again for
+                    // object after object: 26 MB a frame in a heavy LCS scene,
+                    // 4.6 MB of it different. Everything is copied now, in one
+                    // go, so a block sent before in this chain is the same bytes:
+                    // the copy already made is sent again (PendingTransfer::pieces).
+                    struct SentBlock
+                    {
+                        uint32_t src, bytes, offset, chain;
+                    };
+                    constexpr uint32_t kMinRepeatBytes = 512u; // below, copying costs less than a piece
+                    constexpr size_t kSentBlocks = 4096u;
+                    static thread_local std::vector<SentBlock> t_sentBlocks(kSentBlocks);
+                    static thread_local uint32_t t_chain = 0u;
+                    if (++t_chain == 0u)
+                    {
+                        std::fill(t_sentBlocks.begin(), t_sentBlocks.end(), SentBlock{});
+                        t_chain = 1u;
+                    }
+                    const bool shareRepeats = channelBase == 0x10009000u && m_asyncVif1 && !t_onAsyncVif1Worker;
+                    std::vector<PendingTransfer::Piece> pieces;
+                    size_t pieceStart = 0u;
+                    uint64_t repeatedBytes = 0u;
+
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
                         const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
@@ -1567,6 +1590,22 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         {
                             base2 = m_rdram;
                             maxSz2 = PS2_RAM_SIZE;
+                        }
+
+                        if (shareRepeats && !scratch && bytes >= kMinRepeatBytes && src < maxSz2 && bytes <= maxSz2 - src)
+                        {
+                            const uint32_t slot = ((src >> 4) * 0x9E3779B1u ^ bytes) >> 7;
+                            SentBlock &sent = t_sentBlocks[slot % kSentBlocks];
+                            if (sent.chain == t_chain && sent.src == src && sent.bytes == bytes)
+                            {
+                                if (chainBuf.size() != pieceStart)
+                                    pieces.push_back({static_cast<uint32_t>(pieceStart), static_cast<uint32_t>(chainBuf.size() - pieceStart)});
+                                pieceStart = chainBuf.size();
+                                pieces.push_back({sent.offset, bytes});
+                                repeatedBytes += bytes;
+                                return;
+                            }
+                            sent = {src, bytes, static_cast<uint32_t>(chainBuf.size()), t_chain};
                         }
 
                         while (bytes > 0)
@@ -1740,13 +1779,13 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                         if (hasPayload)
                             appendData(dataAddr, tagQwc);
-                        if (chainBuf.size() > kMaxChainBytes)
+                        if (chainBuf.size() + repeatedBytes > kMaxChainBytes)
                         {
                             static std::atomic<uint32_t> s_byteLogs{0};
                             if (s_byteLogs.fetch_add(1, std::memory_order_relaxed) < 8u)
                                 std::cerr << "[dma:chain-bytes] ch=0x" << std::hex << channelBase
                                           << " tadr=0x" << tagAddr << std::dec << " tags=" << tagsProcessed
-                                          << " bytes=" << chainBuf.size() << std::endl;
+                                          << " bytes=" << chainBuf.size() + repeatedBytes << std::endl;
                             break;
                         }
                         if (irq && tieEnabled)
@@ -1781,6 +1820,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         pt.fromScratchpad = false;
                         pt.srcAddr = 0;
                         pt.qwc = 0;
+                        if (!pieces.empty() && chainBuf.size() != pieceStart)
+                            pieces.push_back({static_cast<uint32_t>(pieceStart), static_cast<uint32_t>(chainBuf.size() - pieceStart)});
+                        pt.pieces = std::move(pieces);
                         pt.chainData = std::move(chainBuf);
                         if (channelBase == 0x1000A000)
                         {
@@ -1981,7 +2023,7 @@ void PS2Memory::captureVif1Batch(const std::vector<PendingTransfer> &batch)
         return;
     uint32_t bytes = 0;
     for (const PendingTransfer &transfer : batch)
-        bytes += static_cast<uint32_t>(transfer.chainData.size());
+        transfer.forEachPiece([&](const uint8_t *, uint32_t size) { bytes += size; });
     const uint32_t header[4] = {0x42464956u, bytes, static_cast<uint32_t>(sizeof(VU1State)), m_vif1PendingPath2ImageQwc};
     std::fwrite(header, sizeof(header), 1, s_file);
     std::fwrite(&vif1_regs, sizeof(vif1_regs), 1, s_file);
@@ -1989,7 +2031,7 @@ void PS2Memory::captureVif1Batch(const std::vector<PendingTransfer> &batch)
     std::fwrite(m_vu1Code, 1, PS2_VU1_CODE_SIZE, s_file);
     std::fwrite(m_vu1Data, 1, PS2_VU1_DATA_SIZE, s_file);
     for (const PendingTransfer &transfer : batch)
-        std::fwrite(transfer.chainData.data(), 1, transfer.chainData.size(), s_file);
+        transfer.forEachPiece([&](const uint8_t *data, uint32_t size) { std::fwrite(data, 1, size, s_file); });
     std::fflush(s_file);
     if (--s_left == 0u)
         std::cerr << "[vif1:capture] done" << std::endl;
@@ -2127,14 +2169,14 @@ void PS2Memory::asyncVif1WorkerLoop()
             segments.clear();
             for (const PendingTransfer &transfer : batch)
                 if (!transfer.chainData.empty())
-                    segments.push_back({transfer.chainData.data(), static_cast<uint32_t>(transfer.chainData.size())});
+                    transfer.forEachPiece([&](const uint8_t *data, uint32_t size) { segments.push_back({data, size}); });
             ranParallel = m_vif1Parallel->run(segments);
         }
         for (PendingTransfer &transfer : batch)
         {
             if (!transfer.chainData.empty() && !ranParallel)
             {
-                processVIF1Data(transfer.chainData.data(), static_cast<uint32_t>(transfer.chainData.size()));
+                transfer.forEachPiece([&](const uint8_t *data, uint32_t size) { processVIF1Data(data, size); });
                 if (s_timers)
                 {
                     timerBytes += transfer.chainData.size();
@@ -2537,8 +2579,15 @@ void PS2Memory::processPendingTransfers()
     // PATH3 must not overtake PATH1/PATH2 output still being produced.
     if (!m_pendingGifTransfers.empty())
         waitForAsyncVif1("path3");
-    std::unique_lock<Ps2SpinLock> gifLock(m_gifArbiterMutex);
     const bool hadGif = !m_pendingGifTransfers.empty();
+    // A VIF1 kick that only goes to the worker has nothing to do with the
+    // arbiter: that is the GS frontend's then, which holds this lock for a
+    // packet at a time - and longer when the renderer's queue is full. The EE
+    // spun here for ~3% of its time in a heavy LCS scene.
+    const bool usesArbiter = hadGif || !m_asyncVif1 || t_onAsyncVif1Worker;
+    std::unique_lock<Ps2SpinLock> gifLock(m_gifArbiterMutex, std::defer_lock);
+    if (usesArbiter)
+        gifLock.lock();
     uint32_t observedGifQwc = 0u;
     for (const auto &transfer : m_pendingGifTransfers)
     {
@@ -2741,7 +2790,7 @@ void PS2Memory::processPendingTransfers()
         {
             if (!p.chainData.empty())
             {
-                processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+                p.forEachPiece([&](const uint8_t *data, uint32_t size) { processVIF1Data(data, size); });
             }
             else if (p.qwc > 0)
             {
@@ -2795,7 +2844,7 @@ void PS2Memory::processPendingTransfers()
     }
     m_pendingVif1Transfers.clear();
 
-    if (m_gifArbiter)
+    if (usesArbiter && m_gifArbiter)
         m_gifArbiter->drain();
 
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000;

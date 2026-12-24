@@ -649,38 +649,93 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
     // that payload as VIFcodes (which desynchronizes everything after it).
     std::vector<uint8_t> &carry = m_vif1Carry;
     std::vector<uint8_t> joined;
-    if (!carry.empty())
+    const uint8_t *rest = nullptr; // while reading `joined`: the new data itself,
+    uint32_t restBytes = 0u;       // which follows `carried` bytes of the old
+    uint32_t carried = 0u;
+    // Only the VIFcode was held back and its payload starts here: the usual case
+    // for a texture or vertex block that is a piece of its own
+    // (PendingTransfer::pieces). Nothing needs joining.
+    uint32_t heldCommand = 0u;
+    bool commandHeld = false;
+    if (carry.size() == 4u && sizeBytes >= 4u)
+    {
+        std::memcpy(&heldCommand, carry.data(), 4u);
+        commandHeld = true;
+        carry.clear();
+    }
+    else if (!carry.empty())
     {
         if (vu1TimerOn())
         {
             g_vif1CarryBytes.fetch_add(carry.size() + sizeBytes, std::memory_order_relaxed);
             g_vif1CarryCalls.fetch_add(1u, std::memory_order_relaxed);
         }
-        joined.reserve(carry.size() + sizeBytes);
+        // Join no more than the command can need: the rest is read in place, and
+        // Vif1Parallel can cut its tasks there (it cannot inside this buffer).
+        uint32_t take = sizeBytes;
+        if (carry.size() >= 4u)
+        {
+            uint32_t cmd;
+            std::memcpy(&cmd, carry.data(), 4u);
+            const uint32_t opcode = (cmd >> 24) & 0x7Fu;
+            const size_t longest = (opcode == VIF_DIRECT || opcode == VIF_DIRECTHL)
+                                       ? 4u + ((cmd & 0xFFFFu) != 0u ? cmd & 0xFFFFu : 65536u) * 16u
+                                       : 4u + 256u * 16u; // UNPACK: 256 vectors of 16 bytes; MPG: half that
+            if (carry.size() < longest)
+                take = static_cast<uint32_t>(std::min<size_t>(sizeBytes, longest - carry.size()));
+        }
+        carried = static_cast<uint32_t>(carry.size());
+        joined.reserve(carry.size() + take);
         joined.insert(joined.end(), carry.begin(), carry.end());
-        joined.insert(joined.end(), data, data + sizeBytes);
+        joined.insert(joined.end(), data, data + take);
         carry.clear();
+        rest = data;
+        restBytes = sizeBytes;
         data = joined.data();
         sizeBytes = static_cast<uint32_t>(joined.size());
     }
     constexpr size_t kMaxVif1Carry = 4u * 1024u * 1024u;
+    bool firstHeld = false; // the command under way is the held one
     auto deferFrom = [&](uint32_t commandStart)
     {
-        if (sizeBytes - commandStart <= kMaxVif1Carry)
-            carry.assign(data + commandStart, data + sizeBytes);
+        if (sizeBytes - commandStart > kMaxVif1Carry)
+            return;
+        carry.clear();
+        if (firstHeld)
+            carry.insert(carry.end(), reinterpret_cast<const uint8_t *>(&heldCommand),
+                         reinterpret_cast<const uint8_t *>(&heldCommand) + 4u);
+        carry.insert(carry.end(), data + commandStart, data + sizeBytes);
     };
 
     uint32_t pos = 0;
 
-    while (pos + 4 <= sizeBytes)
+    while (true)
     {
+        if (rest != nullptr && pos >= carried)
+        {
+            data = rest;
+            sizeBytes = restBytes;
+            pos -= carried;
+            rest = nullptr;
+        }
+        if (pos + 4 > sizeBytes)
+            break;
         const uint32_t commandStart = pos;
         if (vu1TimerOn())
             g_vif1Commands.fetch_add(1u, std::memory_order_relaxed);
 
         uint32_t cmd;
-        memcpy(&cmd, data + pos, 4);
-        pos += 4;
+        firstHeld = commandHeld;
+        if (commandHeld)
+        {
+            cmd = heldCommand;
+            commandHeld = false;
+        }
+        else
+        {
+            memcpy(&cmd, data + pos, 4);
+            pos += 4;
+        }
 
         uint8_t opcode = (cmd >> 24) & 0x7F;
         if (vu1TimerOn())

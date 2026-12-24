@@ -1,4 +1,4 @@
-// LCS: more detail around the player than the disc's map tiles hold ("No pop-in").
+// LCS: more detail around the player than the disc's map tiles hold ("Ultra" and "High fidelity").
 //
 // The map (MODELS/INDUST, COMMER, SUBURB .LVZ/.IMG) is cut into hexagons 100
 // units across. Each has its own list of everything to draw while the camera is
@@ -164,7 +164,31 @@ namespace ps2_game_overrides::detail
                 const char *value = std::getenv("PS2X_TILE_RINGS");
                 return value ? std::clamp(std::atoi(value), 0, 4) : -1;
             }();
-            return env >= 0 ? env : ps2HostSettings().noPopIn ? 1 : 0;
+            return env >= 0 ? env : ps2HostSettings().highFidelity ? 3 : ps2HostSettings().noPopIn ? 1 : 0;
+        }
+
+        // As much again around the hexagon this many farther on the way the
+        // camera came. PS2X_TILE_AHEAD=<n> overrides.
+        int tilesAhead()
+        {
+            static const int env = []()
+            {
+                const char *value = std::getenv("PS2X_TILE_AHEAD");
+                return value ? std::clamp(std::atoi(value), 0, 6) : -1;
+            }();
+            return env >= 0 ? env : 0;
+        }
+
+        // Frames of the fade between two hexagons: the game's own is 15, half a
+        // second at its 30 a second. PS2X_TILE_FADE=<n> overrides.
+        int fadeFrames()
+        {
+            static const int env = []()
+            {
+                const char *value = std::getenv("PS2X_TILE_FADE");
+                return value ? std::clamp(std::atoi(value), 15, 240) : -1;
+            }();
+            return env >= 0 ? env : ps2HostSettings().highFidelity ? 45 : ps2HostSettings().noPopIn ? 30 : 15;
         }
 
         int hexDistance(const Hexagon &a, const Hexagon &b)
@@ -524,7 +548,22 @@ namespace ps2_game_overrides::detail
                 return;
 
             const auto start = std::chrono::steady_clock::now();
-            const std::vector<int> around = hexagonsWithin(*island, *hexagon, rings);
+            std::vector<int> around = hexagonsWithin(*island, *hexagon, rings);
+            const uint32_t shownX = guest32(rdram, s + 0x34u), shownY = guest32(rdram, s + 0x38u);
+            if (const Hexagon *from = tilesAhead() > 0 && shownX < 64u && shownY < 64u ? island->at(static_cast<int>(shownX), static_cast<int>(shownY)) : nullptr;
+                from && from != hexagon && hexDistance(*from, *hexagon) <= 2)
+            {
+                const float dx = hexagon->midX - from->midX, dy = hexagon->midY - from->midY;
+                const float scale = 100.0f * static_cast<float>(tilesAhead()) / std::hypot(dx, dy);
+                const float x2 = hexagon->midX + dx * scale, y2 = hexagon->midY + dy * scale;
+                const Hexagon *ahead = nullptr;
+                for (const Hexagon &h : island->hexagons)
+                    if (!ahead || std::hypot(h.midX - x2, h.midY - y2) < std::hypot(ahead->midX - x2, ahead->midY - y2))
+                        ahead = &h;
+                for (const int h : hexagonsWithin(*island, *ahead, rings))
+                    if (std::find(around.begin(), around.end(), h) == around.end())
+                        around.push_back(h);
+            }
             const std::vector<uint32_t> objects = mergedObjects(*island, *hexagon, around);
             std::set<uint32_t> ids;
             for (const int h : around)
@@ -562,9 +601,16 @@ namespace ps2_game_overrides::detail
             // Room for as many objects in the list the game sorts.
             setGuest32(rdram, s + 0x3034u, kSortedBase);
             if (tilesLog())
+            {
+                // How far the camera already is inside: what loading took.
+                float eye[2];
+                std::memcpy(eye, rdram + 0x0043BC20u, sizeof(eye));
+                std::fprintf(stderr, "[tiles] camera %.1f,%.1f from the middle, %.1f inside the edge\n", eye[0] - hexagon->midX, eye[1] - hexagon->midY,
+                             std::min(50.0f - std::abs(eye[0] - hexagon->midX), 43.3f - std::abs(eye[1] - hexagon->midY)));
                 std::fprintf(stderr, "[tiles] hexagon %u,%u: %zu objects instead of %zu, %zu models and textures, display lists %u KB (%u KB used), %.2f ms\n", x, y,
                              objects.size(), hexagon->objects.size(), ids.size(), guest32(rdram, s + 0x35Cu) >> 10, (g_nextList - kListBase) >> 10,
                              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            }
         }
 
         // The game forgets a model of the old hexagon if its table still has
@@ -646,6 +692,32 @@ namespace ps2_game_overrides::detail
         }
     }
 
+    namespace
+    {
+        PS2Runtime::RecompiledFunction g_origUpdateHexagons = nullptr;
+
+        // Once a frame the game takes 0x20 off the fade's s+0x4C, from 0x1DF
+        // until it is -1 (above 0xFF the new hexagon fades in, below it the old
+        // one out). Here less, so that it takes fadeFrames().
+        void updateHexagons(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            static int s_written = 0;
+            static float s_exact = 0.0f;
+            const uint32_t fade = getRegU32(ctx, 4) + 0x4Cu;
+            const int now = static_cast<int32_t>(guest32(rdram, fade)), frames = fadeFrames();
+            if (now > 0 && frames > 15)
+            {
+                // Not what this left: a new fade, or one turned around.
+                if (now != s_written)
+                    s_exact = static_cast<float>(now);
+                s_exact -= 480.0f / static_cast<float>(frames);
+                s_written = s_exact > 0.5f ? static_cast<int>(s_exact) : -1;
+                setGuest32(rdram, fade, static_cast<uint32_t>(s_written + 0x20));
+            }
+            g_origUpdateHexagons(rdram, ctx, runtime);
+        }
+    }
+
     void lcsTilesInstall(PS2Runtime &runtime)
     {
         if constexpr (PS2_RAM_SIZE == PS2_GUEST_RAM_SIZE)
@@ -662,6 +734,8 @@ namespace ps2_game_overrides::detail
             runtime.replaceFunction(0x0014F538u, &sizeOf);
             runtime.replaceFunction(0x001FF9E0u, &showHexagon);
             runtime.replaceFunction(0x001FF130u, &forgetHexagon);
+            if ((g_origUpdateHexagons = runtime.lookupFunction(0x001FE5F0u)))
+                runtime.replaceFunction(0x001FE5F0u, &updateHexagons);
         }
     }
 }

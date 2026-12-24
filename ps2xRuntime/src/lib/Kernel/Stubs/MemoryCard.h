@@ -19,6 +19,15 @@ namespace ps2_stubs
     // loaded), and a counter that changes with each such open.
     std::string memoryCardLastRead(uint32_t *serial = nullptr);
 
+    // A card file's name on the host's drive, and back. They differ only on
+    // Windows, for names it does not allow: LCS calls its saves
+    // "1: <mission>", and NTFS takes what follows a colon for a second data
+    // stream of a file named "1" - a folder listing then shows "1", 0 bytes.
+    // The characters are stored as %3A and so on. PS2X_MC_SAFE_NAMES=1 does the
+    // same elsewhere (tests).
+    std::string memoryCardHostName(const std::string &cardName);
+    std::string memoryCardName(const std::filesystem::path &hostPath); // of its last part
+
     struct MemoryCardDebugOpenFile
     {
         int32_t fd = 0;

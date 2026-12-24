@@ -1474,6 +1474,14 @@ bool PS2Runtime::initialize(const char *title)
         // PS2X_HIDDEN_WINDOW keeps headless test runs off the desktop.
         SetConfigFlags(FLAG_WINDOW_RESIZABLE | (std::getenv("PS2X_HIDDEN_WINDOW") ? FLAG_WINDOW_HIDDEN : 0));
         ps2HostSettingsLoad(); // window mode/size applied by the first presented frame
+#if defined(__linux__) && !defined(__ANDROID__)
+        // main() turns Mesa's GL threading off. High fidelity is the exception:
+        // its GS thread is full, and there it helps (RX 9070 XT, 12-23: 57.6
+        // against 56.2 fps in Staunton, fewer late VBlanks; one run each). Read
+        // when the context is made: a level changed in F2 gets it next start.
+        if (ps2HostSettings().highFidelity && std::getenv("PS2X_GLTHREAD") == nullptr)
+            setenv("mesa_glthread", "true", 1);
+#endif
         // Vulkan renderer scaffolding (docs/vulkan-renderer-plan.md): a device
         // and an off-screen clear + readback, logged as one [vk] line.
         if (std::getenv("PS2X_VK_PROBE") != nullptr)

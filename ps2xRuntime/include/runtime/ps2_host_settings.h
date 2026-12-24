@@ -147,7 +147,8 @@ struct PS2HostSettings
     bool preferHighDetailModels = false;
     float trafficDistance = 1.0f; // how far away cars and pedestrians appear (1 = original, to 3)
     float haze = 0.5f;            // with a longer draw distance: 1 = the haze ends where the original's does, 0 = at the new distance
-    bool noPopIn = false;         // every distance at its most, no fade-in (very demanding)
+    bool noPopIn = false;         // "Ultra": every distance at its most (very demanding)
+    bool highFidelity = false;    // "High fidelity": more than that, for high-end PCs; noPopIn is on too
     float mouseSensitivity = 1.0f;
     bool mouseInvertY = false;
     bool mouseTurnsPlayer = true; // on foot, mouse turns also turn a moving player (no skid stops)

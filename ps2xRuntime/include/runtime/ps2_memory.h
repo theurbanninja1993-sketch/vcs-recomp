@@ -470,6 +470,23 @@ public:
         uint32_t srcAddr = 0;
         uint32_t qwc = 0;
         std::vector<uint8_t> chainData;
+        // A chain that sends a block more than once (writeIORegister) holds it
+        // once: the stream is these stretches of chainData in order, or all of
+        // it when there are none.
+        struct Piece
+        {
+            uint32_t offset, size;
+        };
+        std::vector<Piece> pieces;
+
+        template <typename Fn> // fn(const uint8_t *data, uint32_t size)
+        void forEachPiece(Fn &&fn) const
+        {
+            if (pieces.empty())
+                fn(chainData.data(), static_cast<uint32_t>(chainData.size()));
+            for (const Piece &piece : pieces)
+                fn(chainData.data() + piece.offset, piece.size);
+        }
     };
     std::vector<PendingTransfer> m_pendingGifTransfers;
     std::vector<PendingTransfer> m_pendingVif0Transfers;

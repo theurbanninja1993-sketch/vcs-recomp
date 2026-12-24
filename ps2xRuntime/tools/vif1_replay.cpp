@@ -20,6 +20,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 const uint32_t g_ps2RecompiledFunctionTableBase = 0;
@@ -132,6 +133,53 @@ namespace
     };
 }
 
+// VIF1_REPLAY_PIECES=<seed>: the stream as writeIORegister hands it over, large
+// blocks held once and sent again, plus (seed not 0) cuts at random words, inside
+// commands too: the packets must stay the same.
+static void cutIntoPieces(const std::vector<uint8_t> &stream, PS2Memory::PendingTransfer &transfer)
+{
+    static uint32_t seed = static_cast<uint32_t>(std::atoi(std::getenv("VIF1_REPLAY_PIECES")));
+    static const bool randomCuts = seed != 0u;
+    const uint32_t size = static_cast<uint32_t>(stream.size());
+    std::vector<uint32_t> cuts{0u};
+    for (uint32_t pos = 0; pos + 4u <= size;)
+    {
+        uint32_t cmd;
+        std::memcpy(&cmd, stream.data() + pos, 4);
+        pos += 4u;
+        const uint32_t payload = (cmd & 0xFFFFu) * 16u;
+        if (((cmd >> 24) & 0x7Eu) == 0x50u && payload >= 512u && payload <= size - pos)
+        {
+            cuts.push_back(pos);
+            pos += payload;
+            cuts.push_back(pos);
+        }
+        else if (randomCuts && (seed = seed * 1664525u + 1013904223u) >> 21 == 0u)
+            cuts.push_back(pos);
+    }
+    cuts.push_back(size);
+    std::map<std::string, uint32_t> held;
+    size_t repeats = 0;
+    for (size_t i = 0; i + 1 < cuts.size(); ++i)
+    {
+        const uint32_t bytes = cuts[i + 1] - cuts[i];
+        if (bytes == 0u)
+            continue;
+        const uint8_t *from = stream.data() + cuts[i];
+        const auto [it, fresh] = held.emplace(std::string(reinterpret_cast<const char *>(from), bytes),
+                                              static_cast<uint32_t>(transfer.chainData.size()));
+        if (fresh)
+            transfer.chainData.insert(transfer.chainData.end(), from, from + bytes);
+        else
+            ++repeats;
+        transfer.pieces.push_back({it->second, bytes});
+    }
+    static int shown = 0;
+    if (shown++ < 3)
+        std::printf("   %.1f MB stream, %.1f MB held, %zu pieces, %zu repeats\n", size / 1e6, transfer.chainData.size() / 1e6,
+                    transfer.pieces.size(), repeats);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2)
@@ -179,7 +227,10 @@ int main(int argc, char **argv)
                 for (const Batch &b : batches)
                 {
                     PS2Memory::PendingTransfer transfer;
-                    transfer.chainData = b.stream;
+                    if (h != ~0u && std::getenv("VIF1_REPLAY_PIECES") != nullptr)
+                        cutIntoPieces(b.stream, transfer);
+                    else
+                        transfer.chainData = b.stream;
                     m.memory->m_pendingVif1Transfers.push_back(std::move(transfer));
                     m.memory->processPendingTransfers();
                     m.memory->waitForAsyncVif1("replay");

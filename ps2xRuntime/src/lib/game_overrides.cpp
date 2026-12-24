@@ -2399,7 +2399,7 @@ namespace
 
     // A model that has just been loaded fades in over 16 frames (its alpha goes
     // up by 16 each time it is found visible, right after these selectors ran).
-    // "No pop-in" shows it at once.
+    // "Ultra" shows it at once.
     void storiesNoFadeIn(uint8_t *rdram, uint32_t info, const StoriesModelLayout &layout)
     {
         if (ps2HostSettings().noPopIn && info >= 0x00100000u && info <= PS2_RAM_SIZE - 0x40u)
@@ -2484,7 +2484,7 @@ namespace
     }
 
     // ---- How far things are drawn and spawned (both games) -------------------
-    // Settings > View. "No pop-in" is every distance at its most.
+    // Settings > View. "Ultra" is every distance at its most.
     float storiesDrawDistance()
     {
         return ps2HostSettings().noPopIn ? 6.0f : std::clamp(ps2HostSettings().drawDistance, 0.5f, 6.0f);
@@ -2515,7 +2515,7 @@ namespace
 
     float storiesTrafficDistance()
     {
-        // "No pop-in" takes at least 2: cars then appear 220-280 units away, a few
+        // "Ultra" takes at least 2: cars then appear 220-280 units away, a few
         // pixels high. At 3 the games' limits leave the streets nearby rather empty.
         return std::clamp(ps2HostSettings().trafficDistance, ps2HostSettings().noPopIn ? 2.0f : 1.0f, 3.0f);
     }
@@ -3257,6 +3257,8 @@ namespace
 
     // PS2X_TELEPORT_TEST=<vsync>:<x>,<y>,<z>;... (scripted research, both
     // games): put the player there at that vsync (the city loads around them).
+    // @<file> reads the list from a file: Windows allows 32767 characters in a
+    // variable, a three-minute drive needs more.
     void testTeleport(uint8_t *rdram, PS2Runtime *runtime, uint32_t ped)
     {
         struct Stop
@@ -3268,6 +3270,15 @@ namespace
         {
             std::vector<Stop> stops;
             const char *at = std::getenv("PS2X_TELEPORT_TEST");
+            std::string text;
+            if (at != nullptr && *at == '@')
+            {
+                std::ifstream file(at + 1);
+                text.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+                if (text.empty())
+                    std::cerr << "[teleport] cannot read " << at + 1 << std::endl;
+                at = text.c_str();
+            }
             while (at != nullptr && *at != '\0')
             {
                 Stop stop{};
@@ -8605,15 +8616,16 @@ namespace
         std::filesystem::path written;
         for (const auto &e : std::filesystem::directory_iterator(dir, ec))
         {
-            const std::string name = e.path().filename().string();
+            const std::string name = ps2_stubs::memoryCardName(e.path());
             if (name.rfind("1: ", 0) == 0 && name != "1: Autosave")
                 written = e.path();
         }
         if (written.empty())
             return false;
-        std::filesystem::remove(dir / "1: Autosave", ec);
-        std::filesystem::rename(written, dir / "1: Autosave", ec);
-        std::cerr << "[autosave] saved to slot 1 (" << written.filename().string() << " -> 1: Autosave)"
+        const std::filesystem::path autosave = dir / ps2_stubs::memoryCardHostName("1: Autosave");
+        std::filesystem::remove(autosave, ec);
+        std::filesystem::rename(written, autosave, ec);
+        std::cerr << "[autosave] saved to slot 1 (" << ps2_stubs::memoryCardName(written) << " -> 1: Autosave)"
                   << (ec ? " rename failed" : "") << std::endl;
         return !ec;
     }
@@ -8630,7 +8642,7 @@ namespace
         bool used[10] = {};
         for (const auto &e : std::filesystem::directory_iterator(dir, ec))
         {
-            const std::string name = e.path().filename().string();
+            const std::string name = ps2_stubs::memoryCardName(e.path());
             if (name.size() > 3 && name[1] == ':' && name[2] == ' ' && name[0] >= '1' && name[0] <= '8')
             {
                 used[name[0] - '0'] = true;
@@ -8643,11 +8655,11 @@ namespace
         const std::filesystem::path backups = ps2ConfigDirectory() / "save_backups";
         std::filesystem::create_directories(backups, ec);
         std::filesystem::copy_file(mine, backups / mine.filename(), std::filesystem::copy_options::overwrite_existing, ec);
-        const std::string title = mine.filename().string().substr(3);
+        const std::string title = ps2_stubs::memoryCardName(mine).substr(3);
         for (int slot = 2; slot <= 8; ++slot)
             if (!used[slot])
             {
-                const std::filesystem::path to = dir / (std::to_string(slot) + ": " + title);
+                const std::filesystem::path to = dir / ps2_stubs::memoryCardHostName(std::to_string(slot) + ": " + title);
                 std::filesystem::rename(mine, to, ec);
                 std::cerr << "[autosave] your slot 1 save \"" << title << "\" moved to slot " << slot
                           << (ec ? " (failed)" : "") << "; a copy is in " << backups.string() << std::endl;
@@ -9538,7 +9550,7 @@ namespace
                 uintmax_t size = 0;
                 for (const auto &e : std::filesystem::directory_iterator(dir, ec))
                 {
-                    const std::string name = e.path().filename().string();
+                    const std::string name = ps2_stubs::memoryCardName(e.path());
                     if (name.rfind("1: ", 0) == 0 && name != "1: Autosave")
                         size = e.file_size(ec);
                 }

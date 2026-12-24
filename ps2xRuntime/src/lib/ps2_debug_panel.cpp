@@ -2993,10 +2993,29 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 ImGui::SeparatorText("View");
                 // No FOV slider: the game has its own swappable FOVs (the
                 // in-game options), and overriding them here only fought them.
-                changed |= ImGui::Checkbox("No pop-in (ultra)", &settings.noPopIn);
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Everything is drawn as far away as the game can manage, cars and pedestrians\n"
-                                      "included, and nothing fades in. For fast PCs.");
+                {
+                    int level = settings.highFidelity ? 2 : settings.noPopIn ? 1 : 0;
+                    if (ImGui::Combo("View distance", &level, "Adjustable\0Ultra\0High fidelity\0"))
+                    {
+                        settings.noPopIn = level >= 1;
+                        settings.highFidelity = level == 2;
+                        changed = true;
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Ultra: everything is drawn as far away as the game can manage, cars and\n"
+                                          "pedestrians included, with much less popping up. For fast PCs.\n"
+                                          "High fidelity: Liberty City Stories also shows full detail much farther\n"
+                                          "away. For high-end PCs only.");
+                    // What each was tuned on, for 60 pictures a second at 1440p.
+                    static constexpr const char *kTunedFor[] = {
+                        "For any PC: start at 1x and raise the slider while it stays smooth.",
+                        "Tuned for: GeForce RTX 2070 Super class graphics and a fast CPU\n"
+                        "(1440p, 4x resolution). On less, lower the resolution first.",
+                        "Tuned for: Radeon RX 9070 XT class graphics and a top gaming CPU\n"
+                        "(1440p, 4x resolution). If it dips, use Ultra.",
+                    };
+                    ImGui::TextDisabled("%s", kTunedFor[level]);
+                }
                 ImGui::BeginDisabled(settings.noPopIn);
                 changed |= ImGui::SliderFloat("Draw distance", &settings.drawDistance, 1.0f, 6.0f, "%.1fx");
                 ImGui::SameLine();
@@ -3021,7 +3040,7 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                 }
                 changed |= ImGui::SliderFloat("Cars and pedestrians", &settings.trafficDistance, 1.0f, 3.0f, "%.1fx");
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("How far away cars and pedestrians appear (No pop-in uses at least 2x).\n"
+                    ImGui::SetTooltip("How far away cars and pedestrians appear (Ultra uses at least 2x).\n"
                                       "At 3x the streets close by are emptier: the games allow only so many.");
                 changed |= ImGui::Checkbox("Prefer high-detail models", &settings.preferHighDetailModels);
                 if (ImGui::IsItemHovered())
