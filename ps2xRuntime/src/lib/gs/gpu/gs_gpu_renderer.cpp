@@ -1604,6 +1604,10 @@ void main()
                 gl.glSamplerParameteri(m_replSamplers[i], GL_TEXTURE_MIN_FILTER,
                                        linear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST);
                 gl.glSamplerParameteri(m_replSamplers[i], GL_TEXTURE_MAG_FILTER, linear ? GL_LINEAR : GL_NEAREST);
+                // Here, not on the texture: while a sampler is bound, the
+                // texture's own setting does not count.
+                if (linear && replacementAniso() > 1.0f)
+                    gl.glSamplerParameterf(m_replSamplers[i], 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY */, replacementAniso());
                 gl.glSamplerParameteri(m_replSamplers[i], GL_TEXTURE_WRAP_S, clampS ? GL_CLAMP_TO_EDGE : GL_REPEAT);
                 gl.glSamplerParameteri(m_replSamplers[i], GL_TEXTURE_WRAP_T, clampT ? GL_CLAMP_TO_EDGE : GL_REPEAT);
             }
