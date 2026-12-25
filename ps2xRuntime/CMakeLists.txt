@@ -536,8 +536,9 @@ if(PS2X_NATIVE_ARCH AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     endif()
 endif()
 
-# Profile-guided optimisation for the runtime/IOP libraries only (the
-# generated game TUs are too large to instrument usefully).
+# Profile-guided optimisation of the runtime and IOP libraries, the generated game
+# code and the compiled VU1 programs (applied at the end of this file, when all of
+# those targets exist).
 #   PS2X_PGO=generate -> run tools/vu1_replay + a gameplay session, then
 #   PS2X_PGO=use      -> rebuild with the collected profile in PS2X_PGO_DIR.
 set(PS2X_PGO "off" CACHE STRING "Runtime PGO mode: off, generate or use")
@@ -572,21 +573,6 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     set(PS2X_PGO_GENERATE_LINK_FLAGS -fprofile-generate)
     set(PS2X_PGO_USE_FLAGS -fprofile-use=${PS2X_PGO_DIR}/default.profdata -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled)
 endif()
-if(NOT PS2X_PGO STREQUAL "off" AND DEFINED PS2X_PGO_GENERATE_FLAGS)
-    foreach(PS2X_PGO_TARGET ps2_runtime ps2_iop)
-        if(TARGET ${PS2X_PGO_TARGET})
-            # Compiler caches don't hash profile data; always compile these.
-            set_target_properties(${PS2X_PGO_TARGET} PROPERTIES CXX_COMPILER_LAUNCHER "" C_COMPILER_LAUNCHER "")
-            if(PS2X_PGO STREQUAL "generate")
-                target_compile_options(${PS2X_PGO_TARGET} PRIVATE ${PS2X_PGO_GENERATE_FLAGS})
-                target_link_options(${PS2X_PGO_TARGET} INTERFACE ${PS2X_PGO_GENERATE_LINK_FLAGS})
-            elseif(PS2X_PGO STREQUAL "use")
-                target_compile_options(${PS2X_PGO_TARGET} PRIVATE ${PS2X_PGO_USE_FLAGS})
-            endif()
-        endif()
-    endforeach()
-endif()
-
 if(PS2X_ENABLE_RUNTIME_LOGS)
     target_compile_definitions(ps2_runtime PUBLIC
         PS2_RUNTIME_LOGS=1
@@ -987,4 +973,21 @@ endif()
 if(NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA)
     add_executable(gs_replay EXCLUDE_FROM_ALL tools/gs_replay.cpp)
     target_link_libraries(gs_replay PRIVATE ps2_runtime)
+endif()
+
+# PS2X_PGO (see above). The generated game code has no hot spots, thousands of
+# functions share its time, so it gains the most from knowing which paths run.
+if(NOT PS2X_PGO STREQUAL "off" AND DEFINED PS2X_PGO_GENERATE_FLAGS)
+    foreach(PS2X_PGO_TARGET ps2_runtime ps2_iop ps2EntryRunner ps2_vu1_programs ps2_vu1_programs_avx)
+        if(TARGET ${PS2X_PGO_TARGET})
+            # Compiler caches don't hash profile data; always compile these.
+            set_target_properties(${PS2X_PGO_TARGET} PROPERTIES CXX_COMPILER_LAUNCHER "" C_COMPILER_LAUNCHER "")
+            if(PS2X_PGO STREQUAL "generate")
+                target_compile_options(${PS2X_PGO_TARGET} PRIVATE ${PS2X_PGO_GENERATE_FLAGS})
+                target_link_options(${PS2X_PGO_TARGET} INTERFACE ${PS2X_PGO_GENERATE_LINK_FLAGS})
+            elseif(PS2X_PGO STREQUAL "use")
+                target_compile_options(${PS2X_PGO_TARGET} PRIVATE ${PS2X_PGO_USE_FLAGS})
+            endif()
+        endif()
+    endforeach()
 endif()

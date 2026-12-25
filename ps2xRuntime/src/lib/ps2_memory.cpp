@@ -455,7 +455,7 @@ bool PS2Memory::initialize(size_t ramSize)
     {
         // Allocate main RAM
         // calloc: the part above the game's 32 MB is mostly never touched.
-        m_rdram = static_cast<uint8_t *>(std::calloc(ramSize, 1u));
+        m_rdram = static_cast<uint8_t *>(std::calloc(static_cast<size_t>(ramSize) + kPs2RamGuardBytes, 1u));
         if (!m_rdram)
             throw std::bad_alloc();
         ps2PreferLargePages(m_rdram, ramSize);
@@ -476,6 +476,7 @@ bool PS2Memory::initialize(size_t ramSize)
 
         // Initialize I/O registers
         m_ioRegisters.clear();
+        m_dmacControlWritten = false;
 
         // Initialize GS registers
         memset(&gs_regs, 0, sizeof(gs_regs));
@@ -538,9 +539,7 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
 
     constexpr uint32_t kGifStat = 0x10003020u;
     constexpr uint32_t kGifFqcMask = 0x1F000000u;
-    auto gifStatIt = m_ioRegisters.find(kGifStat);
-    if (gifStatIt != m_ioRegisters.end())
-        gifStatIt->second &= ~kGifFqcMask;
+    m_ioRegisters[kGifStat] &= ~kGifFqcMask;
 
     uint32_t interruptMask = 0u;
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
@@ -981,8 +980,8 @@ uint64_t PS2Memory::read64(uint32_t address)
     // to avoid any side-effects from read32 handlers.
     if (isIoRegister(address))
     {
-        uint32_t lo = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
-        uint32_t hi = m_ioRegisters.count(address + 4) ? m_ioRegisters[address + 4] : 0u;
+        uint32_t lo = m_ioRegisters.value(address);
+        uint32_t hi = m_ioRegisters.value(address + 4);
         return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
     }
     return (uint64_t)read32(address) | ((uint64_t)read32(address + 4) << 32);
@@ -1281,6 +1280,360 @@ void PS2Memory::write128(uint32_t address, __m128i value)
     }
 }
 
+// Follows a source chain and copies what it sends (with the DMAtags' upper
+// halves if CHCR.TTE is set) into out. regs: the channel's registers before,
+// then after the chain. Runs at the kick, on the EE thread: a game changes the
+// lists again within a millisecond of it (2 of 8000 in LCS), so another thread
+// would be too late with its copy.
+void PS2Memory::gatherDmaChain(uint32_t channelBase, bool shareRepeats, DmaChainRegs &regs, PendingTransfer &out)
+{
+    uint32_t tagAddr = regs.tadr;
+    uint32_t asr0 = regs.asr0;
+    uint32_t asr1 = regs.asr1;
+    uint32_t chcr = regs.chcr;
+    uint32_t asp = (chcr >> 4) & 0x3u;
+    const bool tieEnabled = (chcr & (1u << 7)) != 0u;
+    // Big frames (world sectors) easily exceed thousands of tags per chain;
+    // the cap only guards against looping chains.
+    const int kMaxChainTags = 1 << 20;
+    // A corrupt/cyclic chain can otherwise copy without bound and spin
+    // the EE here for minutes (the observed dormant-guest stall). Bound
+    // the total copied bytes so a bad chain bails quickly instead.
+    constexpr uint64_t kMaxChainBytes = 256ull * 1024ull * 1024ull;
+    // Sized from this channel's recent chains: started empty (or
+    // from a pooled buffer a small chain had used), a big chain
+    // grew by reallocation, copying what it had gathered each
+    // time - ~3% of the game thread. GIF and VIF0 chains do not
+    // come back to the VIF1 pool, so they do not drain it.
+    static std::atomic<size_t> s_chainSizeHint[3] = {};
+    const size_t chainSlot = channelBase == 0x10009000u ? 0u : channelBase == 0x1000A000u ? 1u : 2u;
+    const size_t sizeHint = s_chainSizeHint[chainSlot].load(std::memory_order_relaxed);
+    // An eighth more: the next one is rarely the same size.
+    Ps2ChainBytes chainBuf = takeVif1ChainBuffer(sizeHint + sizeHint / 8u, channelBase == 0x10009000u);
+
+    // The games send the same textures and palettes again for
+    // object after object: 26 MB a frame in a heavy LCS scene,
+    // 4.6 MB of it different. Everything is copied now, in one
+    // go, so a block sent before in this chain is the same bytes:
+    // the copy already made is sent again (PendingTransfer::pieces).
+    struct SentBlock
+    {
+        uint32_t src, bytes, offset, chain;
+    };
+    constexpr uint32_t kMinRepeatBytes = 512u; // below, copying costs less than a piece
+    constexpr size_t kSentBlocks = 4096u;
+    static thread_local std::vector<SentBlock> t_sentBlocks(kSentBlocks);
+    static thread_local uint32_t t_chain = 0u;
+    if (++t_chain == 0u)
+    {
+        std::fill(t_sentBlocks.begin(), t_sentBlocks.end(), SentBlock{});
+        t_chain = 1u;
+    }
+    std::vector<PendingTransfer::Piece> pieces;
+    static thread_local size_t t_lastPieces = 0u;
+    if (shareRepeats)
+        pieces.reserve(t_lastPieces);
+    size_t pieceStart = 0u;
+    uint64_t repeatedBytes = 0u;
+
+    // Written through a pointer, with room for a copy to run over by
+    // up to 64 bytes. chainBuf learns its size at the end.
+    constexpr size_t kOverrun = 64u;
+    chainBuf.reserve(64u * 1024u);
+    uint8_t *dest = chainBuf.data();
+    size_t used = 0u, room = chainBuf.capacity();
+    const auto makeRoom = [&](size_t bytes)
+    {
+        if (room - used >= bytes + kOverrun) [[likely]]
+            return;
+        chainBuf.setSize(used);
+        chainBuf.reserve(std::max(room * 2u, used + bytes + kOverrun));
+        dest = chainBuf.data();
+        room = chainBuf.capacity();
+    };
+
+    auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
+    {
+        const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
+        uint32_t bytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
+        // An address in main memory, as nearly all are, is itself.
+        const bool plain = srcAddr < PS2_RAM_SIZE;
+        const bool scratch = !plain && isScratchpad(srcAddr);
+        uint32_t src = plain ? srcAddr : translateAddress(srcAddr);
+        const uint8_t *base2;
+        uint32_t maxSz2;
+        if (scratch)
+        {
+            base2 = m_scratchpad;
+            maxSz2 = PS2_SCRATCHPAD_SIZE;
+        }
+        else
+        {
+            base2 = m_rdram;
+            maxSz2 = PS2_RAM_SIZE;
+        }
+
+        if (shareRepeats && !scratch && bytes >= kMinRepeatBytes && src < maxSz2 && bytes <= maxSz2 - src)
+        {
+            const uint32_t slot = ((src >> 4) * 0x9E3779B1u ^ bytes) >> 7;
+            SentBlock &sent = t_sentBlocks[slot % kSentBlocks];
+            if (sent.chain == t_chain && sent.src == src && sent.bytes == bytes)
+            {
+                if (used != pieceStart)
+                    pieces.push_back({static_cast<uint32_t>(pieceStart), static_cast<uint32_t>(used - pieceStart)});
+                pieceStart = used;
+                pieces.push_back({sent.offset, bytes});
+                repeatedBytes += bytes;
+                return;
+            }
+            sent = {src, bytes, static_cast<uint32_t>(used), t_chain};
+        }
+
+        makeRoom(bytes);
+        // Most are a few vertices: 64 bytes at a time, past the end.
+        if (bytes <= 512u && src < maxSz2 && maxSz2 - src >= bytes + kOverrun) [[likely]]
+        {
+            const uint8_t *from = base2 + src;
+            uint8_t *to = dest + used;
+            for (uint32_t at = 0u; at < bytes; at += 64u)
+            {
+                const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from + at));
+                const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from + at + 16u));
+                const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from + at + 32u));
+                const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from + at + 48u));
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(to + at), a);
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(to + at + 16u), b);
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(to + at + 32u), c);
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(to + at + 48u), d);
+            }
+            used += bytes;
+            return;
+        }
+
+        while (bytes > 0)
+        {
+            if (src >= maxSz2)
+                src = 0;
+            uint32_t chunk = bytes;
+            if (src + chunk > maxSz2)
+                chunk = maxSz2 - src;
+            if (chunk == 0)
+                break;
+            std::memcpy(dest + used, base2 + src, chunk);
+            used += chunk;
+            bytes -= chunk;
+            src += chunk;
+        }
+    };
+
+    auto appendVifTagData = [&](uint32_t localTagAddr)
+    {
+        uint32_t tagPhys = 0u;
+        const bool plain = localTagAddr < PS2_RAM_SIZE;
+        const bool tagScratch = !plain && isScratchpad(localTagAddr);
+        tagPhys = plain ? localTagAddr : translateAddress(localTagAddr);
+
+        const uint8_t *localBase = tagScratch ? m_scratchpad : m_rdram;
+        const uint32_t localMax = tagScratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+        if (tagPhys + 16u > localMax)
+            return;
+
+        // CHCR.TTE sends the DMAtag's upper 64 bits to the channel before
+        // the tag payload. VIF chains use those bytes for two VIFcodes.
+        makeRoom(8u);
+        std::memcpy(dest + used, localBase + tagPhys + 8u, 8u);
+        used += 8u;
+    };
+
+    const bool isVifChannel =
+        channelBase == 0x10009000u || channelBase == 0x10008000u;
+    const bool transferTagData = isVifChannel && (chcr & 0x40u) != 0u;
+
+    int tagsProcessed = 0;
+    uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
+
+    while (tagsProcessed < kMaxChainTags)
+    {
+        const uint32_t currentTagAddr = tagAddr;
+        const bool plainTag = tagAddr < PS2_RAM_SIZE;
+        const bool tagInSPR = !plainTag && isScratchpad(tagAddr);
+        uint32_t physTag = tagAddr;
+        if (!plainTag)
+        {
+            try
+            {
+                physTag = translateAddress(tagAddr);
+            }
+            catch (...)
+            {
+                break;
+            }
+        }
+        const uint8_t *tagBase;
+        uint32_t tagMax;
+        if (tagInSPR)
+        {
+            tagBase = m_scratchpad;
+            tagMax = PS2_SCRATCHPAD_SIZE;
+        }
+        else
+        {
+            tagBase = m_rdram;
+            tagMax = PS2_RAM_SIZE;
+        }
+        if (physTag + 16 > tagMax)
+            break;
+
+        const uint8_t *tp = tagBase + physTag;
+        uint64_t tag = loadScalar<uint64_t>(tp, 0, 16, "dma chain tag", tagAddr);
+        uint16_t tagQwc = static_cast<uint16_t>(tag & 0xFFFF);
+        uint32_t id = static_cast<uint32_t>((tag >> 28) & 0x7);
+        const bool irq = ((tag >> 31) & 0x1ull) != 0ull;
+        uint32_t addr = normalizeDmaAddress(static_cast<uint32_t>(tag >> 32));
+        lastTagUpper = static_cast<uint32_t>((tag >> 16) & 0xFFFFu);
+        ++tagsProcessed;
+
+        // PS2X_DMA_RANGE=lo,hi: log chain tags that live in or point into [lo,hi).
+        {
+            static const std::pair<uint32_t, uint32_t> s_range = []()
+            {
+                const char *env = std::getenv("PS2X_DMA_RANGE");
+                if (!env)
+                    return std::pair<uint32_t, uint32_t>{0u, 0u};
+                char *end = nullptr;
+                const uint32_t lo = static_cast<uint32_t>(std::strtoul(env, &end, 0));
+                const uint32_t hi = (end && *end == ',') ? static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 0)) : 0u;
+                return std::pair<uint32_t, uint32_t>{lo, hi};
+            }();
+            static std::atomic<uint32_t> s_rangeLogs{0};
+            const uint32_t ta = currentTagAddr & 0x01FFFFFFu;
+            const uint32_t aa = addr & 0x01FFFFFFu;
+            if (s_range.second != 0u &&
+                ((ta >= s_range.first && ta < s_range.second) || (aa >= s_range.first && aa < s_range.second)) &&
+                s_rangeLogs.fetch_add(1, std::memory_order_relaxed) < 200u)
+            {
+                std::cerr << "[dma:range] ch=0x" << std::hex << channelBase << " tag@0x" << currentTagAddr
+                          << " id=" << id << " qwc=0x" << tagQwc << " addr=0x" << addr << std::dec << std::endl;
+            }
+        }
+        uint32_t dataAddr = 0;
+        bool hasPayload = (tagQwc > 0);
+        bool endChain = false;
+
+        switch (id)
+        {
+        case 0:
+            dataAddr = addr;
+            tagAddr = tagAddr + 16;
+            endChain = true;
+            break;
+        case 1:
+            dataAddr = tagAddr + 16;
+            tagAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
+            break;
+        case 2:
+            dataAddr = tagAddr + 16;
+            tagAddr = addr;
+            break;
+        case 3:
+        case 4:
+            dataAddr = addr;
+            tagAddr = tagAddr + 16;
+            break;
+        case 5:
+            dataAddr = tagAddr + 16;
+            {
+                const uint32_t retAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
+                if (asp == 0u)
+                {
+                    asr0 = retAddr;
+                    asp = 1u;
+                }
+                else if (asp == 1u)
+                {
+                    asr1 = retAddr;
+                    asp = 2u;
+                }
+            }
+            tagAddr = addr;
+            break;
+        case 6:
+            dataAddr = tagAddr + 16;
+            if (asp == 2u)
+            {
+                tagAddr = asr1;
+                asp = 1u;
+            }
+            else if (asp == 1u)
+            {
+                tagAddr = asr0;
+                asp = 0u;
+            }
+            else
+            {
+                endChain = true;
+            }
+            break;
+        case 7:
+            dataAddr = tagAddr + 16;
+            endChain = true;
+            break;
+        default:
+            hasPayload = false;
+            endChain = true;
+            break;
+        }
+
+        if (transferTagData)
+            appendVifTagData(currentTagAddr);
+
+        if (hasPayload)
+            appendData(dataAddr, tagQwc);
+        if (used + repeatedBytes > kMaxChainBytes)
+        {
+            static std::atomic<uint32_t> s_byteLogs{0};
+            if (s_byteLogs.fetch_add(1, std::memory_order_relaxed) < 8u)
+                std::cerr << "[dma:chain-bytes] ch=0x" << std::hex << channelBase
+                          << " tadr=0x" << tagAddr << std::dec << " tags=" << tagsProcessed
+                          << " bytes=" << used + repeatedBytes << std::endl;
+            break;
+        }
+        if (irq && tieEnabled)
+            endChain = true;
+        if (endChain)
+            break;
+    }
+
+    chainBuf.setSize(used);
+    if (shareRepeats)
+        t_lastPieces = std::max(pieces.size() + pieces.size() / 8u, t_lastPieces - t_lastPieces / 32u);
+
+    if (tagsProcessed >= kMaxChainTags)
+    {
+        static std::atomic<uint32_t> s_capLogs{0};
+        if (s_capLogs.fetch_add(1, std::memory_order_relaxed) < 8u)
+            std::cerr << "[dma:chain-cap] ch=0x" << std::hex << channelBase << " tadr=0x" << tagAddr << std::dec
+                      << " tags=" << tagsProcessed << std::endl;
+    }
+    {
+        // The largest recent chain, forgotten slowly (1/32 per chain).
+        const size_t hint = s_chainSizeHint[chainSlot].load(std::memory_order_relaxed);
+        s_chainSizeHint[chainSlot].store(std::max(chainBuf.size(), hint - hint / 32u),
+                                         std::memory_order_relaxed);
+    }
+    chcr = (chcr & ~(0x3u << 4)) | ((asp & 0x3u) << 4);
+    chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
+    regs = {tagAddr, asr0, asr1, chcr};
+
+    if (!chainBuf.empty())
+    {
+        if (!pieces.empty() && chainBuf.size() != pieceStart)
+            pieces.push_back({static_cast<uint32_t>(pieceStart), static_cast<uint32_t>(chainBuf.size() - pieceStart)});
+        out.pieces = std::move(pieces);
+        out.chainData = std::move(chainBuf);
+    }
+}
+
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
     if (m_asyncVif1 && !t_onAsyncVif1Worker)
@@ -1294,6 +1647,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
         // CPU (ported from the LCS runtime, where it was up to ~35 ms).
         // PS2X_VIF1_KICK_WAIT=1 restores the full wait.
         static const bool s_kickWait = std::getenv("PS2X_VIF1_KICK_WAIT") != nullptr;
+        if (address >= 0x10009000u && address < 0x10009100u)
+        {
+            if (dmaSeq().active())
+                std::fprintf(stderr, "[dmaseq] f=%llu t=%.1f write %x=%x\n",
+                             static_cast<unsigned long long>(g_ps2PresentedFrameCounter.load()), dmaSeq().now(), address, value);
+        }
         if (address >= 0x10009000u && address < 0x10009100u && !s_kickWait)
             waitForVif1KickSlot(address == 0x10009000u ? "d1Chcr" : address == 0x10009010u ? "d1Madr"
                                 : address == 0x10009020u ? "d1Qwc" : address == 0x10009030u ? "d1Tadr" : "d1Other");
@@ -1389,7 +1748,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     if (address == 0x1000E010u)
     {
-        const uint32_t current = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
+        const uint32_t current = m_ioRegisters.value(address);
         uint32_t status = current & 0x3FFu;
         uint32_t mask = (current >> 16) & 0x3FFu;
 
@@ -1482,11 +1841,11 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     if (address >= 0x10008000 && address < 0x1000F000)
     {
+        if (address == 0x1000E000u) // D_CTRL
+            m_dmacControlWritten = true;
         if ((address & 0xFF) == 0x00 && (value & 0x100))
         {
-            const auto dctrlIt = m_ioRegisters.find(0x1000E000u);
-            const bool dmacEnabled = (dctrlIt == m_ioRegisters.end()) || ((dctrlIt->second & 0x1u) != 0u);
-            if (!dmacEnabled)
+            if (!dmacEnabled())
             {
                 return true;
             }
@@ -1529,374 +1888,26 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                 }
                 else if (mode == 1)
                 {
-                    uint32_t tagAddr = normalizeDmaAddress(m_ioRegisters[channelBase + 0x30]);
-                    uint32_t asr0 = m_ioRegisters[channelBase + 0x40];
-                    uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
-                    uint32_t asp = (chcr >> 4) & 0x3u;
-                    const bool tieEnabled = (chcr & (1u << 7)) != 0u;
-                    // Big frames (world sectors) easily exceed thousands of tags per chain;
-                    // the cap only guards against looping chains.
-                    const int kMaxChainTags = 1 << 20;
-                    // A corrupt/cyclic chain can otherwise copy without bound and spin
-                    // the EE here for minutes (the observed dormant-guest stall). Bound
-                    // the total copied bytes so a bad chain bails quickly instead.
-                    constexpr uint64_t kMaxChainBytes = 256ull * 1024ull * 1024ull;
-                    // Sized from this channel's recent chains: started empty (or
-                    // from a pooled buffer a small chain had used), a big chain
-                    // grew by reallocation, copying what it had gathered each
-                    // time - ~3% of the game thread. GIF and VIF0 chains do not
-                    // come back to the VIF1 pool, so they do not drain it.
-                    static std::atomic<size_t> s_chainSizeHint[3] = {};
-                    const size_t chainSlot = channelBase == 0x10009000u ? 0u : channelBase == 0x1000A000u ? 1u : 2u;
-                    const size_t sizeHint = s_chainSizeHint[chainSlot].load(std::memory_order_relaxed);
-                    // An eighth more: the next one is rarely the same size.
-                    Ps2ChainBytes chainBuf = takeVif1ChainBuffer(sizeHint + sizeHint / 8u, channelBase == 0x10009000u);
-
-                    // The games send the same textures and palettes again for
-                    // object after object: 26 MB a frame in a heavy LCS scene,
-                    // 4.6 MB of it different. Everything is copied now, in one
-                    // go, so a block sent before in this chain is the same bytes:
-                    // the copy already made is sent again (PendingTransfer::pieces).
-                    struct SentBlock
+                    DmaChainRegs regs{normalizeDmaAddress(m_ioRegisters[channelBase + 0x30]), m_ioRegisters[channelBase + 0x40],
+                                      m_ioRegisters[channelBase + 0x50], chcr};
+                    PendingTransfer pt;
+                    pt.fromScratchpad = false;
+                    pt.srcAddr = 0;
+                    pt.qwc = 0;
+                    gatherDmaChain(channelBase, channelBase == 0x10009000u && m_asyncVif1 && !t_onAsyncVif1Worker, regs, pt);
+                    m_ioRegisters[channelBase + 0x30] = regs.tadr;
+                    m_ioRegisters[channelBase + 0x40] = regs.asr0;
+                    m_ioRegisters[channelBase + 0x50] = regs.asr1;
+                    m_ioRegisters[channelBase + 0x00] = regs.chcr;
+                    if (!pt.chainData.empty())
                     {
-                        uint32_t src, bytes, offset, chain;
-                    };
-                    constexpr uint32_t kMinRepeatBytes = 512u; // below, copying costs less than a piece
-                    constexpr size_t kSentBlocks = 4096u;
-                    static thread_local std::vector<SentBlock> t_sentBlocks(kSentBlocks);
-                    static thread_local uint32_t t_chain = 0u;
-                    if (++t_chain == 0u)
-                    {
-                        std::fill(t_sentBlocks.begin(), t_sentBlocks.end(), SentBlock{});
-                        t_chain = 1u;
-                    }
-                    const bool shareRepeats = channelBase == 0x10009000u && m_asyncVif1 && !t_onAsyncVif1Worker;
-                    std::vector<PendingTransfer::Piece> pieces;
-                    static thread_local size_t t_lastPieces = 0u;
-                    if (shareRepeats)
-                        pieces.reserve(t_lastPieces);
-                    size_t pieceStart = 0u;
-                    uint64_t repeatedBytes = 0u;
-
-                    // Written through a pointer, with room for a copy to run over by
-                    // up to 64 bytes. chainBuf learns its size at the end.
-                    constexpr size_t kOverrun = 64u;
-                    chainBuf.reserve(64u * 1024u);
-                    uint8_t *out = chainBuf.data();
-                    size_t used = 0u, room = chainBuf.capacity();
-                    const auto makeRoom = [&](size_t bytes)
-                    {
-                        if (room - used >= bytes + kOverrun) [[likely]]
-                            return;
-                        chainBuf.setSize(used);
-                        chainBuf.reserve(std::max(room * 2u, used + bytes + kOverrun));
-                        out = chainBuf.data();
-                        room = chainBuf.capacity();
-                    };
-
-                    auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
-                    {
-                        const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
-                        uint32_t bytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
-                        // An address in main memory, as nearly all are, is itself.
-                        const bool plain = srcAddr < PS2_RAM_SIZE;
-                        const bool scratch = !plain && isScratchpad(srcAddr);
-                        uint32_t src = plain ? srcAddr : translateAddress(srcAddr);
-                        const uint8_t *base2;
-                        uint32_t maxSz2;
-                        if (scratch)
-                        {
-                            base2 = m_scratchpad;
-                            maxSz2 = PS2_SCRATCHPAD_SIZE;
-                        }
-                        else
-                        {
-                            base2 = m_rdram;
-                            maxSz2 = PS2_RAM_SIZE;
-                        }
-
-                        if (shareRepeats && !scratch && bytes >= kMinRepeatBytes && src < maxSz2 && bytes <= maxSz2 - src)
-                        {
-                            const uint32_t slot = ((src >> 4) * 0x9E3779B1u ^ bytes) >> 7;
-                            SentBlock &sent = t_sentBlocks[slot % kSentBlocks];
-                            if (sent.chain == t_chain && sent.src == src && sent.bytes == bytes)
-                            {
-                                if (used != pieceStart)
-                                    pieces.push_back({static_cast<uint32_t>(pieceStart), static_cast<uint32_t>(used - pieceStart)});
-                                pieceStart = used;
-                                pieces.push_back({sent.offset, bytes});
-                                repeatedBytes += bytes;
-                                return;
-                            }
-                            sent = {src, bytes, static_cast<uint32_t>(used), t_chain};
-                        }
-
-                        makeRoom(bytes);
-                        // Most are a few vertices: 64 bytes at a time, past the end.
-                        if (bytes <= 512u && src < maxSz2 && maxSz2 - src >= bytes + kOverrun) [[likely]]
-                        {
-                            const uint8_t *from = base2 + src;
-                            uint8_t *to = out + used;
-                            for (uint32_t at = 0u; at < bytes; at += 64u)
-                            {
-                                const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from + at));
-                                const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from + at + 16u));
-                                const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from + at + 32u));
-                                const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from + at + 48u));
-                                _mm_storeu_si128(reinterpret_cast<__m128i *>(to + at), a);
-                                _mm_storeu_si128(reinterpret_cast<__m128i *>(to + at + 16u), b);
-                                _mm_storeu_si128(reinterpret_cast<__m128i *>(to + at + 32u), c);
-                                _mm_storeu_si128(reinterpret_cast<__m128i *>(to + at + 48u), d);
-                            }
-                            used += bytes;
-                            return;
-                        }
-
-                        while (bytes > 0)
-                        {
-                            if (src >= maxSz2)
-                                src = 0;
-                            uint32_t chunk = bytes;
-                            if (src + chunk > maxSz2)
-                                chunk = maxSz2 - src;
-                            if (chunk == 0)
-                                break;
-                            std::memcpy(out + used, base2 + src, chunk);
-                            used += chunk;
-                            bytes -= chunk;
-                            src += chunk;
-                        }
-                    };
-
-                    auto appendVifTagData = [&](uint32_t localTagAddr)
-                    {
-                        uint32_t tagPhys = 0u;
-                        const bool plain = localTagAddr < PS2_RAM_SIZE;
-                        const bool tagScratch = !plain && isScratchpad(localTagAddr);
-                        tagPhys = plain ? localTagAddr : translateAddress(localTagAddr);
-
-                        const uint8_t *localBase = tagScratch ? m_scratchpad : m_rdram;
-                        const uint32_t localMax = tagScratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
-                        if (tagPhys + 16u > localMax)
-                            return;
-
-                        // CHCR.TTE sends the DMAtag's upper 64 bits to the channel before
-                        // the tag payload. VIF chains use those bytes for two VIFcodes.
-                        makeRoom(8u);
-                        std::memcpy(out + used, localBase + tagPhys + 8u, 8u);
-                        used += 8u;
-                    };
-
-                    const bool isVifChannel =
-                        channelBase == 0x10009000u || channelBase == 0x10008000u;
-                    const bool transferTagData = isVifChannel && (chcr & 0x40u) != 0u;
-
-                    int tagsProcessed = 0;
-                    uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
-
-                    while (tagsProcessed < kMaxChainTags)
-                    {
-                        const uint32_t currentTagAddr = tagAddr;
-                        const bool plainTag = tagAddr < PS2_RAM_SIZE;
-                        const bool tagInSPR = !plainTag && isScratchpad(tagAddr);
-                        uint32_t physTag = tagAddr;
-                        if (!plainTag)
-                        {
-                            try
-                            {
-                                physTag = translateAddress(tagAddr);
-                            }
-                            catch (...)
-                            {
-                                break;
-                            }
-                        }
-                        const uint8_t *tagBase;
-                        uint32_t tagMax;
-                        if (tagInSPR)
-                        {
-                            tagBase = m_scratchpad;
-                            tagMax = PS2_SCRATCHPAD_SIZE;
-                        }
-                        else
-                        {
-                            tagBase = m_rdram;
-                            tagMax = PS2_RAM_SIZE;
-                        }
-                        if (physTag + 16 > tagMax)
-                            break;
-
-                        const uint8_t *tp = tagBase + physTag;
-                        uint64_t tag = loadScalar<uint64_t>(tp, 0, 16, "dma chain tag", tagAddr);
-                        uint16_t tagQwc = static_cast<uint16_t>(tag & 0xFFFF);
-                        uint32_t id = static_cast<uint32_t>((tag >> 28) & 0x7);
-                        const bool irq = ((tag >> 31) & 0x1ull) != 0ull;
-                        uint32_t addr = normalizeDmaAddress(static_cast<uint32_t>(tag >> 32));
-                        lastTagUpper = static_cast<uint32_t>((tag >> 16) & 0xFFFFu);
-                        ++tagsProcessed;
-
-                        // PS2X_DMA_RANGE=lo,hi: log chain tags that live in or point into [lo,hi).
-                        {
-                            static const std::pair<uint32_t, uint32_t> s_range = []()
-                            {
-                                const char *env = std::getenv("PS2X_DMA_RANGE");
-                                if (!env)
-                                    return std::pair<uint32_t, uint32_t>{0u, 0u};
-                                char *end = nullptr;
-                                const uint32_t lo = static_cast<uint32_t>(std::strtoul(env, &end, 0));
-                                const uint32_t hi = (end && *end == ',') ? static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 0)) : 0u;
-                                return std::pair<uint32_t, uint32_t>{lo, hi};
-                            }();
-                            static std::atomic<uint32_t> s_rangeLogs{0};
-                            const uint32_t ta = currentTagAddr & 0x01FFFFFFu;
-                            const uint32_t aa = addr & 0x01FFFFFFu;
-                            if (s_range.second != 0u &&
-                                ((ta >= s_range.first && ta < s_range.second) || (aa >= s_range.first && aa < s_range.second)) &&
-                                s_rangeLogs.fetch_add(1, std::memory_order_relaxed) < 200u)
-                            {
-                                std::cerr << "[dma:range] ch=0x" << std::hex << channelBase << " tag@0x" << currentTagAddr
-                                          << " id=" << id << " qwc=0x" << tagQwc << " addr=0x" << addr << std::dec << std::endl;
-                            }
-                        }
-                        uint32_t dataAddr = 0;
-                        bool hasPayload = (tagQwc > 0);
-                        bool endChain = false;
-
-                        switch (id)
-                        {
-                        case 0:
-                            dataAddr = addr;
-                            tagAddr = tagAddr + 16;
-                            endChain = true;
-                            break;
-                        case 1:
-                            dataAddr = tagAddr + 16;
-                            tagAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
-                            break;
-                        case 2:
-                            dataAddr = tagAddr + 16;
-                            tagAddr = addr;
-                            break;
-                        case 3:
-                        case 4:
-                            dataAddr = addr;
-                            tagAddr = tagAddr + 16;
-                            break;
-                        case 5:
-                            dataAddr = tagAddr + 16;
-                            {
-                                const uint32_t retAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
-                                if (asp == 0u)
-                                {
-                                    asr0 = retAddr;
-                                    asp = 1u;
-                                }
-                                else if (asp == 1u)
-                                {
-                                    asr1 = retAddr;
-                                    asp = 2u;
-                                }
-                            }
-                            tagAddr = addr;
-                            break;
-                        case 6:
-                            dataAddr = tagAddr + 16;
-                            if (asp == 2u)
-                            {
-                                tagAddr = asr1;
-                                asp = 1u;
-                            }
-                            else if (asp == 1u)
-                            {
-                                tagAddr = asr0;
-                                asp = 0u;
-                            }
-                            else
-                            {
-                                endChain = true;
-                            }
-                            break;
-                        case 7:
-                            dataAddr = tagAddr + 16;
-                            endChain = true;
-                            break;
-                        default:
-                            hasPayload = false;
-                            endChain = true;
-                            break;
-                        }
-
-                        if (transferTagData)
-                            appendVifTagData(currentTagAddr);
-
-                        if (hasPayload)
-                            appendData(dataAddr, tagQwc);
-                        if (used + repeatedBytes > kMaxChainBytes)
-                        {
-                            static std::atomic<uint32_t> s_byteLogs{0};
-                            if (s_byteLogs.fetch_add(1, std::memory_order_relaxed) < 8u)
-                                std::cerr << "[dma:chain-bytes] ch=0x" << std::hex << channelBase
-                                          << " tadr=0x" << tagAddr << std::dec << " tags=" << tagsProcessed
-                                          << " bytes=" << used + repeatedBytes << std::endl;
-                            break;
-                        }
-                        if (irq && tieEnabled)
-                            endChain = true;
-                        if (endChain)
-                            break;
-                    }
-
-                    chainBuf.setSize(used);
-                    if (shareRepeats)
-                        t_lastPieces = std::max(pieces.size() + pieces.size() / 8u, t_lastPieces - t_lastPieces / 32u);
-
-                    if (tagsProcessed >= kMaxChainTags)
-                    {
-                        static std::atomic<uint32_t> s_capLogs{0};
-                        if (s_capLogs.fetch_add(1, std::memory_order_relaxed) < 8u)
-                            std::cerr << "[dma:chain-cap] ch=0x" << std::hex << channelBase << " tadr=0x" << tagAddr << std::dec
-                                      << " tags=" << tagsProcessed << std::endl;
-                    }
-                    {
-                        // The largest recent chain, forgotten slowly (1/32 per chain).
-                        const size_t hint = s_chainSizeHint[chainSlot].load(std::memory_order_relaxed);
-                        s_chainSizeHint[chainSlot].store(std::max(chainBuf.size(), hint - hint / 32u),
-                                                         std::memory_order_relaxed);
-                    }
-                    m_ioRegisters[channelBase + 0x30] = tagAddr;
-                    m_ioRegisters[channelBase + 0x40] = asr0;
-                    m_ioRegisters[channelBase + 0x50] = asr1;
-                    chcr = (chcr & ~(0x3u << 4)) | ((asp & 0x3u) << 4);
-                    chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
-                    m_ioRegisters[channelBase + 0x00] = chcr;
-
-                    if (!chainBuf.empty())
-                    {
-                        PendingTransfer pt;
-                        pt.fromScratchpad = false;
-                        pt.srcAddr = 0;
-                        pt.qwc = 0;
-                        if (!pieces.empty() && chainBuf.size() != pieceStart)
-                            pieces.push_back({static_cast<uint32_t>(pieceStart), static_cast<uint32_t>(chainBuf.size() - pieceStart)});
-                        pt.pieces = std::move(pieces);
-                        pt.chainData = std::move(chainBuf);
                         if (channelBase == 0x1000A000)
-                        {
                             m_pendingGifTransfers.push_back(std::move(pt));
-                        }
                         else if (channelBase == 0x10009000u)
-                        {
                             m_pendingVif1Transfers.push_back(std::move(pt));
-                        }
                         else if (channelBase == 0x10008000u)
-                        {
                             m_pendingVif0Transfers.push_back(std::move(pt));
-                        }
                     }
-                    // else if (channelBase == 0x10009000u)
-                    // {
-
-                    // }
                 }
                 else if (qwc > 0)
                 {
@@ -1993,7 +2004,7 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
     static constexpr uint32_t kDStat = 0x1000E010u;
     m_ioRegisters[channelBase] &= ~0x100u;
 
-    uint32_t dstat = m_ioRegisters.count(kDStat) ? m_ioRegisters[kDStat] : 0u;
+    uint32_t dstat = m_ioRegisters.value(kDStat);
     dstat |= 1u << cause;
     const uint32_t status = dstat & 0x3FFu;
     const uint32_t mask = (dstat >> 16u) & 0x3FFu;
@@ -2613,7 +2624,7 @@ bool PS2Memory::pollAsyncVif1()
 void PS2Memory::raiseDStatChannelBit(uint32_t channelBit)
 {
     static constexpr uint32_t D_STAT = 0x1000E010u;
-    uint32_t dstat = m_ioRegisters.count(D_STAT) ? m_ioRegisters[D_STAT] : 0u;
+    uint32_t dstat = m_ioRegisters.value(D_STAT);
     dstat |= (1u << channelBit);
 
     const uint32_t status = dstat & 0x3FFu;
@@ -2933,7 +2944,7 @@ void PS2Memory::processPendingTransfers()
 
     auto raiseDStatChannel = [&](uint32_t channelBit)
     {
-        uint32_t dstat = m_ioRegisters.count(D_STAT) ? m_ioRegisters[D_STAT] : 0u;
+        uint32_t dstat = m_ioRegisters.value(D_STAT);
         dstat |= (1u << channelBit);
 
         const uint32_t status = dstat & 0x3FFu;
@@ -3262,7 +3273,6 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
 {
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
     static constexpr uint32_t D_STAT = 0x1000E010u;
-    static constexpr uint32_t D_CTRL = 0x1000E000u;
 
     if (!m_rdram || !m_gsVRAM || m_path3Masked)
         return false;
@@ -3273,8 +3283,7 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
     if ((chcr & (1u << 7u)) != 0u || ((chcr >> 4u) & 0x3u) != 0u)
         return false;
 
-    const auto dctrlIt = m_ioRegisters.find(D_CTRL);
-    if (dctrlIt != m_ioRegisters.end() && ((dctrlIt->second & 0x1u) == 0u))
+    if (!dmacEnabled())
         return false;
 
     auto resolveContiguous = [&](uint32_t guestAddr, uint32_t bytes, const uint8_t *&out) -> bool
@@ -3437,7 +3446,7 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
     m_ioRegisters[GIF_CHANNEL + 0x00u] = ((chcr & 0x0000FFFFu) | (lastTagUpper << 16u)) & ~0x100u;
     m_ioRegisters[GIF_CHANNEL + 0x20u] = 0u;
 
-    uint32_t dstat = m_ioRegisters.count(D_STAT) ? m_ioRegisters[D_STAT] : 0u;
+    uint32_t dstat = m_ioRegisters.value(D_STAT);
     dstat |= (1u << 2u);
     const uint32_t status = dstat & 0x3FFu;
     const uint32_t mask = (dstat >> 16u) & 0x3FFu;
@@ -3454,7 +3463,6 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
 {
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
     static constexpr uint32_t D_STAT = 0x1000E010u;
-    static constexpr uint32_t D_CTRL = 0x1000E000u;
 
     if (!m_rdram || !m_gsVRAM || m_path3Masked)
         return false;
@@ -3465,8 +3473,7 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
     if ((chcr & (1u << 7u)) != 0u || ((chcr >> 4u) & 0x3u) != 0u)
         return false;
 
-    const auto dctrlIt = m_ioRegisters.find(D_CTRL);
-    if (dctrlIt != m_ioRegisters.end() && ((dctrlIt->second & 0x1u) == 0u))
+    if (!dmacEnabled())
         return false;
 
     auto resolveContiguous = [&](uint32_t guestAddr, uint32_t bytes, const uint8_t *&out) -> bool
@@ -3517,7 +3524,7 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
     m_ioRegisters[GIF_CHANNEL + 0x00u] = ((chcr & 0x0000FFFFu) | (tag.upper << 16u)) & ~0x100u;
     m_ioRegisters[GIF_CHANNEL + 0x20u] = 0u;
 
-    uint32_t dstat = m_ioRegisters.count(D_STAT) ? m_ioRegisters[D_STAT] : 0u;
+    uint32_t dstat = m_ioRegisters.value(D_STAT);
     dstat |= (1u << 2u);
     const uint32_t status = dstat & 0x3FFu;
     const uint32_t mask = (dstat >> 16u) & 0x3FFu;
@@ -3610,9 +3617,9 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
 
     if (address == 0x10003020u) // GIF_STAT
     {
-        uint32_t stat = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
-        const uint32_t mode = m_ioRegisters.count(0x10003010u) ? m_ioRegisters[0x10003010u] : 0u;
-        const uint32_t ctrl = m_ioRegisters.count(0x10003000u) ? m_ioRegisters[0x10003000u] : 0u;
+        uint32_t stat = m_ioRegisters.value(address);
+        const uint32_t mode = m_ioRegisters.value(0x10003010u);
+        const uint32_t ctrl = m_ioRegisters.value(0x10003000u);
 
         // M3R and IMT mirror GIF_MODE, PSE mirrors GIF_CTRL, and M3P is the
         // effective PATH3 mask controlled by the VIF1 MSKPATH3 command.
@@ -3655,13 +3662,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
         }
     }
 
-    auto it = m_ioRegisters.find(address);
-    if (it != m_ioRegisters.end())
-    {
-        return it->second;
-    }
-
-    return 0;
+    return m_ioRegisters.value(address);
 }
 
 void PS2Memory::registerCodeRegion(uint32_t start, uint32_t end)

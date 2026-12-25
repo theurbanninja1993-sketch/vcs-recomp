@@ -3669,6 +3669,33 @@ namespace
         g_vcsOrigVBlankCounter(rdram, ctx, runtime);
     }
 
+    // ---- The black screen after loading a save -------------------------------
+    // From a loaded save until the script fades in, the main loop (0x0021E950)
+    // skips the drawing (0x00486DE4, or 0x00486E20) and with it the only wait
+    // for the display: it runs as fast as the CPU lets it. CTimer::Update
+    // (0x002F4960) counts whole milliseconds and drops the rest, so a pass of
+    // under a millisecond stops the clock the script waits on, and the faster
+    // the computer, the longer the screen stays black (0.74 ms a pass: 0.09 s
+    // of game time a second; 1.5 s became 5 to 45). The world meanwhile takes
+    // its smallest step (0.5) every pass, 13 times too much. A pass that drew
+    // nothing waits for the next VBlank like one that did.
+    PS2Runtime::RecompiledFunction g_vcsOrigTimerUpdate = nullptr;
+
+    void vcsTimerUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static bool s_waited = false;
+        if (getRegU32(ctx, 31) == 0x0021ED38u) // the call at the end of a main loop pass
+        {
+            uint32_t skipA = 0u, skipB = 0u;
+            std::memcpy(&skipA, rdram + 0x00486E20u, 4);
+            std::memcpy(&skipB, rdram + 0x00486DE4u, 4);
+            s_waited = !s_waited && (skipA | skipB) != 0u;
+            if (s_waited)
+                runtime->eeWaitVSyncTicks(1u, 0x002F4960u); // comes back in here
+        }
+        g_vcsOrigTimerUpdate(rdram, ctx, runtime);
+    }
+
     void gpsInstallHooks(PS2Runtime &runtime, bool vcs); // GPS route (defined with the LCS overrides)
     void vcsInstallRoadSearch(PS2Runtime &runtime);      // likewise
 
@@ -3685,6 +3712,8 @@ namespace
             if (g_vcsOrigVBlankCounter && runtime.replaceFunction(0x00370300u, &vcsVBlankCounter60))
                 g_ps2Fps60Available.store(true, std::memory_order_relaxed);
         }
+        if ((g_vcsOrigTimerUpdate = runtime.lookupFunction(0x002F4960u)))
+            runtime.replaceFunction(0x002F4960u, &vcsTimerUpdate);
         if (std::getenv("PS2X_CAM_TRACE") && (g_vcsOrigCamProcess = runtime.lookupFunction(0x00294540u)))
             runtime.replaceFunction(0x00294540u, &vcsCamProcessTrace);
         if ((g_vcsOrigFollowPedCam = runtime.lookupFunction(0x0029DAB0u)))
@@ -7278,6 +7307,98 @@ namespace
         }
     }
 
+    // LCS tests the player, peds and cars against every triangle of the collision
+    // models around them, one after the other (the loop at 0x0026EF50 of 0x0026E8C0,
+    // the hottest code of the game): fetch three corners and a plane, run a VU0
+    // program that nearly always says "does not touch". Called after such a "no":
+    // moves the loop past the triangles that follow and are a clear "no" too, by the
+    // test of vu0SphereMissesTriangle in integers. Each pass overwrites what the one
+    // before left in registers and on the stack, so with the last triangle always
+    // left to the game the loop ends exactly as if it had done them all.
+    //   $s0 index  $t5 triangle (three offsets of corners from $s6, 8 bytes)
+    //   $s7 model: +0x34 count, +0x54 planes ($s2 bytes each, 10)
+    // PS2X_COLLISION_SKIP=0: off; =check: run the skipped tests and report a "yes".
+    void lcsSkipMissedTriangles(const uint8_t *rdram, R5900Context *ctx, PS2Runtime &runtime)
+    {
+        static const int s_mode = []()
+        {
+            const char *env = std::getenv("PS2X_COLLISION_SKIP");
+            return env == nullptr ? 1 : std::strcmp(env, "check") == 0 ? 2 : std::atoi(env);
+        }();
+        const uint32_t model = getRegU32(ctx, 23), triangle = getRegU32(ctx, 13), corners = getRegU32(ctx, 22);
+        const int32_t index = static_cast<int32_t>(getRegU32(ctx, 16));
+        const uint32_t stride = getRegU32(ctx, 18);
+        if (s_mode == 0 || model >= PS2_RAM_SIZE - 0x100u || index < 0 || stride < 8u || stride > 64u)
+            return;
+        int16_t count = 0;
+        std::memcpy(&count, rdram + model + 0x34u, sizeof(count));
+        const int32_t candidates = count - 2 - index; // from the next one to the last but one
+        if (candidates <= 0)
+            return;
+        const uint32_t planes = vcsRead32(rdram, model + 0x54u) + (static_cast<uint32_t>(index) + 1u) * stride;
+        const uint32_t bytes = static_cast<uint32_t>(candidates) * stride + 16u;
+        if (triangle >= PS2_RAM_SIZE - bytes || planes >= PS2_RAM_SIZE - bytes || corners >= PS2_RAM_SIZE - 0x10010u)
+            return;
+
+        constexpr float kMargin = 0.02f;
+        const __m128 sphere = ctx->vu0_vf[12];
+        alignas(16) float c[4];
+        _mm_store_ps(c, sphere);
+        if (!(std::fabs(c[0]) < 4096.0f && std::fabs(c[1]) < 4096.0f && std::fabs(c[2]) < 4096.0f && c[3] >= 0.0f && c[3] < 4096.0f))
+            return;
+        const float reach = c[3] + kMargin;
+        // The sphere's box in the corners' units, rounded outwards.
+        const __m128 unit = _mm_set1_ps(128.0f), r = _mm_set1_ps(reach);
+        const __m128i low = _mm_cvttps_epi32(_mm_floor_ps(_mm_mul_ps(_mm_sub_ps(sphere, r), unit)));
+        const __m128i high = _mm_cvttps_epi32(_mm_ceil_ps(_mm_mul_ps(_mm_add_ps(sphere, r), unit)));
+        const __m128i boxLow = _mm_packs_epi32(low, low), boxHigh = _mm_packs_epi32(high, high);
+        const __m128 plane = _mm_set_ps(-0.0078125f, c[2] * 0.00024413999f, c[1] * 0.00024413999f, c[0] * 0.00024413999f);
+        const auto eight = [](const uint8_t *p) { return _mm_loadl_epi64(reinterpret_cast<const __m128i *>(p)); };
+
+        int32_t skipped = 0;
+        for (const uint8_t *t = rdram + triangle + 8u, *p = rdram + planes, *v = rdram + corners; skipped < candidates;
+             ++skipped, t += 8, p += stride)
+        {
+            uint16_t at[3];
+            std::memcpy(at, t, sizeof(at));
+            const __m128i a = eight(v + at[0]), b = eight(v + at[1]), d = eight(v + at[2]);
+            const __m128i above = _mm_cmpgt_epi16(boxLow, _mm_max_epi16(_mm_max_epi16(a, b), d));
+            const __m128i below = _mm_cmpgt_epi16(_mm_min_epi16(_mm_min_epi16(a, b), d), boxHigh);
+            if ((_mm_movemask_epi8(_mm_or_si128(above, below)) & 0x3F) != 0) // x, y and z
+                continue;
+            const float distance = _mm_cvtss_f32(_mm_dp_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(eight(p))), plane, 0xF1));
+            if (!(std::fabs(distance) > reach))
+                break;
+        }
+        if (skipped == 0)
+            return;
+        if (s_mode == 2)
+        {
+            static R5900Context s_test;
+            static uint64_t s_checked = 0, s_wrong = 0;
+            s_test = *ctx;
+            s_test.pc = 0u; // not this hook again
+            for (int32_t i = 0; i < skipped; ++i)
+            {
+                uint16_t at[3];
+                std::memcpy(at, rdram + triangle + 8u + static_cast<uint32_t>(i) * 8u, sizeof(at));
+                for (int k = 0; k < 3; ++k)
+                    s_test.vu0_vf[14 + k] = _mm_castsi128_ps(_mm_cvtepi16_epi32(eight(rdram + corners + at[k])));
+                s_test.vu0_vf[17] = _mm_castsi128_ps(_mm_cvtepi16_epi32(eight(rdram + planes + static_cast<uint32_t>(i) * stride)));
+                runtime.executeVU0Microprogram(const_cast<uint8_t *>(rdram), &s_test, 0x3A0u);
+                if (s_test.vi[1] != 0u && s_wrong++ < 16u)
+                    std::fprintf(stderr, "[lcs:collision] triangle %d of model 0x%x touches, skipped\n", index + 1 + i, model);
+                if (++s_checked % 10'000'000u == 0u)
+                    std::fprintf(stderr, "[lcs:collision] checked %llu, wrong %llu\n", (unsigned long long)s_checked,
+                                 (unsigned long long)s_wrong);
+            }
+        }
+        SET_GPR_S32(ctx, 16, index + skipped);
+        SET_GPR_S32(ctx, 13, static_cast<int32_t>(triangle + static_cast<uint32_t>(skipped) * 8u));
+        // The time those passes' backward branches would have counted.
+        *runtime.eeScheduler().checkpointCycleRef() += static_cast<uint64_t>(skipped) * 8u;
+    }
+
     void lcsMoviePushEndCode(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
     {
         // The LCS routine queues 00 00 01 B7 from .sdata at 0x003D7320.
@@ -10162,6 +10283,7 @@ namespace
         ps2_stubs::setMpegAudioThrottle(1u);
         ps2PromptArtSetTables(&kLcsPromptTables);
         g_lcsCamera = true; // the camera reader above; see lcsReadCamera
+        runtime.setVu0MissHook(0x0026F014u, &lcsSkipMissedTriangles);
         g_gsStoriesPostPasses.store(true, std::memory_order_relaxed);
         g_ps2DiscSpeed.store(100u, std::memory_order_relaxed); // districts load in one go, with the game stopped
         runtime.padBackend().setVehicleProbe(&ps2_game_overrides::detail::lcsPlayerInVehicle,

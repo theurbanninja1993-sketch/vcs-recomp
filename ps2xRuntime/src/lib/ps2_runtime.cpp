@@ -266,15 +266,6 @@ namespace
     constexpr uint32_t EXCEPTION_VECTOR_TLB_REFILL = 0x80000000u;
     constexpr uint32_t EXCEPTION_VECTOR_BOOT = 0xBFC00200u;
 
-    struct DispatchHistory
-    {
-        std::array<uint32_t, 64> pcs{};
-        uint32_t next = 0u;
-        bool wrapped = false;
-    };
-
-    thread_local DispatchHistory g_dispatchHistory;
-
     bool computeFileCrc32(const std::string &path, uint32_t &crcOut)
     {
         std::ifstream file(path, std::ios::binary);
@@ -319,19 +310,14 @@ namespace
 
     void pushDispatchPc(uint32_t pc)
     {
-        DispatchHistory &h = g_dispatchHistory;
-        h.pcs[h.next] = pc;
-        h.next = (h.next + 1u) % static_cast<uint32_t>(h.pcs.size());
-        if (h.next == 0u)
-        {
-            h.wrapped = true;
-        }
+        PS2Runtime::GuestCallHistory &h = PS2Runtime::s_guestCalls;
+        h.pcs[h.count++ % h.pcs.size()] = pc;
     }
 
     std::string formatDispatchHistory()
     {
-        const DispatchHistory &h = g_dispatchHistory;
-        const uint32_t count = h.wrapped ? static_cast<uint32_t>(h.pcs.size()) : h.next;
+        const PS2Runtime::GuestCallHistory &h = PS2Runtime::s_guestCalls;
+        const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(h.count, h.pcs.size()));
         if (count == 0u)
         {
             return "(empty)";
@@ -341,7 +327,7 @@ namespace
         bool first = true;
         for (uint32_t i = 0u; i < count; ++i)
         {
-            const uint32_t idx = (h.next + h.pcs.size() - count + i) % static_cast<uint32_t>(h.pcs.size());
+            const uint64_t idx = (h.count - count + i) % h.pcs.size();
             if (!first)
             {
                 oss << " -> ";
@@ -915,6 +901,7 @@ PS2Runtime::PS2Runtime()
     m_eeScheduler = std::make_unique<EeScheduler>(*this);
     m_eeCheckCycle = m_eeScheduler->checkpointCycleRef();
     m_eeCheckLimit = m_eeScheduler->checkpointLimitRef();
+    m_eeUnwindPending = m_eeScheduler->unwindByReturnRef();
 
     // Assign rather than memset: R5900Context's constructor zeroes itself and
     // then applies the COP0 reset values, which a memset here would discard.
@@ -1941,6 +1928,45 @@ namespace
     }
 }
 
+namespace
+{
+    // The debug aids that look at every guest call: then callGuest's calls take
+    // dispatchGuestBranch's way too.
+    bool traceGuestCalls()
+    {
+        static const bool s_trace = std::getenv("PS2X_STALL_TRACE") != nullptr || std::getenv("PS2X_WATCH_WRITE") != nullptr ||
+                                    std::getenv("PS2X_SHADOW_WATCH") != nullptr;
+        return s_trace;
+    }
+}
+
+void PS2Runtime::setGuestCallSlots(const GuestCallSlot *slots, uint32_t count) noexcept
+{
+    s_guestCallSlots = slots;
+    s_guestCallSlotCount = count;
+    if (traceGuestCalls())
+        for (uint32_t i = 0; i < count; ++i)
+            *slots[i].function = callThroughTable;
+}
+
+PS2Runtime::RecompiledFunction *PS2Runtime::guestCallSlot(uint32_t address) noexcept
+{
+    const GuestCallSlot *const end = s_guestCallSlots + s_guestCallSlotCount;
+    const GuestCallSlot *const it =
+        std::lower_bound(s_guestCallSlots, end, address, [](const GuestCallSlot &slot, uint32_t value) { return slot.address < value; });
+    return it != end && it->address == address ? it->function : nullptr;
+}
+
+bool PS2Runtime::guestCallReturned(PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t returnPc, uint32_t entrySp) noexcept
+{
+    if (isStopRequested() || ctx->pc == 0u || *m_eeUnwindPending)
+        return false;
+    // See dispatchGuestBranch: a handler that left the pc alone has returned.
+    if (ctx->pc == targetPc && static_cast<uint32_t>(_mm_extract_epi32(ctx->r[29], 0)) == entrySp)
+        ctx->pc = returnPc;
+    return ctx->pc == returnPc;
+}
+
 bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
 {
     uint32_t slot = 0u;
@@ -1954,6 +1980,9 @@ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
     }
 
     g_ps2RecompiledFunctionTable[slot] = func;
+    if (!traceGuestCalls())
+        if (RecompiledFunction *const direct = guestCallSlot(address))
+            *direct = func != nullptr ? func : callThroughTable;
     return true;
 }
 
@@ -2263,6 +2292,7 @@ static void ps2Vu1TraceMscal(const uint8_t *vu1Data, uint32_t startPC, uint32_t 
 
 
 bool g_ps2WriteWatchActive = std::getenv("PS2X_WATCH_WRITE") != nullptr;
+bool g_ps2WatchGuestStores = std::getenv("PS2X_WATCH_WRITE") != nullptr || std::getenv("PS2X_WATCH_BOOL_WRITES") != nullptr;
 
 void ps2CheckWatchedWrite(uint32_t addr, uint32_t size, uint64_t value, const R5900Context *ctx, const char *op)
 {
@@ -2731,19 +2761,15 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
     }
 }
 
-bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
-                                     R5900Context *ctx,
-                                     uint32_t targetPc,
-                                     uint32_t sourcePc,
-                                     uint32_t fallthroughPc,
-                                     GuestBranchKind kind,
-                                     const char *debugName)
+namespace
 {
     // PS2X_STALL_TRACE=1: report host gaps > 5 ms between guest calls on the
     // game thread (what holds a VBlank up).
-    static const bool s_stallTrace = std::getenv("PS2X_STALL_TRACE") != nullptr;
-    if (s_stallTrace)
+    void traceGuestCallGap(uint32_t targetPc, uint32_t sourcePc)
     {
+        static const bool s_stallTrace = std::getenv("PS2X_STALL_TRACE") != nullptr;
+        if (!s_stallTrace)
+            return;
         static thread_local auto s_last = std::chrono::steady_clock::now();
         static thread_local uint32_t s_lastTarget = 0, s_lastSource = 0;
         const auto now = std::chrono::steady_clock::now();
@@ -2755,6 +2781,33 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         s_lastTarget = targetPc;
         s_lastSource = sourcePc;
     }
+}
+
+// In a call slot in place of the function: looks ctx->pc up in the table, with
+// the tracing (and the report of a missing function) that a direct call leaves out.
+void PS2Runtime::callThroughTable(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    const uint32_t targetPc = ctx->pc;
+    const uint32_t sourcePc = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[31], 0)) - 8u;
+    traceGuestCallGap(targetPc, sourcePc);
+    if (g_ps2WriteWatchAddr != 0u || g_shadowWatchAddr != 0u)
+        noteGuestDispatchWatches(rdram, targetPc);
+    uint32_t slot = 0u;
+    if (generatedFunctionTableSlot(targetPc, slot) && g_ps2RecompiledFunctionTable[slot] != nullptr)
+        g_ps2RecompiledFunctionTable[slot](rdram, ctx, runtime);
+    else
+        runtime->reportMissingFunction(rdram, ctx, targetPc, sourcePc, GuestBranchKind::DirectCall, "JAL");
+}
+
+bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+                                     PS2_NOESCAPE R5900Context *ctx,
+                                     uint32_t targetPc,
+                                     uint32_t sourcePc,
+                                     uint32_t fallthroughPc,
+                                     GuestBranchKind kind,
+                                     const char *debugName)
+{
+    traceGuestCallGap(targetPc, sourcePc);
     ctx->pc = targetPc;
     const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
 
@@ -2833,7 +2886,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     return ctx->pc == fallthroughPc;
 }
 
-void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
+void PS2Runtime::SignalException(PS2_NOESCAPE R5900Context *ctx, PS2Exception exception)
 {
     if (exception == EXCEPTION_INTEGER_OVERFLOW)
     {
@@ -3134,7 +3187,7 @@ namespace
     };
 }
 
-void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
+void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t address)
 {
     (void)rdram;
 
@@ -3162,6 +3215,8 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
         if (s_earlyOut == 1)
         {
             ctx->vi[1] = 0u;
+            if (m_vu0MissHook != nullptr && ctx->pc == m_vu0MissPc)
+                m_vu0MissHook(rdram, ctx, *this);
             return;
         }
         expectMiss = true;
@@ -3207,13 +3262,20 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
     static std::unordered_map<uint64_t, uint32_t> s_vu0Captured;
     FILE *recordTo = nullptr;
     const VU1CompiledFn compiled = m_vu0.lookupCompiled(vu0Code, PS2_VU0_CODE_SIZE, &m_memory, startPC);
-    if (compiled == nullptr)
+    static uint64_t s_recorded[PS2_VU0_CODE_SIZE / 8u] = {}; // by start: code generation + 1 whose program is
+    uint64_t &recorded = s_recorded[startPC / 8u];
+    const uint64_t vu0Generation = m_memory.getVU0CodeGeneration() + 1u;
+    if (compiled == nullptr && recorded != vu0Generation)
     {
         uint32_t &runs = s_vu0Captured[ps2Vu1ProgramKey(vu0Code, PS2_VU0_CODE_SIZE, startPC & 0xFF8u)];
         if (runs < 4u)
         {
             ++runs;
             recordTo = ps2VuLearnFile(0);
+        }
+        else
+        {
+            recorded = vu0Generation;
         }
     }
     if (recordTo)
@@ -3291,18 +3353,18 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
     }
 }
 
-void PS2Runtime::vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
+void PS2Runtime::vu0StartMicroProgram(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t address)
 {
     // VCALLMS and VCALLMSR both route here.
     executeVU0Microprogram(rdram, ctx, address);
 }
 
-void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx)
+void PS2Runtime::handleSyscall(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx)
 {
     handleSyscall(rdram, ctx, 0);
 }
 
-void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encodedSyscallId)
+void PS2Runtime::handleSyscall(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t encodedSyscallId)
 {
     if (ctx->in_delay_slot)
     {
@@ -3323,7 +3385,7 @@ void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encod
     ps2_syscalls::TODO(rdram, ctx, this, encodedSyscallId);
 }
 
-void PS2Runtime::handleBreak(uint8_t *rdram, R5900Context *ctx)
+void PS2Runtime::handleBreak(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx)
 {
     raiseCop0Exception(ctx, EXCEPTION_BREAKPOINT);
 }
@@ -3346,12 +3408,12 @@ void PS2Runtime::drainCompletedDmacHandlers(uint8_t *rdram)
     }
 }
 
-void PS2Runtime::handleTrap(uint8_t *rdram, R5900Context *ctx)
+void PS2Runtime::handleTrap(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx)
 {
     raiseCop0Exception(ctx, EXCEPTION_TRAP);
 }
 
-void PS2Runtime::handleTLBR(uint8_t *rdram, R5900Context *ctx)
+void PS2Runtime::handleTLBR(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx)
 {
     uint32_t vpn = 0;
     uint32_t pfn = 0;
@@ -3373,7 +3435,7 @@ void PS2Runtime::handleTLBR(uint8_t *rdram, R5900Context *ctx)
     ctx->cop0_pagemask = mask & 0x01FFE000u;
 }
 
-void PS2Runtime::handleTLBWI(uint8_t *rdram, R5900Context *ctx)
+void PS2Runtime::handleTLBWI(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx)
 {
     const uint32_t index = ctx->cop0_index & 0x3Fu;
     const uint32_t vpn = ctx->cop0_entryhi & 0xFFFFF000u;
@@ -3387,7 +3449,7 @@ void PS2Runtime::handleTLBWI(uint8_t *rdram, R5900Context *ctx)
     }
 }
 
-void PS2Runtime::handleTLBWR(uint8_t *rdram, R5900Context *ctx)
+void PS2Runtime::handleTLBWR(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx)
 {
     const uint32_t entryCount = static_cast<uint32_t>(m_memory.tlbEntryCount());
     if (entryCount == 0)
@@ -3419,7 +3481,7 @@ void PS2Runtime::handleTLBWR(uint8_t *rdram, R5900Context *ctx)
     ctx->cop0_random = (random <= wired) ? (entryCount - 1) : (random - 1);
 }
 
-void PS2Runtime::handleTLBP(uint8_t *rdram, R5900Context *ctx)
+void PS2Runtime::handleTLBP(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx)
 {
     const int32_t index = m_memory.tlbProbe(ctx->cop0_entryhi & 0xFFFFF000u);
     if (index >= 0)
@@ -3434,7 +3496,7 @@ void PS2Runtime::handleTLBP(uint8_t *rdram, R5900Context *ctx)
     }
 }
 
-void PS2Runtime::clearLLBit(R5900Context *ctx)
+void PS2Runtime::clearLLBit(PS2_NOESCAPE R5900Context *ctx)
 {
     // LL/SC reservation is tracked separately from COP0 Status.
     ctx->llbit = 0;
@@ -3910,7 +3972,7 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
     return top - 0x10u;
 }
 
-uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+uint8_t PS2Runtime::Load8(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr)
 {
     try
     {
@@ -3923,7 +3985,7 @@ uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
     }
 }
 
-uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+uint16_t PS2Runtime::Load16(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr)
 {
     try
     {
@@ -3936,7 +3998,7 @@ uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
     }
 }
 
-uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+uint32_t PS2Runtime::Load32(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr)
 {
     try
     {
@@ -3949,7 +4011,7 @@ uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
     }
 }
 
-uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+uint64_t PS2Runtime::Load64(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr)
 {
     try
     {
@@ -3962,7 +4024,7 @@ uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
     }
 }
 
-__m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+__m128i PS2Runtime::Load128(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr)
 {
     try
     {
@@ -3975,7 +4037,7 @@ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
     }
 }
 
-void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value)
+void PS2Runtime::Store8(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint8_t value)
 {
     ps2TraceGuestWrite(rdram, vaddr, 1u, value, 0u, "WRITE8", ctx);
     try
@@ -3988,7 +4050,7 @@ void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8
     }
 }
 
-void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value)
+void PS2Runtime::Store16(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint16_t value)
 {
     ps2TraceGuestWrite(rdram, vaddr, 2u, value, 0u, "WRITE16", ctx);
     try
@@ -4001,7 +4063,7 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
     }
 }
 
-void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
+void PS2Runtime::Store32(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint32_t value)
 {
     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
     try
@@ -4015,7 +4077,7 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
     }
 }
 
-void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value)
+void PS2Runtime::Store64(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint64_t value)
 {
     ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
     try
@@ -4028,7 +4090,7 @@ void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
     }
 }
 
-void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m128i value)
+void PS2Runtime::Store128(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, __m128i value)
 {
     alignas(16) uint64_t _parts[2];
     _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);
@@ -4041,6 +4103,73 @@ void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m
     {
         SignalException(ctx, EXCEPTION_ADDRESS_ERROR_STORE);
     }
+}
+
+namespace
+{
+    void reportGuestAccess(const char *what, uint32_t vaddr, const char *error) noexcept
+    {
+        static std::atomic<uint32_t> s_reports{0u};
+        if (s_reports.fetch_add(1u, std::memory_order_relaxed) < 32u)
+            std::fprintf(stderr, "[guest] %s at 0x%08x: %s\n", what, vaddr, error);
+    }
+}
+
+#define PS2_GUEST_LOAD(name, type, read, fast, none)      \
+    type PS2Runtime::name(uint32_t vaddr) noexcept        \
+    {                                                     \
+        if (!Ps2IsSpecialAddress(vaddr))                  \
+            return fast(m_memory.getRDRAM(), vaddr);      \
+        try                                               \
+        {                                                 \
+            return m_memory.read(vaddr);                  \
+        }                                                 \
+        catch (const std::exception &e)                   \
+        {                                                 \
+            reportGuestAccess(#read, vaddr, e.what());    \
+            return none;                                  \
+        }                                                 \
+    }
+PS2_GUEST_LOAD(guestLoad8, uint8_t, read8, Ps2FastRead8, 0u)
+PS2_GUEST_LOAD(guestLoad16, uint16_t, read16, Ps2FastRead16, 0u)
+PS2_GUEST_LOAD(guestLoad32, uint32_t, read32, Ps2FastRead32, 0u)
+PS2_GUEST_LOAD(guestLoad64, uint64_t, read64, Ps2FastRead64, 0u)
+PS2_GUEST_LOAD(guestLoad128, __m128i, read128, Ps2FastRead128, _mm_setzero_si128())
+#undef PS2_GUEST_LOAD
+
+#define PS2_GUEST_STORE(name, type, write, fast, size, low, after)    \
+    void PS2Runtime::name(uint32_t vaddr, type value) noexcept        \
+    {                                                                 \
+        if (g_ps2WatchGuestStores) [[unlikely]]                       \
+            guestStoreWatched(vaddr, size, low, #write);              \
+        if (!Ps2IsSpecialAddress(vaddr))                              \
+        {                                                             \
+            fast(m_memory.getRDRAM(), vaddr, value);                  \
+            return;                                                   \
+        }                                                             \
+        try                                                           \
+        {                                                             \
+            m_memory.write(vaddr, value);                             \
+            after;                                                    \
+        }                                                             \
+        catch (const std::exception &e)                               \
+        {                                                             \
+            reportGuestAccess(#write, vaddr, e.what());               \
+        }                                                             \
+    }
+PS2_GUEST_STORE(guestStore8, uint8_t, write8, Ps2FastWrite8, 1u, value, )
+PS2_GUEST_STORE(guestStore16, uint16_t, write16, Ps2FastWrite16, 2u, value, )
+PS2_GUEST_STORE(guestStore32, uint32_t, write32, Ps2FastWrite32, 4u, value, drainCompletedDmacHandlers(m_memory.getRDRAM()))
+PS2_GUEST_STORE(guestStore64, uint64_t, write64, Ps2FastWrite64, 8u, value, )
+PS2_GUEST_STORE(guestStore128, __m128i, write128, Ps2FastWrite128, 16u, static_cast<uint64_t>(_mm_cvtsi128_si64(value)), )
+#undef PS2_GUEST_STORE
+
+void PS2Runtime::guestStoreWatched(uint32_t addr, uint32_t size, uint64_t valueLo, const char *op) noexcept
+{
+    const R5900Context *const ctx = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+    ps2TraceGuestWrite(m_memory.getRDRAM(), addr, size, valueLo, 0u, op, ctx);
+    if (g_ps2WriteWatchActive)
+        ps2CheckWatchedWrite(addr, size, valueLo, ctx, size == 1u ? "SB" : size == 2u ? "SH" : size == 4u ? "SW" : size == 8u ? "SD" : "SQ");
 }
 
 void PS2Runtime::kickGifDmaChainFromMMIO(uint8_t *rdram,
@@ -4239,6 +4368,7 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
 void PS2Runtime::run()
 {
     ps2StartHostProfiler(); // PS2X_HOST_PROFILE (Windows)
+    ps2StartThreadPlacement(); // PS2X_THREAD_CPUS, PS2X_THREAD_PRIO
     m_stopRequested.store(false, std::memory_order_relaxed);
     ps2_stubs::resetSifState();
     resetIop();
@@ -5118,6 +5248,45 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
                         bin = 0;
                     std::fprintf(f, "[host] fps=%d frameMs=%.2f gameFps=%d drawnFps=%d %s\n", GetFPS(),
                                  GetFrameTime() * 1000.0f, gameFps, drawnFps, runs);
+                    // No new picture for a whole line: say what the guest waits for.
+                    // The snapshot is the one the line before asked for, or newer.
+                    if (m_eeScheduler && drawnNow != 0u && drawnFps == 0)
+                    {
+                        static const char *const kStatus[] = {"running", "ready", "waiting", "waiting+suspended", "suspended", "dormant"};
+                        static const char *const kWait[] = {"none", "sleep", "semaphore", "eventflag", "vsync", "external", "mpeg"};
+                        const EeKernelSnapshot ee = m_eeScheduler->snapshot();
+                        std::fprintf(f, "[stall] eeCycle=%llu nextEvent=%llu running=%d\n", (unsigned long long)ee.eeCycle,
+                                     (unsigned long long)ee.nextEventCycle, ee.runningThreadId);
+                        for (const EeThreadSnapshot &t : ee.threads)
+                        {
+                            if (t.status == EeThreadStatus::Dormant)
+                                continue;
+                            std::fprintf(f, "[stall] thread %d %s wait=%s:%d pc=0x%x ra=0x%x sp=0x%x entry=0x%x prio=%d wakeups=%u calls=%u stack",
+                                         t.id, kStatus[static_cast<size_t>(t.status)], kWait[static_cast<size_t>(t.waitReason)],
+                                         t.waitId, t.pc, t.ra, t.sp, t.entry, t.currentPriority, t.wakeupCount, t.invocationDepth);
+                            // Its callers, about: stack words that follow a JAL or JALR.
+                            const uint8_t *ram = m_memory.getRDRAM();
+                            uint32_t found = 0u;
+                            for (uint32_t at = t.sp & ~7u; at < (t.sp & ~7u) + 0x1000u && at < PS2_GUEST_RAM_SIZE - 8u && found < 24u; at += 8u)
+                            {
+                                uint32_t word = 0u, call = 0u;
+                                std::memcpy(&word, ram + at, 4u);
+                                if ((word & 3u) != 0u || word < 0x00100008u || word >= PS2_GUEST_RAM_SIZE)
+                                    continue;
+                                std::memcpy(&call, ram + word - 8u, 4u);
+                                if ((call >> 26) == 3u || ((call >> 26) == 0u && (call & 0x3Fu) == 9u))
+                                {
+                                    std::fprintf(f, " 0x%x", word);
+                                    ++found;
+                                }
+                            }
+                            std::fprintf(f, "\n");
+                        }
+                        for (const EeSemaphoreSnapshot &sema : ee.semaphores)
+                            if (sema.waiters != 0u)
+                                std::fprintf(f, "[stall] semaphore %d count=%d of %d waiters=%u\n", sema.id, sema.count,
+                                             sema.maxCount, sema.waiters);
+                    }
                     std::fclose(f);
                 }
             }

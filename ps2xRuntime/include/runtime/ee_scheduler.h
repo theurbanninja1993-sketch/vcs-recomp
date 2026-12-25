@@ -305,6 +305,8 @@ public:
         return checkpointDueSlow(cycles);
     }
     void accountCycles(uint32_t cycles) noexcept;
+    // Steps the EE timers and the IOP by every cycle since the last sync.
+    void syncTimersAndIop() noexcept;
     // What checkpointDue's inline test reads and writes, for PS2Runtime's copy
     // of it (executor thread only).
     uint64_t *checkpointCycleRef() noexcept { return &m_eeCycle; }
@@ -347,6 +349,7 @@ public:
     // unwinds by plain returns instead of an exception: recompiled callers
     // see this through dispatchGuestBranch and return to the dispatcher.
     [[nodiscard]] bool unwindByReturnPending() const { return m_unwindByReturn; }
+    const bool *unwindByReturnRef() const noexcept { return &m_unwindByReturn; } // PS2Runtime::callGuest
 
     int createSemaphore(int initCount, int maxCount, uint32_t attr, uint32_t option);
     int deleteSemaphore(int id, bool interruptSafe);
@@ -504,7 +507,7 @@ private:
 
     mutable std::mutex m_eventMutex;
     std::condition_variable m_eventCv;
-    std::deque<EeEvent> m_events;
+    std::vector<EeEvent> m_events;
     std::vector<ScheduledEvent> m_deadlines;
     std::deque<GuestInvocation> m_pendingInvocations;
     uint64_t m_eventSequence = 0;

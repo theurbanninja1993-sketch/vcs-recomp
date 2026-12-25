@@ -218,6 +218,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
 void EeScheduler::run()
 {
     assertExecutor();
+    const Ps2FloatMode floatMode;
     m_running.store(true, std::memory_order_release);
 
     while (!m_stopRequested.load(std::memory_order_acquire))
@@ -498,8 +499,12 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
     // kSyncQuantum (~14 us, well below any timer/IOP event spacing that
     // matters). Every cycle since the last sync went through here or through
     // checkpointDue's inline add, so the difference is what is unsynced.
-    if (m_eeCycle - m_lastSyncCycle < kSyncQuantum)
-        return;
+    if (m_eeCycle - m_lastSyncCycle >= kSyncQuantum)
+        syncTimersAndIop();
+}
+
+void EeScheduler::syncTimersAndIop() noexcept
+{
     uint64_t batch = m_eeCycle - m_lastSyncCycle;
     // Time spent in host-side work (MPEG decode, IOP calls, GS) adds no EE
     // cycles, so the cycle count can fall behind real time; an event that is
@@ -2218,6 +2223,16 @@ void EeScheduler::applyPendingPreemption()
 void EeScheduler::processPendingEvents()
 {
     assertExecutor();
+    // The run loop comes here twice for every return to it, mostly with nothing
+    // to do: whoever queues an event raises m_checkpointPending with it.
+    const uint64_t nextDeadline = m_nextDeadlineCycle.load(std::memory_order_acquire);
+    if (!m_checkpointPending.load(std::memory_order_acquire) && !m_stopRequested.load(std::memory_order_acquire) &&
+        m_pendingEeTimerInterrupts == 0u && (nextDeadline == 0u || m_eeCycle < nextDeadline))
+    {
+        refreshFastCheckLimit();
+        applyPendingPreemption();
+        return;
+    }
     processDueDeadlines();
     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
     m_pendingEeTimerInterrupts = 0u;
@@ -2228,7 +2243,7 @@ void EeScheduler::processPendingEvents()
             dispatchIrq(false, 9u + timer);
         }
     }
-    std::deque<EeEvent> pending;
+    std::vector<EeEvent> pending;
     {
         std::lock_guard lock(m_eventMutex);
         pending.swap(m_events);
@@ -2614,6 +2629,15 @@ void EeScheduler::writeGuestU32(uint32_t address, uint32_t value)
 
 void EeScheduler::waitForEvent()
 {
+    // The timers and the IOP are stepped in batches. Bring them up to the
+    // current cycle first, so the time to the next timer interrupt counts from
+    // now and one that is already due is not slept on.
+    if (m_eeCycle != m_lastSyncCycle)
+    {
+        syncTimersAndIop();
+        if (m_pendingEeTimerInterrupts != 0u)
+            return;
+    }
     std::unique_lock lock(m_eventMutex);
     if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
     {
@@ -2668,6 +2692,11 @@ void EeScheduler::waitForEvent()
             accountCycles(step);
             remaining -= step;
         }
+        // A wait shorter than a batch must still reach the timers. Without
+        // this an interrupt due "in 1 cycle" was waited for 4096 times over:
+        // ~3 ms at full CPU load for each one while every thread was asleep.
+        if (m_eeCycle != m_lastSyncCycle)
+            syncTimersAndIop();
         m_checkpointPending.store(true, std::memory_order_release);
         m_fastCheckLimit.store(0u, std::memory_order_seq_cst);
     }

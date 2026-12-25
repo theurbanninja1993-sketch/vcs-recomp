@@ -1,5 +1,6 @@
 #include "ps2recomp/Emitters/control_flow_emitter.h"
 
+#include "ps2recomp/codegen_helpers.h"
 #include "ps2recomp/control_flow_utils.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/r5900_decoder.h"
@@ -96,6 +97,22 @@ namespace ps2recomp
         return targets;
     }
 
+    // Jump table targets in other functions (a routine the function map cut up).
+    std::vector<uint32_t> ControlFlowEmitter::resolvedExternalIndirectTargets() const
+    {
+        const auto found = m_analysisResult.externalJumpTableTargets.find(m_branchInst.address);
+        if (found == m_analysisResult.externalJumpTableTargets.end() || m_branchInst.function != SPECIAL_JR)
+        {
+            return {};
+        }
+        std::vector<uint32_t> targets = found->second;
+        std::sort(targets.begin(), targets.end());
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+        std::erase_if(targets, [this](uint32_t target)
+                      { return isInternalTarget(target) || !m_gen.hasCallSlot(target); });
+        return targets;
+    }
+
     std::string ControlFlowEmitter::delaySlotCode() const
     {
         if (!hasRealDelaySlot())
@@ -131,11 +148,19 @@ namespace ps2recomp
             return;
         }
 
-        m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, delayPc());
-        m_ss << fmt::format("{}ctx->in_delay_slot = true;\n", indent);
-        m_ss << fmt::format("{}ctx->branch_pc = 0x{:X}u;\n", indent, branchPc());
-
         const std::string code = delaySlotCode();
+        const bool publish = codegen::readsGuestPc(code);
+        if (publish)
+        {
+            m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, delayPc());
+            m_ss << fmt::format("{}ctx->in_delay_slot = true;\n", indent);
+            m_ss << fmt::format("{}ctx->branch_pc = 0x{:X}u;\n", indent, branchPc());
+        }
+        else
+        {
+            m_ss << fmt::format("{}PS2_GUEST_DELAY_SLOT(0x{:X}u, 0x{:X}u);\n", indent, delayPc(), branchPc());
+        }
+
         std::istringstream lines(code);
         std::string line;
         while (std::getline(lines, line))
@@ -146,7 +171,17 @@ namespace ps2recomp
             }
         }
 
-        m_ss << fmt::format("{}ctx->in_delay_slot = false;\n", indent);
+        if (publish)
+        {
+            m_ss << fmt::format("{}ctx->in_delay_slot = false;\n", indent);
+            // A pc left at the slot would look like a jump to it the next time round
+            // (emitResumeFromDelaySlotEntry).
+            m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, branchPc());
+        }
+        else
+        {
+            m_ss << fmt::format("{}PS2_GUEST_DELAY_SLOT_END(0x{:X}u);\n", indent, branchPc());
+        }
     }
 
     void ControlFlowEmitter::emitResumeFromDelaySlotEntry()
@@ -174,14 +209,44 @@ namespace ps2recomp
 
     void ControlFlowEmitter::emitInternalTarget(uint32_t target, uint32_t sourcePc, std::string_view indent)
     {
-        m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, target);
+        if (m_analysisResult.delaySlotEntryPoints.contains(target))
+        {
+            m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, target);
+        }
+        else
+        {
+            m_ss << fmt::format("{}PS2_GUEST_PC(0x{:X}u);\n", indent, target);
+        }
         if (target <= sourcePc && !isCallLikeEdge())
         {
+            const auto idle = m_analysisResult.idleLoopBranches.find(m_branchInst.address);
+            if (idle != m_analysisResult.idleLoopBranches.end())
+            {
+                std::string inMemory;
+                for (const IdleLoopLoad &load : idle->second)
+                {
+                    inMemory += fmt::format("{}ADD32(GPR_U32(ctx, {}), {}) < PS2_RAM_SIZE", inMemory.empty() ? "" : " && ", load.base, load.offset);
+                }
+                m_ss << indent << (inMemory.empty() ? std::string() : "if (" + inMemory + ") ") << "runtime->eeSkipIdleRounds();\n";
+            }
             m_ss << fmt::format("{}if (runtime->eeCheckpointDue()) {{\n", indent);
+            m_ss << fmt::format("{}    ctx->pc = 0x{:X}u;\n", indent, target);
             m_ss << fmt::format("{}    return;\n", indent);
             m_ss << fmt::format("{}}}\n", indent);
         }
         m_ss << fmt::format("{}goto label_{:x};\n", indent, target);
+    }
+
+    // On into another function: no return is due here, so the callers need not know.
+    void ControlFlowEmitter::emitExternalTarget(uint32_t target, std::string_view indent)
+    {
+        if (m_gen.hasCallSlot(target))
+        {
+            m_ss << codegen::continueInFunction(target, branchPc(), indent);
+            return;
+        }
+        m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, target);
+        m_ss << fmt::format("{}return;\n", indent);
     }
 
     void ControlFlowEmitter::emitRuntimeBranchDispatch(std::string_view targetExpression,
@@ -227,6 +292,17 @@ namespace ps2recomp
     void ControlFlowEmitter::emitExternalJumpDispatch(uint32_t target, StaticBranchKind kind, std::string_view indent)
     {
         const bool isCall = kind == StaticBranchKind::Call;
+        if (isCall && m_gen.hasCallSlot(target))
+        {
+            m_ss << fmt::format("{}{{\n", indent);
+            m_ss << fmt::format("{}    extern PS2Runtime::RecompiledFunction ps2_call_{:x};\n", indent, target);
+            m_ss << fmt::format("{}    if (!runtime->callGuest(rdram, ctx, ps2_call_{:x}, 0x{:X}u, 0x{:X}u)) {{\n", indent, target,
+                                target, fallthroughPc());
+            m_ss << fmt::format("{}        return;\n", indent);
+            m_ss << fmt::format("{}    }}\n", indent);
+            m_ss << fmt::format("{}}}\n", indent);
+            return;
+        }
         emitRuntimeBranchDispatch(fmt::format("0x{:X}u", target),
                                   branchPc(),
                                   isCall ? fallthroughPc() : 0u,
@@ -336,6 +412,18 @@ namespace ps2recomp
             return;
         }
 
+        if (kind == StaticBranchKind::Call && !m_gen.m_relocationCallNames.contains(m_branchInst.address) && m_gen.hasCallSlot(target))
+        {
+            emitExternalJumpDispatch(target, kind, "    ");
+            return;
+        }
+
+        if (kind == StaticBranchKind::Jump && m_gen.hasCallSlot(target))
+        {
+            emitExternalTarget(target, "    ");
+            return;
+        }
+
         m_ss << fmt::format("    ctx->pc = 0x{:X}u;\n", target);
 
         if (kind == StaticBranchKind::Call && emitRelocationCallIfAvailable(kind, "    "))
@@ -368,12 +456,18 @@ namespace ps2recomp
         emitDelaySlot("        ");
         m_ss << "        ctx->pc = jumpTarget;\n";
 
-        if (!sortedInternalTargets.empty())
+        const std::vector<uint32_t> externalTargets = resolvedExternalIndirectTargets();
+        if (!sortedInternalTargets.empty() || !externalTargets.empty())
         {
             m_ss << "        switch (jumpTarget) {\n";
             for (uint32_t target : sortedInternalTargets)
             {
                 m_ss << fmt::format("            case 0x{:X}u: goto label_{:x};\n", target, target);
+            }
+            for (uint32_t target : externalTargets)
+            {
+                m_ss << fmt::format("            case 0x{:X}u:\n", target);
+                emitExternalTarget(target, "            ");
             }
             m_ss << "            default: break;\n";
             m_ss << "        }\n";
@@ -501,8 +595,7 @@ namespace ps2recomp
             }
             else
             {
-                m_ss << fmt::format("            ctx->pc = 0x{:X}u;\n", target);
-                m_ss << "            return;\n";
+                emitExternalTarget(target, "            ");
             }
             m_ss << "        }\n";
         }
@@ -522,8 +615,7 @@ namespace ps2recomp
             }
             else
             {
-                m_ss << fmt::format("            ctx->pc = 0x{:X}u;\n", target);
-                m_ss << "            return;\n";
+                emitExternalTarget(target, "            ");
             }
             m_ss << "        }\n";
         }
@@ -533,6 +625,7 @@ namespace ps2recomp
 
     void ControlFlowEmitter::emitFallbackInstruction()
     {
+        m_ss << fmt::format("    ctx->pc = 0x{:X}u;\n", branchPc());
         m_ss << "    " << m_gen.translateInstruction(m_branchInst) << "\n";
         emitDelaySlot("    ");
     }
@@ -547,14 +640,14 @@ namespace ps2recomp
 
     void ControlFlowEmitter::emitFinalFallthrough()
     {
-        m_ss << fmt::format("    ctx->pc = 0x{:X}u;\n", fallthroughPc());
+        m_ss << fmt::format("    PS2_GUEST_PC(0x{:X}u);\n", fallthroughPc());
     }
 
     std::string ControlFlowEmitter::emit()
     {
         (void)m_function;
         emitResumeFromDelaySlotEntry();
-        m_ss << fmt::format("    ctx->pc = 0x{:X}u;\n", branchPc());
+        m_ss << fmt::format("    PS2_GUEST_PC(0x{:X}u);\n", branchPc());
 
         if (m_branchInst.opcode == OPCODE_J || m_branchInst.opcode == OPCODE_JAL)
         {

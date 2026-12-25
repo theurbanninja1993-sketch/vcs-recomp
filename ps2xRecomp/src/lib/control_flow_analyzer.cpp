@@ -294,6 +294,7 @@ namespace ps2recomp
                                     else
                                     {
                                         queueExternalEntryTarget(target);
+                                        result.externalJumpTableTargets[jrInst->address].push_back(target);
                                     }
                                 }
 
@@ -370,6 +371,7 @@ namespace ps2recomp
                                             else
                                             {
                                                 queueExternalEntryTarget(target);
+                                                result.externalJumpTableTargets[jrInst->address].push_back(target);
                                             }
                                         }
                                         else

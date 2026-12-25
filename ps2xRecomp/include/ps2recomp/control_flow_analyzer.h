@@ -13,6 +13,12 @@ namespace ps2recomp
     struct Section;
     class RecompilerReporter;
 
+    struct IdleLoopLoad
+    {
+        uint32_t base;   // register
+        uint32_t offset; // sign-extended
+    };
+
     struct ControlFlowAnalysisResult
     {
         std::unordered_set<uint32_t> entryPoints;
@@ -20,6 +26,12 @@ namespace ps2recomp
         std::unordered_set<uint32_t> resumeEntryPoints;
         std::unordered_set<uint32_t> indirectFallbackEntryPoints;
         std::unordered_map<uint32_t, std::vector<uint32_t>> jumpTableTargets;
+        std::unordered_map<uint32_t, std::vector<uint32_t>> externalJumpTableTargets; // the same tables' targets in other functions
+        // Entry points that are the delay slot of the branch before them. The code
+        // there tells a jump to the slot from running into the branch by ctx->pc.
+        std::unordered_set<uint32_t> delaySlotEntryPoints;
+        // Backward branches of loops that only wait for an interrupt (idle_loop_analyzer.h).
+        std::unordered_map<uint32_t, std::vector<IdleLoopLoad>> idleLoopBranches;
     };
 
     class ControlFlowAnalyzer

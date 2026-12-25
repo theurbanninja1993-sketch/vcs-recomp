@@ -161,6 +161,54 @@ namespace ps2recomp
         m_reporter = reporter;
     }
 
+    void CodeGenerator::setCallSlots(const std::vector<Function> &functions,
+                                     const std::unordered_map<uint32_t, std::vector<Instruction>> &decodedFunctions,
+                                     const std::unordered_set<uint32_t> &externalTargets)
+    {
+        m_callSlots.clear();
+        for (const Function &function : functions)
+        {
+            if ((function.isRecompiled || function.isStub || function.isSkipped) && (function.start & 3u) == 0u &&
+                !getFunctionName(function.start).empty())
+            {
+                m_callSlots.insert(function.start);
+            }
+        }
+
+        std::unordered_set<uint32_t> insideEntries;
+        for (const auto &[owner, targets] : m_resumeEntryTargetsByOwner)
+        {
+            if (!getFunctionName(owner).empty())
+            {
+                insideEntries.insert(targets.begin(), targets.end());
+            }
+        }
+        for (uint32_t target : externalTargets)
+        {
+            if (insideEntries.contains(target))
+            {
+                m_callSlots.insert(target);
+            }
+        }
+        for (const Function &function : functions)
+        {
+            const auto decoded = decodedFunctions.find(function.start);
+            if (!function.isRecompiled || decoded == decodedFunctions.end())
+            {
+                continue;
+            }
+            for (const Instruction &inst : decoded->second)
+            {
+                uint32_t target = 0u;
+                if (staticBranchTarget(inst, target) && (target < function.start || target >= function.end) &&
+                    insideEntries.contains(target))
+                {
+                    m_callSlots.insert(target);
+                }
+            }
+        }
+    }
+
     std::string CodeGenerator::getFunctionName(uint32_t address) const
     {
         auto it = m_renamedFunctions.find(address);

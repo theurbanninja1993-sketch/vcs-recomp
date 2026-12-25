@@ -66,6 +66,8 @@ namespace ps2recomp
         void emitConditionalBranch();
         void emitFallbackInstruction();
 
+        std::vector<uint32_t> resolvedExternalIndirectTargets() const;
+        void emitExternalTarget(uint32_t target, std::string_view indent);
         bool emitDirectFunctionJumpIfAvailable(uint32_t target, StaticBranchKind kind, std::string_view indent);
         void emitExternalJumpDispatch(uint32_t target, StaticBranchKind kind, std::string_view indent);
         void emitExternalRegisterCallDispatch(std::string_view jumpTargetExpression, std::string_view indent);

@@ -2319,6 +2319,15 @@ int main(int argc, char **argv)
                 }
             }
         }
+        // Where the EE's code starts VU0 programs: VCALLMS holds the address, which
+        // may be in the middle of an upload.
+        for (size_t i = 0; i + 4u <= elf.size(); i += 4u)
+        {
+            uint32_t word = 0;
+            std::memcpy(&word, elf.data() + i, 4);
+            if ((word & 0xFFE0003Fu) == 0x4A000038u)
+                s_unitEntries[0].insert(((word >> 6) & 0x7FFFu) * 8u & (PS2_VU0_CODE_SIZE - 1u));
+        }
         // One upload command carries at most 256 pairs, so a big program arrives as
         // several pieces that follow each other both in the ELF and in VU memory.
         // They are one program: merged, branches between the pieces stay compiled.

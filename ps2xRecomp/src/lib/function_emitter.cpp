@@ -1,6 +1,8 @@
 #include "ps2recomp/Emitters/function_emitter.h"
 #include "ps2recomp/code_generator.h"
+#include "ps2recomp/codegen_helpers.h"
 #include "ps2recomp/gif_dma_kick_analyzer.h"
+#include "ps2recomp/idle_loop_analyzer.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/r5900_decoder.h"
 #include "ps2recomp/recompiler_reporter.h"
@@ -69,6 +71,16 @@ namespace ps2recomp
             analysisResult.entryPoints.insert(target);
         }
 
+        for (size_t i = 0; i + 1 < instructions.size(); ++i)
+        {
+            if (instructions[i].hasDelaySlot && analysisResult.entryPoints.contains(instructions[i].address + 4u))
+            {
+                analysisResult.delaySlotEntryPoints.insert(instructions[i].address + 4u);
+            }
+        }
+
+        analysisResult.idleLoopBranches = findIdleLoopBranches(instructions, analysisResult.entryPoints);
+
         const std::unordered_set<uint32_t> &internalTargets = analysisResult.entryPoints;
         ConstantRegisterState constantRegisters;
         GifDmaKickPlan gifDmaKickPlan{};
@@ -83,13 +95,16 @@ namespace ps2recomp
             sanitizedName = nameBuilder.str();
         }
 
-        ss << "void " << sanitizedName << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {\n";
+        ss << "void " << sanitizedName << "(uint8_t* rdram, PS2_GUEST_CTX ctx, PS2Runtime *runtime) {\n";
         ss << "#ifdef PS2_FUNCTION_LOG_TRACKER\n";
         ss << "    PS_LOG_ENTRY(\"" << sanitizedName << "\");\n";
         ss << "#endif\n";
         ss << "\n";
         if (!resumeTargets.empty())
         {
+            // Nearly every entry is a call: one compare that never misses, where the
+            // switch is a jump through a table in every larger function.
+            ss << "    if (ctx->pc != 0x" << std::hex << function.start << std::dec << "u) {\n";
             ss << "    switch (ctx->pc) {\n";
             for (uint32_t target : resumeTargets)
             {
@@ -97,19 +112,18 @@ namespace ps2recomp
                    << std::dec;
             }
             ss << "        default: break;\n";
+            ss << "    }\n";
+            ss << "    ctx->pc = 0x" << std::hex << function.start << std::dec << "u;\n";
             ss << "    }\n\n";
         }
-        ss << "    ctx->pc = 0x" << std::hex << function.start << "u;\n"
-           << std::dec;
-        ss << "\n";
-
-        bool lastInstructionWasControlFlow = false;
+        else
+        {
+            ss << "    ctx->pc = 0x" << std::hex << function.start << std::dec << "u;\n\n";
+        }
 
         for (size_t i = 0; i < instructions.size(); ++i)
         {
             const Instruction &inst = instructions[i];
-            lastInstructionWasControlFlow = inst.hasDelaySlot;
-
             if (internalTargets.contains(inst.address))
             {
                 constantRegisters.clear();
@@ -200,10 +214,13 @@ namespace ps2recomp
                         continue;
                     }
 
-                    ss << "    ctx->pc = 0x" << std::hex << inst.address << "u;\n"
-                       << std::dec;
                     const MemoryAccessHint memoryHint = resolveMemoryAccessHint(inst, constantRegisters);
-                    ss << "    " << cg.translateInstruction(inst, memoryHint);
+                    const std::string code = cg.translateInstruction(inst, memoryHint);
+                    if (codegen::readsGuestPc(code))
+                        ss << "    ctx->pc = 0x" << std::hex << inst.address << std::dec << "u;\n";
+                    else
+                        ss << "    PS2_GUEST_PC(0x" << std::hex << inst.address << std::dec << "u);\n";
+                    ss << "    " << code;
                     if (inst.isMmio)
                     {
                         ss << " // MMIO: 0x" << std::hex << inst.mmioAddress << std::dec;
@@ -226,11 +243,27 @@ namespace ps2recomp
             }
         }
 
-        // Fallthrough with no terminating branch: publish the next PC so the EE dispatcher does not re-enter this function.
-        if (!instructions.empty() && !lastInstructionWasControlFlow)
+        // Falling off the end: publish the next PC so the EE dispatcher does not re-enter this function.
+        if (!instructions.empty())
         {
-            ss << "    ctx->pc = 0x" << std::hex << function.end << "u;\n"
-               << std::dec;
+            const Instruction &last = instructions.back();
+            const bool branchWithoutSlot = last.hasDelaySlot;
+            const bool endsInBranch = branchWithoutSlot || (instructions.size() > 1u && instructions[instructions.size() - 2u].hasDelaySlot);
+            const uint32_t next = endsInBranch ? last.address + (branchWithoutSlot ? 8u : 4u) : function.end;
+            // A function map often cuts one routine into several, and the code then runs
+            // on into the next: go there, not back through every caller. A J or JR
+            // before the end never gets here.
+            const Instruction &branch = instructions[instructions.size() - (branchWithoutSlot || !endsInBranch ? 1u : 2u)];
+            const bool alwaysLeaves = endsInBranch && (branch.opcode == OPCODE_J ||
+                                                       (branch.opcode == OPCODE_SPECIAL && branch.function == SPECIAL_JR));
+            if (!alwaysLeaves && cg.hasCallSlot(next))
+            {
+                ss << codegen::continueInFunction(next, last.address, "    ");
+            }
+            else
+            {
+                ss << "    ctx->pc = 0x" << std::hex << next << std::dec << "u;\n";
+            }
         }
 
         ss << "}\n";

@@ -158,7 +158,36 @@ namespace ps2recomp
         ss << "extern const uint32_t g_ps2RecompiledFunctionTableSlotCount = " << std::dec << slotCount << "u;\n";
         ss << "PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[" << std::dec << (slotCount == 0u ? 1u : slotCount) << "u] = {};\n\n";
 
+        // One pointer per function for PS2Runtime::callGuest, side by side: the table
+        // has a slot for every instruction address, so nearly every call would read a
+        // cache line, and often a page, of its own.
+        std::vector<std::pair<uint32_t, std::string>> callSlots;
+        for (const auto &entry : entries)
+        {
+            if (cg.hasCallSlot(entry.first))
+            {
+                callSlots.push_back(entry);
+            }
+        }
+        for (const auto &[address, name] : callSlots)
+        {
+            ss << "PS2Runtime::RecompiledFunction ps2_call_" << std::hex << address << std::dec << " = " << name << ";\n";
+        }
+        if (!callSlots.empty())
+        {
+            ss << "\n";
+        }
+
         ss << "namespace {\n";
+        if (!callSlots.empty())
+        {
+            ss << "const PS2Runtime::GuestCallSlot g_generatedCallSlots[] = {\n";
+            for (const auto &[address, name] : callSlots)
+            {
+                ss << "    {0x" << std::hex << address << "u, &ps2_call_" << address << std::dec << "},\n";
+            }
+            ss << "};\n";
+        }
         // A single constructor with hundreds of thousands of stores is very
         // expensive for host optimizers. Keep large tables as constant data;
         // adjacent resumable entries with the same wrapper share one range.
@@ -209,6 +238,10 @@ namespace ps2recomp
                 ss << "        g_ps2RecompiledFunctionTable[" << std::dec << slot << "] = " << name
                    << "; // 0x" << std::hex << address << std::dec << "\n";
             }
+        }
+        if (!callSlots.empty())
+        {
+            ss << "        PS2Runtime::setGuestCallSlots(g_generatedCallSlots, " << callSlots.size() << "u);\n";
         }
         ss << "    }\n";
         ss << "};\n";

@@ -41,6 +41,8 @@ constexpr uint32_t PS2_RAM_SIZE = PS2_GUEST_RAM_SIZE;
 constexpr uint32_t PS2_RAM_SIZE = 128u * 1024u * 1024u;
 #endif
 constexpr uint32_t PS2_RAM_MASK = PS2_RAM_SIZE - 1u;
+// Allocated past the end of RAM, so that generated code's accesses need only one test.
+inline constexpr uint32_t kPs2RamGuardBytes = 64u;
 constexpr uint32_t PS2_RAM_BASE = 0x00000000;          // Physical base of RDRAM
 constexpr uint32_t PS2_SCRATCHPAD_BASE = 0x70000000;
 constexpr uint32_t PS2_SCRATCHPAD_ALIAS_BASE = 0xF0000000;
@@ -277,6 +279,36 @@ struct JumpTable
 class Vif1Parallel;
 struct Vif1PacketBundle;
 
+// Stored I/O register values by address; 0 until written. Registers of the
+// 64 KB block at PS2_IO_BASE sit in an array (one DMA start touches about ten
+// of them), others such as the GS privileged ones in a map.
+class IoRegisterFile
+{
+public:
+    uint32_t &operator[](uint32_t address)
+    {
+        return isBlock(address) ? m_block[(address & 0xFFFFu) >> 2u] : m_other[address];
+    }
+    [[nodiscard]] uint32_t value(uint32_t address) const
+    {
+        if (isBlock(address)) [[likely]]
+            return m_block[(address & 0xFFFFu) >> 2u];
+        const auto it = m_other.find(address);
+        return it != m_other.end() ? it->second : 0u;
+    }
+    void clear()
+    {
+        m_block.fill(0u);
+        m_other.clear();
+    }
+
+private:
+    static constexpr bool isBlock(uint32_t address) { return (address & 0xFFFF0003u) == PS2_IO_BASE; }
+
+    std::array<uint32_t, 0x4000> m_block{};
+    std::unordered_map<uint32_t, uint32_t> m_other;
+};
+
 class PS2Memory
 {
 public:
@@ -440,7 +472,10 @@ public:
     std::atomic<uint64_t> m_vu0CodeGeneration{0};
     std::atomic<uint64_t> m_vu1CodeGeneration{0};
     // I/O registers
-    std::unordered_map<uint32_t, uint32_t> m_ioRegisters;
+    IoRegisterFile m_ioRegisters;
+    bool m_dmacControlWritten = false;
+    // Transfers run until the program first writes D_CTRL with DMAE clear.
+    [[nodiscard]] bool dmacEnabled() const { return !m_dmacControlWritten || (m_ioRegisters.value(0x1000E000u) & 1u) != 0u; }
 
     // Registers
     GSRegisters gs_regs;
@@ -474,6 +509,11 @@ public:
     bool m_vif1PendingPath2DirectHl = false;
     std::vector<std::vector<uint8_t>> m_path3MaskedFifo;
 
+    // A DMA channel's registers a source chain changes.
+    struct DmaChainRegs
+    {
+        uint32_t tadr = 0, asr0 = 0, asr1 = 0, chcr = 0;
+    };
     struct PendingTransfer
     {
         bool fromScratchpad = false;
@@ -501,6 +541,7 @@ public:
     std::vector<PendingTransfer> m_pendingGifTransfers;
     std::vector<PendingTransfer> m_pendingVif0Transfers;
     std::vector<PendingTransfer> m_pendingVif1Transfers;
+    void gatherDmaChain(uint32_t channelBase, bool shareRepeats, DmaChainRegs &regs, PendingTransfer &out);
 
     // VU1 on several threads (ps2_vif1_parallel.cpp). A lane is a PS2Memory with
     // only the VIF1 / VU1 side, whose GIF packets go to a bundle.

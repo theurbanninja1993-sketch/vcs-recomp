@@ -12,6 +12,22 @@ namespace ps2recomp
         return ((address + 4u) & 0xF0000000u) | (target << 2);
     }
 
+    // Where a J, JAL or conditional branch goes; false for anything else.
+    inline bool staticBranchTarget(const Instruction &inst, uint32_t &target) noexcept
+    {
+        if (inst.opcode == OPCODE_J || inst.opcode == OPCODE_JAL)
+        {
+            target = buildAbsoluteJumpTarget(inst.address, inst.target);
+            return true;
+        }
+        if (!inst.isBranch || inst.opcode == OPCODE_SPECIAL)
+        {
+            return false;
+        }
+        target = inst.address + 4u + (static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(inst.simmediate))) << 2);
+        return true;
+    }
+
     inline bool isGuestNop(const Instruction &inst) noexcept
     {
         const bool sllZero =

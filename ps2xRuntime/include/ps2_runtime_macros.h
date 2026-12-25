@@ -13,6 +13,7 @@
 #endif
 
 #include "ps2_runtime.h"
+#include "runtime/ps2_float.h"
 
 static inline int32_t Ps2ExtractEpi32(__m128i v, int index)
 {
@@ -141,9 +142,9 @@ static inline uint32_t ps2_plzcw32(uint32_t x)
 #define PS2_PNOR(a, b) _mm_xor_si128(_mm_or_si128((__m128i)(a), (__m128i)(b)), _mm_set1_epi32(0xFFFFFFFF))
 
 // PS2 VU (Vector Unit) operations
-#define PS2_VADD(a, b) Ps2VuClamp(_mm_add_ps(Ps2VuClamp((__m128)(a)), Ps2VuClamp((__m128)(b))))
-#define PS2_VSUB(a, b) Ps2VuClamp(_mm_sub_ps(Ps2VuClamp((__m128)(a)), Ps2VuClamp((__m128)(b))))
-#define PS2_VMUL(a, b) Ps2VuClamp(_mm_mul_ps(Ps2VuClamp((__m128)(a)), Ps2VuClamp((__m128)(b))))
+#define PS2_VADD(a, b) Ps2VuAdd((__m128)(a), (__m128)(b))
+#define PS2_VSUB(a, b) Ps2VuSub((__m128)(a), (__m128)(b))
+#define PS2_VMUL(a, b) Ps2VuMul((__m128)(a), (__m128)(b))
 #define PS2_VDIV(a, b) Ps2VuClamp(_mm_div_ps((__m128)(a), (__m128)(b)))
 #define PS2_VMULQ(a, q) Ps2VuClamp(_mm_mul_ps(Ps2VuClamp((__m128)(a)), _mm_set1_ps(q)))
 #define PS2_VBLEND(a, b, mask) PS2_BLENDV_PS((__m128)(a), (__m128)(b), (__m128)(mask))
@@ -313,103 +314,161 @@ static inline void Ps2WatchWrite(uint32_t addr, uint32_t size, uint64_t value, c
 #define FAST_WRITE64(addr, val) (Ps2WatchWrite((uint32_t)(addr), 8u, (uint64_t)(val), ctx, "SD"), Ps2FastWrite64(rdram, (uint32_t)(addr), (uint64_t)(val)))
 #define FAST_WRITE128(addr, val) (Ps2WatchWrite((uint32_t)(addr), 16u, (uint64_t)_mm_cvtsi128_si64(val), ctx, "SQ"), Ps2FastWrite128(rdram, (uint32_t)(addr), (val)))
 
-#define READ8(addr) ([&]() -> uint8_t {                       \
-    uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load8(rdram, ctx, _addr)                   \
-        : FAST_READ8(_addr); }())
+// The guest pc is only kept where something reads it: calls into the runtime,
+// returns, and jumps to a delay slot (see codegen::readsGuestPc). These mark every
+// other place, for builds that want it exact (PS2X_WATCH_WRITE's reports).
+#if defined(PS2X_PRECISE_GUEST_STATE)
+#define PS2_GUEST_PC(address) (ctx->pc = (address))
+#define PS2_GUEST_DELAY_SLOT(address, branch) (ctx->pc = (address), ctx->in_delay_slot = true, ctx->branch_pc = (branch))
+#define PS2_GUEST_DELAY_SLOT_END(branch) (ctx->in_delay_slot = false, ctx->pc = (branch))
+#else
+#define PS2_GUEST_PC(address) ((void)0)
+#define PS2_GUEST_DELAY_SLOT(address, branch) ((void)0)
+#define PS2_GUEST_DELAY_SLOT_END(branch) ((void)0)
+#endif
 
-#define READ16(addr) ([&]() -> uint16_t {                     \
-    uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load16(rdram, ctx, _addr)                  \
-        : FAST_READ16(_addr); }())
+// On into another function without a return: a tail jump, a branch out of a
+// function or running on over its end (a function map may cut one routine into
+// several). As a tail call, so the callers above stay as they are and are returned
+// to as usual; leaving through the dispatcher unwinds them all, and each then
+// returns through the dispatcher too. Going backwards can be a loop, which needs
+// its safe point and, where the compiler does not promise a real tail call, would
+// grow the stack: those builds leave through the dispatcher then.
+#if !defined(PS2_FUNCTION_LOG_TRACKER) && defined(__has_cpp_attribute)
+#if __has_cpp_attribute(clang::musttail)
+#define PS2_MUSTTAIL [[clang::musttail]]
+#elif __has_cpp_attribute(gnu::musttail)
+#define PS2_MUSTTAIL [[gnu::musttail]]
+#endif
+#endif
+#if defined(PS2_MUSTTAIL)
+#define PS2_GUEST_LOOP_ENDS() (runtime->eeCheckpointDue())
+#else
+#define PS2_MUSTTAIL
+#define PS2_GUEST_LOOP_ENDS() true
+#endif
+#if !defined(PS2_GUEST_CONTINUE)
+#define PS2_GUEST_CONTINUE(function, target, source)                                               \
+    do                                                                                             \
+    {                                                                                              \
+        ctx->pc = (target);                                                                        \
+        if ((target) <= (source) && PS2_GUEST_LOOP_ENDS())                                         \
+            return;                                                                                \
+        PS2_MUSTTAIL return reinterpret_cast<PS2Runtime::GuestFunction>(function)(rdram, ctx, runtime); \
+    } while (false)
+#endif
 
-#define READ32(addr) ([&]() -> uint32_t {                     \
-    uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load32(rdram, ctx, _addr)                  \
-        : FAST_READ32(_addr); }())
+// Generated code's loads and stores. Addresses that are offsets into RAM as they
+// stand - nearly all - cost one compare; mirrors, the scratchpad and hardware
+// registers go through the runtime. PS2Memory allocates kPs2RamGuardBytes past the
+// end, so an access that starts in RAM needs no second test.
+inline constexpr uint32_t kPs2DirectRamEnd = PS2_RAM_SIZE < PS2_FIRST_SPECIAL_ADDRESS ? PS2_RAM_SIZE : PS2_FIRST_SPECIAL_ADDRESS;
 
-#define READ64(addr) ([&]() -> uint64_t {                     \
-    uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load64(rdram, ctx, _addr)                  \
-        : FAST_READ64(_addr); }())
+static PS2_ALWAYS_INLINE uint8_t Ps2GuestRead8(const uint8_t *rdram, PS2Runtime *runtime, uint32_t addr)
+{
+    if (addr >= kPs2DirectRamEnd) [[unlikely]]
+        return runtime->guestLoad8(addr);
+    uint8_t value;
+    std::memcpy(&value, rdram + addr, sizeof(value));
+    return value;
+}
 
-#define READ128(addr) ([&]() -> __m128i {                     \
-    uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load128(rdram, ctx, _addr)                 \
-        : FAST_READ128(_addr); }())
+static PS2_ALWAYS_INLINE void Ps2GuestWrite8(uint8_t *rdram, PS2Runtime *runtime, uint32_t addr, uint8_t value)
+{
+    if (addr >= kPs2DirectRamEnd || g_ps2WatchGuestStores) [[unlikely]]
+    {
+        runtime->guestStore8(addr, value);
+        return;
+    }
+    std::memcpy(rdram + addr, &value, sizeof(value));
+}
 
-#define WRITE8(addr, val)                                                            \
-    do                                                                               \
-    {                                                                                \
-        uint32_t _addr = (addr);                                                     \
-        if (PS2Runtime::isSpecialAddress(_addr))                                     \
-            runtime->Store8(rdram, ctx, _addr, (val));                               \
-        else                                                                         \
-        {                                                                            \
-            ps2TraceGuestWrite(rdram, _addr, 1u, (uint8_t)(val), 0u, "WRITE8", ctx); \
-            FAST_WRITE8(_addr, (val));                                               \
-        }                                                                            \
-    } while (0)
+static PS2_ALWAYS_INLINE uint16_t Ps2GuestRead16(const uint8_t *rdram, PS2Runtime *runtime, uint32_t addr)
+{
+    if (addr >= kPs2DirectRamEnd) [[unlikely]]
+        return runtime->guestLoad16(addr);
+    uint16_t value;
+    std::memcpy(&value, rdram + addr, sizeof(value));
+    return value;
+}
 
-#define WRITE16(addr, val)                                                             \
-    do                                                                                 \
-    {                                                                                  \
-        uint32_t _addr = (addr);                                                       \
-        if (PS2Runtime::isSpecialAddress(_addr))                                       \
-            runtime->Store16(rdram, ctx, _addr, (val));                                \
-        else                                                                           \
-        {                                                                              \
-            ps2TraceGuestWrite(rdram, _addr, 2u, (uint16_t)(val), 0u, "WRITE16", ctx); \
-            FAST_WRITE16(_addr, (val));                                                \
-        }                                                                              \
-    } while (0)
+static PS2_ALWAYS_INLINE void Ps2GuestWrite16(uint8_t *rdram, PS2Runtime *runtime, uint32_t addr, uint16_t value)
+{
+    if (addr >= kPs2DirectRamEnd || g_ps2WatchGuestStores) [[unlikely]]
+    {
+        runtime->guestStore16(addr, value);
+        return;
+    }
+    std::memcpy(rdram + addr, &value, sizeof(value));
+}
 
-#define WRITE32(addr, val)                                                             \
-    do                                                                                 \
-    {                                                                                  \
-        uint32_t _addr = (addr);                                                       \
-        if (PS2Runtime::isSpecialAddress(_addr))                                       \
-            runtime->Store32(rdram, ctx, _addr, (val));                                \
-        else                                                                           \
-        {                                                                              \
-            ps2TraceGuestWrite(rdram, _addr, 4u, (uint32_t)(val), 0u, "WRITE32", ctx); \
-            FAST_WRITE32(_addr, (val));                                                \
-        }                                                                              \
-    } while (0)
+static PS2_ALWAYS_INLINE uint32_t Ps2GuestRead32(const uint8_t *rdram, PS2Runtime *runtime, uint32_t addr)
+{
+    if (addr >= kPs2DirectRamEnd) [[unlikely]]
+        return runtime->guestLoad32(addr);
+    uint32_t value;
+    std::memcpy(&value, rdram + addr, sizeof(value));
+    return value;
+}
 
-#define WRITE64(addr, val)                                                             \
-    do                                                                                 \
-    {                                                                                  \
-        uint32_t _addr = (addr);                                                       \
-        if (PS2Runtime::isSpecialAddress(_addr))                                       \
-            runtime->Store64(rdram, ctx, _addr, (val));                                \
-        else                                                                           \
-        {                                                                              \
-            ps2TraceGuestWrite(rdram, _addr, 8u, (uint64_t)(val), 0u, "WRITE64", ctx); \
-            FAST_WRITE64(_addr, (val));                                                \
-        }                                                                              \
-    } while (0)
+static PS2_ALWAYS_INLINE void Ps2GuestWrite32(uint8_t *rdram, PS2Runtime *runtime, uint32_t addr, uint32_t value)
+{
+    if (addr >= kPs2DirectRamEnd || g_ps2WatchGuestStores) [[unlikely]]
+    {
+        runtime->guestStore32(addr, value);
+        return;
+    }
+    std::memcpy(rdram + addr, &value, sizeof(value));
+}
 
-#define WRITE128(addr, val)                                                          \
-    do                                                                               \
-    {                                                                                \
-        uint32_t _addr = (addr);                                                     \
-        __m128i _value = (val);                                                      \
-        if (PS2Runtime::isSpecialAddress(_addr))                                     \
-            runtime->Store128(rdram, ctx, _addr, _value);                            \
-        else                                                                         \
-        {                                                                            \
-            const uint64_t _lo = static_cast<uint64_t>(PS2_EXTRACT_EPI64_0(_value)); \
-            const uint64_t _hi = static_cast<uint64_t>(PS2_EXTRACT_EPI64_1(_value)); \
-            ps2TraceGuestWrite(rdram, _addr, 16u, _lo, _hi, "WRITE128", ctx);        \
-            FAST_WRITE128(_addr, _value);                                            \
-        }                                                                            \
-    } while (0)
+static PS2_ALWAYS_INLINE uint64_t Ps2GuestRead64(const uint8_t *rdram, PS2Runtime *runtime, uint32_t addr)
+{
+    if (addr >= kPs2DirectRamEnd) [[unlikely]]
+        return runtime->guestLoad64(addr);
+    uint64_t value;
+    std::memcpy(&value, rdram + addr, sizeof(value));
+    return value;
+}
+
+static PS2_ALWAYS_INLINE void Ps2GuestWrite64(uint8_t *rdram, PS2Runtime *runtime, uint32_t addr, uint64_t value)
+{
+    if (addr >= kPs2DirectRamEnd || g_ps2WatchGuestStores) [[unlikely]]
+    {
+        runtime->guestStore64(addr, value);
+        return;
+    }
+    std::memcpy(rdram + addr, &value, sizeof(value));
+}
+
+static PS2_ALWAYS_INLINE __m128i Ps2GuestRead128(const uint8_t *rdram, PS2Runtime *runtime, uint32_t addr)
+{
+    if (addr >= kPs2DirectRamEnd) [[unlikely]]
+        return runtime->guestLoad128(addr);
+    __m128i value;
+    std::memcpy(&value, rdram + addr, sizeof(value));
+    return value;
+}
+
+static PS2_ALWAYS_INLINE void Ps2GuestWrite128(uint8_t *rdram, PS2Runtime *runtime, uint32_t addr, __m128i value)
+{
+    if (addr >= kPs2DirectRamEnd || g_ps2WatchGuestStores) [[unlikely]]
+    {
+        runtime->guestStore128(addr, value);
+        return;
+    }
+    std::memcpy(rdram + addr, &value, sizeof(value));
+}
+
+#define READ8(addr) Ps2GuestRead8(rdram, runtime, (uint32_t)(addr))
+#define READ16(addr) Ps2GuestRead16(rdram, runtime, (uint32_t)(addr))
+#define READ32(addr) Ps2GuestRead32(rdram, runtime, (uint32_t)(addr))
+#define READ64(addr) Ps2GuestRead64(rdram, runtime, (uint32_t)(addr))
+#define READ128(addr) Ps2GuestRead128(rdram, runtime, (uint32_t)(addr))
+#define WRITE8(addr, val) Ps2GuestWrite8(rdram, runtime, (uint32_t)(addr), (uint8_t)(val))
+#define WRITE16(addr, val) Ps2GuestWrite16(rdram, runtime, (uint32_t)(addr), (uint16_t)(val))
+#define WRITE32(addr, val) Ps2GuestWrite32(rdram, runtime, (uint32_t)(addr), (uint32_t)(val))
+#define WRITE64(addr, val) Ps2GuestWrite64(rdram, runtime, (uint32_t)(addr), (uint64_t)(val))
+#define WRITE128(addr, val) Ps2GuestWrite128(rdram, runtime, (uint32_t)(addr), (val))
 
 // Packed Compare Greater Than (PCGT)
 #define PS2_PCGTW(a, b) _mm_cmpgt_epi32((__m128i)(a), (__m128i)(b))
@@ -593,81 +652,11 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
 #define PS2_PMFHL_LH(hi, lo) _mm_shuffle_epi32(_mm_packs_epi32(ps2_u64_to_epi64_pair(lo), ps2_u64_to_epi64_pair(hi)), _MM_SHUFFLE(3, 1, 2, 0))
 #define PS2_PMFHL_SH(hi, lo) _mm_shufflehi_epi16(_mm_shufflelo_epi16(_mm_packs_epi32(ps2_u64_to_epi64_pair(lo), ps2_u64_to_epi64_pair(hi)), _MM_SHUFFLE(3, 1, 2, 0)), _MM_SHUFFLE(3, 1, 2, 0))
 
-// PS2 FPU / VU float semantics: there is no Inf or NaN. Results past the
-// largest finite value clamp to +/-FLT_MAX, denormals flush to signed zero,
-// x/0 yields +/-FLT_MAX (sign = sign(x) ^ sign(0)), and SQRT/RSQRT use |x|.
-// Plain IEEE math lets a single Inf/NaN poison later results (e.g. camera
-// matrices), so arithmetic results are normalized back into PS2 range.
-static inline float Ps2FloatClamp(float value)
-{
-    uint32_t bits;
-    std::memcpy(&bits, &value, sizeof(bits));
-    const uint32_t exponent = bits & 0x7F800000u;
-    if (exponent == 0x7F800000u)
-        bits = (bits & 0x80000000u) | 0x7F7FFFFFu;
-    else if (exponent == 0u)
-        bits &= 0x80000000u;
-    std::memcpy(&value, &bits, sizeof(value));
-    return value;
-}
-
-static inline float Ps2FloatSignedMax(uint32_t signBit)
-{
-    const uint32_t bits = (signBit & 0x80000000u) | 0x7F7FFFFFu;
-    float value;
-    std::memcpy(&value, &bits, sizeof(value));
-    return value;
-}
-
-static inline uint32_t Ps2FloatSign(float value)
-{
-    uint32_t bits;
-    std::memcpy(&bits, &value, sizeof(bits));
-    return bits & 0x80000000u;
-}
-
-static inline float Ps2FloatDiv(float a, float b)
-{
-    a = Ps2FloatClamp(a);
-    b = Ps2FloatClamp(b);
-    if (b == 0.0f)
-        return Ps2FloatSignedMax(Ps2FloatSign(a) ^ Ps2FloatSign(b));
-    return Ps2FloatClamp(a / b);
-}
-
-static inline float Ps2FloatSqrt(float a)
-{
-    return sqrtf(fabsf(Ps2FloatClamp(a)));
-}
-
-// R5900 RSQRT.S / VU RSQRT: fs / sqrt(|ft|).
-static inline float Ps2FloatRsqrt(float a, float b)
-{
-    a = Ps2FloatClamp(a);
-    b = fabsf(Ps2FloatClamp(b));
-    if (b == 0.0f)
-        return Ps2FloatSignedMax(Ps2FloatSign(a));
-    return Ps2FloatClamp(a / sqrtf(b));
-}
-
-static inline __m128 Ps2VuClamp(__m128 value)
-{
-    const __m128i bits = _mm_castps_si128(value);
-    const __m128i exponent = _mm_and_si128(bits, _mm_set1_epi32(0x7F800000));
-    const __m128i isSpecial = _mm_cmpeq_epi32(exponent, _mm_set1_epi32(0x7F800000));
-    const __m128i isDenormal = _mm_cmpeq_epi32(exponent, _mm_setzero_si128());
-    const __m128i sign = _mm_and_si128(bits, _mm_set1_epi32(static_cast<int>(0x80000000u)));
-    const __m128i maxed = _mm_or_si128(sign, _mm_set1_epi32(0x7F7FFFFF));
-    __m128i out = _mm_or_si128(_mm_and_si128(isSpecial, maxed), _mm_andnot_si128(isSpecial, bits));
-    out = _mm_or_si128(_mm_and_si128(isDenormal, sign), _mm_andnot_si128(isDenormal, out));
-    return _mm_castsi128_ps(out);
-}
-
 // FPU (COP1) operations
 #define FPU_SET_ACC(ctx, res) (ctx->f_acc = res)
-#define FPU_ADD_S(a, b) Ps2FloatClamp(Ps2FloatClamp((float)(a)) + Ps2FloatClamp((float)(b)))
-#define FPU_SUB_S(a, b) Ps2FloatClamp(Ps2FloatClamp((float)(a)) - Ps2FloatClamp((float)(b)))
-#define FPU_MUL_S(a, b) Ps2FloatClamp(Ps2FloatClamp((float)(a)) * Ps2FloatClamp((float)(b)))
+#define FPU_ADD_S(a, b) Ps2FloatAdd((float)(a), (float)(b))
+#define FPU_SUB_S(a, b) Ps2FloatSub((float)(a), (float)(b))
+#define FPU_MUL_S(a, b) Ps2FloatMul((float)(a), (float)(b))
 #define FPU_DIV_S(a, b) Ps2FloatDiv((float)(a), (float)(b))
 #define FPU_SQRT_S(a) Ps2FloatSqrt((float)(a))
 #define FPU_RSQRT_S(a, b) Ps2FloatRsqrt((float)(a), (float)(b))
@@ -813,11 +802,13 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
 // (a register written and read a few instructions later - most MIPS code). A
 // full 128-bit read is put together from its two halves for the same reason.
 // The values are unchanged; only the access widths are.
+// (The 32-bit reads load 64 bits and drop the rest: every scalar access to a slot
+// then has the same width, which a loop needs to keep the register out of memory.)
 static inline uint32_t Ps2GprLoadU32(const R5900Context *ctx, int reg)
 {
-    uint32_t value;
+    uint64_t value;
     std::memcpy(&value, reinterpret_cast<const unsigned char *>(&ctx->r[reg]), sizeof(value));
-    return value;
+    return static_cast<uint32_t>(value);
 }
 
 static inline uint64_t Ps2GprLoadU64(const R5900Context *ctx, int reg)
