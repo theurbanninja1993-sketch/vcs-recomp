@@ -11,6 +11,7 @@
 #include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_mods.h" // PS2X_MODS_DIR texture packs (PS2X_TEXREPL_DUMP)
+#include "runtime/gs/gs_texture_replacements.h"
 #include "runtime/ps2_host_settings.h" // renderer settings (motion blur and friends)
 #include "ps2_runtime.h"
 
@@ -139,6 +140,10 @@ int main(int argc, char **argv)
             cursor = end + 1;
         }
     }
+    // GS_REPLAY_PACK_SWITCH=<n>: other texture packs every n presents, four times.
+    const char *packSwitch = std::getenv("GS_REPLAY_PACK_SWITCH");
+    const uint64_t packEvery = packSwitch != nullptr ? std::strtoull(packSwitch, nullptr, 10) : 0u;
+    const std::shared_ptr<const gsrepl::Index> wholePack = gsrepl::current();
     const char *resetAt = std::getenv("GS_REPLAY_RESET_AT_PRESENT");
     const uint64_t resetPresent = resetAt ? std::strtoull(resetAt, nullptr, 10) : ~0ull;
 
@@ -302,6 +307,17 @@ int main(int argc, char **argv)
                 if (presentIndex == resetPresent)
                     gs->reset();
                 ++presentIndex;
+                if (packEvery != 0u && presentIndex % packEvery == 0u && presentIndex / packEvery <= 4u)
+                {
+                    gs->ReadVram(0u, 0u, 1u, 0u, 0u); // the render thread is up to here
+                    auto index = std::make_shared<gsrepl::Index>();
+                    const uint64_t step = presentIndex / packEvery; // 1: half, 2: none, 3: the other half, 4: all
+                    if (step != 2u && wholePack)
+                        for (const auto &file : wholePack->files)
+                            if (step == 4u || (file.first.tex0Hash & 1u) == (step == 1u ? 0u : 1u))
+                                index->files.insert(file);
+                    gsrepl::setCurrent(index);
+                }
                 if (r.data.size() == sizeof(GSRegisters))
                     std::memcpy(static_cast<void *>(regs.get()), r.data.data(), sizeof(GSRegisters));
                 if (!stableImages.empty())

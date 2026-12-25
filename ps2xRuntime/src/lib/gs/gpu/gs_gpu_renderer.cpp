@@ -66,6 +66,15 @@ std::atomic<float> g_gsInterpShownYaw{0.0f};    // the camera yaw the host is sh
         return s_aniso;
     }
 
+    // PS2X_TEXREPL_SYNC=1: a pack's picture loads when it is first drawn, while
+    // the draw waits, instead of on the worker: a replay then gives the same
+    // result every time.
+    static bool replacementsInOrder()
+    {
+        static const bool s_inOrder = std::getenv("PS2X_TEXREPL_SYNC") != nullptr;
+        return s_inOrder;
+    }
+
 std::atomic<bool> g_gsStoriesPostPasses{false};
 std::atomic<uint32_t> g_gsSkipPostPasses{0};
 std::atomic<float> g_gsFogScale{1.0f}, g_gsFogBias{0.0f}; // gs_fog.h
@@ -482,7 +491,7 @@ layout(std140, binding = 0) uniform DrawParams
     ivec4 p_flags1;  // ATE, ATST, AREF, AFAIL
     ivec4 p_flags2;  // ABE, CSEL, PABE, DATE
     ivec4 p_flags3;  // DATM, FBA, replace, rtScale
-    ivec4 p_clut;    // first entry of the palette slot in the pool; first texel of a decoded texture
+    ivec4 p_clut;    // first entry of the palette slot in the pool; first texel of a decoded texture; layer of a replacement
     ivec4 p_ovl;     // block overlay: table word offset, first block, block count
 };
 #define u_tex p_tex
@@ -541,11 +550,12 @@ layout(location = 0, index = 1) out vec4 o_factor;
 layout(binding = 1) uniform sampler2D u_target;
 uniform int u_alphaPass; // 0 all, 1 alpha pass, 2 alpha fail
 layout(binding = 3) uniform sampler2D u_rtTex;
-layout(binding = 4) uniform sampler2D u_replTex;
+layout(binding = 4) uniform sampler2DArray u_replTex;
 // u_replace: 1, the texture is a replacement image (texels with GS-scale alpha);
 // 2, it is there decoded, as packed texels (what texel() would decode;
 // Renderer::decodedTexture), from texel p_clut.y of the pool; 3, a run of draws:
-// as 2, but v_texel says where the primitive's texture is and how it is read.
+// as 2, but v_texel says where the primitive's texture is and how it is read, or
+// which replacement image it is (PACK_UNITS: arrays of them a run can have).
 #if TEXEL_POOL
 layout(std430, binding = 5) readonly buffer TexelPool { uint pool[]; };
 flat in uint v_texel; // kRunTexel*
@@ -555,6 +565,21 @@ ivec2 textureSizeGs()
 }
 bool textureLinear() { return u_replace == 3 ? (v_texel & 0x40000000u) != 0u : u_tex2.w != 0u; }
 bool textureAlpha() { return u_replace == 3 ? (v_texel & 0x80000000u) != 0u : u_tcc != 0; }
+#if PACK_UNITS
+layout(binding = 6) uniform sampler2DArray u_packs[PACK_UNITS];
+bool isPack() { return u_replace == 3 && (v_texel & 0x00F00000u) == 0x00F00000u; }
+// All pixels of a primitive take the same way through this, so those the mip
+// level is worked out from do too.
+vec4 packTexel(vec2 st)
+{
+    vec3 at = vec3(st, float(v_texel & 0x1FFFu));
+    switch (int((v_texel >> 13) & 31u))
+    {
+//PACK_CASES
+    }
+    return vec4(0.0);
+}
+#endif
 #else
 layout(binding = 5) uniform usampler2D u_decTex;
 ivec2 textureSizeGs() { return u_texSize; }
@@ -725,8 +750,14 @@ void main()
         vec4 ct;
         if (u_replace == 1)
         {
-            ct = floor(texture(u_replTex, uv / vec2(u_texSize)) * 255.0 + 0.5);
+            ct = floor(texture(u_replTex, vec3(uv / vec2(u_texSize), float(p_clut.z))) * 255.0 + 0.5);
         }
+#if TEXEL_POOL && PACK_UNITS
+        else if (isPack())
+        {
+            ct = floor(packTexel(v_stq.xy * (1.0 / q)) * 255.0 + 0.5);
+        }
+#endif
         else
         {
             uint t = sampleTexture(uv);
@@ -1435,6 +1466,42 @@ void main()
         return location;
     }
 
+    // The program of the game's draws. With units for the pictures of a texture
+    // pack only while one is loaded: they cost nothing without.
+    void Renderer::buildDrawProgram(uint32_t packUnits)
+    {
+        GL &gl = m_context.gl;
+        if (m_draw.id != 0)
+        {
+            m_glState.program = ~0u;
+            gl.glDeleteProgram(m_draw.id);
+        }
+        m_draw.uniforms.clear();
+        m_draw.locations.clear();
+        m_packUnitCount = packUnits;
+        // Its vertex stage reads u_targetSize from DrawParams; the mask programs
+        // keep the plain-uniform kVertexShader.
+        std::string vertex = kVertexShader;
+        const std::string plain = "uniform vec2 u_targetSize;\n";
+        vertex.replace(vertex.find(plain), plain.size(), kDrawParamsGlsl);
+        const std::string body = "void main()\n{\n";
+        if (m_texelBuffer != 0)
+            vertex.replace(vertex.find(body), body.size(),
+                           "layout(location = 5) in uint a_texel;\nflat out uint v_texel;\n" + body + "    v_texel = a_texel;\n");
+        std::string cases;
+        for (uint32_t i = 0; i < packUnits; ++i)
+            cases += "    case " + std::to_string(i) + ": return texture(u_packs[" + std::to_string(i) + "], at);\n";
+        std::string fragment = kFragmentShader;
+        const std::string mark = "//PACK_CASES\n";
+        fragment.replace(fragment.find(mark), mark.size(), cases);
+        m_draw.id = linkProgram(gl, {compileShader(gl, GL_VERTEX_SHADER, vertex),
+                                     compileShader(gl, GL_FRAGMENT_SHADER,
+                                                   std::string("#version 450 core\n") + kVramGlsl +
+                                                       (m_texelBuffer != 0 ? "#define TEXEL_POOL 1\n" : "#define TEXEL_POOL 0\n") +
+                                                       "#define PACK_UNITS " + std::to_string(packUnits) + "\n" +
+                                                       kDrawParamsGlsl + fragment)});
+    }
+
     void Renderer::initGpuObjects()
     {
         clearUniformCaches(); // program objects may be new
@@ -1462,20 +1529,14 @@ void main()
             }
         }
         {
-            // The draw program's vertex stage reads u_targetSize from DrawParams;
-            // the mask programs keep the plain-uniform kVertexShader.
-            std::string drawVertex = kVertexShader;
-            const std::string plain = "uniform vec2 u_targetSize;\n";
-            drawVertex.replace(drawVertex.find(plain), plain.size(), kDrawParamsGlsl);
-            const std::string body = "void main()\n{\n";
-            if (m_texelBuffer != 0)
-                drawVertex.replace(drawVertex.find(body), body.size(),
-                                   "layout(location = 5) in uint a_texel;\nflat out uint v_texel;\n" + body +
-                                       "    v_texel = a_texel;\n");
-            m_draw.id = linkProgram(gl, {compileShader(gl, GL_VERTEX_SHADER, drawVertex.c_str()),
-                                         compileShader(gl, GL_FRAGMENT_SHADER,
-                                                       header + (m_texelBuffer != 0 ? "#define TEXEL_POOL 1\n" : "#define TEXEL_POOL 0\n") +
-                                                           kDrawParamsGlsl + kFragmentShader)});
+            m_draw.id = 0; // of an earlier context
+            m_packArrays.clear();
+            for (PackUnit &unit : m_packUnits)
+                unit = PackUnit{};
+            buildDrawProgram(0u);
+            GLint layers = 0;
+            gl.glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &layers);
+            m_packMaxLayers = static_cast<uint32_t>(std::clamp<GLint>(layers, 256, 1 << kPackLayerBits));
         }
         m_loadColor.id = linkProgram(gl, {compileShader(gl, GL_VERTEX_SHADER, kFullscreenVertexShader),
                                           compileShader(gl, GL_FRAGMENT_SHADER, header + kLoadColorShader)});
@@ -2185,6 +2246,15 @@ void main()
 
     // -------------------------------------------------------------------- draws
 
+    // How the game reads a texture (region modes never have a replacement), as
+    // an index in m_replSamplers. Sampler objects: changing the texture's own
+    // parameters on every draw costs the driver a revalidation each time.
+    static uint8_t packSampler(const GSDrawState &state)
+    {
+        const uint64_t clamp = state.context.clamp;
+        return static_cast<uint8_t>((state.linearFilter ? 4 : 0) | ((clamp & 3u) == 1u ? 2 : 0) | (((clamp >> 2) & 3u) == 1u ? 1 : 0));
+    }
+
     void Renderer::applyDrawState(const DrawKey &key, const GSDrawState &state)
     {
         const Ps2SamplerPhase samplerPhase{"drawState"};
@@ -2220,7 +2290,7 @@ void main()
         // upscaled image's detail through render-to-texture passes);
         // otherwise it is read from VRAM, where targets drawn over it go first.
         GLuint textureSource = 0;
-        GLuint replacement = 0;
+        PackPicture replacement;
         const DecodedTexture *decoded = nullptr;
         bool readsVram = false; // the draw shader reads the texture from local memory
         m_textureSourceTarget = nullptr;
@@ -2277,7 +2347,7 @@ void main()
                 textureSource = source == &color ? feedbackCopy(color) : source->texture;
             }
             else if (replacementsActive() &&
-                     (replacement = m_partReplacementKnown ? m_partReplacement : replacementTexture(state)) != 0)
+                     (replacement = m_partReplacementKnown ? m_partReplacement : replacementTexture(state)))
             {
                 // Sampled from the replacement image, not local memory.
             }
@@ -2447,7 +2517,9 @@ void main()
         params.flags3[3] = textureSource != 0 ? scale : 0;
         if (textureSource != 0)
             gl.glBindTextureUnit(3, textureSource);
-        params.flags3[2] = run ? 3 : replacement != 0 ? 1 : decoded != nullptr ? 2 : 0;
+        params.flags3[2] = run ? 3 : replacement ? 1 : decoded != nullptr ? 2 : 0;
+        if (replacement)
+            params.clut[2] = replacement.layer;
         if (decoded != nullptr && m_texelBuffer != 0)
             params.clut[1] = static_cast<int32_t>(decoded->place * kTexelUnit);
         else if (decoded != nullptr && m_glState.decodedTexture != decoded->texture)
@@ -2460,22 +2532,19 @@ void main()
         if (readsVram)
             overlayParams(params);
         setDrawParams(params);
-        if (replacement != 0)
+        if (replacement)
         {
-            // The game's filter and wrap modes (region modes never get here).
-            // As a sampler object: changing the texture's own parameters on
-            // every draw costs the driver a revalidation each time.
-            const bool linear = state.linearFilter;
-            const int sampler = (linear ? 4 : 0) | ((ctx.clamp & 3u) == 1u ? 2 : 0) | (((ctx.clamp >> 2) & 3u) == 1u ? 1 : 0);
+            const uint8_t sampler = packSampler(state);
+            const GLuint texture = m_packArrays[replacement.array - 1u].texture;
             if (m_glState.replSampler != m_replSamplers[sampler])
             {
                 m_glState.replSampler = m_replSamplers[sampler];
                 gl.glBindSampler(4, m_replSamplers[sampler]);
             }
-            if (m_glState.replacement != replacement)
+            if (m_glState.replacement != texture)
             {
-                m_glState.replacement = replacement;
-                gl.glBindTextureUnit(4, replacement);
+                m_glState.replacement = texture;
+                gl.glBindTextureUnit(4, texture);
             }
         }
         bindVao(run ? m_runVao : m_vao);
@@ -2712,6 +2781,9 @@ void main()
         constexpr uint32_t kRunTexelWidth = 20u, kRunTexelHeight = 24u;
         constexpr uint32_t kRunTexelClampS = 1u << 28, kRunTexelClampT = 1u << 29, kRunTexelLinear = 1u << 30,
                            kRunTexelAlpha = 1u << 31;
+        // Or, with a width no texture has: a picture of a texture pack, its layer
+        // (kPackLayerBits) and which of the run's units its array is on (5 bits).
+        constexpr uint32_t kRunTexelPack = 15u << kRunTexelWidth;
 
         uint32_t log2Of(uint32_t size)
         {
@@ -2773,6 +2845,7 @@ void main()
         uint32_t alphaHigh = static_cast<uint32_t>(_mm_extract_epi16(highBytes, 7)) >> 8;
 
         uint32_t texel = 0u;
+        PackPicture picture;
         uint32_t begin = 0u, end = 0u;
         if (state.prim.tme)
         {
@@ -2787,19 +2860,31 @@ void main()
             uploadLoadedReplacements();
             m_partReplacement = replacementTexture(state);
             m_partReplacementKnown = true;
-            if (m_partReplacement != 0)
-                return false;
-            const DecodedTexture *decoded = decodedTexture(state, begin, end);
-            if (decoded == nullptr)
-                return false;
-            texel = decoded->place | (log2Of(state.textureWidth) << kRunTexelWidth) |
-                    (log2Of(state.textureHeight) << kRunTexelHeight) | ((ctx.clamp & 3u) == 1u ? kRunTexelClampS : 0u) |
-                    (((ctx.clamp >> 2) & 3u) == 1u ? kRunTexelClampT : 0u) | (state.linearFilter ? kRunTexelLinear : 0u) |
-                    (ctx.tex0.tcc ? kRunTexelAlpha : 0u);
+            picture = m_partReplacement;
+            uint32_t texLow = 0u, texHigh = 0u;
+            if (picture)
+            {
+                if (m_packUnitCount == 0u)
+                    return false;
+                texel = picture.layer | kRunTexelPack;
+                texLow = picture.alphaLow;
+                texHigh = picture.alphaHigh;
+            }
+            else
+            {
+                const DecodedTexture *decoded = decodedTexture(state, begin, end);
+                if (decoded == nullptr)
+                    return false;
+                texel = decoded->place | (log2Of(state.textureWidth) << kRunTexelWidth) |
+                        (log2Of(state.textureHeight) << kRunTexelHeight) | ((ctx.clamp & 3u) == 1u ? kRunTexelClampS : 0u) |
+                        (((ctx.clamp >> 2) & 3u) == 1u ? kRunTexelClampT : 0u) | (state.linearFilter ? kRunTexelLinear : 0u);
+                texLow = decoded->alphaLow;
+                texHigh = decoded->alphaHigh;
+            }
             if (ctx.tex0.tcc)
             {
+                texel |= kRunTexelAlpha;
                 // As the draw shader works out a pixel's alpha.
-                const uint32_t texLow = decoded->alphaLow, texHigh = decoded->alphaHigh;
                 if (ctx.tex0.tfx == 0u)
                 {
                     alphaLow = std::min(texLow * alphaLow / 128u, 255u);
@@ -2886,6 +2971,9 @@ void main()
         // end: it is right for all of them.
         bool joins = m_run.open && m_run.vertices + m_vertices.size() <= 65536u &&
                      ringFollows(m_vertexRing, m_run.vertexEnd, vertexBytes) && ringFollows(m_indexRing, m_run.indexEnd, indexBytes);
+        int unit = 0; // of the pack picture's array
+        if (joins && picture)
+            joins = (unit = packUnit(picture.array, packSampler(state))) >= 0;
         if (joins && !(m_run.key == key))
         {
             joins = originalWorks && ((m_run.key == original) || (m_run.oneOriginal && m_run.original == original));
@@ -2901,6 +2989,9 @@ void main()
             m_run.original = original;
             m_run.oneOriginal = originalWorks;
             m_run.second.clear();
+            m_run.packUnits = 0u;
+            if (picture)
+                unit = packUnit(picture.array, packSampler(state));
             setRunKey(key, twoPasses && key == original);
             const GSContext &to = state.context;
             // The memory it may draw to: what comes before the run is drawn and
@@ -2945,6 +3036,8 @@ void main()
             m_run.vertexBegin = vertexAt;
             m_run.indexBegin = indexAt;
         }
+        if (picture)
+            texel |= static_cast<uint32_t>(unit) << kPackLayerBits;
         std::memcpy(m_vertexRing.base + vertexAt, m_vertices.data(), vertexBytes);
         std::fill_n(reinterpret_cast<uint32_t *>(m_vertexRing.base + m_vertexRing.size) + vertexAt / sizeof(Vertex), m_vertices.size(), texel);
         uint16_t *to = reinterpret_cast<uint16_t *>(m_indexRing.base + indexAt);
@@ -2984,6 +3077,49 @@ void main()
         m_run.state.pabe = key.pabe != 0u;
     }
 
+    // The unit an array of pack pictures has in the run under way: the one it
+    // had before, else one the run does not use, that of the longest ago.
+    int Renderer::packUnit(uint16_t array, uint8_t sampler)
+    {
+        int found = -1;
+        for (uint32_t i = 0; i < m_packUnitCount; ++i)
+        {
+            const PackUnit &unit = m_packUnits[i];
+            if (unit.array == array && unit.sampler == sampler)
+            {
+                found = static_cast<int>(i);
+                break;
+            }
+            if (((m_run.packUnits >> i) & 1u) == 0u && (found < 0 || unit.lastUse < m_packUnits[found].lastUse))
+                found = static_cast<int>(i);
+        }
+        if (found >= 0)
+        {
+            PackUnit &unit = m_packUnits[found];
+            unit.array = array;
+            unit.sampler = sampler;
+            unit.lastUse = ++m_packUnitUse;
+            m_run.packUnits |= 1u << found;
+        }
+        return found;
+    }
+
+    void Renderer::bindPackUnits()
+    {
+        GL &gl = m_context.gl;
+        for (uint32_t i = 0; i < m_packUnitCount; ++i)
+        {
+            if (((m_run.packUnits >> i) & 1u) == 0u)
+                continue;
+            PackUnit &unit = m_packUnits[i];
+            const GLuint texture = m_packArrays[unit.array - 1u].texture;
+            if (unit.texture != texture)
+                gl.glBindTextureUnit(kPackFirstUnit + i, unit.texture = texture);
+            if (unit.boundSampler != m_replSamplers[unit.sampler])
+                gl.glBindSampler(kPackFirstUnit + i, unit.boundSampler = m_replSamplers[unit.sampler]);
+        }
+    }
+
     // Draws the run under way, if there is one.
     void Renderer::drawRun()
     {
@@ -2998,6 +3134,7 @@ void main()
         m_inFlush = m_drawingRun = true;
         applyDrawState(m_run.key, m_run.state);
         m_inFlush = m_drawingRun = false;
+        bindPackUnits();
 
         ScopeTimer timer{m_timeDraw};
         gpuMark(GpuWork::Draw);
@@ -5020,9 +5157,9 @@ void main()
         if (version == m_replVersion)
             return;
         m_replVersion = version;
+        flushBatch(); // it may use what goes now
         const bool wasActive = replacementsActive();
         m_replIndex = gsrepl::current();
-        GL &gl = m_context.gl;
         {
             std::lock_guard lock(m_replMutex);
             m_replRequests.clear();
@@ -5040,7 +5177,7 @@ void main()
             if (m_replIndex)
             {
                 const auto file = m_replIndex->files.find(it->first);
-                keep = file != m_replIndex->files.end() && it->second.texture != 0 &&
+                keep = file != m_replIndex->files.end() && it->second.picture &&
                        file->second.stamp == it->second.stamp;
             }
             if (keep)
@@ -5048,17 +5185,32 @@ void main()
                 ++it;
                 continue;
             }
-            if (it->second.texture != 0)
-            {
-                if (m_glState.replacement == it->second.texture)
-                    m_glState.replacement = ~0u; // deleting a bound texture unbinds it
-                gl.glDeleteTextures(1, &it->second.texture);
-            }
+            if (it->second.picture)
+                removePackPicture(it->second.picture);
             it = m_replacements.erase(it);
         }
         m_textureHashes.clear();
         m_clutHashKey = ~0ull;
         m_replBits.clear();
+        m_packExpected.clear();
+        // Runs of a pack's pictures. The prompt art alone is not worth a longer
+        // shader. PS2X_GS_MERGE_PACK=<n>: arrays a run can have (0: every
+        // picture a draw of its own).
+        static const uint32_t s_units = []()
+        {
+            const char *env = std::getenv("PS2X_GS_MERGE_PACK");
+            return env == nullptr ? kPackUnits : static_cast<uint32_t>(std::clamp<int>(std::atoi(env), 0, kPackUnits));
+        }();
+        uint32_t packUnits = 0u;
+        if (m_texelBuffer != 0 && m_replIndex &&
+            std::any_of(m_replIndex->files.begin(), m_replIndex->files.end(), [](const auto &file) { return !file.second.inlineLoad; }))
+        {
+            GLint units = 0;
+            m_context.gl.glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &units);
+            packUnits = std::min(s_units, static_cast<uint32_t>(std::max<GLint>(units, kPackFirstUnit)) - kPackFirstUnit);
+        }
+        if (packUnits != m_packUnitCount)
+            buildDrawProgram(packUnits);
         if (m_replIndex)
         {
             m_replBits.reserve(m_replIndex->files.size());
@@ -5105,6 +5257,8 @@ void main()
             const char *env = std::getenv("PS2X_TEXREPL_PRELOAD_MB");
             return env ? std::strtoll(env, nullptr, 10) : -1ll;
         }();
+        if (replacementsInOrder())
+            return;
         GL &gl = m_context.gl;
         uint64_t limit = 1024ull << 20;
         if (s_envMb >= 0)
@@ -5135,7 +5289,7 @@ void main()
             if (entry.inlineLoad)
                 continue; // the prompt art loads inline anyway
             Replacement &replacement = m_replacements[key];
-            if (replacement.requested || replacement.texture != 0)
+            if (replacement.requested || replacement.picture)
                 continue;
             std::error_code ec;
             const uint64_t bytes = std::filesystem::file_size(entry.path, ec);
@@ -5146,6 +5300,7 @@ void main()
             }
             queued += bytes;
             ++files;
+            ++m_packExpected[bytes];
             replacement.requested = true;
             replacement.preload = true;
             replacement.stamp = entry.stamp;
@@ -5163,31 +5318,142 @@ void main()
                   << (skipped ? " (" + std::to_string(skipped) + " left to load when drawn)" : std::string()) << std::endl;
     }
 
+    // Room for `layers` pictures, keeping those there are.
+    bool Renderer::resizePackArray(PackArray &array, uint32_t layers)
+    {
+        GL &gl = m_context.gl;
+        while (gl.glGetError() != GL_NO_ERROR)
+        {
+        }
+        GLuint texture = 0;
+        gl.glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &texture);
+        gl.glTextureStorage3D(texture, static_cast<GLsizei>(array.levels), array.format, static_cast<GLsizei>(array.width),
+                              static_cast<GLsizei>(array.height), static_cast<GLsizei>(layers));
+        if (gl.glGetError() != GL_NO_ERROR)
+        {
+            std::cerr << "[gs:gpu] no room for " << layers << " pack pictures of " << array.width << "x" << array.height << std::endl;
+            gl.glDeleteTextures(1, &texture);
+            return false;
+        }
+        gl.glTextureParameteri(texture, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(array.levels) - 1);
+        if (array.texture != 0)
+        {
+            for (uint32_t level = 0; level < array.levels; ++level)
+                gl.glCopyImageSubData(array.texture, GL_TEXTURE_2D_ARRAY, static_cast<GLint>(level), 0, 0, 0, texture,
+                                      GL_TEXTURE_2D_ARRAY, static_cast<GLint>(level), 0, 0, 0,
+                                      static_cast<GLsizei>(std::max(1u, array.width >> level)),
+                                      static_cast<GLsizei>(std::max(1u, array.height >> level)), static_cast<GLsizei>(array.used));
+            forgetPackTexture(array.texture);
+        }
+        array.texture = texture;
+        array.layers = layers;
+        return true;
+    }
+
+    // Deletes it; its name may come back for another one.
+    void Renderer::forgetPackTexture(GLuint texture)
+    {
+        if (m_glState.replacement == texture)
+            m_glState.replacement = ~0u;
+        for (PackUnit &unit : m_packUnits)
+            if (unit.texture == texture)
+                unit.texture = ~0u;
+        m_context.gl.glDeleteTextures(1, &texture);
+    }
+
+    Renderer::PackPicture Renderer::addPackPicture(const gsrepl::Image &image)
+    {
+        const auto &top = image.levels[0];
+        const uint32_t levels = static_cast<uint32_t>(image.levels.size());
+        size_t bytes = 0;
+        for (const auto &l : image.levels)
+            bytes += l.data.size();
+        // The files of its size still to come, which are of its shape (a DDS
+        // file: 128 bytes and the levels, or 148).
+        uint32_t expected = 0;
+        for (const uint32_t header : {128u, 148u})
+            if (const auto it = m_packExpected.find(bytes + header); it != m_packExpected.end() && it->second != 0u)
+                expected += it->second--;
+        constexpr size_t kArrayBytes = 512u << 20;
+        const uint32_t limit = std::clamp<uint32_t>(static_cast<uint32_t>(kArrayBytes / std::max<size_t>(bytes, 1u)), 1u, m_packMaxLayers);
+        const auto fits = [&](const PackArray &array)
+        {
+            return array.texture != 0 && array.format == image.glFormat && array.width == top.width && array.height == top.height &&
+                   array.levels == levels;
+        };
+        PackArray *to = nullptr;
+        for (PackArray &array : m_packArrays)
+            if (fits(array) && (!array.free.empty() || array.used < array.layers))
+                to = &array;
+        for (size_t i = 0; i < m_packArrays.size() && to == nullptr; ++i)
+            if (PackArray &array = m_packArrays[i]; fits(array) && array.layers < limit &&
+                                                    resizePackArray(array, std::min(limit, array.layers + std::max(array.layers, expected))))
+                to = &array;
+        if (to == nullptr)
+        {
+            PackArray array;
+            array.format = image.glFormat;
+            array.width = top.width;
+            array.height = top.height;
+            array.levels = levels;
+            if (!resizePackArray(array, std::clamp(expected, std::min(limit, bytes < (1u << 20) ? 4u : 1u), limit)))
+                return {};
+            size_t at = 0;
+            while (at < m_packArrays.size() && m_packArrays[at].texture != 0)
+                ++at;
+            if (at == m_packArrays.size())
+                m_packArrays.emplace_back();
+            m_packArrays[at] = std::move(array);
+            to = &m_packArrays[at];
+        }
+        PackPicture picture;
+        picture.array = static_cast<uint16_t>(to - m_packArrays.data() + 1);
+        if (to->used < to->layers)
+            picture.layer = static_cast<uint16_t>(to->used++);
+        else
+        {
+            picture.layer = to->free.back();
+            to->free.pop_back();
+        }
+        picture.alphaLow = image.alphaLow;
+        picture.alphaHigh = image.alphaHigh;
+        GL &gl = m_context.gl;
+        for (uint32_t level = 0; level < levels; ++level)
+        {
+            const auto &l = image.levels[level];
+            if (image.compressed)
+                gl.glCompressedTextureSubImage3D(to->texture, static_cast<GLint>(level), 0, 0, picture.layer,
+                                                 static_cast<GLsizei>(l.width), static_cast<GLsizei>(l.height), 1, image.glFormat,
+                                                 static_cast<GLsizei>(l.data.size()), l.data.data());
+            else
+                gl.glTextureSubImage3D(to->texture, static_cast<GLint>(level), 0, 0, picture.layer, static_cast<GLsizei>(l.width),
+                                       static_cast<GLsizei>(l.height), 1, GL_RGBA, GL_UNSIGNED_BYTE, l.data.data());
+        }
+        m_replUploadedThisFrame += bytes;
+        return picture;
+    }
+
+    void Renderer::removePackPicture(const PackPicture &picture)
+    {
+        PackArray &array = m_packArrays[picture.array - 1u];
+        array.free.push_back(picture.layer);
+        if (array.free.size() < array.used)
+            return;
+        forgetPackTexture(array.texture);
+        array = PackArray{};
+        for (PackUnit &unit : m_packUnits)
+            if (unit.array == picture.array)
+                unit = PackUnit{0u, 0u, 0u, unit.texture, unit.boundSampler};
+    }
+
     bool Renderer::uploadReplacement(const gsrepl::Key &key, const gsrepl::Image &image)
     {
         auto it = m_replacements.find(key);
         if (it == m_replacements.end() || image.levels.empty())
             return false;
-        GL &gl = m_context.gl;
-        GLuint texture = 0;
-        gl.glCreateTextures(GL_TEXTURE_2D, 1, &texture);
-        gl.glTextureStorage2D(texture, static_cast<GLsizei>(image.levels.size()), image.glFormat,
-                              static_cast<GLsizei>(image.levels[0].width), static_cast<GLsizei>(image.levels[0].height));
-        for (size_t level = 0; level < image.levels.size(); ++level)
-        {
-            const auto &l = image.levels[level];
-            if (image.compressed)
-                gl.glCompressedTextureSubImage2D(texture, static_cast<GLint>(level), 0, 0, static_cast<GLsizei>(l.width),
-                                                 static_cast<GLsizei>(l.height), image.glFormat,
-                                                 static_cast<GLsizei>(l.data.size()), l.data.data());
-            else
-                gl.glTextureSubImage2D(texture, static_cast<GLint>(level), 0, 0, static_cast<GLsizei>(l.width),
-                                       static_cast<GLsizei>(l.height), GL_RGBA, GL_UNSIGNED_BYTE, l.data.data());
-            m_replUploadedThisFrame += l.data.size();
-        }
-        gl.glTextureParameteri(texture, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(image.levels.size()) - 1);
-        gl.glTextureParameterf(texture, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY */, replacementAniso());
-        it->second.texture = texture;
+        it->second.picture = addPackPicture(image);
+        if (!it->second.picture)
+            return false;
         ++m_statReplLoaded;
         return true;
     }
@@ -5242,6 +5508,8 @@ void main()
                 std::cerr << "[gs:gpu] replacement " << request.second << ": " << error << std::endl;
                 image.reset();
             }
+            else
+                gsrepl::measureAlpha(*image);
             std::lock_guard lock(m_replMutex);
             if (preload && image)
                 for (const auto &l : image->levels)
@@ -5288,11 +5556,11 @@ void main()
             m_replCv.notify_one();
         }
         // A file that was loading while the index changed arrives twice.
-        if (result.second && it->second.texture == 0)
+        if (result.second && !it->second.picture)
             uploadReplacement(result.first, *result.second); // a failed file stays "requested"
     }
 
-    GLuint Renderer::preloadedNow(const gsrepl::Key &key)
+    Renderer::PackPicture Renderer::preloadedNow(const gsrepl::Key &key)
     {
         // A draw wants a texture the preload has not uploaded yet. Loaded: upload
         // it now, over the frame's budget (one texture). Still queued: it moves to
@@ -5305,7 +5573,7 @@ void main()
                 m_replPendingUploads.erase(it);
                 uploadPending(result);
                 const auto found = m_replacements.find(key);
-                return found != m_replacements.end() ? found->second.texture : 0;
+                return found != m_replacements.end() ? found->second.picture : PackPicture{};
             }
         {
             std::lock_guard lock(m_replMutex);
@@ -5319,7 +5587,7 @@ void main()
                 }
         }
         m_replCv.notify_one();
-        return 0; // loading (or being loaded by the worker right now)
+        return {}; // loading (or being loaded by the worker right now)
     }
 
     void Renderer::uploadLoadedReplacements()
@@ -5831,7 +6099,7 @@ void main()
         return &m_decoded.emplace(key, entry).first->second;
     }
 
-    GLuint Renderer::replacementTexture(const GSDrawState &state)
+    Renderer::PackPicture Renderer::replacementTexture(const GSDrawState &state)
     {
         const Ps2SamplerPhase samplerPhase{"replacement"};
         const GSContext &ctx = state.context;
@@ -5865,9 +6133,9 @@ void main()
             }
         }
         if (!palettized && psm != PSM_CT32 && psm != PSM_CT24 && psm != PSM_CT16 && psm != PSM_CT16S)
-            return 0;
+            return {};
         if ((ctx.clamp & 3u) >= 2u || ((ctx.clamp >> 2) & 3u) >= 2u)
-            return 0; // region clamp / repeat: not supported by replacements
+            return {}; // region clamp / repeat: not supported by replacements
         ++m_statReplDraws;
         const bool texa = !palettized && psm != PSM_CT32;
         const uint32_t bits = gsrepl::makeBits(psm, tex0.tw, tex0.th, texa ? state.texa.ta0 : 0u,
@@ -5881,17 +6149,17 @@ void main()
         if (!s_everyKey && !replacementBitsPossible(bits) && !g_captureWanted.load(std::memory_order_acquire))
         {
             ++m_statReplMisses;
-            return 0;
+            return {};
         }
         uint32_t begin = 0, end = 0;
         bufferRange(tex0.tbp0, tex0.tbw, 1u << std::min<uint32_t>(tex0.th, 10u), static_cast<uint8_t>(psm), begin, end);
         if (begin >= end)
-            return 0;
+            return {};
         uint64_t generation = 1;
         for (uint32_t page = begin / kPageBytes; page <= std::min<uint32_t>((end - 1u) / kPageBytes, 511u); ++page)
         {
             if (m_pageCpuStale[page])
-                return 0; // drawn by the GPU (render-to-texture): never a replacement
+                return {}; // drawn by the GPU (render-to-texture): never a replacement
             generation += m_pageGeneration[page];
         }
         const uint64_t texKey = uint64_t(tex0.tbp0) | uint64_t(tex0.tbw) << 14 | uint64_t(psm) << 20 | uint64_t(tex0.tw) << 26 |
@@ -5904,7 +6172,7 @@ void main()
             hashed.hash = hashTextureMemory(state);
             hashed.generation = generation;
             hashed.resolved = false; // the bytes changed: resolve again
-            hashed.replacement = 0;
+            hashed.replacement = {};
         }
         gsrepl::Key key;
         key.tex0Hash = hashed.hash;
@@ -5953,7 +6221,7 @@ void main()
         // instead of two, and no Key comparison in either map.
         if (hashed.resolved)
         {
-            if (hashed.replacement != 0)
+            if (hashed.replacement)
                 ++m_statReplHits;
             else
                 ++m_statReplMisses;
@@ -5968,26 +6236,26 @@ void main()
             if (s_logMisses)
                 std::fprintf(stderr, "[texrepl] miss %016llx-%016llx-%08x tbp=%u tbw=%u\n", (unsigned long long)key.tex0Hash,
                              (unsigned long long)key.clutHash, key.bits, tex0.tbp0, tex0.tbw);
-            return 0;
+            return {};
         }
         ++m_statReplHits;
         Replacement &replacement = m_replacements[key];
-        if (replacement.texture != 0)
+        if (replacement.picture)
         {
             hashed.resolved = true;
-            hashed.replacement = replacement.texture;
-            return replacement.texture;
+            hashed.replacement = replacement.picture;
+            return replacement.picture;
         }
         if (replacement.requested && replacement.preload)
         {
-            if (const GLuint texture = preloadedNow(key))
+            if (const PackPicture picture = preloadedNow(key))
             {
                 hashed.resolved = true;
-                hashed.replacement = texture;
-                return texture;
+                hashed.replacement = picture;
+                return picture;
             }
             ++m_statReplWaiting;
-            return 0;
+            return {};
         }
         if (!replacement.requested)
         {
@@ -5998,41 +6266,22 @@ void main()
             // keys until the worker catches up. Pack textures always load on
             // the worker: loading them here would stall the render thread
             // while new textures stream in.
-            if (file->second.inlineLoad)
+            if (file->second.inlineLoad || replacementsInOrder())
             {
                 gsrepl::Image image;
                 std::string error;
                 if (gsrepl::loadImage(file->second.path, image, error) && !image.levels.empty())
                 {
-                    GL &gl = m_context.gl;
-                    GLuint texture = 0;
-                    gl.glCreateTextures(GL_TEXTURE_2D, 1, &texture);
-                    gl.glTextureStorage2D(texture, static_cast<GLsizei>(image.levels.size()), image.glFormat,
-                                          static_cast<GLsizei>(image.levels[0].width),
-                                          static_cast<GLsizei>(image.levels[0].height));
-                    for (size_t level = 0; level < image.levels.size(); ++level)
+                    gsrepl::measureAlpha(image);
+                    if (uploadReplacement(key, image))
                     {
-                        const auto &l = image.levels[level];
-                        if (image.compressed)
-                            gl.glCompressedTextureSubImage2D(texture, static_cast<GLint>(level), 0, 0,
-                                                             static_cast<GLsizei>(l.width),
-                                                             static_cast<GLsizei>(l.height), image.glFormat,
-                                                             static_cast<GLsizei>(l.data.size()), l.data.data());
-                        else
-                            gl.glTextureSubImage2D(texture, static_cast<GLint>(level), 0, 0,
-                                                   static_cast<GLsizei>(l.width), static_cast<GLsizei>(l.height), GL_RGBA,
-                                                   GL_UNSIGNED_BYTE, l.data.data());
+                        hashed.resolved = true;
+                        hashed.replacement = replacement.picture;
                     }
-                    gl.glTextureParameteri(texture, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(image.levels.size()) - 1);
-                    gl.glTextureParameterf(texture, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY */, replacementAniso());
-                    replacement.texture = texture;
-                    ++m_statReplLoaded;
-                    hashed.resolved = true;
-                    hashed.replacement = texture;
-                    return replacement.texture;
+                    return replacement.picture;
                 }
                 std::cerr << "[gs:gpu] replacement " << file->second.path << ": " << error << std::endl;
-                return 0; // stays "requested": the game's own art shows
+                return {}; // stays "requested": the game's own art shows
             }
             {
                 std::lock_guard lock(m_replMutex);
@@ -6041,7 +6290,7 @@ void main()
             m_replCv.notify_one();
         }
         ++m_statReplWaiting;
-        return 0; // loading: the original texture this time
+        return {}; // loading: the original texture this time
     }
 
     void Renderer::emitTexreplStats()

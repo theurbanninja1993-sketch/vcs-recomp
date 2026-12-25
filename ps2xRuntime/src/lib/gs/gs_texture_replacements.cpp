@@ -261,6 +261,115 @@ namespace gsrepl
         return loadPng(path, out, error);
     }
 
+    namespace
+    {
+        // Two values the alpha of all 16 texels of a BC7 block lies between:
+        // that of the end points. False: not looked at (reserved mode).
+        bool bc7AlphaBounds(const uint8_t *block, uint32_t &low, uint32_t &high)
+        {
+            uint64_t half[2];
+            std::memcpy(half, block, 16);
+            const auto bits = [&](uint32_t at, uint32_t count)
+            {
+                const uint64_t v = at >= 64u ? half[1] >> (at - 64u) : at == 0u ? half[0] : (half[0] >> at) | (half[1] << (64u - at));
+                return static_cast<uint32_t>(v & ((1ull << count) - 1u));
+            };
+            uint32_t mode = 0;
+            while (mode < 8u && ((block[0] >> mode) & 1u) == 0u)
+                ++mode;
+            low = 255u;
+            high = 0u;
+            const auto add = [&](uint32_t alpha)
+            {
+                low = std::min(low, alpha);
+                high = std::max(high, alpha);
+            };
+            if (mode <= 3u) // no alpha
+                add(255u);
+            else if (mode <= 5u)
+            {
+                // A colour channel may be stored in place of alpha.
+                const uint32_t rotation = bits(mode + 1u, 2u);
+                for (uint32_t i = 0; i < 2u; ++i)
+                    if (mode == 4u)
+                    {
+                        const uint32_t v = rotation == 0u ? bits(38u + 6u * i, 6u) : bits(8u + 10u * (rotation - 1u) + 5u * i, 5u);
+                        add(rotation == 0u ? (v << 2) | (v >> 4) : (v << 3) | (v >> 2));
+                    }
+                    else
+                    {
+                        const uint32_t v = rotation == 0u ? bits(50u + 8u * i, 8u) : bits(8u + 14u * (rotation - 1u) + 7u * i, 7u);
+                        add(rotation == 0u ? v : (v << 1) | (v >> 6));
+                    }
+            }
+            else if (mode == 6u)
+                for (uint32_t i = 0; i < 2u; ++i)
+                    add((bits(49u + 7u * i, 7u) << 1) | bits(63u + i, 1u));
+            else if (mode == 7u)
+                for (uint32_t i = 0; i < 4u; ++i)
+                {
+                    const uint32_t v = (bits(74u + 5u * i, 5u) << 1) | bits(94u + i, 1u);
+                    add((v << 2) | (v >> 4));
+                }
+            else
+                return false;
+            return true;
+        }
+    }
+
+    void measureAlpha(Image &image)
+    {
+        uint32_t low = 255u, high = 0u;
+        size_t blockBytes = 16u;
+        void (*decode)(const void *, void *, int) = nullptr;
+        switch (image.compressed ? image.glFormat : 0u)
+        {
+        case 0u: break;
+        case kGlBc1: decode = bcdec_bc1, blockBytes = 8u; break;
+        case kGlBc2: decode = bcdec_bc2; break;
+        case kGlBc3: decode = bcdec_bc3; break;
+        case kGlBc7: decode = bcdec_bc7; break;
+        default: low = 0u, high = 255u; break;
+        }
+        for (const Image::Level &level : image.levels)
+        {
+            if (!image.compressed)
+            {
+                for (size_t i = 3; i < level.data.size(); i += 4)
+                {
+                    low = std::min<uint32_t>(low, level.data[i]);
+                    high = std::max<uint32_t>(high, level.data[i]);
+                }
+                continue;
+            }
+            if (decode == nullptr)
+                break;
+            const uint32_t bw = (level.width + 3u) / 4u, bh = (level.height + 3u) / 4u;
+            for (uint32_t block = 0; block < bw * bh && (block + 1u) * blockBytes <= level.data.size(); ++block)
+            {
+                const uint8_t *data = level.data.data() + block * blockBytes;
+                const uint32_t x = block % bw * 4u, y = block / bw * 4u;
+                const uint32_t columns = std::min(level.width - x, 4u), rows = std::min(level.height - y, 4u);
+                // Nearly every block changes nothing, which its end points say
+                // without decoding it.
+                uint32_t from = 0, to = 0;
+                if (image.glFormat == kGlBc7 && bc7AlphaBounds(data, from, to) && from >= low && to <= high)
+                    continue;
+                uint8_t texels[64];
+                decode(data, texels, 16);
+                for (uint32_t row = 0; row < rows; ++row)
+                    for (uint32_t column = 0; column < columns; ++column)
+                    {
+                        const uint32_t alpha = texels[(row * 4u + column) * 4u + 3u];
+                        low = std::min(low, alpha);
+                        high = std::max(high, alpha);
+                    }
+            }
+        }
+        image.alphaLow = static_cast<uint8_t>(std::min(low, high));
+        image.alphaHigh = static_cast<uint8_t>(high);
+    }
+
     bool decodeRgba(const Image &image, std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height)
     {
         if (image.levels.empty())

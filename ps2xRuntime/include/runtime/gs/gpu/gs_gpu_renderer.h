@@ -505,9 +505,51 @@ namespace gsgpu
         // texture memory is hashed from the CPU copy of local memory, kept in
         // step with uploads while a pack is loaded; replacement images load
         // on a worker thread and are sampled in place of the GS texture.
-        struct Replacement
+        // On the GPU they are layers of array textures, one array for every
+        // shape (format, size, mip levels), so that draws with different ones
+        // can go out as one (mergePart).
+        struct PackPicture
+        {
+            uint16_t array = 0; // index in m_packArrays + 1; 0: none
+            uint16_t layer = 0;
+            uint8_t alphaLow = 0, alphaHigh = 255; // of its texels
+            explicit operator bool() const { return array != 0u; }
+        };
+        struct PackArray
         {
             GLuint texture = 0;
+            uint32_t format = 0, width = 0, height = 0, levels = 0;
+            uint32_t layers = 0, used = 0; // there are, and taken from the start so far
+            std::vector<uint16_t> free;    // of those, given back
+        };
+        std::vector<PackArray> m_packArrays;
+        // Files the preload brings, by size: how large to make an array.
+        std::unordered_map<uint64_t, uint32_t> m_packExpected;
+        static constexpr uint32_t kPackLayerBits = 13u; // in a run's vertices
+        uint32_t m_packMaxLayers = 0;
+        PackPicture addPackPicture(const gsrepl::Image &image);
+        void removePackPicture(const PackPicture &picture);
+        bool resizePackArray(PackArray &array, uint32_t layers); // or makes it
+        void forgetPackTexture(GLuint texture);
+        // The texture units for the arrays of a run, each with a way to read
+        // (m_replSamplers). A run keeps those it uses (Run::packUnits).
+        static constexpr uint32_t kPackUnits = 16u, kPackFirstUnit = 6u;
+        struct PackUnit
+        {
+            uint16_t array = 0;
+            uint8_t sampler = 0;
+            uint64_t lastUse = 0;
+            GLuint texture = ~0u, boundSampler = ~0u; // what is bound there now
+        };
+        PackUnit m_packUnits[kPackUnits];
+        uint32_t m_packUnitCount = 0; // the draw program has; 0: no pack loaded, or no runs of its pictures
+        uint64_t m_packUnitUse = 0;
+        int packUnit(uint16_t array, uint8_t sampler); // -1: the run uses all of them
+        void bindPackUnits();
+        void buildDrawProgram(uint32_t packUnits);
+        struct Replacement
+        {
+            PackPicture picture;
             bool requested = false;
             bool preload = false; // queued by the preload (counted in m_replPreloadBytes until uploaded)
             uint64_t stamp = 0;   // the file's stamp the texture was loaded from
@@ -522,12 +564,12 @@ namespace gsgpu
             // the pack's per-draw cost. A texture whose load has only been
             // *requested* is deliberately left unresolved, so its id is picked up
             // when the worker delivers it.
-            GLuint replacement = 0;
+            PackPicture replacement;
             bool resolved = false;
         };
         void updateReplacements(); // between frames: a new set of packs
         bool replacementsActive() const { return m_replIndex && !m_replIndex->files.empty(); }
-        GLuint replacementTexture(const GSDrawState &state);
+        PackPicture replacementTexture(const GSDrawState &state);
         // Decoded-texture cache: a texture read from local memory, decoded on
         // the CPU from its copy of local memory (kept while replacements are
         // active) and held as an R32UI GL texture of packed RGBA texels, keyed
@@ -630,7 +672,7 @@ namespace gsgpu
         bool uploadReplacement(const gsrepl::Key &key, const gsrepl::Image &image);
         void takeReplacementResults();
         void uploadPending(std::pair<gsrepl::Key, std::unique_ptr<gsrepl::Image>> &result);
-        GLuint preloadedNow(const gsrepl::Key &key);
+        PackPicture preloadedNow(const gsrepl::Key &key);
         std::deque<std::pair<gsrepl::Key, std::unique_ptr<gsrepl::Image>>> m_replResults;
         std::atomic<uint32_t> m_replResultCount{0};
         // Loaded replacements waiting for their GPU upload (render thread only),
@@ -941,6 +983,7 @@ namespace gsgpu
             std::vector<uint16_t> second; // indices of the draws with texels for the second pass
             size_t vertexBegin = 0, vertexEnd = 0, indexBegin = 0, indexEnd = 0; // bytes in the rings
             uint32_t vertices = 0;
+            uint32_t packUnits = 0; // it uses, one bit each
             int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
             // Local memory it may draw to (colour, depth): begin, end.
             uint32_t draws[2][2] = {};
@@ -950,7 +993,7 @@ namespace gsgpu
         bool m_drawingRun = false;
         void setRunKey(const DrawKey &key, bool twoPasses);
         bool m_partReplacementKnown = false; // mergePart has looked for one already
-        GLuint m_partReplacement = 0;
+        PackPicture m_partReplacement;
         VertexList m_vertices;
         std::vector<uint16_t> m_indices; // empty: m_vertices are the corners in drawing order
         size_t m_indexOffset = 0;        // of the batch's indices in the vertex ring
@@ -997,6 +1040,8 @@ namespace gsgpu
             m_glState = GlStateCache{};
             m_drawParamsBound = false;
             m_ovlBound = 0;
+            for (PackUnit &unit : m_packUnits)
+                unit.texture = unit.boundSampler = ~0u;
         }
         void useProgram(GLuint program)
         {

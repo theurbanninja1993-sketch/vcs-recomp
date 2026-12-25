@@ -6,6 +6,7 @@
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gpu/gs_alpha_range.h"
+#include "runtime/gs/gs_texture_replacements.h"
 #include "runtime/gs/gpu/gs_buddy_allocator.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_memory.h"
@@ -550,6 +551,49 @@ void register_ps2_gs_tests()
                         }
                     }
             t.Equals(wrong, 0, "all pass, none does, or it depends");
+        });
+
+        tc.Run("GS pack pictures: the range of their alpha is what decoding them gives", [](TestCase &t)
+        {
+            // Two blocks by two: 8x8, or 7x6, which leaves texels out. Every BC7
+            // mode comes up: it is the lowest bit set of the first byte.
+            std::mt19937 random(20261225u);
+            int wrong = 0, narrow = 0;
+            for (const uint32_t format : {0x8E8Cu, 0x83F1u, 0x83F2u, 0x83F3u, 0x8058u})
+                for (int round = 0; round < 4000; ++round)
+                {
+                    gsrepl::Image image;
+                    image.glFormat = format;
+                    image.compressed = format != 0x8058u;
+                    const bool cut = (round & 1) != 0;
+                    auto &level = image.levels.emplace_back();
+                    level.width = cut ? 7u : 8u;
+                    level.height = cut ? 6u : 8u;
+                    level.data.resize(!image.compressed ? level.width * level.height * 4u : format == 0x83F1u ? 32u : 64u);
+                    for (uint8_t &byte : level.data)
+                        byte = static_cast<uint8_t>(random());
+                    if (format == 0x8E8Cu)
+                        for (size_t block = 0; block < 64u; block += 16u)
+                            level.data[block] = static_cast<uint8_t>((level.data[block] << 1 | 1u) << (round / 2 % 9));
+                    gsrepl::measureAlpha(image);
+                    std::vector<uint8_t> rgba;
+                    uint32_t width = 0, height = 0;
+                    if (!gsrepl::decodeRgba(image, rgba, width, height))
+                    {
+                        ++wrong;
+                        continue;
+                    }
+                    uint8_t low = 255u, high = 0u;
+                    for (size_t i = 3; i < rgba.size(); i += 4)
+                    {
+                        low = std::min(low, rgba[i]);
+                        high = std::max(high, rgba[i]);
+                    }
+                    wrong += low != image.alphaLow || high != image.alphaHigh;
+                    narrow += low != 0u || high != 255u;
+                }
+            t.Equals(wrong, 0, "the lowest and highest alpha are exact");
+            t.IsTrue(narrow > 1000, "sanity: many ranges are not the whole one");
         });
 
         tc.Run("GS CSR/IMR support coherent 64-bit and 32-bit access", [](TestCase &t)

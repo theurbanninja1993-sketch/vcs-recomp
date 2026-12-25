@@ -46,7 +46,9 @@ namespace gsgpu
     X(PFNGLDELETETEXTURESPROC, glDeleteTextures)                           \
     X(PFNGLTEXTURESTORAGE2DPROC, glTextureStorage2D)                       \
     X(PFNGLTEXTURESUBIMAGE2DPROC, glTextureSubImage2D)                     \
-    X(PFNGLCOMPRESSEDTEXTURESUBIMAGE2DPROC, glCompressedTextureSubImage2D) \
+    X(PFNGLTEXTURESTORAGE3DPROC, glTextureStorage3D)                       \
+    X(PFNGLTEXTURESUBIMAGE3DPROC, glTextureSubImage3D)                     \
+    X(PFNGLCOMPRESSEDTEXTURESUBIMAGE3DPROC, glCompressedTextureSubImage3D) \
     X(PFNGLTEXTUREPARAMETERFPROC, glTextureParameterf)                     \
     X(PFNGLTEXTUREPARAMETERIPROC, glTextureParameteri)                     \
     X(PFNGLGETTEXTURESUBIMAGEPROC, glGetTextureSubImage)                   \

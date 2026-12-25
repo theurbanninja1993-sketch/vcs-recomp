@@ -84,9 +84,13 @@ namespace gsrepl
         };
         uint32_t glFormat = 0; // GL internal format (compressed BCn enum or GL_RGBA8)
         bool compressed = false;
+        // The lowest and highest alpha of its texels, all levels (measureAlpha).
+        uint8_t alphaLow = 0, alphaHigh = 255;
         std::vector<Level> levels;
     };
     bool loadImage(const std::string &path, Image &out, std::string &error);
+    // Works out alphaLow and alphaHigh, exactly.
+    void measureAlpha(Image &image);
     // The image's first level as RGBA8 (BCn decoded on the CPU), for
     // consumers outside the renderer (the wheels' icons). Alpha as stored:
     // packs keep the PS2's range (0x80 = opaque).
