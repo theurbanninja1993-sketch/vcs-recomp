@@ -21,6 +21,11 @@
 #include <link.h>
 #include <sys/mman.h>
 #endif
+#if defined(__linux__)
+#include <sched.h>
+#endif
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include "ThreadNaming.h"
@@ -496,7 +501,7 @@ namespace
                 // window/OS threads) is intrusive and the driver's code
                 // cannot be symbolized anyway.
                 static const char *kWanted[] = {"GameThread", "Vu1Worker", "GsGpu", "GsFrontend"};
-                bool wanted = false;
+                bool wanted = t.label.rfind("Vu1Lane", 0) == 0;
                 for (const char *name : kWanted)
                     wanted = wanted || t.label == name;
                 // Under Wine a suspended GL thread can be mid X request, and
@@ -535,9 +540,104 @@ namespace
         CloseHandle(snapshot);
     }
 
+    // One step up the stack of a thread that runs on: `stack` is a copy of what lay
+    // at `stackAt` while it was suspended, registers are the values from then, in the
+    // order the unwind codes number them (as in CONTEXT, from Rax). RtlVirtualUnwind
+    // reads through every register a function may have used as its frame pointer, and
+    // crashed the game when one no longer pointed anywhere; this reads the copy only.
+    bool profCallerOf(uint64_t (&reg)[16], uint64_t &rip, bool top, const uint8_t *stack, uint64_t stackAt, size_t size)
+    {
+        auto read = [&](uint64_t address, uint64_t &value)
+        {
+            if (address < stackAt || address - stackAt + sizeof(value) > size)
+                return false;
+            std::memcpy(&value, stack + (address - stackAt), sizeof(value));
+            return true;
+        };
+        constexpr int kRsp = 4;
+        DWORD64 imageBase = 0;
+        PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(rip, &imageBase, nullptr);
+        if (function == nullptr && !top)
+            return false; // only a function that calls nothing may be without unwind data
+        const uint64_t offset = function != nullptr ? rip - (imageBase + function->BeginAddress) : 0u;
+        bool whole = false; // of a chained entry all codes count
+        for (int chain = 0; function != nullptr; ++chain)
+        {
+            if (chain == 8 || (function->UnwindData & 3u) != 0u)
+                return false;
+            const uint8_t *info = reinterpret_cast<const uint8_t *>(imageBase + function->UnwindData);
+            const uint32_t flags = info[0] >> 3, prologue = info[1], count = info[2];
+            const uint32_t frameRegister = info[3] & 15u, frameOffset = (info[3] >> 4) * 16u;
+            const uint16_t *codes = reinterpret_cast<const uint16_t *>(info + 4);
+            const uint64_t frame = frameRegister != 0u && (whole || offset >= prologue) ? reg[frameRegister] - frameOffset : reg[kRsp];
+            for (uint32_t i = 0; i < count;)
+            {
+                const uint32_t at = codes[i] & 0xFFu, operation = (codes[i] >> 8) & 15u, value = codes[i] >> 12;
+                const uint32_t next = i + 1u < count ? codes[i + 1u] : 0u;
+                const uint32_t wide = next | (i + 2u < count ? static_cast<uint32_t>(codes[i + 2u]) << 16 : 0u);
+                const bool ran = whole || at <= offset; // else the thread was still before it
+                switch (operation)
+                {
+                case 0: // push
+                    if (ran && !read(reg[kRsp], reg[value]))
+                        return false;
+                    if (ran)
+                        reg[kRsp] += 8u;
+                    i += 1u;
+                    break;
+                case 1: // large allocation
+                    if (ran)
+                        reg[kRsp] += value == 0u ? next * 8ull : wide;
+                    i += value == 0u ? 2u : 3u;
+                    break;
+                case 2: // small allocation
+                    if (ran)
+                        reg[kRsp] += value * 8u + 8u;
+                    i += 1u;
+                    break;
+                case 3: // frame pointer set
+                    if (ran)
+                        reg[kRsp] = reg[frameRegister] - frameOffset;
+                    i += 1u;
+                    break;
+                case 4: // register stored
+                    if (ran && !read(frame + next * 8ull, reg[value]))
+                        return false;
+                    i += 2u;
+                    break;
+                case 5:
+                    if (ran && !read(frame + wide, reg[value]))
+                        return false;
+                    i += 3u;
+                    break;
+                case 6: // describes the epilogue
+                case 8: // XMM register stored
+                    i += 2u;
+                    break;
+                case 9:
+                    i += 3u;
+                    break;
+                default: // interrupt frames
+                    return false;
+                }
+            }
+            if ((flags & 4u) == 0u)
+                break;
+            function = reinterpret_cast<PRUNTIME_FUNCTION>(const_cast<uint16_t *>(codes + ((count + 1u) & ~1u)));
+            whole = true;
+        }
+        if (!read(reg[kRsp], rip))
+            return false;
+        reg[kRsp] += 8u;
+        return rip != 0u && RtlLookupFunctionEntry(rip, &imageBase, nullptr) != nullptr;
+    }
+
     void profLoop(std::string path)
     {
-        constexpr int kDepth = 6;
+        constexpr size_t kDepth = 6;
+        // PS2X_HOST_PROFILE_AFTER=<seconds>: leave out the start and the loading.
+        if (const char *after = std::getenv("PS2X_HOST_PROFILE_AFTER"))
+            std::this_thread::sleep_for(std::chrono::seconds(std::clamp(std::atoi(after), 0, 3600)));
         // key: thread label + frames; value: count. Frames as raw addresses.
         std::map<std::pair<std::string, std::vector<uint64_t>>, uint64_t> counts;
         std::map<std::string, uint64_t> totals;
@@ -576,39 +676,16 @@ namespace
                 ResumeThread(t.handle);
                 if (!haveContext)
                     continue;
-                // Unwind against the copy: stack addresses are shifted into it.
-                const uint64_t realRsp = context.Rsp;
-                const int64_t shift = static_cast<int64_t>(reinterpret_cast<uint64_t>(s_stack)) - static_cast<int64_t>(realRsp);
-                auto inCopy = [&](uint64_t address)
-                { return address >= reinterpret_cast<uint64_t>(s_stack) && address < reinterpret_cast<uint64_t>(s_stack) + copied; };
-                auto toCopy = [&](uint64_t address) -> uint64_t
-                { return (address >= realRsp && address < realRsp + copied) ? address + shift : address; };
-                context.Rsp = toCopy(context.Rsp);
-                context.Rbp = toCopy(context.Rbp);
                 std::vector<uint64_t> frames;
                 frames.reserve(kDepth);
-                for (int depth = 0; depth < kDepth && context.Rip != 0; ++depth)
-                {
-                    frames.push_back(context.Rip);
-                    if (!inCopy(context.Rsp))
-                        break;
-                    DWORD64 imageBase = 0;
-                    PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
-                    if (function == nullptr)
-                    {
-                        // Leaf without unwind data: the return address is at [rsp].
-                        if (!inCopy(context.Rsp + 7))
-                            break;
-                        context.Rip = *reinterpret_cast<const DWORD64 *>(context.Rsp);
-                        context.Rsp += 8;
-                        continue;
-                    }
-                    void *handlerData = nullptr;
-                    DWORD64 establisher = 0;
-                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, function, &context, &handlerData,
-                                     &establisher, nullptr);
-                    context.Rbp = toCopy(context.Rbp);
-                }
+                uint64_t registers[16];
+                static_assert(offsetof(CONTEXT, R15) - offsetof(CONTEXT, Rax) == 15u * sizeof(uint64_t));
+                std::memcpy(registers, &context.Rax, sizeof(registers));
+                const uint64_t stackAt = context.Rsp;
+                uint64_t rip = context.Rip;
+                do
+                    frames.push_back(rip);
+                while (frames.size() < kDepth && profCallerOf(registers, rip, frames.size() == 1u, s_stack, stackAt, copied));
                 if (!frames.empty())
                 {
                     ++counts[{t.label, frames}];
@@ -658,3 +735,129 @@ void ps2StartHostProfiler()
 }
 #endif
 
+namespace
+{
+    struct ThreadRule
+    {
+        std::string name;
+        std::string value;
+    };
+
+    std::vector<ThreadRule> threadRules(const char *variable)
+    {
+        std::vector<ThreadRule> rules;
+        const char *text = std::getenv(variable);
+        std::string all = text != nullptr ? text : "";
+        for (size_t at = 0; at < all.size();)
+        {
+            const size_t end = std::min(all.find(';', at), all.size());
+            const std::string rule = all.substr(at, end - at);
+            const size_t equals = rule.find('=');
+            if (equals != std::string::npos && equals != 0)
+                rules.push_back({rule.substr(0, equals), rule.substr(equals + 1)});
+            at = end + 1;
+        }
+        return rules;
+    }
+
+    // "0-1,4" -> bits 0, 1 and 4.
+    uint64_t processorMask(const std::string &list)
+    {
+        uint64_t mask = 0;
+        const char *p = list.c_str();
+        while (*p != 0)
+        {
+            char *end = nullptr;
+            const unsigned long first = std::strtoul(p, &end, 10);
+            if (end == p)
+                break;
+            unsigned long last = first;
+            if (*end == '-')
+                last = std::strtoul(end + 1, &end, 10);
+            for (unsigned long bit = first; bit <= last && bit < 64u; ++bit)
+                mask |= 1ull << bit;
+            p = *end == ',' ? end + 1 : end;
+            if (p == end && *end != 0)
+                break;
+        }
+        return mask;
+    }
+
+    const ThreadRule *ruleFor(const std::vector<ThreadRule> &rules, const std::string &label)
+    {
+        for (const ThreadRule &rule : rules)
+            if (rule.name == "*" || label.find(rule.name) != std::string::npos)
+                return &rule;
+        return nullptr;
+    }
+
+    bool placeThread(uint64_t id, uint64_t mask)
+    {
+#if defined(_WIN32)
+        HANDLE thread = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, static_cast<DWORD>(id));
+        if (thread == nullptr)
+            return false;
+        const bool done = SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(mask)) != 0;
+        CloseHandle(thread);
+        return done;
+#elif defined(__linux__)
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (int bit = 0; bit < 64; ++bit)
+            if ((mask >> bit) & 1u)
+                CPU_SET(bit, &set);
+        return sched_setaffinity(static_cast<pid_t>(id), sizeof(set), &set) == 0;
+#else
+        return false;
+#endif
+    }
+
+    bool prioritizeThread(uint64_t id, int priority)
+    {
+#if defined(_WIN32)
+        HANDLE thread = OpenThread(THREAD_SET_INFORMATION, FALSE, static_cast<DWORD>(id));
+        if (thread == nullptr)
+            return false;
+        const bool done = SetThreadPriority(thread, priority) != 0;
+        CloseHandle(thread);
+        return done;
+#else
+        (void)id;
+        (void)priority;
+        return false;
+#endif
+    }
+}
+
+void ps2StartThreadPlacement()
+{
+    std::vector<ThreadRule> cpus = threadRules("PS2X_THREAD_CPUS"), priorities = threadRules("PS2X_THREAD_PRIO");
+    if (cpus.empty() && priorities.empty())
+        return;
+    std::thread(
+        [cpus = std::move(cpus), priorities = std::move(priorities)]
+        {
+            ThreadNaming::SetCurrentThreadName("Placement");
+            // By id and label: a thread is often named only after it was first seen.
+            std::vector<std::pair<uint64_t, std::string>> placed;
+            for (;;)
+            {
+                for (const Ps2ThreadCpu &thread : ps2ThreadCpuTicks())
+                {
+                    const std::pair<uint64_t, std::string> key{thread.id, thread.label};
+                    if (std::find(placed.begin(), placed.end(), key) != placed.end())
+                        continue;
+                    placed.push_back(key);
+                    if (const ThreadRule *rule = ruleFor(cpus, thread.label))
+                        if (const uint64_t mask = processorMask(rule->value); mask != 0)
+                            std::fprintf(stderr, "[threads] %s: processors %s%s\n", thread.label.c_str(), rule->value.c_str(),
+                                         placeThread(thread.id, mask) ? "" : " - refused");
+                    if (const ThreadRule *rule = ruleFor(priorities, thread.label))
+                        std::fprintf(stderr, "[threads] %s: priority %s%s\n", thread.label.c_str(), rule->value.c_str(),
+                                     prioritizeThread(thread.id, std::atoi(rule->value.c_str())) ? "" : " - refused");
+                }
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+            }
+        })
+        .detach();
+}

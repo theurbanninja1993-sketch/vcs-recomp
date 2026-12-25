@@ -44,11 +44,20 @@ std::vector<Ps2ThreadCpu> ps2ThreadCpuTicks();
 void ps2RaiseCurrentThreadPriority();
 
 // PS2X_HOST_PROFILE=<file> (Windows): a sampling profiler for the host. A
-// background thread suspends the game, VU1 and GS threads ~1000 times
-// a second, records a short stack (RtlVirtualUnwind) and writes the counts,
+// background thread suspends the game, VU1 (with helpers) and GS threads ~1000 times
+// a second, records a short stack and writes the counts,
 // as module+offset per frame, to <file> every 10 s. Symbolize offline with
 // llvm-symbolizer against the same executable. No-op elsewhere.
+// PS2X_HOST_PROFILE_AFTER=<seconds>: start later, past the loading.
 void ps2StartHostProfiler();
+
+// Which processors each thread may use, for trying out placements on machines with
+// few cores without a new build (off unless set):
+//   PS2X_THREAD_CPUS="GameThread=0-1;Vu1=2,4-5;*=2-7"   logical processors
+//   PS2X_THREAD_PRIO="GameThread=2;atio6axx=-1"         Windows: -2 to 2, or 15
+// A rule fits every thread whose label (as in the perf log) contains its name; the
+// first that fits counts, "*" fits all. New threads are found every two seconds.
+void ps2StartThreadPlacement();
 
 // Linux: puts the program's own code (~90 MB, the translated game most of it)
 // and its large tables on 2 MB pages. The game's time is spread over thousands
