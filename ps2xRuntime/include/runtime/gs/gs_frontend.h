@@ -199,9 +199,17 @@ public:
     void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value);
     uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const;
 
+    // Around some packets that come one after another from one thread: the lock
+    // is taken once for them all (each packet then only re-enters it), and
+    // draws with the same state are handed on together, not packet by packet.
+    // Others wait for the lock that long, so a run should be a few packets.
+    void beginPacketRun();
+    void endPacketRun();
+
 private:
     void snapshotVRAM();
     void writeRegisterUnlocked(uint8_t regAddr, uint64_t value);
+    void logRegisterWrite(uint8_t regAddr, uint64_t value);
     void writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi);
     void setCurrentColor(uint32_t rgba);
     uint32_t processPackedStRgbaqXyzf2(const uint8_t *data, uint32_t offset, uint32_t nloop);
@@ -233,13 +241,18 @@ private:
     void updatePreferredDisplaySourceForDraw(const GSDrawState &state, uint8_t vertexCount, const GSVertex *vertices);
     // Hands the staged primitives to the backend (SubmitDrawRun). Called
     // before every other backend command, before the draw state changes, and
-    // before m_stateMutex is released by the entry points that kick vertices,
-    // so the stage is empty whenever the lock is free.
+    // before m_stateMutex is released by the entry points that kick vertices
+    // (by endPacketRun, inside a run), so the stage is empty whenever the lock
+    // is free.
     void flushStagedDraws();
     struct StagedDrawFlush
     {
         GS &gs;
-        ~StagedDrawFlush() { gs.flushStagedDraws(); }
+        ~StagedDrawFlush()
+        {
+            if (!gs.m_inPacketRun)
+                gs.flushStagedDraws();
+        }
     };
     GSPresentationRequest buildPresentationRequestUnlocked() const;
 
@@ -250,6 +263,7 @@ private:
     uint32_t m_localMemorySize = 0u;
     struct GSRegisters *m_privRegs = nullptr;
     mutable Ps2SpinLock m_stateMutex;
+    bool m_inPacketRun = false; // only the owner of m_stateMutex touches this
     mutable std::mutex m_backendLifetimeMutex;
     mutable std::mutex m_presentationMutex;
 

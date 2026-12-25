@@ -184,6 +184,7 @@ int main(int argc, char **argv)
 {
     if (argc < 2)
         return 2;
+    g_ps2VuCountEvery = 1u;
     ps2VuUseVuRoundingOnThisThread();
     // mode bits: 1 true registers, 2 true memory, 4 registers of the batch's first start of that entry
     const int mode = argc > 2 ? std::atoi(argv[2]) : 0;

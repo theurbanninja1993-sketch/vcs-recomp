@@ -9,6 +9,7 @@
 #include <cstring>
 #include <iostream>
 #include <sstream>
+#include <cstddef>
 #include <thread>
 
 #include "../ps2_narrow.h"
@@ -59,18 +60,23 @@ namespace
 {
     static constexpr uint32_t kHostFrameWidth = 640u;
 
+    // The eight flags of GSPrimReg, a byte each, from PRIM or PRMODE bits 3-10:
+    // IIP TME FGE ABE AA1 FST CTXT FIX.
+    uint64_t primRegisterFlags(uint64_t value)
+    {
+        static_assert(sizeof(GSPrimReg) == 9u && offsetof(GSPrimReg, iip) == 1u && offsetof(GSPrimReg, tme) == 2u &&
+                      offsetof(GSPrimReg, fge) == 3u && offsetof(GSPrimReg, abe) == 4u && offsetof(GSPrimReg, aa1) == 5u &&
+                      offsetof(GSPrimReg, fst) == 6u && offsetof(GSPrimReg, ctxt) == 7u && offsetof(GSPrimReg, fix) == 8u);
+        const uint64_t bits = (((value >> 3) & 0xFFu) * 0x0101010101010101ull) & 0x8040201008040201ull;
+        return ((bits + 0x7F7F7F7F7F7F7F7Full) >> 7) & 0x0101010101010101ull;
+    }
+
     GSPrimReg decodePrimRegister(uint64_t value)
     {
         GSPrimReg prim{};
         prim.type = static_cast<GSPrimType>(value & 0x7u);
-        prim.iip = ((value >> 3) & 1u) != 0u;
-        prim.tme = ((value >> 4) & 1u) != 0u;
-        prim.fge = ((value >> 5) & 1u) != 0u;
-        prim.abe = ((value >> 6) & 1u) != 0u;
-        prim.aa1 = ((value >> 7) & 1u) != 0u;
-        prim.fst = ((value >> 8) & 1u) != 0u;
-        prim.ctxt = ((value >> 9) & 1u) != 0u;
-        prim.fix = ((value >> 10) & 1u) != 0u;
+        const uint64_t flags = primRegisterFlags(value);
+        std::memcpy(reinterpret_cast<unsigned char *>(&prim) + 1, &flags, sizeof(flags));
         return prim;
     }
 
@@ -1374,6 +1380,19 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     }
 }
 
+void GS::beginPacketRun()
+{
+    m_stateMutex.lock();
+    m_inPacketRun = true;
+}
+
+void GS::endPacketRun()
+{
+    m_inPacketRun = false;
+    flushStagedDraws();
+    m_stateMutex.unlock();
+}
+
 void GS::processStableImage(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
@@ -1843,7 +1862,12 @@ void GS::writeRegister(uint8_t regAddr, uint64_t value)
     writeRegisterUnlocked(regAddr, value);
 }
 
-void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+// PS2X aggressive logs only. Not in writeRegisterUnlocked: the streams made each
+// call of it set up most of a kilobyte of stack.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold))
+#endif
+void GS::logRegisterWrite(uint8_t regAddr, uint64_t value)
 {
     const bool interestingReg =
         regAddr == GS_REG_PRIM ||
@@ -1914,6 +1938,27 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
                         << std::endl);
         }
     });
+    if (regAddr == GS_REG_TEXA)
+    {
+        PS2_IF_AGRESSIVE_LOGS({
+            const uint32_t texaIndex = s_debugTexaWriteCount.fetch_add(1u, std::memory_order_relaxed);
+            if (texaIndex < 24u)
+            {
+                RUNTIME_LOG("[gs:texa] idx=" << texaIndex
+                                             << " value=0x" << std::hex << value
+                                             << " ta0=0x" << ((value >> 0) & 0xFFu)
+                                             << " aem=" << ((value >> 15) & 0x1u)
+                                             << " ta1=0x" << ((value >> 32) & 0xFFu)
+                                             << std::dec
+                                             << std::endl);
+            }
+        });
+    }
+}
+
+void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+{
+    PS2_IF_AGRESSIVE_LOGS(logRegisterWrite(regAddr, value));
 
     // Every register but vertex data and image data can change the draw state
     // (PRIM marks it below, only when it does).
@@ -1944,20 +1989,27 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     {
     case GS_REG_PRIM:
     {
-        const GSPrimReg primBefore = m_prim;
-        m_primRegister = decodePrimRegister(value);
-        if (m_prmodecont)
-        {
-            m_prim = m_primRegister;
-        }
-        else
-        {
-            // PRIM always selects the primitive topology. With AC=0, all
-            // rendering attributes remain sourced from PRMODE.
-            m_prim.type = m_primRegister.type;
-        }
-        if (!(m_prim == primBefore))
+        // The type and the eight flags after it, each always written and read
+        // whole: the struct copied some other way, its bytes could not be read
+        // back until they had reached the cache (6% of this thread).
+        const auto typeOf = [](GSPrimReg &prim) { return reinterpret_cast<unsigned char *>(&prim); };
+        const auto flagsOf = [](GSPrimReg &prim) { return reinterpret_cast<unsigned char *>(&prim) + 1; };
+        const uint64_t flags = primRegisterFlags(value);
+        const unsigned char type = static_cast<unsigned char>(value & 0x7u);
+        uint64_t flagsBefore;
+        std::memcpy(&flagsBefore, flagsOf(m_prim), sizeof(flagsBefore));
+        *typeOf(m_primRegister) = type;
+        std::memcpy(flagsOf(m_primRegister), &flags, sizeof(flags));
+        if (*typeOf(m_prim) != type)
             m_drawStateDirty = true;
+        // PRIM always selects the primitive topology. With AC=0, all
+        // rendering attributes remain sourced from PRMODE.
+        *typeOf(m_prim) = type;
+        if (m_prmodecont && flagsBefore != flags)
+        {
+            std::memcpy(flagsOf(m_prim), &flags, sizeof(flags));
+            m_drawStateDirty = true;
+        }
         m_vtxCount = 0;
         m_vtxIndex = 0;
         break;
@@ -2146,27 +2198,31 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case GS_REG_BITBLTBUF:
     {
-        m_bitbltbuf.sbp = static_cast<uint32_t>(value & 0x3FFF);
-        m_bitbltbuf.sbw = static_cast<uint8_t>((value >> 16) & 0x3F);
-        m_bitbltbuf.spsm = static_cast<uint8_t>((value >> 24) & 0x3F);
-        m_bitbltbuf.dbp = static_cast<uint32_t>((value >> 32) & 0x3FFF);
-        m_bitbltbuf.dbw = static_cast<uint8_t>((value >> 48) & 0x3F);
-        m_bitbltbuf.dpsm = static_cast<uint8_t>((value >> 56) & 0x3F);
+        static_assert(sizeof(GSBitBltBuf) == 16u && offsetof(GSBitBltBuf, sbw) == 4u && offsetof(GSBitBltBuf, spsm) == 5u &&
+                      offsetof(GSBitBltBuf, dbp) == 8u && offsetof(GSBitBltBuf, dbw) == 12u && offsetof(GSBitBltBuf, dpsm) == 13u);
+        const auto half = [](uint32_t part) // xBP, then xBW and xPSM in the two bytes after it
+        {
+            return static_cast<int64_t>((part & 0x3FFFu) | (static_cast<uint64_t>((part >> 16) & 0x3F3Fu) << 32));
+        };
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(&m_bitbltbuf),
+                         _mm_set_epi64x(half(static_cast<uint32_t>(value >> 32)), half(static_cast<uint32_t>(value))));
         break;
     }
     case GS_REG_TRXPOS:
     {
-        m_trxpos.ssax = static_cast<uint16_t>(value & 0x7FF);
-        m_trxpos.ssay = static_cast<uint16_t>((value >> 16) & 0x7FF);
-        m_trxpos.dsax = static_cast<uint16_t>((value >> 32) & 0x7FF);
-        m_trxpos.dsay = static_cast<uint16_t>((value >> 48) & 0x7FF);
+        // The four coordinates in one go, as BITBLTBUF and TRXREG: they are read
+        // as a whole by the TRXDIR that follows (see decodePrimRegister).
+        static_assert(offsetof(GSTrxPos, ssay) == 2u && offsetof(GSTrxPos, dsax) == 4u && offsetof(GSTrxPos, dsay) == 6u);
+        const uint64_t corners = value & 0x07FF07FF07FF07FFull; // SSAX SSAY DSAX DSAY
+        std::memcpy(&m_trxpos, &corners, sizeof(corners));
         m_trxpos.dir = static_cast<uint8_t>((value >> 59) & 0x3);
         break;
     }
     case GS_REG_TRXREG:
     {
-        m_trxreg.rrw = static_cast<uint16_t>(value & 0xFFF);
-        m_trxreg.rrh = static_cast<uint16_t>((value >> 32) & 0xFFF);
+        static_assert(sizeof(GSTrxReg) == 4u && offsetof(GSTrxReg, rrh) == 2u);
+        const uint32_t size = static_cast<uint32_t>(value & 0xFFFu) | (static_cast<uint32_t>((value >> 32) & 0xFFFu) << 16);
+        std::memcpy(&m_trxreg, &size, sizeof(size));
         break;
     }
     case GS_REG_TRXDIR:
@@ -2175,10 +2231,20 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 
         if (m_backend)
         {
-            GSTransferCommand command{};
-            command.bitbltbuf = m_bitbltbuf;
-            command.trxpos = m_trxpos;
-            command.trxreg = m_trxreg;
+            // Built from the registers as they were written, in the two halves
+            // the backend copies it by: neither has to wait for the cache.
+            static_assert(offsetof(GSTransferCommand, bitbltbuf) == 0u && offsetof(GSTransferCommand, trxpos) == 16u &&
+                          offsetof(GSTrxPos, dir) == 8u && offsetof(GSTransferCommand, trxreg) == 26u &&
+                          offsetof(GSTransferCommand, direction) == 32u);
+            uint64_t corners;
+            uint32_t size;
+            std::memcpy(&corners, &m_trxpos, sizeof(corners));
+            std::memcpy(&size, &m_trxreg, sizeof(size));
+            GSTransferCommand command;
+            __m128i *const halves = reinterpret_cast<__m128i *>(&command);
+            _mm_storeu_si128(halves, _mm_loadu_si128(reinterpret_cast<const __m128i *>(&m_bitbltbuf)));
+            _mm_storeu_si128(halves + 1, _mm_set_epi64x(static_cast<int64_t>(m_trxpos.dir | static_cast<uint64_t>(size) << 16),
+                                                        static_cast<int64_t>(corners)));
             command.direction = m_trxdir;
             flushStagedDraws();
             m_backend->BeginTransfer(command);
@@ -2238,19 +2304,6 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         m_texa.ta0 = static_cast<uint8_t>(value & 0xFFu);
         m_texa.aem = ((value >> 15) & 0x1u) != 0u;
         m_texa.ta1 = static_cast<uint8_t>((value >> 32) & 0xFFu);
-        PS2_IF_AGRESSIVE_LOGS({
-            const uint32_t texaIndex = s_debugTexaWriteCount.fetch_add(1u, std::memory_order_relaxed);
-            if (texaIndex < 24u)
-            {
-                RUNTIME_LOG("[gs:texa] idx=" << texaIndex
-                                             << " value=0x" << std::hex << value
-                                             << " ta0=0x" << ((value >> 0) & 0xFFu)
-                                             << " aem=" << ((value >> 15) & 0x1u)
-                                             << " ta1=0x" << ((value >> 32) & 0xFFu)
-                                             << std::dec
-                                             << std::endl);
-            }
-        });
         break;
     }
     case GS_REG_SIGNAL:
@@ -2314,7 +2367,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         break;
     }
 
-    recordRegisterDebugEventUnlocked(regAddr, value);
+    if (!m_debugHistoryPaused) [[unlikely]]
+        recordRegisterDebugEventUnlocked(regAddr, value);
 }
 
 void GS::vertexKick(bool drawing)

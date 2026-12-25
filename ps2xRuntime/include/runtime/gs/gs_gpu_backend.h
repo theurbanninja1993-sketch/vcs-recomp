@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/gs/gs_backend.h"
+#include "runtime/ps2_spinlock.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -268,7 +269,7 @@ private:
     std::vector<uint16_t> m_pendingIndices;
     const uint16_t *m_execIndices = nullptr;
     mutable std::vector<std::unique_ptr<Payload>> m_spentPayloads; // under m_mutex: render thread is done with them
-    std::mutex m_pendingMutex;
+    Ps2LightMutex m_pendingMutex; // the frontend takes it for every small piece of work
     std::vector<Command> m_pending;
     std::vector<std::unique_ptr<Payload>> m_freePayloads; // under m_pendingMutex
     std::atomic<size_t> m_freePayloadsApprox{0}; // its size, for the render thread's cap

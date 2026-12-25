@@ -155,7 +155,7 @@ namespace
 
 void GSGpuBackend::enqueue(Command &&command, bool urgent)
 {
-    std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
+    std::lock_guard<Ps2LightMutex> pendingLock(m_pendingMutex);
     enqueueLocked(std::move(command), urgent);
 }
 
@@ -578,7 +578,7 @@ void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
 
 void GSGpuBackend::SubmitDraw(const GSPrimitiveBatch &batch, bool stateChanged)
 {
-    std::lock_guard<std::mutex> lock(m_pendingMutex);
+    std::lock_guard<Ps2LightMutex> lock(m_pendingMutex);
     finishUploadLocked();
     // Member-wise: a memcmp also compared GSDrawState's padding, which the Windows
     // build leaves undefined, so nearly every primitive looked like a state change
@@ -646,7 +646,7 @@ void GSGpuBackend::SubmitDrawRun(const GSDrawState &state, uint8_t vertexCount, 
     // SubmitDraw for a whole run under one lock: one state check, one run
     // command and one copy of the vertices (the frontend's per-primitive calls
     // were ~20% of its thread in lock, unlock and per-call work).
-    std::lock_guard<std::mutex> lock(m_pendingMutex);
+    std::lock_guard<Ps2LightMutex> lock(m_pendingMutex);
     finishUploadLocked();
     if ((stateChanged || !m_haveLastState) && (!m_haveLastState || !(m_lastState == state)))
     {
@@ -688,7 +688,7 @@ void GSGpuBackend::SubmitIndexedTriangles(const GSDrawState &state, const GSVert
         GSRasterBackend::SubmitIndexedTriangles(state, vertices, vertexCount, indices, triangleCount, stateChanged);
         return;
     }
-    std::lock_guard<std::mutex> lock(m_pendingMutex);
+    std::lock_guard<Ps2LightMutex> lock(m_pendingMutex);
     finishUploadLocked();
     if ((stateChanged || !m_haveLastState) && (!m_haveLastState || !(m_lastState == state)))
     {
@@ -721,7 +721,7 @@ void GSGpuBackend::SubmitIndexedTriangles(const GSDrawState &state, const GSVert
 
 void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
-    std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
+    std::lock_guard<Ps2LightMutex> pendingLock(m_pendingMutex);
     Command command;
     command.type = CommandType::LoadClut;
     command.clut = ClutLoad{tex0, texclut};
@@ -730,7 +730,7 @@ void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 
 void GSGpuBackend::BeginTransfer(const GSTransferCommand &transfer)
 {
-    std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
+    std::lock_guard<Ps2LightMutex> pendingLock(m_pendingMutex);
     // Not handed over by itself: the image that follows joins it (uploadLocked).
     finishUploadLocked();
     Command &command = m_pending.emplace_back();
@@ -820,7 +820,7 @@ void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u)
         return; // an IMAGE tag whose data comes in the next packet
-    std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
+    std::lock_guard<Ps2LightMutex> pendingLock(m_pendingMutex);
     const bool joins = !m_pending.empty() && m_pending.back().uploadBytes != 0u;
     const uint8_t *const kept = !joins && sizeBytes <= kChunkBytes ? keepLocked(data, sizeBytes) : nullptr;
     uploadLocked(kept, data, sizeBytes, 0u);
@@ -836,7 +836,7 @@ void GSGpuBackend::UploadStableImage(const uint8_t *data, uint32_t sizeBytes)
         UploadImage(data, sizeBytes);
         return;
     }
-    std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
+    std::lock_guard<Ps2LightMutex> pendingLock(m_pendingMutex);
     constexpr size_t kSlots = 8192u;
     if (m_stableImages.empty())
         m_stableImages.resize(kSlots);
@@ -852,7 +852,7 @@ void GSGpuBackend::UploadStableImage(const uint8_t *data, uint32_t sizeBytes)
 
 void GSGpuBackend::EndStableImages()
 {
-    std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
+    std::lock_guard<Ps2LightMutex> pendingLock(m_pendingMutex);
     releaseChunksLocked();
 }
 

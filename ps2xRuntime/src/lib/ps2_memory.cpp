@@ -443,6 +443,7 @@ bool PS2Memory::initialize(size_t ramSize)
     {
         std::lock_guard<std::mutex> lock(m_completedDmacMutex);
         m_completedDmacCauses.clear();
+        m_hasCompletedDmacCauses.store(false, std::memory_order_release);
     }
     m_codeRegions.clear();
     m_path3Masked = false;
@@ -1493,6 +1494,24 @@ void PS2Memory::gatherDmaChain(uint32_t channelBase, bool shareRepeats, DmaChain
         lastTagUpper = static_cast<uint32_t>((tag >> 16) & 0xFFFFu);
         ++tagsProcessed;
 
+        // A list of references is a run of tags, each to vertices somewhere else
+        // in memory: fetch those a few tags ahead.
+        if (id == 3u && !tagInSPR)
+        {
+            constexpr uint32_t kAhead = 6u * 16u;
+            if (physTag + kAhead + 16u <= tagMax)
+            {
+                uint64_t next;
+                std::memcpy(&next, tp + kAhead, sizeof(next));
+                const uint32_t nextAddr = static_cast<uint32_t>(next >> 32);
+                if (((next >> 28) & 0x7u) == 3u && nextAddr < PS2_RAM_SIZE - 128u)
+                {
+                    _mm_prefetch(reinterpret_cast<const char *>(m_rdram + nextAddr), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char *>(m_rdram + nextAddr + 64u), _MM_HINT_T0);
+                }
+            }
+        }
+
         // PS2X_DMA_RANGE=lo,hi: log chain tags that live in or point into [lo,hi).
         {
             static const std::pair<uint32_t, uint32_t> s_range = []()
@@ -2383,6 +2402,33 @@ void PS2Memory::gsFrontendLoop()
     std::vector<GsWorkItem> batch; // swapped with m_gsQueue: the two keep their capacity
     std::vector<std::vector<uint8_t>> spent;
     std::vector<std::unique_ptr<Vif1PacketBundle>> spentBundles;
+    // The arbiter's lock and the GS's are taken for a few packets at a time: per
+    // packet, taking and releasing them was a tenth of this thread's work.
+    constexpr unsigned kRunPackets = 16u;
+    struct PacketRun
+    {
+        PS2Memory &memory;
+        unsigned packets = 0;
+        void next()
+        {
+            if (packets == kRunPackets)
+                end();
+            if (packets++ != 0u)
+                return;
+            memory.m_gifArbiterMutex.lock();
+            if (memory.m_packetRunBeginCallback)
+                memory.m_packetRunBeginCallback();
+        }
+        void end()
+        {
+            if (packets == 0u)
+                return;
+            packets = 0u;
+            if (memory.m_packetRunEndCallback)
+                memory.m_packetRunEndCallback();
+            memory.m_gifArbiterMutex.unlock();
+        }
+    } run{*this};
     for (;;)
     {
         const auto waitStart = s_stats ? Clock::now() : Clock::time_point{};
@@ -2423,39 +2469,40 @@ void PS2Memory::gsFrontendLoop()
             switch (item.kind)
             {
             case GsWorkItem::Kind::Packet:
+                run.next();
                 t_streamPos = item.streamPos;
                 submitGifPacketNow(item.path, item.data.data(), static_cast<uint32_t>(item.data.size()), item.drain,
                                    item.path2DirectHl);
                 break;
             case GsWorkItem::Kind::Image:
+                run.next();
                 t_streamPos = item.streamPos;
                 submitGifImageNow(item.image, item.imageBytes, item.last, item.path2DirectHl);
                 break;
             case GsWorkItem::Kind::Bundle:
                 t_streamPos = item.streamPos;
                 for (const Vif1PacketBundle::Entry &entry : item.bundle->entries)
+                {
+                    run.next();
                     if (entry.flushMaskedPath3)
-                    {
-                        std::lock_guard<Ps2SpinLock> gifLock(m_gifArbiterMutex);
                         flushMaskedPath3Packets();
-                    }
                     else if (entry.image != nullptr)
                         submitGifImageNow(entry.image, entry.size, entry.last, entry.path2DirectHl);
                     else
                         submitGifPacketNow(entry.path, item.bundle->data.data() + entry.offset, entry.size, entry.drain,
                                            entry.path2DirectHl);
+                }
                 item.bundle->data.clear();
                 item.bundle->entries.clear();
                 spentBundles.push_back(std::move(item.bundle));
                 break;
             case GsWorkItem::Kind::FlushMaskedPath3:
-            {
-                std::lock_guard<Ps2SpinLock> gifLock(m_gifArbiterMutex);
+                run.next();
                 flushMaskedPath3Packets();
                 break;
-            }
             case GsWorkItem::Kind::BatchEnd:
             {
+                run.end();
                 {
                     std::lock_guard<Ps2SpinLock> gifLock(m_gifArbiterMutex);
                     if (m_gifArbiter)
@@ -2506,6 +2553,7 @@ void PS2Memory::gsFrontendLoop()
                 spent.push_back(std::move(item.data));
             }
         }
+        run.end();
         batch.clear();
     }
 }
@@ -2984,13 +3032,17 @@ void PS2Memory::queueCompletedDmacCause(uint32_t cause)
 {
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     m_completedDmacCauses.push_back(cause);
+    m_hasCompletedDmacCauses.store(true, std::memory_order_release);
 }
 
 std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
 {
-    std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     std::vector<uint32_t> causes;
+    if (!hasCompletedDmacCauses())
+        return causes;
+    std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     causes.swap(m_completedDmacCauses);
+    m_hasCompletedDmacCauses.store(false, std::memory_order_release);
     return causes;
 }
 

@@ -101,6 +101,7 @@ namespace
 
 int main(int argc, char **argv)
 {
+    g_ps2VuCountEvery = 1u;
     g_ps2VuRunTiming = true; // the per-record and total VU times below
     if (argc < 2)
     {

@@ -405,6 +405,25 @@ private:
     };
     std::unordered_map<uint32_t, CompiledCacheEntry> m_compiledCache;
     bool m_ranFlagless = false; // a flagless compiled program ran (MAC/status not maintained)
+    // Statistics of the runs since addRunCounts() last put them in the totals.
+    // Several interpreters run at once (Vif1Parallel): written to the shared
+    // totals per run, their cache lines went back and forth between the cores.
+    struct RunCounts
+    {
+        uint32_t runs = 0, compiled = 0, interpreted = 0, chained = 0, fellBack = 0;
+        uint32_t exits[3] = {0, 0, 0}; // by VU1CompiledExit
+        uint64_t ticks = 0, cycles = 0;
+    } m_runCounts;
+    void addRunCounts();
+    // lookupCompiled's answers by startPC / 8, each for one code generation.
+    struct FoundProgram
+    {
+        uint64_t generation = ~0ull;
+        VU1CompiledFn fn = nullptr;
+        bool region = false;
+    };
+    std::vector<FoundProgram> m_foundPrograms;
+    VU1CompiledFn findCompiled(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t startPC);
 
 public:
     bool ranFlaglessProgram() const { return m_ranFlagless; }
@@ -538,6 +557,10 @@ Ps2VuRunTotals ps2VuRunTotals(int unit);
 // reads per run, so only while something reads it - the perf log
 // (PS2X_PERF_LOG, the default) or a tool that sets it.
 extern bool g_ps2VuRunTiming;
+// The totals above, and g_ps2Vu1CompiledCalls and the like, are brought up to
+// date every so many runs of an interpreter. 1: always, for a tool that reads
+// them around a run.
+extern uint32_t g_ps2VuCountEvery;
 // Puts the calling thread in the VU's rounding (toward zero) for good, so VU
 // runs on it switch nothing: for a thread that runs only VU code and integer
 // work (the VU1 worker).

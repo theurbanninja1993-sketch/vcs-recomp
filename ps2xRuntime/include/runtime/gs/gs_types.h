@@ -5,6 +5,9 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <vector>
 
 enum GSPrimType : uint8_t
@@ -128,7 +131,21 @@ static_assert(sizeof(GSVertex) == 40, "gsCopyVertex and the GS frontend's vertex
 // out straight after they are written: ~12% of the GS frontend thread).
 inline void gsCopyVertex(GSVertex &dst, const GSVertex &src) noexcept
 {
+#if defined(__SSE2__)
+    // Spelled out: where GCC takes the place for a rarely used one, its memcpy
+    // of 40 bytes is a `rep movsl`, a string instruction of some thirty cycles.
+    auto *to = reinterpret_cast<unsigned char *>(&dst);
+    const auto *from = reinterpret_cast<const unsigned char *>(&src);
+    const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from));
+    const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from + 16));
+    uint64_t c;
+    std::memcpy(&c, from + 32, sizeof(c));
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(to), a);
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(to + 16), b);
+    std::memcpy(to + 32, &c, sizeof(c));
+#else
     std::memcpy(static_cast<void *>(&dst), static_cast<const void *>(&src), sizeof(GSVertex));
+#endif
 }
 
 struct GSFrameReg

@@ -2,7 +2,9 @@
 #define PS2_SPINLOCK_H
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <thread>
 
 // Recursive spinlock for the locks taken on the emulation's hot paths - the GS
@@ -52,6 +54,62 @@ private:
 
     std::atomic<uintptr_t> m_owner{0u};
     uint32_t m_depth = 0u; // only the owner touches this
+};
+
+// A std::mutex (not recursive) for a lock that one thread takes very often and
+// others hardly ever: free, it costs two inline instructions. std::mutex is two
+// calls into the system library each time, a fifth of the GS frontend's time on
+// Windows. Unlike Ps2SpinLock its waiters sleep, as the holder may, too.
+class Ps2LightMutex
+{
+public:
+    void lock()
+    {
+        uint32_t expected = kFree;
+        if (!m_state.compare_exchange_strong(expected, kTaken, std::memory_order_acquire, std::memory_order_relaxed)) [[unlikely]]
+            wait();
+    }
+
+    bool try_lock()
+    {
+        uint32_t expected = kFree;
+        return m_state.compare_exchange_strong(expected, kTaken, std::memory_order_acquire, std::memory_order_relaxed);
+    }
+
+    void unlock()
+    {
+        if (m_state.exchange(kFree, std::memory_order_release) == kAwaited) [[unlikely]]
+            wake();
+    }
+
+private:
+    static constexpr uint32_t kFree = 0u, kTaken = 1u, kAwaited = 2u; // kAwaited: taken, and somebody may sleep
+
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline, cold))
+#endif
+    void wait()
+    {
+        // Under m_sleep from marking the lock to sleeping: wake() cannot come between.
+        std::unique_lock<std::mutex> sleep(m_sleep);
+        while (m_state.exchange(kAwaited, std::memory_order_acquire) != kFree)
+            m_wake.wait(sleep);
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline, cold))
+#endif
+    void wake()
+    {
+        {
+            std::lock_guard<std::mutex> sleep(m_sleep);
+        }
+        m_wake.notify_one(); // it marks the lock again, so its unlock wakes the next
+    }
+
+    std::atomic<uint32_t> m_state{kFree};
+    std::mutex m_sleep;
+    std::condition_variable m_wake;
 };
 
 #endif

@@ -18,6 +18,7 @@
 #include <fstream>
 #include <limits>
 #include <ps2_log.h>
+#include <utility>
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <intrin.h>
 #elif defined(__x86_64__) || defined(__i386__)
@@ -1991,13 +1992,6 @@ namespace
     };
     VuRunCounters g_vuRunCounters[2];
 
-    // The counters are statistics with one writer per unit (VU0: the game
-    // thread; VU1: its worker), so a plain load and store, not a locked add.
-    inline void vuCount(std::atomic<uint64_t> &counter, uint64_t amount)
-    {
-        counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
-    }
-
     inline uint64_t vuRunTicks()
     {
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
@@ -2028,6 +2022,7 @@ namespace
 }
 
 bool g_ps2VuRunTiming = std::getenv("PS2X_PERF_LOG") != nullptr;
+uint32_t g_ps2VuCountEvery = 64u;
 
 void ps2VuUseVuRoundingOnThisThread()
 {
@@ -2079,8 +2074,7 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
                                               : lookupCompiled(vuCode, codeSize, memory, m_state.pc);
     m_ranCompiled = m_compiledEntry != nullptr;
     m_ranRegion = m_ranCompiled && m_lastLookupRegion;
-    if (m_unit == Unit::VU1)
-        (m_compiledEntry ? g_ps2Vu1CompiledCalls : g_ps2Vu1InterpretedCalls).fetch_add(1, std::memory_order_relaxed);
+    ++(m_compiledEntry ? m_runCounts.compiled : m_runCounts.interpreted);
     // The VU's own cycles over this run, accumulated once per call. Read here
     // rather than from inside run(): a pointer to m_cycle there would force the
     // interpreter's hot counter out of a register, which measured five times
@@ -2089,7 +2083,9 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     const uint64_t cycleBefore = m_cycle;
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
     if (m_cycle > cycleBefore)
-        vuCount(g_vuRunCounters[m_unit == Unit::VU0 ? 0u : 1u].cycles, m_cycle - cycleBefore);
+        m_runCounts.cycles += m_cycle - cycleBefore;
+    if (m_runCounts.runs >= g_ps2VuCountEvery)
+        addRunCounts();
 }
 
 void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
@@ -2104,18 +2100,42 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
     const uint64_t cycleBefore = m_cycle;
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
     if (m_cycle > cycleBefore)
-        vuCount(g_vuRunCounters[m_unit == Unit::VU0 ? 0u : 1u].cycles, m_cycle - cycleBefore);
+        m_runCounts.cycles += m_cycle - cycleBefore;
+    if (m_runCounts.runs >= g_ps2VuCountEvery)
+        addRunCounts();
 }
 
-// Defined here, read by the perf log. VU1 runs only (they counted VU0's too),
-// each on a line of its own, away from anything the game thread updates.
-alignas(64) std::atomic<uint64_t> g_ps2Vu1ExitEnded{0};
-alignas(64) std::atomic<uint64_t> g_ps2Vu1ExitBudget{0};
-alignas(64) std::atomic<uint64_t> g_ps2Vu1ExitContinue{0};
+// Defined here, read by the perf log. VU1 runs only (they counted VU0's too).
+std::atomic<uint64_t> g_ps2Vu1ExitEnded{0};
+std::atomic<uint64_t> g_ps2Vu1ExitBudget{0};
+std::atomic<uint64_t> g_ps2Vu1ExitContinue{0};
 // Hand-overs from one compiled program to another at a jump (see run()).
 std::atomic<uint64_t> g_ps2Vu1ChainedCalls{0};
 // Compiled runs that still finished in the interpreter (no compiled code at a jump target).
 std::atomic<uint64_t> g_ps2Vu1FellBack{0};
+
+void VU1Interpreter::addRunCounts()
+{
+    const RunCounts counts = std::exchange(m_runCounts, RunCounts{});
+    const auto add = [](std::atomic<uint64_t> &total, uint64_t amount)
+    {
+        if (amount != 0u)
+            total.fetch_add(amount, std::memory_order_relaxed);
+    };
+    VuRunCounters &unit = g_vuRunCounters[m_unit == Unit::VU0 ? 0u : 1u];
+    add(unit.ticks, counts.ticks);
+    add(unit.calls, counts.runs);
+    add(unit.cycles, counts.cycles);
+    if (m_unit != Unit::VU1)
+        return;
+    add(g_ps2Vu1CompiledCalls, counts.compiled);
+    add(g_ps2Vu1InterpretedCalls, counts.interpreted);
+    add(g_ps2Vu1ExitEnded, counts.exits[VU1CompiledEnded]);
+    add(g_ps2Vu1ExitBudget, counts.exits[VU1CompiledBudget]);
+    add(g_ps2Vu1ExitContinue, counts.exits[VU1CompiledContinue]);
+    add(g_ps2Vu1ChainedCalls, counts.chained);
+    add(g_ps2Vu1FellBack, counts.fellBack);
+}
 
 void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                          uint8_t *vuData, uint32_t dataSize,
@@ -2123,15 +2143,15 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
 {
     struct VuRunScope
     {
-        VuRunCounters &counters;
+        RunCounts &counts;
         uint64_t start;
         ~VuRunScope()
         {
             if (start != 0u)
-                vuCount(counters.ticks, vuRunTicks() - start);
-            vuCount(counters.calls, 1u);
+                counts.ticks += vuRunTicks() - start;
+            ++counts.runs;
         }
-    } vuRunScope{g_vuRunCounters[m_unit == Unit::VU0 ? 0u : 1u], g_ps2VuRunTiming ? vuRunTicks() : 0u};
+    } vuRunScope{m_runCounts, g_ps2VuRunTiming ? vuRunTicks() : 0u};
     m_activeVuData = vuData;
     m_activeVuDataSize = dataSize;
     m_activeGs = &gs;
@@ -2197,10 +2217,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         // the interpreter loop below runs the rest of the program - at ~10x the
         // cost of the compiled path (measured with tools/vu1_replay) - which is
         // what a gameplay profile showing VU1Interpreter::* but no vu1p_* means.
-        if (m_unit == Unit::VU1)
-            (exit == VU1CompiledEnded ? g_ps2Vu1ExitEnded : exit == VU1CompiledBudget ? g_ps2Vu1ExitBudget
-                                                                                       : g_ps2Vu1ExitContinue)
-                .fetch_add(1u, std::memory_order_relaxed);
+        ++m_runCounts.exits[exit == VU1CompiledEnded ? VU1CompiledEnded : exit == VU1CompiledBudget ? VU1CompiledBudget
+                                                                                                    : VU1CompiledContinue];
         if (exit == VU1CompiledEnded)
             programEnded = true;
         static const bool s_stats = std::getenv("PS2X_VU1_COMPILED_STATS") != nullptr;
@@ -2225,14 +2243,14 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             compiled = lookupCompiled(vuCode, codeSize, memory, m_state.pc);
             if (compiled != nullptr)
             {
-                g_ps2Vu1ChainedCalls.fetch_add(1u, std::memory_order_relaxed);
+                ++m_runCounts.chained;
                 m_ranRegion = m_ranRegion || m_lastLookupRegion;
             }
             else
             {
                 m_leftCompiled = true;
                 m_leftCompiledAt = m_state.pc;
-                g_ps2Vu1FellBack.fetch_add(1u, std::memory_order_relaxed);
+                ++m_runCounts.fellBack;
                 static const bool s_logFallBack = std::getenv("PS2X_VU1_FALLBACK_LOG") != nullptr;
                 if (s_logFallBack)
                     std::cerr << "[vu1:fallback] from=0x" << std::hex << entryPcForStats << " at=0x" << m_state.pc

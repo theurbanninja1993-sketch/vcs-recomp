@@ -7,6 +7,11 @@
 #include "Stubs/DMA.h"
 #include "Stubs/GS.h"
 
+#include "runtime/ps2_spinlock.h"
+#include <thread>
+#include <mutex>
+#include <chrono>
+#include <atomic>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -648,6 +653,35 @@ void register_ps2_memory_tests()
             t.Equals(y, 0xAAAAB002u, "mask=1 should write row register for Y field");
             t.Equals(z, 0x11110001u, "mask=2 should write C0 on first write cycle");
             t.Equals(w, preservedW, "mask=3 should write-protect destination field");
+        });
+
+        tc.Run("Ps2LightMutex keeps threads apart and wakes every one that waits", [](TestCase &t)
+        {
+            Ps2LightMutex mutex;
+            uint64_t counter = 0u; // not atomic: only the lock protects it
+            std::atomic<uint32_t> inside{0u}, together{0u};
+            constexpr uint32_t kThreads = 6u, kRounds = 20000u;
+            std::vector<std::thread> threads;
+            for (uint32_t id = 0u; id < kThreads; ++id)
+                threads.emplace_back([&, id]
+                                     {
+                                         for (uint32_t i = 0u; i < kRounds; ++i)
+                                         {
+                                             std::lock_guard<Ps2LightMutex> lock(mutex);
+                                             if (inside.fetch_add(1u) != 0u)
+                                                 together.fetch_add(1u);
+                                             ++counter;
+                                             if (id == 0u && i % 1000u == 0u) // long enough for all others to sleep
+                                                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                                             inside.fetch_sub(1u);
+                                         } });
+            for (std::thread &thread : threads)
+                thread.join(); // a lost wake-up hangs here
+            t.Equals(together.load(), 0u, "never two at once");
+            t.IsTrue(counter == static_cast<uint64_t>(kThreads) * kRounds, "every round counted");
+            t.IsTrue(mutex.try_lock(), "free at the end");
+            t.IsTrue(!mutex.try_lock(), "and not recursive");
+            mutex.unlock();
         });
 
         tc.Run("VIF UNPACK agrees with a plain reference in every format, mask and mode", [](TestCase &t)

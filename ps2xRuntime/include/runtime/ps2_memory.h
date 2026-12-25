@@ -369,6 +369,12 @@ public:
     void setGifArbiter(GifArbiter *arbiter) { m_gifArbiter = arbiter; }
     // PATH2 image data that stays where it is until `end` (GS::processStableImage).
     // Without these it goes as packets like everything else.
+    // Around some packets in a row on the GS frontend thread (GS::beginPacketRun).
+    void setPacketRunCallbacks(std::function<void()> begin, std::function<void()> end)
+    {
+        m_packetRunBeginCallback = std::move(begin);
+        m_packetRunEndCallback = std::move(end);
+    }
     void setStableImageCallbacks(GifPacketCallback image, std::function<void()> end)
     {
         m_stableImageCallback = std::move(image);
@@ -440,6 +446,8 @@ public:
     // Runs on the EE thread whenever completions are applied.
     void setAsyncVif1CompletionHook(std::function<void()> hook) { m_vif1CompletionHook = std::move(hook); }
     std::vector<uint32_t> consumeCompletedDmacCauses();
+    // Asked after every register write; the lock only when there is something.
+    bool hasCompletedDmacCauses() const { return m_hasCompletedDmacCauses.load(std::memory_order_acquire); }
 
     int pollDmaRegisters();
 
@@ -601,6 +609,7 @@ public:
     }
     GifPacketCallback m_stableImageCallback;
     std::function<void()> m_stableImagesEndCallback;
+    std::function<void()> m_packetRunBeginCallback, m_packetRunEndCallback;
     bool m_asyncGs = false;
     std::thread m_gsThread;
     std::mutex m_gsQueueMutex;
@@ -649,6 +658,7 @@ public:
     Ps2SpinLock m_gifArbiterMutex;
     std::mutex m_completedDmacMutex;
     std::vector<uint32_t> m_completedDmacCauses;
+    std::atomic<bool> m_hasCompletedDmacCauses{false}; // written under m_completedDmacMutex
 
     struct CodeRegion
     {

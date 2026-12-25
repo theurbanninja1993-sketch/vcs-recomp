@@ -374,6 +374,41 @@ uint64_t ps2Vu1ProgramKey(const uint8_t *code, uint32_t codeSize, uint32_t start
 
 VU1CompiledFn VU1Interpreter::lookupCompiled(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t startPC)
 {
+    // One of these for every program start and every jump out of one, and the
+    // code is the same as the last time for most: an array, not the map.
+    constexpr uint32_t kFound = PS2_VU1_CODE_SIZE / 8u;
+    if (memory == nullptr)
+        return nullptr;
+    const bool vu1 = m_unit == Unit::VU1;
+    const uint64_t generation = vu1 ? memory->getVU1CodeGeneration() : memory->getVU0CodeGeneration();
+    const uint32_t index = startPC / 8u;
+    const bool indexed = (startPC & 7u) == 0u && index < kFound;
+    if (indexed && !m_foundPrograms.empty() && vuCode == m_compiledCode &&
+        vuCode == (vu1 ? memory->getVU1Code() : memory->getVU0Code()))
+    {
+        const FoundProgram &found = m_foundPrograms[index];
+        if (found.generation == generation)
+        {
+            m_lookupGeneration = generation;
+            m_lastLookupRegion = found.region;
+            return found.fn;
+        }
+    }
+    const uint8_t *const codeBefore = m_compiledCode;
+    const VU1CompiledFn fn = findCompiled(vuCode, codeSize, memory, startPC);
+    if (m_compiledCode != codeBefore)
+        m_foundPrograms.clear();
+    if (indexed && vuCode == m_compiledCode)
+    {
+        if (m_foundPrograms.empty())
+            m_foundPrograms.resize(kFound);
+        m_foundPrograms[index] = {generation, fn, m_lastLookupRegion};
+    }
+    return fn;
+}
+
+VU1CompiledFn VU1Interpreter::findCompiled(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t startPC)
+{
     const auto &programs = compiledPrograms();
     static size_t s_regionCount = 0;
     static const VU1CompiledRegion *const s_regionTable = regionTable(s_regionCount);

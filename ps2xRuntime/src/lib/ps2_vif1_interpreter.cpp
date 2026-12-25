@@ -333,14 +333,14 @@ namespace
             put(i, decodeUnpackVector<VN, VL>(src + i * bytesPerVector, _mm_setzero_si128(), ZeroExtend));
     }
     template <uint32_t VN, uint32_t VL>
-    void unpackSimple(uint8_t *vu, uint32_t vuAddr, const uint8_t *src, uint32_t count, bool zeroExtend, bool maskEnable, uint32_t mask,
+    void unpackSimple(uint8_t *vu, uint32_t vuAddr, const uint8_t *src, uint32_t count, uint32_t zeroExtend, uint32_t maskEnable, uint32_t mask,
                       const uint32_t *row, const uint32_t *col)
     {
         constexpr uint32_t bytesPerVector = VL == 3u ? 2u : (VN + 1u) * (VL == 0u ? 4u : VL == 1u ? 2u : 1u);
         // Lanes the format has (a single component fills all four).
         const __m128i has = VN == 1u ? _mm_setr_epi32(-1, -1, 0, 0) : VN == 2u ? _mm_setr_epi32(-1, -1, -1, 0) : _mm_set1_epi32(-1);
         UnpackLanes lanes{has, _mm_andnot_si128(has, _mm_set1_epi32(-1)), _mm_setzero_si128()};
-        if (maskEnable)
+        if (maskEnable != 0u)
         {
             // The first row's selector of each lane: 0 data, 1 ROW, 2 COL, 3 old value.
             const __m128i spec = _mm_and_si128(_mm_set1_epi32(static_cast<int>(mask)), _mm_setr_epi32(3, 3 << 2, 3 << 4, 3 << 6));
@@ -354,7 +354,7 @@ namespace
         while (count != 0u) // twice when it wraps around the end of VU memory
         {
             const uint32_t run = std::min(count, 0x400u - vuAddr);
-            if (zeroExtend && VL != 0u && VL != 3u)
+            if (zeroExtend != 0u && VL != 0u && VL != 3u)
                 unpackRun<VN, VL, true>(vu + vuAddr * 16u, src, run, lanes);
             else
                 unpackRun<VN, VL, false>(vu + vuAddr * 16u, src, run, lanes);
@@ -364,7 +364,7 @@ namespace
         }
     }
 
-    using UnpackSimpleFn = void (*)(uint8_t *, uint32_t, const uint8_t *, uint32_t, bool, bool, uint32_t, const uint32_t *, const uint32_t *);
+    using UnpackSimpleFn = void (*)(uint8_t *, uint32_t, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t *, const uint32_t *);
     template <uint32_t Index>
     constexpr UnpackSimpleFn unpackSimpleAt()
     {
@@ -381,6 +381,52 @@ namespace
     }
     // Indexed by vn | vl << 2.
     constexpr auto kUnpackSimple = unpackSimpleTable(std::make_integer_sequence<uint32_t, 16>{});
+
+    // V4-32 without a mask: the data as it is. A few vectors at a time, mostly: the
+    // C library's memcpy costs more than they do.
+    // (The attributes: or the compiler makes a memcpy of the loop.)
+#if defined(__clang__)
+    __attribute__((no_builtin("memcpy")))
+#elif defined(__GNUC__)
+    __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#endif
+    void unpackCopy(uint8_t *vu, uint32_t vuAddr, const uint8_t *src, uint32_t count, uint32_t, uint32_t, uint32_t, const uint32_t *,
+                    const uint32_t *)
+    {
+        while (count != 0u) // twice when it wraps around the end of VU memory
+        {
+            const uint32_t run = std::min(count, 0x400u - vuAddr);
+            uint8_t *dest = vu + vuAddr * 16u;
+            if (run > 32u)
+                std::memcpy(dest, src, run * 16u);
+            else
+                for (uint32_t i = 0; i < run; ++i)
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(dest + i * 16u),
+                                     _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i * 16u)));
+            src += run * 16u;
+            count -= run;
+            vuAddr = 0u;
+        }
+    }
+
+    // By the UNPACK's opcode bits (vl | vn << 2 | mask << 4): what writes it when
+    // CL == WL and STMOD adds nothing, and the bytes a vector takes.
+    struct UnpackKind
+    {
+        UnpackSimpleFn run;
+        uint32_t bytesPerVector;
+    };
+    constexpr auto kUnpackKinds = []()
+    {
+        std::array<UnpackKind, 32> kinds{};
+        for (uint32_t i = 0; i < kinds.size(); ++i)
+        {
+            const uint32_t vl = i & 3u, vn = (i >> 2) & 3u;
+            kinds[i] = {kUnpackSimple[vn | (vl << 2)], vl == 3u ? 2u : (vn + 1u) * (4u >> vl)};
+        }
+        kinds[3u << 2].run = &unpackCopy;
+        return kinds;
+    }();
 
     // PS2X_VIF_UNPACK_STATS=1: VIF1 UNPACK commands and vectors by the path that
     // wrote them (0 copy, 1 linear, 2 general loop, 3 masked, 4 simple), format, mask, mode and write
@@ -418,6 +464,9 @@ namespace
         }
         counts.clear();
     }
+
+    const bool s_linearUnpack = std::getenv("PS2X_VIF_GENERAL_UNPACK") == nullptr; // testing
+    const bool s_simpleUnpack = s_linearUnpack && !s_unpackStats;
 
     constexpr uint8_t kGifFmtImage = 2u;
 
@@ -733,10 +782,10 @@ extern std::atomic<uint64_t> g_vif1CarryCalls;
 
 namespace
 {
+    const bool s_vu1Timer = std::getenv("PS2X_VU1_TIMERS") != nullptr;
     bool vu1TimerOn()
     {
-        static const bool s_on = std::getenv("PS2X_VU1_TIMERS") != nullptr;
-        return s_on;
+        return s_vu1Timer;
     }
 
     void vu1TimerAdd(const std::chrono::steady_clock::time_point &begin)
@@ -860,6 +909,29 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         vif1_regs.num = num;
         if (irq)
             vif1_regs.stat |= (1u << 11); // INT
+
+        if ((opcode & 0x60u) == 0x60u && s_simpleUnpack)
+        {
+            // Nearly every UNPACK the games send, and those are most of the
+            // commands. The others go the long way below.
+            const UnpackKind kind = kUnpackKinds[opcode & 0x1Fu];
+            const uint32_t cl = vif1_regs.cycle & 0xFFu, wl = (vif1_regs.cycle >> 8) & 0xFFu;
+            const uint32_t mode = vif1_regs.mode & 3u;
+            // (Not a bool: kept on the stack in one byte and read back as four, it
+            // held up this thread until every write before it had reached the cache.)
+            const uint32_t maskEnable = opcode & 0x10u;
+            const uint32_t vectors = ((num - 1u) & 0xFFu) + 1u; // 0: 256
+            const uint32_t bytes = (vectors * kind.bytesPerVector + 3u) & ~3u;
+            if (kind.run != nullptr && cl == wl && (mode == 0u || mode == 3u) && (maskEnable == 0u || wl <= 1u) &&
+                bytes <= sizeBytes - pos && m_vu1Data) [[likely]]
+            {
+                const uint32_t base = (imm & 0x8000u) != 0u ? vif1_regs.tops : 0u;
+                kind.run(m_vu1Data, (imm + base) & 0x3FFu, data + pos, vectors, imm & 0x4000u, maskEnable,
+                         vif1_regs.mask, vif1_regs.row, vif1_regs.col);
+                pos += bytes;
+                continue;
+            }
+        }
 
         if (opcode == VIF_NOP)
         {
@@ -1056,7 +1128,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 return;
             }
 
-            const bool directHl = (opcode == VIF_DIRECTHL);
+            const uint32_t directHl = opcode - VIF_DIRECT; // not a bool: see maskEnable above
             const uint8_t *payload = data + pos;
             uint32_t payloadQw = qwCount;
 
@@ -1076,13 +1148,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             if (payloadQw > 0)
             {
-                submitGifPacket(GifPathId::Path2, payload, payloadQw * 16, true, directHl);
+                submitGifPacket(GifPathId::Path2, payload, payloadQw * 16, true, directHl != 0u);
 
                 const uint32_t pendingImageQw = pendingGifImageQwc(payload, payloadQw * 16u);
                 if (pendingImageQw != 0u)
                 {
                     m_vif1PendingPath2ImageQwc = pendingImageQw;
-                    m_vif1PendingPath2DirectHl = directHl;
+                    m_vif1PendingPath2DirectHl = directHl != 0u;
                 }
             }
 
@@ -1175,7 +1247,6 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     pos += totalBytes;
                     continue;
                 }
-                static const bool s_linearUnpack = std::getenv("PS2X_VIF_GENERAL_UNPACK") == nullptr; // testing
                 if (cl == wl && (writeMode == 0u || writeMode == 3u) && (!maskEnable || wl == 1u) && s_linearUnpack)
                 {
                     if (const UnpackSimpleFn unpack = kUnpackSimple[vn | (vl << 2)])
