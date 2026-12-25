@@ -25,13 +25,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <set>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -43,18 +47,25 @@ namespace
     // file" then "cannot decode PNG") and the prompt art was dropped for that
     // refresh. A rename is atomic on both platforms, and the .tmp name does not
     // parse as a replacement key.
-    void exportAtomically(Image &image, const fs::path &path)
+    bool exportAtomically(Image &image, const fs::path &path)
     {
         // ExportImage picks the encoder from the extension, so the temporary
         // name must end in .png; the leading dot keeps it from parsing as a
         // replacement key while it exists (parseFileName rejects it).
         const fs::path temp = path.parent_path() / (".tmp-" + path.filename().string());
         if (!ExportImage(image, temp.string().c_str()))
-            return;
+            return false;
         std::error_code ec;
-        fs::rename(temp, path, ec);
-        if (ec)
-            fs::remove(temp, ec); // a stray .tmp is harmless; a lost write is not
+        for (int attempt = 0; attempt < 10; ++attempt)
+        {
+            fs::rename(temp, path, ec);
+            if (!ec)
+                return true;
+            // Windows does not replace a file while the renderer reads it.
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        fs::remove(temp, ec);
+        return false;
     }
 
     using namespace ps2controls;
@@ -641,11 +652,7 @@ bool ps2PromptArtRefreshIfNeeded()
     std::error_code ec;
     const fs::path outDir = fs::path(ps2PromptArtDirectory()) / set;
     fs::create_directories(outDir, ec);
-    // The folder is authoritative: remove stale files so dropped mappings
-    // fall back to the shipped art instead of an outdated override.
-    for (const fs::directory_entry &entry : fs::directory_iterator(outDir, ec))
-        if (entry.is_regular_file(ec) && entry.path().extension() == ".png")
-            fs::remove(entry.path(), ec);
+    std::set<fs::path> written;
 
     auto glyphFor = [&](int ps2Button, int size, bool cell = false) -> Image
     {
@@ -682,7 +689,8 @@ bool ps2PromptArtRefreshIfNeeded()
         if (img.data == nullptr)
             continue;
         toGsAlpha(img);
-        exportAtomically(img, outDir / t.fileName);
+        if (exportAtomically(img, outDir / t.fileName))
+            written.insert(fs::path(t.fileName));
         UnloadImage(img);
     }
 
@@ -711,9 +719,19 @@ bool ps2PromptArtRefreshIfNeeded()
                       {(float)cell.x, (float)cell.y, (float)cell.w, (float)cell.h}, WHITE);
             UnloadImage(cap);
         }
-        exportAtomically(sheet, outDir / sheetArt.fileName);
+        if (exportAtomically(sheet, outDir / sheetArt.fileName))
+            written.insert(fs::path(sheetArt.fileName));
         UnloadImage(sheet);
     }
+    // The folder is authoritative: remove the others so dropped mappings fall
+    // back to the shipped art instead of an outdated override. Last, so the
+    // renderer never looks for one that is about to be written again.
+    std::vector<fs::path> stale;
+    for (const fs::directory_entry &entry : fs::directory_iterator(outDir, ec))
+        if (entry.is_regular_file(ec) && entry.path().extension() == ".png" && !written.contains(entry.path().filename()))
+            stale.push_back(entry.path());
+    for (const fs::path &path : stale)
+        fs::remove(path, ec);
 
     s_appliedSig = sig;
     s_appliedSet = set;
