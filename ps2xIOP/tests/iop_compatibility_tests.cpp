@@ -287,6 +287,68 @@ namespace
         require(iop.handleRpc(request(0x80000701u, 0x8010u)).handled, "LIBSD RPC not handled");
         require(host.audioCalls == 1u, "DBCMAN option intercepted LIBSD RPC");
     }
+
+    // A worker thread keeps suspending interrupts for ~1200 cycles, starting an
+    // SPU2 transfer that ends inside that time. A second, more urgent thread
+    // ticks every 7 us, and RPC calls arrive at arbitrary moments. The transfer
+    // interrupt, the ticking thread and the RPC handler each count a violation
+    // when they find the worker inside its section (flag at +0x10).
+    void suspendedInterruptsAreRespected()
+    {
+        constexpr uint32_t sid = 0x12345678u;
+        Irx image(0x10000u, 0x600u);
+        image.words(0u, { // RegisterIntrHandler(40, 1, 0x10200, 0), EnableIntr(40), two threads, RPC server
+            0x27BDFFE0u, 0xAFBF001Cu, 0x24040028u, 0x24050001u, 0x3C060001u, 0x34C60200u, 0x0C00409Du, 0x00003821u,
+            0x0C00409Fu, 0x24040028u, 0x3C040001u, 0x0C0040ADu, 0x34840440u, 0x00402021u, 0x0C0040AFu, 0x00002821u,
+            0x3C040001u, 0x0C0040ADu, 0x34840460u, 0x00402021u, 0x0C0040AFu, 0x00002821u, 0x3C040001u, 0x34840480u,
+            0x3C051234u, 0x34A55678u, 0x3C060001u, 0x34C60240u, 0x3C070001u, 0x34E704C0u, 0xAFA00010u, 0xAFA00014u,
+            0x0C0040BDu, 0xAFA00018u, 0x8FBF001Cu, 0x00001021u, 0x03E00008u, 0x27BD0020u,
+        });
+        image.words(0x100u, { // worker: suspend, inside = 1, start DMA, wait, inside = 0, resume, DelayThread(5)
+            0x3C100001u, 0x36100400u, 0x0C0040A1u, 0x26040014u, 0x24080001u, 0xAE080010u, 0x3C091F80u, 0x35291500u,
+            0xAD300000u, 0x3C0A0001u, 0x354A0010u, 0xAD2A0004u, 0x3C0A0100u, 0x354A0201u, 0xAD2A0008u, 0x240B0258u,
+            0x256BFFFFu, 0x1560FFFEu, 0x00000000u, 0xAE000010u, 0x8E080004u, 0x00000000u, 0x25080001u, 0xAE080004u,
+            0x8E040014u, 0x0C0040A3u, 0x00000000u, 0x0C0040B1u, 0x24040005u, 0x1000FFE4u, 0x00000000u,
+        });
+        image.words(0x180u, { // ticker: DelayThread(7), ++ticks, violations += inside
+            0x3C100001u, 0x36100400u, 0x0C0040B1u, 0x24040007u, 0x8E08000Cu, 0x00000000u, 0x25080001u, 0xAE08000Cu,
+            0x8E090010u, 0x8E080000u, 0x00000000u, 0x01094021u, 0x1000FFF5u, 0xAE080000u,
+        });
+        image.words(0x200u, { // interrupt handler: ++interrupts, violations += inside
+            0x3C0A0001u, 0x354A0400u, 0x8D480008u, 0x00000000u, 0x25080001u, 0xAD480008u, 0x8D490010u, 0x8D480000u,
+            0x00000000u, 0x01094021u, 0xAD480000u, 0x03E00008u, 0x24020001u,
+        });
+        image.words(0x240u, { // RPC handler: violations += inside, returns the counters
+            0x3C020001u, 0x34420400u, 0x8C490010u, 0x8C480000u, 0x00000000u, 0x01094021u, 0x03E00008u, 0xAC480000u,
+        });
+        image.words(0x260u, {0x41E00000u, 0u, 0x0101u, 0x72746E69u, 0x006E616Du, // intrman 4, 6, 17, 18
+                             0x03E00008u, 0x24000004u, 0x03E00008u, 0x24000006u,
+                             0x03E00008u, 0x24000011u, 0x03E00008u, 0x24000012u, 0u, 0u});
+        image.words(0x2A0u, {0x41E00000u, 0u, 0x0101u, 0x61626874u, 0x00006573u, // thbase 4, 6, 33
+                             0x03E00008u, 0x24000004u, 0x03E00008u, 0x24000006u,
+                             0x03E00008u, 0x24000021u, 0u, 0u});
+        image.words(0x2E0u, {0x41E00000u, 0u, 0x0101u, 0x63666973u, 0x0000646Du, // sifcmd 17
+                             0x03E00008u, 0x24000011u, 0u, 0u});
+        image.words(0x440u, {0x02000000u, 0u, 0x00010100u, 0x800u, 0x30u});
+        image.words(0x460u, {0x02000000u, 0u, 0x00010180u, 0x800u, 0x20u});
+
+        Host host;
+        IopSubsystem iop(host);
+        image.install(host);
+        require(iop.loadModuleBuffer(0x1000u).moduleId > 0, "module did not load");
+        for (uint32_t i = 0u; i < 4000u; ++i)
+        {
+            iop.runEeCycles(8u * (37u + i % 211u));
+            require(iop.handleRpc(request(sid, 1u)).handled, "RPC not handled");
+        }
+        const uint32_t violations = host.word(0x800u);
+        const uint32_t rounds = host.word(0x804u);
+        const uint32_t interrupts = host.word(0x808u);
+        const uint32_t ticks = host.word(0x80Cu);
+        require(rounds > 100u && ticks > 100u, "threads did not run");
+        require(interrupts + 1u >= rounds && interrupts <= rounds + 1u, "a transfer interrupt was lost or doubled");
+        require(violations == 0u, "other code ran while interrupts were suspended");
+    }
 }
 
 int main()
@@ -310,6 +372,7 @@ int main()
         {"HLE repeated loads and alias lifetime", moduleLifetime},
         {"Loader outcomes are bounded and resettable", loaderDiagnostics},
         {"LIBSD audio dispatch is unchanged", libsdUnchanged},
+        {"Suspended interrupts keep handlers, threads and RPC out", suspendedInterruptsAreRespected},
     };
     return run(tests);
 }

@@ -2,6 +2,7 @@
 
 #include "../core/iop_cpu.h"
 #include "../core/iop_memory.h"
+#include "iop_sysclib.h"
 #include "ps2x/iop/iop_host.h"
 
 #include <string>
@@ -76,9 +77,15 @@ namespace ps2x::iop::detail
             return true;
         case 14: // Kprintf
         {
-            const std::string format = m_memory.readString(a0, 512u);
-            m_host.log(LogLevel::Info, std::string("[IOP Kprintf] ") + format);
-            setV0(static_cast<uint32_t>(format.size()));
+            // Varargs in a1-a3, then the stack (O32).
+            uint32_t index = 0u;
+            const std::string text = IopSysclib(m_memory).formatGuestString(
+                m_memory.readString(a0, 512u), [&]() -> uint32_t
+                {
+                    const uint32_t i = ++index;
+                    return i <= 3u ? cpu.gpr[4u + i] : m_memory.read32(cpu.gpr[29] + i * 4u); });
+            m_host.log(LogLevel::Info, std::string("[IOP Kprintf] ") + text);
+            setV0(static_cast<uint32_t>(text.size()));
             return true;
         }
         case 15:
