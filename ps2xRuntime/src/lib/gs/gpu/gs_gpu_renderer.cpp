@@ -8753,42 +8753,19 @@ namespace gsgpu
         // The pair below is grow-only: it used to be recreated on any
         // display-size change, which churned two full-size textures through the
         // logos/FMV/intro and hitched there.
-        // On by default on Linux, where it was built and verified. On Windows
-        // the two contexts share through WGL instead of GLX, and the host
-        // drawing a texture owned by the renderer's context comes out corrupt
-        // there, so Windows takes the readback path unless asked otherwise with
-        // PS2X_GS_PRESENT_SHARE=1. PS2X_GS_PRESENT_SHARE=0 forces the readback
-        // path everywhere (see the note in gl_context.cpp).
-        // Which present path pays depends on the internal scale. The readback
-        // path is cheap at native - it is capped to the window, GPU-downscaled
-        // and hands the latch over rather than copying - but its cost is
-        // proportional to pixels, so at 2x or more it dwarfs everything. The
-        // shared path avoids the copy entirely but serialises the two GL
-        // contexts, which costs more than the readback when there is little to
-        // copy. Measured: at native the shared path was markedly worse (late
-        // frames 108-250/600 readback vs 216-293/600 shared, underrun up to
-        // 126k vs 163k per 10 s). So: shared only when it pays.
+        // Automatic: at every internal scale, on Linux and Windows. The readback
+        // copies through main memory and makes the renderer wait for the GPU: an
+        // RX 580 on Windows drew 51 pictures a second at 1x that way, and 58.6
+        // shared (2026-12-25, LCS Portland); on the NVIDIA laptop at 3x the copy
+        // was ~30% of the render thread (test 11).
         // PS2X_GS_PRESENT_SHARE overrides: 1 forces shared, 0 forces readback.
         const int s_sharePresent = presentShareSetting();
-        // Only when asked for. The shared path avoids a readback per frame, but
-        // drawing the renderer's display texture from the host's context makes
-        // the interpolated picture shimmer - the synthesized frames and the
-        // composed ones end up rendered differently - and the readback path does
-        // not. Correctness first: PS2X_GS_PRESENT_SHARE=1 opts in (and =0 is now
-        // the same as unset). The renderer still shares the window's context
-        // either way, which is what the synthesized frame needs.
-        // Automatic (unset): shared when it cannot shimmer - frame interpolation
-        // off - and there is enough to copy for the readback to cost more than the
-        // serialised contexts, internal scale 2 or more. On the NVIDIA laptop at 3x
-        // the readback's copy out of GPU-written memory was ~30% of the render
-        // thread (test 11), once the shared context worked there.
         // Host-side interpolation (the default since 2026-11-22) draws every
-        // frame from these shared textures, so with interpolation on they are
-        // required at any scale; only the old renderer-side synthesis
-        // (PS2X_INTERP_OLD=1) still wants the readback.
+        // frame from these shared textures. The old renderer-side synthesis
+        // (PS2X_INTERP_OLD=1) shimmers with them and still wants the readback.
         const bool s_oldInterp = std::getenv("PS2X_INTERP_OLD") != nullptr || geomInterp();
         const bool interpOn = g_gsFrameInterp.load(std::memory_order_relaxed);
-        const bool autoShare = s_sharePresent < 0 && (interpOn ? !s_oldInterp : m_scale >= 2u);
+        const bool autoShare = s_sharePresent < 0 && !(interpOn && s_oldInterp);
         const bool sharePresent = m_context.sharedWithHost() && (s_sharePresent == 1 || autoShare);
         {
             // Say which path is in use when it changes: it depends on the scale and
