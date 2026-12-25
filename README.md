@@ -7,7 +7,7 @@ recompiler configuration (addresses), and scripts. The game is generated on your
 machine, from your own disc. That is deliberate: the point is that nothing of
 Rockstar's is distributed here.
 
-Download the laucnher from https://github.com/theurbanninja1993-sketch/thestoriescollection-launcher it is the easiest way to build the games.
+Download the launcher from https://github.com/theurbanninja1993-sketch/thestoriescollection-launcher it is the easiest way to build the games.
 
 ## Built with AI
 
