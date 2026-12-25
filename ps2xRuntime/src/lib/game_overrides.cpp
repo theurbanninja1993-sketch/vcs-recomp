@@ -9930,6 +9930,55 @@ namespace
         const uint32_t previous = g_lcsRadioStation.exchange(station, std::memory_order_relaxed);
         if (station != previous && s_trace)
             std::cerr << "[radio] station=" << station << std::endl;
+        {
+            // The game's music manager (0x408870). A change of track: +0x352 is
+            // 1 until the stream plays, +0x355 once it was asked for, +0x353 the
+            // wanted track, +0x34E the playing one (0x43: none); +0x6 the fade.
+            constexpr uint32_t kMusic = 0x00408870u, kStreamVolumes = 0x003DF584u;
+            const uint8_t *music = rdram + kMusic;
+            const auto report = [&](const char *what, uint32_t frames)
+            {
+                char line[256];
+                std::snprintf(line, sizeof(line),
+                              "[radio] %s %u: next %02x playing %02x changing %u want %02x asked %u car %u script %u "
+                              "announce %02x/%u/%u fade %u %u %u step %u volumes %u %u %u %u",
+                              what, frames, music[0x34D], music[0x34E], music[0x352], music[0x353], music[0x355],
+                              music[0x356], music[0x344], music[0x8], music[0x9], music[0xB], music[0x5], music[0x6],
+                              music[0x7], rdram[0x003D0790u], rdram[kStreamVolumes], rdram[kStreamVolumes + 1u],
+                              rdram[kStreamVolumes + 2u], rdram[kStreamVolumes + 3u]);
+                std::cerr << line << std::endl;
+            };
+            // Always on, for a fault the owner saw twice and no test shows: a
+            // station is tuned in the car, and nothing plays for 5 seconds.
+            static uint32_t s_silent = 0, s_reports = 0;
+            // (Police cars and the like have a track of their own, 10 or more.)
+            const bool silent = music[0x356] != 0u && music[0x34D] < kLcsSilentSlot && music[0x9] == 0u &&
+                                (music[0x352] != 0u || music[0x34E] != music[0x34D] || music[0x6] == 0u);
+            if (silent)
+            {
+                if (++s_silent == 300u && s_reports < 20u)
+                {
+                    ++s_reports;
+                    report("silent, frames", s_silent);
+                }
+            }
+            else
+            {
+                if (s_silent >= 300u)
+                    report("no longer silent, frames", s_silent);
+                s_silent = 0;
+            }
+            if (s_trace)
+            {
+                static uint32_t s_frames = 0;
+                static std::array<uint8_t, 8> s_seen{};
+                const std::array<uint8_t, 8> now = {music[0x34D], music[0x34E], music[0x352], music[0x353],
+                                                    music[0x355], music[0x356], music[0x9],   music[0x6] != 0u};
+                ++s_frames;
+                if (std::exchange(s_seen, now) != now)
+                    report("frame", s_frames);
+            }
+        }
         // Radio Off: re-tune the car to the silent slot once per switch-off
         // (and again in a different car). From then on the state, not a
         // station *change*, decides: leaving the silent slot is a retune by

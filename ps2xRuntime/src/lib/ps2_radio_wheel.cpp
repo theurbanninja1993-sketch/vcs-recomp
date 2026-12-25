@@ -680,19 +680,29 @@ bool ps2RadioWheelFilterL1(bool l1Down, bool driving, float stickX, float stickY
     const double now = GetTime();
     // PS2X_RADIO_WHEEL_TEST=<entry>[,<entry>...] (scripted tests, which
     // cannot hold a button through the host input): 3 s into a drive, then
-    // every 6 s, choose the next entry (station index; "custom" / "off") as
-    // if from the wheel.
+    // every 6 s (PS2X_RADIO_WHEEL_TEST_SECONDS), choose the next entry
+    // (station index; "custom" / "off") as if from the wheel, which is open for
+    // the last PS2X_RADIO_WHEEL_TEST_OPEN seconds before (default 0).
     {
         static const char *s_test = std::getenv("PS2X_RADIO_WHEEL_TEST");
+        static const auto seconds = [](const char *name, double otherwise)
+        {
+            const char *env = std::getenv(name);
+            return env != nullptr ? std::atof(env) : otherwise;
+        };
+        static const double s_every = seconds("PS2X_RADIO_WHEEL_TEST_SECONDS", 6.0);
+        static const double s_open = seconds("PS2X_RADIO_WHEEL_TEST_OPEN", 0.0);
         static double s_next = 0.0;
         static size_t s_at = 0;
         if (s_test != nullptr && s_test[s_at] != '\0')
         {
+            if (s_open > 0.0 && s_next != 0.0 && now > s_next - s_open)
+                g_open.store(true, std::memory_order_relaxed);
             if (s_next == 0.0)
                 s_next = now + 3.0;
             else if (now > s_next)
             {
-                s_next = now + 6.0;
+                s_next = now + s_every;
                 std::string t = s_test + s_at;
                 const size_t comma = t.find(',');
                 s_at += comma == std::string::npos ? t.size() : comma + 1;
