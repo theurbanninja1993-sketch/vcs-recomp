@@ -34,6 +34,12 @@ namespace
     // when it differs - never on a thread that keeps the VU's rounding
     // (ps2VuUseVuRoundingOnThisThread). The x87 is only used by the exact
     // FMAC path (long double), which sets its own rounding (VuX87TowardZero).
+    // Denormals are off, too (the game thread, and VU0 with it, has that anyway):
+    // the VU has none. The checked paths flush them by hand all the same; the fast
+    // loops of compiled programs rely on it. One result depends on it: a product
+    // too small for a float adds nothing in a MADD, as on the VU, where rounding
+    // toward zero could otherwise take the last bit off ACC.
+    constexpr unsigned int kVuCsr = 0xE040u; // MXCSR: RC = toward zero, FTZ, DAZ
     struct VuRoundingScope
     {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
@@ -41,16 +47,15 @@ namespace
         VuRoundingScope()
         {
             savedCsr = _mm_getcsr();
-            const unsigned int vuCsr = savedCsr | 0x6000u; // MXCSR.RC = 11
+            const unsigned int vuCsr = savedCsr | kVuCsr;
             if (vuCsr != savedCsr)
                 _mm_setcsr(vuCsr);
         }
         ~VuRoundingScope()
         {
-            // Only the rounding field goes back, as fesetround did: the run's
-            // sticky exception flags stay set.
+            // Only these fields go back: the run's sticky exception flags stay set.
             const unsigned int csr = _mm_getcsr();
-            const unsigned int restoredCsr = (csr & ~0x6000u) | (savedCsr & 0x6000u);
+            const unsigned int restoredCsr = (csr & ~kVuCsr) | (savedCsr & kVuCsr);
             if (restoredCsr != csr)
                 _mm_setcsr(restoredCsr);
         }
@@ -2027,7 +2032,7 @@ bool g_ps2VuRunTiming = std::getenv("PS2X_PERF_LOG") != nullptr;
 void ps2VuUseVuRoundingOnThisThread()
 {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
-    _mm_setcsr(_mm_getcsr() | 0x6000u);
+    _mm_setcsr(_mm_getcsr() | kVuCsr);
 #else
     std::fesetround(FE_TOWARDZERO);
 #endif

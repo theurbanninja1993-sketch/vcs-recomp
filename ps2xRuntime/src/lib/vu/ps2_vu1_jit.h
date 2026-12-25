@@ -10,7 +10,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <emmintrin.h>
+#include <smmintrin.h>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -42,6 +43,25 @@
 // targets, fall-throughs), `delay` as branch / E-bit delay slots.
 void ps2Vu1ProgramPairs(const uint8_t *code, uint32_t codeSize, uint32_t startPC, std::vector<uint32_t> &normal,
                         std::vector<uint32_t> &delay, const uint32_t *roots = nullptr, uint32_t rootCount = 0);
+
+// What a fast loop or block (vu1_recomp) returns when it leaves the work to the
+// exact code. With PS2X_VU1_FAST_STATS defined, how often and at which check is
+// printed at exit (single-threaded use, tools/vif1_replay.cpp).
+#ifdef PS2X_VU1_FAST_STATS
+struct Vu1FastSite
+{
+    const char *function;
+    int line;
+    unsigned long long count = 0;
+    ~Vu1FastSite() { std::printf("fast %s %d %llu\n", function, line, count); }
+};
+#define PS2X_VU1_FAST_COUNT(kind) ([](const char *function) { static Vu1FastSite site{function, kind}; ++site.count; return 0; }(__func__))
+#define PS2X_VU1_REFUSE PS2X_VU1_FAST_COUNT(__LINE__)
+#define PS2X_VU1_FAST_ENTER (void)PS2X_VU1_FAST_COUNT(0)
+#else
+#define PS2X_VU1_REFUSE 0
+#define PS2X_VU1_FAST_ENTER (void)0
+#endif
 
 struct VU1Jit
 {
@@ -813,6 +833,285 @@ struct VU1Jit
         {
             vu.reportReservedInstruction(true, 0xFFFFFFFDu);
         }
+    }
+
+    // ------------------------------------------------------- fast loops
+    // For the functions vu1_recomp's makeFast writes (see "fast loops" there). They run with
+    // the VU's MXCSR (kVuCsr in ps2_vu1_core.cpp): rounding toward zero, which turns
+    // an overflow into the largest finite number, and denormals off, which makes
+    // tiny operands and results signed zeros. With finite operands that is the
+    // PS2's arithmetic without looking at anything.
+
+    // Inf/NaN bits as a number: +-FLT_MAX. Denormals stay, arithmetic ignores them.
+    __attribute__((always_inline)) static inline __m128 finite4(__m128 v)
+    {
+        __m128i bits = _mm_min_epi32(_mm_castps_si128(v), _mm_set1_epi32(0x7F7FFFFF)); // positive ones
+        bits = _mm_min_epu32(bits, _mm_set1_epi32(static_cast<int32_t>(0xFF7FFFFFu)));  // negative ones
+        return _mm_castsi128_ps(bits);
+    }
+    // ACC + product, ACC - product. The checked paths (fmac4) look at a sum that comes
+    // out near the ends of the float range, or as zero, again: whether the sum of
+    // the real product is zero, too small or too large for a float, and which sign
+    // it has. That matters for a product that is itself too large (here it is the
+    // largest float) when ACC is as large and has the other sign, so it is done here
+    // too, if the product may be that large (`Check`). Not done: a zero that should
+    // have the other sign because the product's last bits were cut off.
+    // PS2X_VU1_FAST_EXACT does all of it, to compare with the checked paths.
+    template <bool Subtract>
+    __attribute__((noinline, cold)) static __m128 repairedSum(__m128 acc, __m128 product, __m128 a, __m128 b)
+    {
+        alignas(16) float x[4], y[4], z[4], r[4];
+        _mm_store_ps(x, acc);
+        _mm_store_ps(y, a);
+        _mm_store_ps(z, b);
+        _mm_store_ps(r, Subtract ? _mm_sub_ps(acc, product) : _mm_add_ps(acc, product));
+        for (int c = 0; c < 4; ++c)
+        {
+            uint32_t bits;
+            std::memcpy(&bits, &r[c], 4);
+            const uint32_t exponent = (bits >> 23) & 0xFFu;
+            if (exponent - 2u <= 251u || (r[c] == 0.0f && (y[c] == 0.0f || z[c] == 0.0f)))
+                continue;
+            const double wide = static_cast<double>(y[c]) * static_cast<double>(z[c]);
+            const double exact = Subtract ? static_cast<double>(x[c]) - wide : static_cast<double>(x[c]) + wide;
+            const float sign = std::signbit(exact) ? -1.0f : 1.0f;
+            if (std::fabs(exact) > static_cast<double>(std::numeric_limits<float>::max()))
+                r[c] = sign * std::numeric_limits<float>::max();
+            else if (std::fabs(exact) < static_cast<double>(std::numeric_limits<float>::min()))
+                r[c] = sign * 0.0f;
+        }
+        return _mm_load_ps(r);
+    }
+    template <int components, bool Subtract, bool Check>
+    __attribute__((always_inline)) static inline __m128 sumOfProduct(__m128 acc, __m128 product, __m128 a, __m128 b)
+    {
+#ifdef PS2X_VU1_FAST_EXACT
+        return repairedSum<Subtract>(acc, product, a, b);
+#endif
+        if constexpr (Check)
+        {
+            const __m128 size = _mm_and_ps(product, _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF)));
+            if (__builtin_expect((_mm_movemask_ps(_mm_cmpge_ps(size, _mm_set1_ps(std::numeric_limits<float>::max()))) & components) != 0, 0))
+                return repairedSum<Subtract>(acc, product, a, b);
+        }
+        return Subtract ? _mm_sub_ps(acc, product) : _mm_add_ps(acc, product);
+    }
+    template <int c>
+    __attribute__((always_inline)) static inline __m128 splat(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(c, c, c, c)); }
+    template <int c>
+    __attribute__((always_inline)) static inline float component(__m128 v) { return _mm_cvtss_f32(splat<c>(v)); }
+    // Whether N4 would leave these components (bit c: component c) as they are.
+    template <int components>
+    __attribute__((always_inline)) static inline bool isNormal(__m128 v)
+    {
+        return (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_castps_si128(N4(v)), _mm_castps_si128(v)))) & components) == components;
+    }
+    // |v| < 2^60: products of two such numbers fit in a float (kTame in vu1_recomp).
+    template <int components>
+    __attribute__((always_inline)) static inline bool isTame(__m128 v)
+    {
+        const __m128 size = _mm_and_ps(v, _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF)));
+        return (_mm_movemask_ps(_mm_cmplt_ps(size, _mm_set1_ps(0x1p60f))) & components) == components;
+    }
+    // VU memory by quadword number; `mask` is its size - 1, a power of two - 1.
+    __attribute__((always_inline)) static inline uint8_t *at(uint8_t *memory, uint32_t mask, uint32_t quadword)
+    {
+        return memory + ((quadword * 16u) & mask);
+    }
+    __attribute__((always_inline)) static inline __m128 lq(uint8_t *memory, uint32_t mask, uint32_t quadword)
+    {
+        return _mm_loadu_ps(reinterpret_cast<const float *>(at(memory, mask, quadword)));
+    }
+    template <int components>
+    __attribute__((always_inline)) static inline void sq(uint8_t *memory, uint32_t mask, uint32_t quadword, __m128 v)
+    {
+        uint8_t *to = at(memory, mask, quadword);
+        if constexpr (components == 15)
+            _mm_storeu_ps(reinterpret_cast<float *>(to), v);
+        else
+        {
+            const __m128i bits = _mm_castps_si128(v);
+            const auto put = [to](int c, int32_t word) { std::memcpy(to + c * 4, &word, 4); };
+            if constexpr ((components & 1) != 0) put(0, _mm_cvtsi128_si32(bits));
+            if constexpr ((components & 2) != 0) put(1, _mm_extract_epi32(bits, 1));
+            if constexpr ((components & 4) != 0) put(2, _mm_extract_epi32(bits, 2));
+            if constexpr ((components & 8) != 0) put(3, _mm_extract_epi32(bits, 3));
+        }
+    }
+    template <int c>
+    __attribute__((always_inline)) static inline int32_t ilw(uint8_t *memory, uint32_t mask, uint32_t quadword)
+    {
+        int16_t value;
+        std::memcpy(&value, at(memory, mask, quadword) + c * 4, 2);
+        return value;
+    }
+    __attribute__((always_inline)) static inline __m128 mfir(int32_t value)
+    {
+        return _mm_castsi128_ps(_mm_set1_epi32(static_cast<int16_t>(value)));
+    }
+    template <int c>
+    __attribute__((always_inline)) static inline int32_t mtir(__m128 v)
+    {
+        return static_cast<int16_t>(_mm_extract_epi16(_mm_castps_si128(v), c * 2));
+    }
+    // DIV / SQRT / RSQRT of finite operands; `di`: the status bits they set.
+    __attribute__((always_inline)) static inline float fastDiv(float num, float den, uint32_t &di)
+    {
+        di = 0u;
+        if (__builtin_expect(den == 0.0f, 0))
+        {
+            di = num == 0.0f ? 0x10u : 0x20u;
+            return std::signbit(num) != std::signbit(den) ? -std::numeric_limits<float>::max() : std::numeric_limits<float>::max();
+        }
+        return num / den;
+    }
+    __attribute__((always_inline)) static inline float fastSqrt(float value, uint32_t &di)
+    {
+        di = value < 0.0f ? 0x10u : 0u;
+        return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(std::fabs(value))));
+    }
+    __attribute__((always_inline)) static inline float fastRsqrt(float num, float radicand, uint32_t &di)
+    {
+        const float den = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(std::fabs(radicand))));
+        di = radicand < 0.0f ? 0x10u : 0u;
+        if (__builtin_expect(den == 0.0f, 0))
+        {
+            di = num == 0.0f ? 0x10u : 0x20u;
+            return std::signbit(num) ? -std::numeric_limits<float>::max() : std::numeric_limits<float>::max();
+        }
+        return num / den;
+    }
+    __attribute__((always_inline)) static inline uint32_t statusAfterQ(uint32_t status, uint32_t di)
+    {
+        return (status & 0xFCFu) | di | (di << 6);
+    }
+
+    // fmac4 for a result that stays in a register: queues its flags.
+    template <uint8_t dest, typename Spill>
+    __attribute__((always_inline)) static inline __m128 fmacFlags(V &vu, uint64_t cyc, uint32_t instr, __m128 r, uint32_t extraSticky, int exactZero,
+                                                                  Spill spill)
+    {
+        constexpr int dm = destBits(dest);
+        const __m128i shifted = _mm_add_epi32(_mm_and_si128(_mm_castps_si128(r), _mm_set1_epi32(0x7F800000)), _mm_set1_epi32(0x7F000000));
+        if (__builtin_expect((_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(_mm_set1_epi32(-0x02000000), shifted))) & dm) != dm, 0))
+        {
+            alignas(16) float value[4];
+            _mm_store_ps(value, r);
+            fmac4<dest>(vu, cyc, instr, r, value, extraSticky, exactZero, spill);
+            return _mm_load_ps(value);
+        }
+        const int signBits = _mm_movemask_ps(r) & dm;
+        if (auto *entry = allocFlags(vu, cyc))
+        {
+            entry->mac = laneBits(signBits) << 4;
+            entry->status = signBits ? 0x2u : 0u;
+            entry->extraSticky = extraSticky;
+            entry->writesMac = true;
+            entry->writesStatus = true;
+        }
+        else
+        {
+            vu.reportReservedInstruction(true, 0xFFFFFFFFu);
+        }
+        return r;
+    }
+    // clip() for operands in registers.
+    __attribute__((always_inline)) static inline void clip4(V &vu, uint64_t cyc, __m128 xyz, __m128 w)
+    {
+        const __m128i bits = _mm_castps_si128(xyz);
+        const int32_t wBits = _mm_extract_epi32(_mm_castps_si128(w), 3);
+        const __m128i limit = _mm_set1_epi32((wBits & 0x7F800000) != 0 ? wBits & 0x7FFFFFFF : 0x007FFFFF);
+        const uint32_t above = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(bits, limit))));
+        const uint32_t below = static_cast<uint32_t>(
+            _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(_mm_xor_si128(bits, _mm_set1_epi32(INT32_MIN)), limit))));
+        const uint32_t flags = (above & 1u) | (below & 1u) << 1 | (above & 2u) << 1 | (below & 2u) << 2 | (above & 4u) << 2 | (below & 4u) << 3;
+        vu.m_workingClip = ((vu.m_workingClip << 6) | flags) & 0xFFFFFFu;
+        if (auto *entry = allocFlags(vu, cyc))
+        {
+            entry->clip = vu.m_workingClip;
+            entry->writesClip = true;
+        }
+        else
+        {
+            vu.reportReservedInstruction(true, 0xFFFFFFFDu);
+        }
+    }
+
+    template <uint8_t reg, uint8_t lanes>
+    __attribute__((always_inline)) static inline bool vfReadyBy(const V &vu, uint64_t cycle)
+    {
+        return vu.m_vfRegReady[reg] <= cycle || vf<reg, lanes>(vu, 0u) <= cycle;
+    }
+    template <uint8_t reg>
+    __attribute__((always_inline)) static inline bool viReadyBy(const V &vu, uint64_t cycle) { return vu.m_viReady[reg] <= cycle; }
+    // Nothing the interpreter queued is waiting, and VU memory is what lq/sq expect.
+    __attribute__((always_inline)) static inline bool fastReady(const V &vu)
+    {
+        const uint32_t size = vu.m_activeVuDataSize;
+        return (vu.m_vfMask | vu.m_viMask | vu.m_accMask | vu.m_storeMask) == 0u && !vu.m_stopRequested &&
+               vu.m_activeVuData != nullptr && size >= 16u && (size & (size - 1u)) == 0u;
+    }
+    // A Q result on its way: for a loop that uses Q.
+    __attribute__((always_inline)) static inline bool qPending(const V &vu) { return vu.m_fdiv.valid; }
+    __attribute__((always_inline)) static inline uint64_t qReady(const V &vu) { return vu.m_fdiv.readyCycle; }
+    __attribute__((always_inline)) static inline bool qReadyBy(const V &vu, uint64_t cycle) { return !vu.m_fdiv.valid || vu.m_fdiv.readyCycle <= cycle; }
+    __attribute__((always_inline)) static inline float qValue(const V &vu) { return vu.m_fdiv.value; }
+    __attribute__((always_inline)) static inline uint32_t qStatus(const V &vu) { return vu.m_fdiv.statusDi & 0x30u; }
+    __attribute__((always_inline)) static inline void setQPending(V &vu, uint64_t readyCycle, float value, uint32_t di)
+    {
+        vu.m_fdiv.valid = true;
+        vu.m_fdiv.readyCycle = readyCycle;
+        vu.m_fdiv.value = value;
+        vu.m_fdiv.statusDi = di;
+    }
+    __attribute__((always_inline)) static inline void clearQPending(V &vu) { vu.m_fdiv = {}; }
+
+    // What PATH1 still has to read of the packet an XGKICK started: first byte in
+    // the low half, length in the high half (0: nothing). PATH1 is moved up to `cyc`
+    // first. A loop that stores nowhere in it may let PATH1 wait and catch up when
+    // it is done: the same bytes are sent, with the same end cycle.
+    __attribute__((noinline)) static uint64_t kickRegion(V &vu, uint64_t cyc)
+    {
+        vu.m_cycle = cyc;
+        vu.progressXgkick();
+        const auto &kick = vu.m_xgkick;
+        if (!kick.active)
+            return 0u;
+        const uint32_t size = vu.m_activeVuDataSize, mask = size - 1u;
+        const uint64_t everything = static_cast<uint64_t>(size) << 32;
+        uint32_t end = kick.currentTagEnd != 0u ? kick.currentTagEnd : kick.copiedBytes; // as packet offsets
+        bool last = kick.currentTagEnd != 0u && kick.currentTagEop;
+        while (!last)
+        {
+            // The next GIFtag; it lies in the region, so the loop leaves it alone.
+            if (end - kick.copiedBytes >= size)
+                return everything;
+            uint64_t tag;
+            std::memcpy(&tag, vu.m_activeVuData + ((kick.sourceAddress + end) & mask & ~15u), 8);
+            const uint32_t loops = static_cast<uint32_t>(tag & 0x7FFFu), format = static_cast<uint32_t>((tag >> 58) & 3u);
+            const uint32_t registers = ((tag >> 60) & 15u) != 0u ? static_cast<uint32_t>((tag >> 60) & 15u) : 16u;
+            if (format == 3u)
+                return everything;
+            end += 16u + (format == 0u ? loops * registers * 16u : format == 1u ? ((loops * registers + 1u) & ~1u) * 8u : loops * 16u);
+            last = ((tag >> 15) & 1u) != 0u;
+        }
+        const uint32_t length = end - kick.copiedBytes;
+        if (length >= size || (kick.sourceAddress & 15u) != 0u)
+            return everything;
+        return static_cast<uint64_t>(length) << 32 | ((kick.sourceAddress + kick.copiedBytes) & mask);
+    }
+    __attribute__((always_inline)) static inline bool kicking(const V &vu) { return vu.m_xgkick.active; }
+    // After the loop: everything that goes by cycles catches up with `cyc`.
+    __attribute__((always_inline)) static inline void fastLeave(V &vu, uint64_t cyc)
+    {
+        vu.m_cycle = cyc;
+        if (vu.m_efuMask == 0u)
+            vu.m_nextCommitCycle = vu.m_fdiv.valid ? vu.m_fdiv.readyCycle : UINT64_MAX;
+        else
+            vu.m_nextCommitCycle = 0u; // commitSlow finds out
+        commit(vu, cyc);
+        if (vu.m_xgkick.active)
+            vu.progressXgkick();
     }
 };
 

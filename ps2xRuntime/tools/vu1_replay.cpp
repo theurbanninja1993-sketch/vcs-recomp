@@ -38,6 +38,8 @@ const uint32_t g_ps2RecompiledFunctionTableEnd = 0;
 const uint32_t g_ps2RecompiledFunctionTableSlotCount = 0;
 PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[1] = {};
 
+extern std::atomic<uint64_t> g_ps2Vu1ExitEnded; // ps2_vu1_core.cpp
+
 namespace
 {
     // VU1_PROFILE=<file>: SIGPROF samples of the host RIP, written as
@@ -69,6 +71,31 @@ namespace
                std::memcmp(a.acc, b.acc, sizeof(a.acc)) == 0 && std::memcmp(&a.q, &b.q, 4) == 0 &&
                std::memcmp(&a.p, &b.p, 4) == 0 && std::memcmp(&a.i, &b.i, 4) == 0 && a.r == b.r &&
                (flagless || (a.mac == b.mac && a.status == b.status)) && a.clip == b.clip && a.pc == b.pc;
+    }
+    void printDifferences(const VU1State &now, const VU1State &want)
+    {
+        const auto differs = [](const char *what, uint32_t reg, uint32_t c, const void *a, const void *b)
+        {
+            uint32_t have, expected;
+            std::memcpy(&have, a, 4);
+            std::memcpy(&expected, b, 4);
+            if (have != expected)
+                std::printf(" %s%u.%c %08x (want %08x)", what, reg, "xyzw"[c], have, expected);
+        };
+        for (uint32_t reg = 0; reg < 32u; ++reg)
+            for (uint32_t c = 0; c < 4u; ++c)
+                differs("vf", reg, c, &now.vf[reg][c], &want.vf[reg][c]);
+        for (uint32_t c = 0; c < 4u; ++c)
+            differs("acc", 0u, c, &now.acc[c], &want.acc[c]);
+        for (uint32_t reg = 0; reg < 16u; ++reg)
+            differs("vi", reg, 0u, &now.vi[reg], &want.vi[reg]);
+        differs("q", 0u, 0u, &now.q, &want.q);
+        differs("p", 0u, 0u, &now.p, &want.p);
+        differs("i", 0u, 0u, &now.i, &want.i);
+        differs("clip", 0u, 0u, &now.clip, &want.clip);
+        differs("mac", 0u, 0u, &now.mac, &want.mac);
+        differs("status", 0u, 0u, &now.status, &want.status);
+        differs("pc", 0u, 0u, &now.pc, &want.pc);
     }
 }
 
@@ -358,7 +385,151 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    size_t mismatches = 0;
+    // VU1_REPLAY_FUZZ=<seed>: each recorded program, or its code from another entry
+    // point, over memory and registers with random changes: compiled against
+    // interpreted. Reaches the code and the numbers the recordings do not have.
+    if (const char *fuzz = std::getenv("VU1_REPLAY_FUZZ"))
+    {
+        uint64_t random = static_cast<uint64_t>(std::atoll(fuzz)) * 0x9E3779B97F4A7C15ull + 1u;
+        const auto next = [&random]()
+        {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            return static_cast<uint32_t>(random >> 16);
+        };
+        const uint32_t special = std::getenv("VU1_REPLAY_FUZZ_SPECIAL") ? static_cast<uint32_t>(std::atoi(std::getenv("VU1_REPLAY_FUZZ_SPECIAL"))) : 0u; // percent
+        const auto word = [&](uint32_t old) -> uint32_t
+        {
+            static const uint32_t s_special[] = {0u,          0x80000000u, 1u,          0x807FFFFFu, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x7F800000u,
+                                                 0xFF800000u, 0x7FFFFFFFu, 0xFFFFFFFFu, 0x7E123456u, 0xFE654321u, 0x00800000u, 0x81000001u};
+            if (next() % 100u < special)
+                return next() % 4u == 0u ? next() ^ next() << 16 : s_special[next() % std::size(s_special)];
+            switch (next() % 4u)
+            {
+            case 0: return (0x38000000u + next() % 0x10000000u) | (next() & 1u) << 31; // +-3e-5 .. 1.3e5
+            case 1: return next() % 1024u;
+            case 2: return old ^ (next() & 0x80000FFFu);
+            default: return old;
+            }
+        };
+        // VU1_REPLAY_FUZZ_LOG=<file>: a line for every compiled run, to compare builds.
+        FILE *const log = std::getenv("VU1_REPLAY_FUZZ_LOG") ? std::fopen(std::getenv("VU1_REPLAY_FUZZ_LOG"), "w") : nullptr;
+        size_t runs = 0, compared = 0, aborted = 0, bad = 0;
+        std::map<uint32_t, uint32_t> badAt;
+        for (int pass = 0; pass < passes; ++pass)
+            for (size_t index = 0; index < records.size(); ++index)
+            {
+                const Record &r = records[index];
+                if (r.vu0)
+                    continue;
+                uint8_t *const code = memory.getVU1Code(), *const data = memory.getVU1Data();
+                if (std::memcmp(code, r.code.data(), r.codeSize) != 0)
+                {
+                    std::memcpy(code, r.code.data(), r.codeSize);
+                    memory.markVU1CodeModified();
+                }
+                const uint32_t pc = next() % 3u == 0u ? r.startPC : (next() % (r.codeSize / 8u)) * 8u;
+                std::vector<uint8_t> input = r.dataBefore;
+                VU1State state = r.before;
+                const uint32_t changes = next() % 5u == 0u ? 256u : 1u << next() % 6u;
+                const auto change = [&](void *at)
+                {
+                    uint32_t w;
+                    std::memcpy(&w, at, 4);
+                    w = word(w);
+                    std::memcpy(at, &w, 4);
+                };
+                for (uint32_t k = 0; k < changes; ++k)
+                    change(input.data() + next() % (input.size() / 4u) * 4u);
+                for (uint32_t k = next() % 24u; k != 0u; --k)
+                    change(&state.vf[1u + next() % 31u][next() % 4u]);
+                for (uint32_t k = next() % 6u; k != 0u; --k)
+                    state.vi[1u + next() % 15u] = static_cast<int16_t>(next() % 1024u);
+                if (pc != r.startPC) // a return address and stack pointer, so that it gets somewhere
+                    state.vi[14] = 0x300, state.vi[15] = static_cast<int32_t>(next() % (r.codeSize / 8u));
+                struct Result
+                {
+                    VU1State state;
+                    std::vector<uint8_t> data;
+                    uint64_t gif, bytes, cycles;
+                    bool aborted;
+                } results[2];
+                bool compiled = false, ended = true;
+                for (int k = 0; k < 2 && (k == 0 || (compiled && ended)); ++k)
+                {
+                    static const VU1CompiledFn s_interpret = nullptr;
+                    std::memcpy(data, input.data(), input.size());
+                    vu1.reset();
+                    vu1.state() = state;
+                    vu1.clearRanFlagless();
+                    gifHash = 1469598103934665603ull;
+                    gifBytes = 0u;
+                    const uint64_t compiledBefore = g_ps2Vu1CompiledCalls.load(), cyclesBefore = ps2VuRunTotals(1).cycles;
+                    vu1.execute(code, r.codeSize, data, r.dataSize, gs, &memory, pc, r.top, r.itop, 20000, k == 0 ? nullptr : &s_interpret);
+                    results[k] = {vu1.state(), std::vector<uint8_t>(data, data + r.dataSize), gifHash, gifBytes, ps2VuRunTotals(1).cycles - cyclesBefore, vu1.aborted()};
+                    if (k == 0)
+                        compiled = g_ps2Vu1CompiledCalls.load() != compiledBefore;
+                    ended = ended && results[k].cycles < 19000u;
+                }
+                runs += compiled;
+                if (log != nullptr && compiled)
+                {
+                    const Result &q = results[0];
+                    uint64_t hash = 1469598103934665603ull;
+                    const auto add = [&hash](const void *p, size_t size)
+                    {
+                        for (size_t k = 0; k < size; ++k)
+                            hash = (hash ^ static_cast<const uint8_t *>(p)[k]) * 1099511628211ull;
+                    };
+                    add(q.state.vf, sizeof(q.state.vf));
+                    add(q.state.vi, sizeof(q.state.vi));
+                    add(q.state.acc, sizeof(q.state.acc));
+                    add(&q.state.q, 4), add(&q.state.p, 4), add(&q.state.i, 4), add(&q.state.r, 4), add(&q.state.clip, 4);
+                    add(q.data.data(), q.data.size());
+                    std::fprintf(log, "%d %zu pc %x to %x cycles %llu%s packets %016llx rest %016llx\n", pass, index, pc, q.state.pc,
+                                 static_cast<unsigned long long>(q.cycles), q.aborted ? " aborted" : ended ? "" : " cut", static_cast<unsigned long long>(q.gif),
+                                 static_cast<unsigned long long>(hash));
+                }
+                if (!compiled || !ended)
+                    continue;
+                if (results[0].aborted && results[1].aborted)
+                {
+                    ++aborted;
+                    continue;
+                }
+                ++compared;
+                const bool flagless = true; // compiled programs without flag readers leave MAC/status alone
+                if (sameState(results[0].state, results[1].state, flagless) && results[0].data == results[1].data && results[0].gif == results[1].gif &&
+                    results[0].cycles == results[1].cycles)
+                    continue;
+                ++bad;
+                ++badAt[pc];
+                if (bad <= 12u)
+                {
+                    std::printf("differs: record %zu pc=0x%x cycles %llu/%llu:", index, pc, static_cast<unsigned long long>(results[0].cycles),
+                                static_cast<unsigned long long>(results[1].cycles));
+                    printDifferences(results[0].state, results[1].state);
+                    for (size_t q = 0, shown = 0; q + 4u <= input.size() && shown < 4u; q += 4u)
+                        if (std::memcmp(&results[0].data[q], &results[1].data[q], 4) != 0)
+                        {
+                            uint32_t have, want;
+                            std::memcpy(&have, &results[0].data[q], 4);
+                            std::memcpy(&want, &results[1].data[q], 4);
+                            std::printf(" [%zx.%c] %08x (want %08x)", q / 16u, "xyzw"[q / 4u % 4u], have, want), ++shown;
+                        }
+                    std::printf("%s\n", results[0].gif != results[1].gif ? " packets" : "");
+                }
+            }
+        if (log != nullptr)
+            std::fclose(log);
+        std::printf("fuzz: %zu compiled runs, %zu compared, %zu aborted, %zu differ\n", runs, compared, aborted, bad);
+        for (const auto &[pc, count] : badAt)
+            std::printf("   0x%x: %u\n", pc, count);
+        return bad != 0u;
+    }
+
+    size_t mismatches = 0, sliced = 0;
     double seconds = 0.0;
     // Per-program VU1 time, so the cost can be read by *what* is being run rather
     // than as one average over a capture. The average hides the thing that decides
@@ -398,7 +569,25 @@ int main(int argc, char **argv)
             const uint64_t recordCycles0 = ps2VuRunTotals(1).cycles;
             const uint64_t recordMicros0 = ps2VuRunTotals(1).micros;
             const auto t0 = std::chrono::steady_clock::now();
-            vu.execute(code, r.codeSize, data, r.dataSize, gs, &memory, r.startPC, r.top, r.itop, 65536);
+            // VU1_REPLAY_SLICE=<seed>: the compiled program is stopped by its cycle budget
+            // at a random place and the interpreter finishes; the result must not change.
+            static const char *const s_slice = std::getenv("VU1_REPLAY_SLICE");
+            static uint32_t s_random = s_slice ? static_cast<uint32_t>(std::atoi(s_slice)) * 2654435761u | 1u : 0u;
+            uint32_t budget = 65536u;
+            if (s_slice)
+            {
+                s_random ^= s_random << 13;
+                s_random ^= s_random >> 17;
+                s_random ^= s_random << 5;
+                budget = 1u + s_random % 1999u;
+            }
+            const uint64_t endedBefore = g_ps2Vu1ExitEnded.load();
+            vu.execute(code, r.codeSize, data, r.dataSize, gs, &memory, r.startPC, r.top, r.itop, budget);
+            if (s_slice && g_ps2Vu1ExitEnded.load() == endedBefore)
+            {
+                ++sliced;
+                vu.resume(code, r.codeSize, data, r.dataSize, gs, &memory, r.top, r.itop, 65536);
+            }
             seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             if (!r.vu0)
             {
@@ -412,11 +601,18 @@ int main(int argc, char **argv)
                               std::memcmp(data, r.dataAfter.data(), r.dataSize) != 0))
             {
                 if (mismatches < 10)
-                    std::printf("mismatch: record %zu pc=0x%x\n", index, r.startPC);
+                {
+                    std::printf("mismatch: record %zu pc=0x%x:", index, r.startPC);
+                    printDifferences(vu.state(), r.after);
+                    std::printf("%s%s\n", std::memcmp(data, r.dataAfter.data(), r.dataSize) != 0 ? " memory" : "",
+                                vu.ranFlaglessProgram() ? " (keeps no flags)" : "");
+                }
                 ++mismatches;
             }
         }
     }
+    if (sliced != 0u)
+        std::printf("stopped by the budget: %zu\n", sliced);
     std::printf("mismatches=%zu time=%.3fs (%.1f us/record) gifBytes=%llu gifHash=%016llx\n", mismatches, seconds,
                 seconds * 1e6 / static_cast<double>(records.size() * passes), static_cast<unsigned long long>(gifBytes / passes),
                 static_cast<unsigned long long>(gifHash));
@@ -456,7 +652,7 @@ int main(int argc, char **argv)
         for (const auto &entry : byProgram)
             ranked.emplace_back(static_cast<double>(entry.second.micros) / passes, entry.first);
         std::sort(ranked.begin(), ranked.end(), std::greater<>());
-        std::printf("\nper program (VU1 only, top %d of %zu):\n", std::min<size_t>(ranked.size(), 12u), ranked.size());
+        std::printf("\nper program (VU1 only, top %zu of %zu):\n", std::min<size_t>(ranked.size(), 12u), ranked.size());
         std::printf("   %-10s %8s %9s %9s %9s %8s\n", "pc", "share", "calls", "cyc/call", "us/call", "ns/cyc");
         double total = 0.0;
         for (const auto &entry : ranked)

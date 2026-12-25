@@ -178,6 +178,28 @@ public:
         m_versionedBody.clear();
         if (versionLoops())
             findVersionedLoops(delaySet);
+        m_key = key;
+        m_delaySet = delaySet;
+        m_fastText.clear();
+        m_fast.clear();
+        if (fastLoops() && !localRegisters())
+        {
+            for (const auto &[back, head] : m_loopBack)
+            {
+                Fast fast;
+                for (uint32_t pc = head; pc <= back + 8u; pc += 8u)
+                    fast.pcs.push_back(pc);
+                fast.branch = back;
+                fast.loop = true;
+                const char *why = makeFast(fast, nullptr);
+                if (!why)
+                    m_fast[head] = std::move(fast);
+                if (std::getenv("VU1_RECOMP_VERBOSE") != nullptr)
+                    std::fprintf(stderr, "loop %llx 0x%04x-0x%04x: %s\n", static_cast<unsigned long long>(key), head, back + 8u, why ? why : "fast");
+            }
+            if (!m_eagerFlags)
+                findFastBlocks();
+        }
         // Forward dataflow over the program's labels: the timing / normalization
         // state at a label is the pessimistic merge of every static
         // predecessor's exit state (jump entries are unknown), iterated to a
@@ -225,6 +247,17 @@ public:
             }
         }
 
+        // The fast blocks, with what the dataflow knows where they start.
+        for (auto it = m_fast.begin(); it != m_fast.end();)
+        {
+            const auto state = labelState.find(it->first);
+            const Rel known = state != labelState.end() ? state->second : Rel::unknown();
+            const char *why = it->second.loop ? nullptr : makeFast(it->second, &known);
+            if (why && std::getenv("VU1_RECOMP_VERBOSE") != nullptr)
+                std::fprintf(stderr, "block %llx 0x%04x: %s\n", static_cast<unsigned long long>(key), it->first, why);
+            it = why ? m_fast.erase(it) : std::next(it);
+        }
+
         bool dispatch = false;
         // Straight-line blocks, split at the entry points a jump can reach (and the
         // program start). Nothing else can enter a block part-way, so the block is a
@@ -247,6 +280,7 @@ public:
                 if (i == index)
                     clearPending(); // block start (a jump entry); the previous block flushed
                 o << "L_" << pc << ":\n    {\n";
+                o << fastCall(pc, false);
                 dispatch |= emitInstance(o, pc, history, nullptr);
                 o << "    }\n";
                 if (const auto loop = m_loopBack.find(pc); loop != m_loopBack.end())
@@ -462,6 +496,9 @@ public:
         if (close != std::string::npos)
             out.insert(close, std::string("L_spill:\n    ") + kSpill + "\n    return exitCode;\n");
     }
+
+    // Functions the program calls (its fast loops); they go before it.
+    const std::string &helpers() const { return m_fastText; }
 
 private:
     // Suppressed while emitting a straight-line block: the budget is checked once,
@@ -1016,6 +1053,8 @@ private:
             if (pc == head)
                 clearPending(); // entered by back edges only, which flush
             o << "Lv_" << pc << ":\n    {\n";
+            if (pc == head)
+                o << fastCall(head, true);
             (void)emitInstance(o, pc, history, nullptr);
             o << "    }\n";
         }
@@ -1102,6 +1141,1400 @@ private:
             return {};
         return "if (!J::vfQueueIdle(vu)) return J::leaveAt(vu, cyc, " + std::to_string(head) + "u); " + entry;
     }
+
+    // ------------------------------------------------ fast loops
+    // Nearly all the time of these programs goes into loops of 5 to 20 pairs, one
+    // vertex a pass, and there most of a pair's cost is not its arithmetic: it is
+    // the question whether it stalls, the cycle's bookkeeping, results going through
+    // VU1State, and a look at every operand and result for numbers the PS2 has not.
+    // For a loop that has a steady copy (above) and only simple instructions, a
+    // function vu1f_<program>_<head> does the passes instead:
+    //  - The schedule is worked out here (fastSchedule): which pair starts in which
+    //    cycle of a pass, which of them see the new Q, what is in flight at its end.
+    //    It must be the same for every pass after the first. The function starts only
+    //    if the state it finds leads to that schedule.
+    //  - Registers are local variables, one per value, so the compiler can keep them
+    //    in registers and overlap the passes.
+    //  - The VU's MXCSR does the PS2's arithmetic on finite operands (ps2_vu1_jit.h,
+    //    "fast loops"). Whether an operand is a PS2 number is known for results; for
+    //    values a pass takes over from before the loop it is checked at entry, what
+    //    comes from memory is clamped where it is used.
+    //  - PATH1, sending an earlier XGKICK's packet meanwhile, waits: the loop checks
+    //    in each pass that it stores nowhere in what is still to be sent.
+    // The function returns 0 if it did nothing, 1 when the loop is done, and 2 at the
+    // loop head if the next pass is not for it (budget, a store into the packet);
+    // VU1State and the ready times are then what the exact code would have left.
+    // The straight code between the loops is made of the same instructions, just run
+    // once a visit. Runs of kFastBlock or more pairs of it (up to a branch, a pair
+    // that is not simple, or a loop) become functions of the same kind (fast blocks):
+    // no second schedule, and what is known about the registers on entry comes from
+    // the program's dataflow. They return 1 at the pair after the run, 2 at its
+    // branch's target.
+    // Off with VU1_RECOMP_NO_FAST_LOOPS=1, VU1_RECOMP_NO_FAST_BLOCKS=1.
+    struct FastTimes // cycles until ready, from the start of a pass; 0: ready
+    {
+        uint32_t vf[32][4] = {};
+        uint32_t vi[16] = {};
+        uint32_t q = 0;
+        bool operator==(const FastTimes &other) const { return std::memcmp(this, &other, sizeof(FastTimes)) == 0; }
+    };
+    struct FastSchedule
+    {
+        std::vector<uint32_t> start;  // per pair: its cycle in the pass
+        std::vector<bool> qArrives;   // per pair (and one for the end): Q's new value is there from here on
+        uint32_t cycles = 0;
+        FastTimes end;
+    };
+    // What is known about a component's size: |value| < 2^limit, given that the
+    // pass-begin components in `heads` (register * 4 + component) are below 2^kTame.
+    struct FastRange
+    {
+        int limit = kUnlimited;
+        std::set<int> heads;
+    };
+    static constexpr int kTame = 60, kUnlimited = 129;
+    static FastRange fastRange(const FastRange &a, const FastRange &b, int limit)
+    {
+        if (limit >= kUnlimited)
+            return {};
+        FastRange r{limit, a.heads};
+        r.heads.insert(b.heads.begin(), b.heads.end());
+        return r;
+    }
+    struct FastValue
+    {
+        std::string name; // C++ variable
+        // Per component: a PS2 number, or (head >= 0) what register `head` (32: ACC)
+        // had in component `lane` when the pass began.
+        bool normal[4] = {};
+        int head[4] = {-1, -1, -1, -1};
+        int lane[4] = {};
+        int invariant = -1; // the whole value of a register the loop never writes
+        FastRange range[4];
+    };
+    struct FastVi
+    {
+        std::string name;
+        int base = -1; // what this register held when the pass began, plus offset
+        int32_t offset = 0;
+    };
+    struct FastBody
+    {
+        std::ostringstream o;
+        std::map<std::string, std::string> known; // expression -> variable, within a pass
+        uint32_t names = 0;
+        FastValue vf[32], acc;
+        FastVi vi[16];
+        std::string q = "q", qNext = "qNext", di = "di", status = "status", i = "iReg";
+        std::set<int> normalised;                 // invariant registers used as numbers
+        std::set<std::pair<int, int>> splats;     // and their single components
+        bool needNormal[33][4] = {};              // head components used as numbers unchecked
+        bool headTame[33][4] = {};                // head components assumed to be below 2^kTame,
+        bool needTame[33][4] = {};                // and those where that was used
+        int iLimit = kUnlimited;
+        bool flagged = false;                     // the flag queue is used (then S.status is kept up to date,
+        std::vector<uint32_t> beforeEnd;          // `end` is the cycle the pass ends): per pair, cycles to the end
+        std::map<int, std::pair<int32_t, int32_t>> stores; // VI base -> lowest, highest quadword offset
+        bool storesAnywhere = false;
+        std::string taken, backup;
+        uint32_t backupReg = 0;
+    };
+    std::string m_fastText;                    // the functions
+    struct Fast
+    {
+        std::vector<uint32_t> pcs; // with the closing branch's delay slot
+        uint32_t branch = ~0u;     // the closing branch, if there is one
+        bool loop = false;
+    };
+    std::map<uint32_t, Fast> m_fast; // by first pair
+    std::set<uint32_t> m_delaySet;
+    // A state a fast function accepts at its start, and the schedule it leads to.
+    struct FastEntry
+    {
+        FastTimes begin;
+        FastSchedule schedule;
+        std::string test;
+    };
+    uint64_t m_key = 0;
+
+    static bool fastLoops()
+    {
+        static const bool s_on = std::getenv("VU1_RECOMP_NO_FAST_LOOPS") == nullptr;
+        return s_on;
+    }
+    static size_t fastBlock() // pairs from which a run is worth the entry and exit
+    {
+        static const size_t s_pairs = std::getenv("VU1_RECOMP_NO_FAST_BLOCKS") != nullptr ? ~size_t(0)
+                                      : std::getenv("VU1_RECOMP_FAST_BLOCK") != nullptr ? std::strtoul(std::getenv("VU1_RECOMP_FAST_BLOCK"), nullptr, 10)
+                                                                                       : 6u;
+        return s_pairs;
+    }
+    static int componentBits(uint32_t dest) { return VU1Jit::destBits(static_cast<uint8_t>(dest)); }
+    static uint32_t lowerFunct2(const Decoded &d)
+    {
+        if (d.iBit || ((d.lower >> 25) & 0x7Fu) != 0x40u || (d.lower & 0x3Cu) != 0x3Cu)
+            return ~0u;
+        return (d.lower & 3u) | ((d.lower >> 4) & 0x7Cu);
+    }
+    static bool startsQ(const Decoded &d)
+    {
+        const uint32_t f = lowerFunct2(d);
+        return f == 0x38u || f == 0x39u || f == 0x3Au;
+    }
+    static bool usesQ(const Decoded &d)
+    {
+        return upperOp(d.upper).other == "q" || startsQ(d) || d.lowerUsage.waitQ ||
+               d.lowerUsage.pipeline == VU1Interpreter::PipelineFdiv;
+    }
+    // Whether a pair queues MAC/status flags, uses the flag queue at all.
+    bool queuesFlags(uint32_t pc, uint32_t upper) const
+    {
+        return !m_flagless && upperWritesFlags(upper) && (m_needFlags.empty() ? !m_skipsFlags : m_needFlags.count(pc) != 0u);
+    }
+    bool usesFlagQueue(uint32_t pc) const
+    {
+        const Decoded d = decode(pc);
+        const uint32_t op = opHi(d);
+        return queuesFlags(pc, d.upper) || upperOp(d.upper).kind == Clip || (op >= 0x10u && op <= 0x1Cu);
+    }
+    // Why a pair cannot be in a fast loop (nullptr: it can).
+    const char *fastObstacle(uint32_t pc, bool closing) const
+    {
+        const Decoded d = decode(pc);
+        if (d.eBit || d.dBit || d.tBit)
+            return "end bit";
+        if (upperOp(d.upper).kind == Fallback)
+            return "upper instruction";
+        if (d.iBit || d.lower == 0u || d.lower == 0x8000033Cu)
+            return closing ? "no branch" : nullptr;
+        const uint32_t op = (d.lower >> 25) & 0x7Fu;
+        if (closing)
+            return op == 0x20u || op == 0x28u || op == 0x29u || (op >= 0x2Cu && op <= 0x2Fu) ? nullptr : "branch";
+        switch (op)
+        {
+        case 0x00u: case 0x01u: case 0x04u: case 0x05u: case 0x08u: case 0x09u:
+        case 0x10u: case 0x12u: case 0x13u: case 0x18u: case 0x1Au: case 0x1Bu: case 0x1Cu:
+            return nullptr;
+        case 0x40u:
+            break;
+        default: // the status flags: Q's arrival shows in them, too
+            return op == 0x14u || op == 0x16u || op == 0x17u ? "status flag read" : "lower instruction";
+        }
+        switch (d.lower & 0x3Fu)
+        {
+        case 0x30u: case 0x31u: case 0x32u: case 0x34u: case 0x35u:
+            return nullptr;
+        default:
+            break;
+        }
+        switch (lowerFunct2(d))
+        {
+        case 0x30u: case 0x31u: case 0x34u: case 0x35u: case 0x36u: case 0x37u: case 0x38u: case 0x39u: case 0x3Au: case 0x3Bu:
+        case 0x3Cu: case 0x3Du: case 0x68u: case 0x69u:
+            return nullptr;
+        case 0x6Cu:
+            return "XGKICK";
+        default:
+            return "lower instruction";
+        }
+    }
+
+    FastSchedule fastSchedule(const std::vector<uint32_t> &pcs, const FastTimes &begin) const
+    {
+        FastSchedule s;
+        FastTimes t = begin;
+        uint32_t cycle = 0;
+        for (uint32_t pc : pcs)
+        {
+            const Decoded d = decode(pc);
+            const auto &lu = d.lowerUsage;
+            const auto &uu = d.upperUsage;
+            uint32_t at = cycle;
+            for (const auto *usage : {&uu, &lu})
+            {
+                for (uint32_t i = 0; i < usage->vfReadCount; ++i)
+                    for (uint32_t c = 0; c < 4u && usage->vfRead[i].reg != 0u; ++c)
+                        if (usage->vfRead[i].lanes & VU1Jit::lane(c))
+                            at = std::max(at, t.vf[usage->vfRead[i].reg][c]);
+                for (uint32_t reg = 1; reg < 16u; ++reg)
+                    if (usage->viRead & (1u << reg))
+                        at = std::max(at, t.vi[reg]);
+            }
+            if (lu.pipeline == VU1Interpreter::PipelineFdiv || lu.waitQ)
+                at = std::max(at, t.q);
+            s.start.push_back(at);
+            s.qArrives.push_back(t.q != 0u && t.q <= at);
+            if (t.q <= at)
+                t.q = 0u;
+            if (lu.vfWrite.reg != 0u && d.suppressedLowerVf != lu.vfWrite.reg)
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if (lu.vfWrite.lanes & VU1Jit::lane(c))
+                        t.vf[lu.vfWrite.reg][c] = at + (lu.vfLatency ? lu.vfLatency : lu.latency);
+            if (uu.vfWrite.reg != 0u)
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if (uu.vfWrite.lanes & VU1Jit::lane(c))
+                        t.vf[uu.vfWrite.reg][c] = at + (uu.vfLatency ? uu.vfLatency : uu.latency);
+            for (uint32_t reg = 1; reg < 16u; ++reg)
+                if (lu.viWrite & (1u << reg))
+                    t.vi[reg] = at + (lu.viLatency ? lu.viLatency : lu.latency);
+            if (startsQ(d))
+                t.q = at + (lowerFunct2(d) == 0x3Au ? 13u : 7u); // as J::div, sqrt, rsqrt
+            cycle = at + 1u;
+        }
+        s.cycles = cycle;
+        s.qArrives.push_back(t.q != 0u && t.q <= cycle);
+        const auto left = [cycle](uint32_t &ready) { ready = ready > cycle ? ready - cycle : 0u; };
+        for (auto &reg : t.vf)
+            for (uint32_t &lane : reg)
+                left(lane);
+        for (uint32_t &reg : t.vi)
+            left(reg);
+        left(t.q);
+        s.end = t;
+        return s;
+    }
+
+    static std::string fastName(int reg) { return reg == 32 ? "fAcc" : "f" + std::to_string(reg); }
+    static std::string fastDefine(FastBody &b, const char *type, const std::string &expression)
+    {
+        std::string &name = b.known[expression];
+        if (name.empty())
+        {
+            name = "t" + std::to_string(b.names++);
+            b.o << "        const " << type << " " << name << " = " << expression << ";\n";
+        }
+        return name;
+    }
+    static bool fastNormal(const FastValue &v, int c, const bool (&headNormal)[33][4])
+    {
+        return v.head[c] >= 0 ? headNormal[v.head[c]][v.lane[c]] : v.normal[c];
+    }
+    // The value as a number in the given components. `exact`: denormals become zeros
+    // here, for an operation that hands an operand's bits on.
+    std::string fastNumber(FastBody &b, const FastValue &v, int components, const bool (&headNormal)[33][4], bool exact) const
+    {
+        bool normal = true;
+        for (int c = 0; c < 4; ++c)
+            if ((components & (1 << c)) && !fastNormal(v, c, headNormal))
+                normal = false;
+        if (normal)
+        {
+            for (int c = 0; c < 4; ++c)
+                if ((components & (1 << c)) && v.head[c] >= 0)
+                    b.needNormal[v.head[c]][v.lane[c]] = true;
+            return v.name;
+        }
+        if (v.invariant > 0)
+        {
+            b.normalised.insert(v.invariant);
+            return "n" + std::to_string(v.invariant);
+        }
+        return fastDefine(b, "__m128", std::string(exact ? "J::N4(" : "J::finite4(") + v.name + ")");
+    }
+    std::string fastSplat(FastBody &b, const FastValue &v, int c, const bool (&headNormal)[33][4]) const
+    {
+        if (v.invariant >= 0)
+        {
+            if (v.invariant > 0)
+                b.normalised.insert(v.invariant);
+            b.splats.insert({v.invariant, c});
+            return "n" + std::to_string(v.invariant) + "_" + std::to_string(c);
+        }
+        const std::string number = fastNumber(b, v, 1 << c, headNormal, false);
+        return fastDefine(b, "__m128", "J::splat<" + std::to_string(c) + ">(" + number + ")");
+    }
+    std::string fastComponent(FastBody &b, const FastValue &v, int c, const bool (&headNormal)[33][4]) const
+    {
+        if (v.invariant == 0)
+            return c == 3 ? "1.0f" : "0.0f";
+        const std::string number = v.invariant > 0 ? fastSplat(b, v, c, headNormal) : fastNumber(b, v, 1 << c, headNormal, false);
+        return "J::component<" + std::to_string(c) + ">(" + number + ")";
+    }
+    static FastValue fastMerge(FastBody &b, const FastValue &old, const FastValue &with, int components)
+    {
+        if (components == 15)
+            return with;
+        FastValue v;
+        v.name = fastDefine(b, "__m128", "_mm_blend_ps(" + old.name + ", " + with.name + ", " + std::to_string(components) + ")");
+        for (int c = 0; c < 4; ++c)
+        {
+            const FastValue &from = (components & (1 << c)) ? with : old;
+            v.normal[c] = from.normal[c];
+            v.head[c] = from.head[c];
+            v.lane[c] = from.lane[c];
+            v.range[c] = from.range[c];
+        }
+        return v;
+    }
+    static FastValue fastResult(const std::string &name, bool normal)
+    {
+        FastValue v;
+        v.name = name;
+        for (bool &lane : v.normal)
+            lane = normal;
+        return v;
+    }
+
+    // One pass, symbolically: the C++ of its body and the registers after it.
+    void fastPass(FastBody &b, const std::vector<uint32_t> &pcs, const std::vector<bool> &qArrives, uint32_t vfWritten,
+                  const bool (&headNormal)[33][4]) const
+    {
+        for (int reg = 0; reg <= 32; ++reg)
+        {
+            FastValue &v = reg == 32 ? b.acc : b.vf[reg];
+            v.name = fastName(reg);
+            const bool constant = reg != 32 && !(vfWritten & (1u << reg));
+            if (constant)
+                v.invariant = reg;
+            for (int c = 0; c < 4; ++c)
+            {
+                v.normal[c] = reg == 0;
+                v.head[c] = constant ? -1 : reg;
+                v.lane[c] = c;
+                if (reg == 0)
+                    v.range[c].limit = 1;
+                else if (b.headTame[reg][c])
+                    v.range[c] = {kTame, {reg * 4 + c}};
+            }
+        }
+        for (int reg = 0; reg < 16; ++reg)
+            b.vi[reg] = {reg == 0 ? "0" : "i" + std::to_string(reg), reg, 0};
+        const auto qNow = [&](size_t j)
+        {
+            if (!qArrives[j])
+                return;
+            b.q = b.qNext;
+            if (b.flagged)
+                b.o << "        S.status = J::statusAfterQ(S.status, " << b.di << ");\n";
+            else
+                b.status = fastDefine(b, "uint32_t", "J::statusAfterQ(" + b.status + ", " + b.di + ")");
+        };
+        uint32_t oldViReg = 0; // the VI the pair before wrote, if a branch still sees its old value
+        std::string oldVi;
+        for (size_t j = 0; j < pcs.size(); ++j)
+        {
+            const Decoded d = decode(pcs[j]);
+            char comment[64];
+            std::snprintf(comment, sizeof(comment), "        // 0x%04x: %08x %08x\n", pcs[j], d.upper, d.lower);
+            b.o << comment;
+            qNow(j);
+
+            // Upper: reads the registers as they were, like the lower one.
+            FastValue upper;
+            int upperBits = 0, upperReg = -1;
+            {
+                const uint32_t instr = d.upper;
+                const UpperOp op = upperOp(instr);
+                const int bits = componentBits(DEST(instr));
+                const FastValue &s = b.vf[FS(instr)], &t = b.vf[FT(instr)];
+                const std::string cycleNow = b.flagged ? "end - " + std::to_string(b.beforeEnd[j]) + "u" : std::string();
+                const bool flags = queuesFlags(pcs[j], instr);
+                if (op.kind == Clip)
+                    b.o << "        J::clip4(vu, " << cycleNow << ", " << s.name << ", " << t.name << ");\n";
+                else if (op.kind != Nop && bits != 0)
+                {
+                    upperBits = bits;
+                    upperReg = op.toAcc ? 32 : (op.kind == Itof || op.kind == Ftoi || op.kind == Abs) ? FT(instr) : FD(instr);
+                    static const char *scale[4] = {"1.0f", "16.0f", "4096.0f", "32768.0f"};
+                    std::string sticky = "0u", exactZero = "15"; // for the flags
+                    const auto make = [&](const std::string &expression, bool normal = true)
+                    {
+                        if (!flags)
+                        {
+                            upper = fastResult(fastDefine(b, "__m128", expression), normal);
+                            return;
+                        }
+                        // Its rare exact path reads the operands from VU1State.
+                        std::string spill;
+                        for (uint32_t reg : {FS(instr), FT(instr)})
+                            if (reg != 0u)
+                                spill += " _mm_storeu_ps(S.vf[" + std::to_string(reg) + "], " + b.vf[reg].name + ");";
+                        if (op.kind == Madd || op.kind == Msub || op.kind == OpMsub)
+                            spill += " _mm_storeu_ps(S.acc, " + b.acc.name + ");";
+                        if (op.other == "q")
+                            spill += " S.q = " + b.q + ";";
+                        if (op.other == "i")
+                            spill += " S.i = " + b.i + ";";
+                        upper = fastResult("t" + std::to_string(b.names++), true);
+                        b.o << "        const __m128 " << upper.name << " = J::fmacFlags<" << unsigned(DEST(instr)) << ">(vu, " << cycleNow << ", " << instr
+                            << "u, " << expression << ", " << sticky << ", " << exactZero << ", [&]() {" << spill << " });\n";
+                    };
+                    if (op.kind == Itof)
+                    {
+                        make("J::itof4(" + s.name + ", " + scale[op.scaleIndex] + ")");
+                        for (FastRange &range : upper.range)
+                            range.limit = 32;
+                    }
+                    else if (op.kind == Ftoi)
+                        make("J::ftoi4(" + fastNumber(b, s, bits, headNormal, false) + ", " + scale[op.scaleIndex] + ")", false);
+                    else if (op.kind == Abs)
+                    {
+                        const FastValue from = s; // `make` may replace what `s` refers to
+                        make("J::abs4(" + fastNumber(b, s, bits, headNormal, true) + ")");
+                        std::copy(from.range, from.range + 4, upper.range);
+                    }
+                    else
+                    {
+                        const bool cross = op.kind == OpMsub || op.kind == OpMula, pick = op.kind == Max || op.kind == Mini;
+                        const bool byOne = op.bcOperand && FT(instr) == 0u && op.bc == 3u && !flags; // VF0.w is 1
+                        const std::string x = fastNumber(b, s, cross ? 7 : bits, headNormal, pick || byOne);
+                        std::string y;
+                        if (op.bcOperand)
+                            y = byOne && !pick ? "" : fastSplat(b, t, static_cast<int>(op.bc), headNormal);
+                        else if (op.other == "q")
+                            y = fastDefine(b, "__m128", "_mm_set1_ps(" + b.q + ")");
+                        else if (op.other == "i")
+                            y = fastDefine(b, "__m128", "_mm_set1_ps(" + b.i + ")");
+                        else
+                            y = fastNumber(b, t, cross ? 7 : bits, headNormal, pick);
+                        if (op.bcOperand && pick && t.invariant < 0 && !fastNormal(t, static_cast<int>(op.bc), headNormal))
+                            y = fastDefine(b, "__m128", "J::N4(" + y + ")");
+                        if (byOne && (op.kind == Add || op.kind == Sub))
+                            y = fastSplat(b, t, 3, headNormal);
+                        std::string left = x, right = y, product;
+                        if (cross)
+                        {
+                            left = fastDefine(b, "__m128", "_mm_shuffle_ps(" + x + ", " + x + ", _MM_SHUFFLE(3, 0, 2, 1))");
+                            right = fastDefine(b, "__m128", "_mm_shuffle_ps(" + y + ", " + y + ", _MM_SHUFFLE(3, 1, 0, 2))");
+                        }
+                        if (cross || op.kind == Mul || op.kind == Madd || op.kind == Msub)
+                        {
+                            product = byOne ? x : fastDefine(b, "__m128", "_mm_mul_ps(" + left + ", " + right + ")");
+                            exactZero = "J::zeroOperands(" + left + ", " + right + ")" + (cross ? " | 8" : "");
+                            if (op.kind == Madd || op.kind == Msub || op.kind == OpMsub)
+                                sticky = "J::productFlags4<" + std::to_string(DEST(instr)) + ">(" + left + ", " + right + ")";
+                        }
+                        FastRange xRange[4], yRange[4], result[4];
+                        for (int c = 0; c < 4; ++c)
+                        {
+                            static const int leftOf[4] = {1, 2, 0, 3}, rightOf[4] = {2, 0, 1, 3};
+                            xRange[c] = s.range[cross ? leftOf[c] : c];
+                            if (op.bcOperand)
+                                yRange[c] = t.range[op.bc];
+                            else if (op.other == "i")
+                                yRange[c].limit = b.iLimit;
+                            else if (op.other != "q")
+                                yRange[c] = t.range[cross ? rightOf[c] : c];
+                            const FastRange &x1 = xRange[c], &y1 = yRange[c];
+                            if (op.kind == Add || op.kind == Sub)
+                                result[c] = fastRange(x1, y1, std::max(x1.limit, y1.limit) + 1);
+                            else if (pick)
+                                result[c] = fastRange(x1, y1, std::max(x1.limit, y1.limit));
+                            else
+                                result[c] = byOne ? x1 : fastRange(x1, y1, x1.limit == kUnlimited || y1.limit == kUnlimited ? kUnlimited : x1.limit + y1.limit);
+                        }
+                        const auto sum = [&](bool subtract)
+                        {
+                            const int used = cross ? bits & 7 : bits;
+                            const std::string acc = fastNumber(b, b.acc, used, headNormal, false);
+                            bool small = true; // the product cannot be too large for a float
+                            for (int c = 0; c < 4; ++c)
+                                if (used & (1 << c))
+                                    small = small && result[c].limit < 128;
+                            for (int c = 0; c < 4; ++c)
+                            {
+                                if (small && !flags && (used & (1 << c)))
+                                    for (int head : result[c].heads)
+                                        b.needTame[head / 4][head % 4] = true;
+                                result[c] = fastRange(result[c], b.acc.range[c], std::max(result[c].limit, b.acc.range[c].limit) + 1);
+                            }
+                            if (byOne || flags) // (exact; fmacFlags' own check is the exact code's)
+                                return (subtract ? "_mm_sub_ps(" : "_mm_add_ps(") + acc + ", " + product + ")";
+                            return "J::sumOfProduct<" + std::to_string(cross ? bits & 7 : bits) + (subtract ? ", true, " : ", false, ") + (small ? "false>(" : "true>(") + acc + ", " +
+                                   product + ", " + left + ", " + right + ")";
+                        };
+                        switch (op.kind)
+                        {
+                        case Add: make("_mm_add_ps(" + x + ", " + y + ")"); break;
+                        case Sub: make("_mm_sub_ps(" + x + ", " + y + ")"); break;
+                        case Max: make("_mm_max_ps(" + x + ", " + y + ")"); break;
+                        case Mini: make("_mm_min_ps(" + x + ", " + y + ")"); break;
+                        case Madd: make(sum(false)); break;
+                        case Msub: make(sum(true)); break;
+                        case OpMsub: make(cross && (bits & 8) && flags ? "_mm_blend_ps(" + sum(true) + ", _mm_setzero_ps(), 8)" : sum(true)); break;
+                        default: // products
+                            if (flags)
+                                make(cross && (bits & 8) ? "_mm_blend_ps(" + product + ", _mm_setzero_ps(), 8)" : product);
+                            else if (byOne && product == s.name)
+                                upper = s; // unchanged, and known to be normal as far as s is
+                            else
+                                upper = fastResult(product, true);
+                            break;
+                        }
+                        std::copy(result, result + 4, upper.range);
+                        if (cross && (bits & 8) && !flags)
+                            make("_mm_blend_ps(" + upper.name + ", _mm_setzero_ps(), 8)");
+                    }
+                }
+            }
+
+            // Lower.
+            FastValue lower;
+            int lowerBits = 0, lowerReg = 0;
+            uint32_t viReg = 0;
+            FastVi viNew;
+            const uint32_t instr = d.lower;
+            if (!d.iBit && instr != 0u && instr != 0x8000033Cu)
+            {
+                const uint32_t op = (instr >> 25) & 0x7Fu, viT = VIT(instr), viS = VIS(instr), viD = VID(instr);
+                const int32_t imm = IMM11(instr);
+                const int bits = componentBits((instr >> 21) & 0xFu);
+                const auto plus = [](const FastVi &v, int32_t n)
+                { return FastVi{"static_cast<int16_t>(" + v.name + " + (" + std::to_string(n) + "))", v.base, v.offset + n}; };
+                const auto address = [](const FastVi &v, int32_t n)
+                { return "data, mask, static_cast<uint32_t>(" + v.name + " + (" + std::to_string(n) + "))"; };
+                const auto load = [&](const FastVi &v, int32_t n)
+                {
+                    // Not through fastDefine: the memory may have changed since.
+                    lower = fastResult("t" + std::to_string(b.names++), false);
+                    b.o << "        const __m128 " << lower.name << " = J::lq(" << address(v, n) << ");\n";
+                    lowerReg = static_cast<int>(FT(instr));
+                    lowerBits = bits;
+                };
+                const auto stored = [&](const FastVi &v, int32_t n)
+                {
+                    if (v.base < 0)
+                    {
+                        b.storesAnywhere = true;
+                        return;
+                    }
+                    const int32_t at = v.offset + n;
+                    const auto [it, fresh] = b.stores.insert({v.base, {at, at}});
+                    if (!fresh)
+                        it->second = {std::min(it->second.first, at), std::max(it->second.second, at)};
+                };
+                const auto store = [&](const FastVi &v, int32_t n)
+                {
+                    if (bits == 0)
+                        return;
+                    b.o << "        J::sq<" << bits << ">(" << address(v, n) << ", " << b.vf[FS(instr)].name << ");\n";
+                    stored(v, n);
+                };
+                const auto setVi = [&](uint32_t reg, const FastVi &v)
+                {
+                    viReg = reg;
+                    viNew = v;
+                };
+                const auto branchVi = [&](uint32_t reg)
+                { return "static_cast<int16_t>(" + (reg != 0u && reg == oldViReg ? oldVi : b.vi[reg].name) + ")"; };
+                const int component = (bits & 1) ? 0 : (bits & 2) ? 1 : (bits & 4) ? 2 : 3;
+                switch (op)
+                {
+                case 0x00u: load(b.vi[viS], imm); break;
+                case 0x01u: store(b.vi[viT], imm); break;
+                case 0x04u: // ILW
+                    if (viT != 0u)
+                    {
+                        const std::string name = "t" + std::to_string(b.names++);
+                        b.o << "        const int32_t " << name << " = J::ilw<" << component << ">(" << address(b.vi[viS], imm) << ");\n";
+                        setVi(viT, {name, -1, 0});
+                    }
+                    break;
+                case 0x05u: // ISW
+                    if (bits != 0)
+                    {
+                        b.o << "        J::sq<" << bits << ">(" << address(b.vi[viS], imm) << ", _mm_castsi128_ps(_mm_set1_epi32("
+                            << b.vi[viT].name << " & 0xFFFF)));\n";
+                        stored(b.vi[viS], imm);
+                    }
+                    break;
+                case 0x08u:
+                case 0x09u:
+                {
+                    const int32_t imm15 = static_cast<int16_t>(static_cast<int16_t>(instr & 0x7FFu) | ((instr >> 10) & 0x7800u));
+                    setVi(viT, plus(b.vi[viS], op == 0x08u ? imm15 : -imm15));
+                    break;
+                }
+                case 0x10u: case 0x12u: case 0x13u: case 0x18u: case 0x1Au: case 0x1Bu: case 0x1Cu:
+                {
+                    // As emitLower does them; the queue is brought up to this cycle first.
+                    const std::string mask24 = std::to_string(instr & 0xFFFFFFu) + "u", vis = "static_cast<uint32_t>(static_cast<uint16_t>(" + b.vi[viS].name + "))";
+                    const uint32_t to = op <= 0x13u ? 1u : viT;
+                    b.o << "        J::syncFlags(vu, end - " << b.beforeEnd[j] << "u);\n";
+                    if (to == 0u)
+                        break;
+                    const std::string name = "t" + std::to_string(b.names++);
+                    b.o << "        const int32_t " << name << " = "
+                        << (op == 0x10u   ? "(S.clip & 0xFFFFFFu) == " + mask24 + " ? 1 : 0"
+                            : op == 0x12u ? "(S.clip & " + mask24 + ") != 0u ? 1 : 0"
+                            : op == 0x13u ? "(S.clip | " + mask24 + ") == 0xFFFFFFu ? 1 : 0"
+                            : op == 0x18u ? "(S.mac & 0xFFFFu) == " + vis + " ? 1 : 0"
+                            : op == 0x1Cu ? std::string("static_cast<int32_t>(S.clip & 0x0FFFu)")
+                                          : "static_cast<int32_t>(S.mac " + std::string(op == 0x1Au ? "& " : "| ") + vis + ")")
+                        << ";\n";
+                    setVi(to, {name, -1, 0});
+                    break;
+                }
+                case 0x20u:
+                    b.taken = "true";
+                    break;
+                case 0x28u:
+                case 0x29u:
+                    b.taken = branchVi(viS) + (op == 0x28u ? " == " : " != ") + branchVi(viT);
+                    break;
+                case 0x2Cu:
+                case 0x2Du:
+                case 0x2Eu:
+                case 0x2Fu:
+                {
+                    static const char *cmp[4] = {" < 0", " > 0", " <= 0", " >= 0"};
+                    b.taken = branchVi(viS) + cmp[op - 0x2Cu];
+                    break;
+                }
+                default:
+                {
+                    const uint32_t funct = instr & 0x3Fu;
+                    const auto both = [&](const char *sign)
+                    { return FastVi{"static_cast<int16_t>(" + b.vi[viS].name + sign + b.vi[viT].name + ")", -1, 0}; };
+                    if (funct == 0x30u) { setVi(viD, both(" + ")); break; }
+                    if (funct == 0x31u) { setVi(viD, both(" - ")); break; }
+                    if (funct == 0x34u) { setVi(viD, both(" & ")); break; }
+                    if (funct == 0x35u) { setVi(viD, both(" | ")); break; }
+                    if (funct == 0x32u)
+                    {
+                        setVi(viT, plus(b.vi[viS], static_cast<int32_t>(((instr >> 6) & 0x1Fu) << 27) >> 27));
+                        break;
+                    }
+                    const FastValue &s = b.vf[FS(instr)], &t = b.vf[FT(instr)];
+                    const int fsf = static_cast<int>((instr >> 21) & 3u), ftf = static_cast<int>((instr >> 23) & 3u);
+                    const auto newQ = [&](const std::string &expression)
+                    {
+                        b.di = "di" + std::to_string(b.names++);
+                        b.qNext = "t" + std::to_string(b.names++);
+                        b.o << "        uint32_t " << b.di << ";\n        const float " << b.qNext << " = " << expression << b.di << ");\n";
+                    };
+                    switch (lowerFunct2(d))
+                    {
+                    case 0x30u: // MOVE
+                        lower = s;
+                        lowerReg = static_cast<int>(FT(instr));
+                        lowerBits = bits;
+                        break;
+                    case 0x31u: // MR32
+                        lower.name = fastDefine(b, "__m128", "_mm_shuffle_ps(" + s.name + ", " + s.name + ", _MM_SHUFFLE(0, 3, 2, 1))");
+                        for (int c = 0; c < 4; ++c)
+                        {
+                            lower.normal[c] = s.normal[(c + 1) & 3];
+                            lower.head[c] = s.head[(c + 1) & 3];
+                            lower.lane[c] = s.lane[(c + 1) & 3];
+                            lower.range[c] = s.range[(c + 1) & 3];
+                        }
+                        lowerReg = static_cast<int>(FT(instr));
+                        lowerBits = bits;
+                        break;
+                    case 0x34u: // LQI
+                        load(b.vi[viS], 0);
+                        setVi(viS, plus(b.vi[viS], 1));
+                        break;
+                    case 0x35u: // SQI
+                        store(b.vi[viT], 0);
+                        setVi(viT, plus(b.vi[viT], 1));
+                        break;
+                    case 0x36u: // LQD
+                        load(b.vi[viS], viS != 0u ? -1 : 0);
+                        setVi(viS, plus(b.vi[viS], -1));
+                        break;
+                    case 0x37u: // SQD
+                        store(b.vi[viT], viT != 0u ? -1 : 0);
+                        setVi(viT, plus(b.vi[viT], -1));
+                        break;
+                    case 0x38u: newQ("J::fastDiv(" + fastComponent(b, s, fsf, headNormal) + ", " + fastComponent(b, t, ftf, headNormal) + ", "); break;
+                    case 0x39u: newQ("J::fastSqrt(" + fastComponent(b, t, ftf, headNormal) + ", "); break;
+                    case 0x3Au: newQ("J::fastRsqrt(" + fastComponent(b, s, fsf, headNormal) + ", " + fastComponent(b, t, ftf, headNormal) + ", "); break;
+                    case 0x3Cu: // MTIR
+                        setVi(viT, {"J::mtir<" + std::to_string(fsf) + ">(" + s.name + ")", -1, 0});
+                        break;
+                    case 0x3Du: // MFIR
+                        lower = fastResult(fastDefine(b, "__m128", "J::mfir(" + b.vi[viS].name + ")"), false);
+                        lowerReg = static_cast<int>(FT(instr));
+                        lowerBits = bits;
+                        break;
+                    case 0x68u:
+                    case 0x69u:
+                        setVi(viT, {std::string("static_cast<int32_t>(S.") + (lowerFunct2(d) == 0x68u ? "top" : "itop") + " & 0x3FFu)", -1, 0});
+                        break;
+                    default: // WAITQ
+                        break;
+                    }
+                    break;
+                }
+                }
+            }
+
+            // Writes: lower, then upper; a lower write to the upper's register is lost.
+            if (lowerReg > 0 && lowerBits != 0 && d.suppressedLowerVf != lowerReg)
+                b.vf[lowerReg] = fastMerge(b, b.vf[lowerReg], lower, lowerBits);
+            if (upperReg == 32)
+                b.acc = fastMerge(b, b.acc, upper, upperBits);
+            else if (upperReg > 0)
+                b.vf[upperReg] = fastMerge(b, b.vf[upperReg], upper, upperBits);
+            oldViReg = 0;
+            if (viReg != 0u)
+            {
+                if (d.lowerUsage.delaysNextBranchRead)
+                {
+                    oldViReg = viReg;
+                    oldVi = b.vi[viReg].name;
+                }
+                viNew.name = fastDefine(b, "int32_t", viNew.name);
+                b.vi[viReg] = viNew;
+            }
+            if (d.iBit)
+            {
+                char bitsText[64];
+                std::snprintf(bitsText, sizeof(bitsText), "J::N(J::f32(0x%xu))", d.lower);
+                b.i = fastDefine(b, "float", bitsText);
+                b.iLimit = std::max(1, static_cast<int>((d.lower >> 23) & 0xFFu) - 126);
+            }
+            if (!b.taken.empty() && b.taken.compare(0, 1, "#") != 0)
+            {
+                b.o << "        const bool taken = " << b.taken << ";\n";
+                b.taken = "#"; // written
+            }
+        }
+        qNow(pcs.size());
+        b.backupReg = oldViReg;
+        b.backup = oldVi;
+    }
+
+    // The run a fast block at `head` would cover (empty: none).
+    Fast fastRun(uint32_t head) const
+    {
+        Fast run;
+        for (uint32_t pc = head; m_normalSet.count(pc) && pc + 16u <= m_codeSize && run.pcs.size() < 256u; pc += 8u)
+        {
+            if (const auto other = m_fast.find(pc); pc != head && other != m_fast.end() && other->second.loop)
+                break;
+            const Decoded d = decode(pc);
+            const bool branch = isBranch(d);
+            if (fastObstacle(pc, branch) || (branch && fastObstacle(pc + 8u, false)))
+                break;
+            run.pcs.push_back(pc);
+            if (branch)
+            {
+                run.branch = pc;
+                run.pcs.push_back(pc + 8u);
+                break;
+            }
+        }
+        if (run.pcs.size() < fastBlock())
+            run.pcs.clear();
+        return run;
+    }
+    // Chooses the fast blocks: at every place control can come to, after a branch,
+    // and after a pair that cannot be in one.
+    void findFastBlocks()
+    {
+        std::set<uint32_t> heads = m_entries;
+        for (uint32_t pc : m_normal)
+        {
+            const Decoded d = decode(pc);
+            if (isBranch(d))
+                heads.insert(pc + 16u);
+            else if (fastObstacle(pc, false))
+                heads.insert(pc + 8u);
+        }
+        for (uint32_t pc : heads)
+            if (!m_fast.count(pc))
+                if (Fast run = fastRun(pc); !run.pcs.empty())
+                {
+                    // The exact code keeps no deferred ready marks across either end:
+                    // the function neither knows nor sets those locals.
+                    m_entries.insert(pc);
+                    m_entries.insert(nextPc(run.pcs.back()));
+                    m_fast[pc] = std::move(run);
+                }
+    }
+    std::string fastFunction(uint32_t head) const
+    {
+        char name[64];
+        std::snprintf(name, sizeof(name), "vu1f_%llx_%u", static_cast<unsigned long long>(m_key), head);
+        return name;
+    }
+
+    // What the code before `head` leaves in flight there, for each way that leads to
+    // it without a jump through a register: the last pairs, run from a quiet state.
+    std::vector<FastTimes> fastBefore(uint32_t head) const
+    {
+        const auto compiled = [this](uint32_t pc) { return m_normalSet.count(pc) != 0u || m_delaySet.count(pc) != 0u; };
+        const auto leaves = [&](uint32_t pc) // nothing falls through its delay slot
+        {
+            if (!m_normalSet.count(pc))
+                return false;
+            const Decoded d = decode(pc);
+            const uint32_t op = opHi(d);
+            return d.eBit || op == 0x20u || op == 0x21u || op == 0x24u || op == 0x25u;
+        };
+        const auto endingAt = [&](uint32_t last)
+        {
+            std::vector<uint32_t> pairs;
+            for (uint32_t pc = last; compiled(pc) && pairs.size() < 16u; pc -= 8u)
+            {
+                pairs.insert(pairs.begin(), pc);
+                if (pc < 16u || leaves(pc - 16u))
+                    break;
+            }
+            return pairs;
+        };
+        std::vector<std::vector<uint32_t>> ways;
+        if (head >= 16u && !leaves(head - 16u))
+            ways.push_back(endingAt(head - 8u));
+        for (uint32_t pc : m_normal)
+        {
+            const Decoded d = decode(pc);
+            if (!isBranch(d) || opHi(d) == 0x24u || opHi(d) == 0x25u ||
+                ((pc + 8u + static_cast<uint32_t>(IMM11(d.lower) * 8)) & 0x3FFFu) != head)
+                continue;
+            ways.push_back(endingAt(pc));
+            ways.back().push_back(pc + 8u);
+        }
+        std::vector<FastTimes> states;
+        for (const auto &way : ways)
+            if (!way.empty())
+                states.push_back(fastSchedule(way, FastTimes{}).end);
+        return states;
+    }
+    // Decides which entry states the function takes (see FastEntry) and writes their
+    // tests. `common`: what they all ask for. `waits`: code that has the first pair
+    // wait for its operands, the pass just starts later.
+    std::vector<FastEntry> fastEntries(const Fast &fast, const FastSchedule &first, const FastSchedule &next, std::string &waits, std::string &common) const
+    {
+        const std::vector<uint32_t> &pcs = fast.pcs;
+        const bool carriesQ = fast.loop && next.end.q != 0u;
+        size_t qUser = pcs.size();
+        for (size_t j = pcs.size(); j-- > 0u;)
+            if (usesQ(decode(pcs[j])))
+                qUser = j;
+        std::vector<FastEntry> entries;
+        if (!carriesQ)
+            entries.push_back({FastTimes{}, first, {}});
+        if (fast.loop)
+            entries.push_back({next.end, next, {}});
+        else
+            for (FastTimes begin : fastBefore(pcs.front()))
+            {
+                if (qUser == pcs.size() || begin.q <= first.start[qUser])
+                    begin.q = 0u;
+                // After the first pair's wait.
+                const uint32_t wait = fastSchedule(pcs, begin).start[0];
+                const auto pass = [wait](uint32_t &ready) { ready = ready > wait ? ready - wait : 0u; };
+                for (auto &reg : begin.vf)
+                    for (uint32_t &lane : reg)
+                        pass(lane);
+                for (uint32_t &reg : begin.vi)
+                    pass(reg);
+                pass(begin.q);
+                FastSchedule schedule = fastSchedule(pcs, begin);
+                if (begin.q != 0u)
+                {
+                    // That result has to be there before the first use of Q: the
+                    // function takes it at once.
+                    size_t arrives = 0;
+                    while (arrives < schedule.qArrives.size() && !schedule.qArrives[arrives])
+                        ++arrives;
+                    if (arrives > qUser)
+                        continue;
+                    schedule.qArrives[arrives] = false;
+                }
+                entries.push_back({begin, schedule, {}});
+            }
+        // One body for all: the same Q in every pair, the same cycles to the end where
+        // the flag queue wants them, the same state left behind.
+        const FastSchedule base = next;
+        const auto unfit = [&](const FastEntry &entry)
+        {
+            if (!(entry.schedule.end == base.end) || entry.schedule.qArrives != base.qArrives)
+                return true;
+            for (size_t j = 0; j < pcs.size(); ++j)
+                if (usesFlagQueue(pcs[j]) && entry.schedule.cycles - entry.schedule.start[j] != base.cycles - base.start[j])
+                    return true;
+            return false;
+        };
+        entries.erase(std::remove_if(entries.begin(), entries.end(), unfit), entries.end());
+
+        const auto also = [](std::string &text, const std::string &condition) { text += (text.empty() ? "" : " && ") + condition; };
+        const auto after = [](uint32_t cycles) { return "cyc + " + std::to_string(cycles) + "u"; };
+        uint32_t vfDone[32] = {}, viDone = 0u;
+        for (size_t j = 0; j < pcs.size(); ++j)
+        {
+            const Decoded d = decode(pcs[j]);
+            const uint32_t by = first.start[j]; // no later than in any of the schedules
+            // One operand: `ready(e)`: when entry e has it, 0: long since.
+            const auto operand = [&](const auto &ready, const std::string &readyBy, const std::string &readyAt, const std::string &wait)
+            {
+                bool late = false;
+                for (const FastEntry &entry : entries)
+                    late |= ready(entry) > by;
+                if (!late && j == 0u && !wait.empty())
+                    waits += "    cyc = " + wait + "(vu, cyc);\n";
+                else if (!late)
+                    also(common, readyBy);
+                else
+                    for (FastEntry &entry : entries)
+                        also(entry.test, ready(entry) > by ? readyAt + after(ready(entry)) : readyBy);
+            };
+            for (const auto *usage : {&d.upperUsage, &d.lowerUsage})
+            {
+                for (uint32_t i = 0; i < usage->vfReadCount; ++i)
+                {
+                    const uint32_t reg = usage->vfRead[i].reg;
+                    // Components that are ready at the same time in every entry go together.
+                    std::map<std::vector<uint32_t>, uint32_t> groups;
+                    for (uint32_t c = 0; c < 4u && reg != 0u; ++c)
+                    {
+                        const uint32_t lane = VU1Jit::lane(c);
+                        if (!(usage->vfRead[i].lanes & lane) || (vfDone[reg] & lane))
+                            continue;
+                        vfDone[reg] |= lane;
+                        std::vector<uint32_t> times;
+                        for (const FastEntry &entry : entries)
+                            times.push_back(entry.begin.vf[reg][c] > by ? entry.begin.vf[reg][c] : 0u);
+                        groups[times] |= lane;
+                    }
+                    for (const auto &[times, lanes] : groups)
+                    {
+                        const std::string which = "<" + std::to_string(reg) + ", " + std::to_string(lanes) + ">";
+                        const uint32_t c = static_cast<uint32_t>(__builtin_ctz(static_cast<uint32_t>(VU1Jit::destBits(static_cast<uint8_t>(lanes)))));
+                        // (The maximum is what is tested: earlier is as good as ready then for the others.)
+                        operand([&, c](const FastEntry &entry) { return entry.begin.vf[reg][c]; }, "J::vfReadyBy" + which + "(vu, " + after(by) + ")",
+                                "J::vf" + which + "(vu, 0u) == ", "J::vf" + which);
+                    }
+                }
+                for (uint32_t reg = 1; reg < 16u; ++reg)
+                {
+                    if (!(usage->viRead & (1u << reg)) || (viDone & (1u << reg)))
+                        continue;
+                    viDone |= 1u << reg;
+                    const std::string which = "<" + std::to_string(reg) + ">";
+                    operand([&](const FastEntry &entry) { return entry.begin.vi[reg]; }, "J::viReadyBy" + which + "(vu, " + after(by) + ")",
+                            "J::vi" + which + "(vu, 0u) == ", "J::vi" + which);
+                }
+            }
+            if (j == qUser && !carriesQ)
+                operand([&](const FastEntry &entry) { return entry.begin.q; }, "J::qReadyBy(vu, " + after(by) + ")", "J::qPending(vu) && J::qReady(vu) == ",
+                        d.lowerUsage.pipeline == VU1Interpreter::PipelineFdiv || d.lowerUsage.waitQ ? "J::fdiv" : "");
+            // Written from here on: later reads see the function's own values.
+            if (d.suppressedLowerVf != d.lowerUsage.vfWrite.reg)
+                vfDone[d.lowerUsage.vfWrite.reg & 31u] |= d.lowerUsage.vfWrite.lanes;
+            vfDone[d.upperUsage.vfWrite.reg & 31u] |= d.upperUsage.vfWrite.lanes;
+            viDone |= d.lowerUsage.viWrite;
+        }
+        if (carriesQ)
+            also(common, "J::qPending(vu) && J::qReady(vu) == " + after(next.end.q));
+        // The same test twice: two ways that make no difference here.
+        std::set<std::string> seen;
+        entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const FastEntry &entry) { return !seen.insert(entry.test).second; }), entries.end());
+        return entries;
+    }
+
+    static void writeReadyMarks(std::ostringstream &o, const FastTimes &times)
+    {
+        for (uint32_t reg = 1; reg < 32u; ++reg)
+        {
+            std::map<uint32_t, uint32_t> lanesAt; // ready time -> lanes
+            for (uint32_t c = 0; c < 4u; ++c)
+                if (times.vf[reg][c])
+                    lanesAt[times.vf[reg][c]] |= VU1Jit::lane(c);
+            for (const auto &[ready, lanes] : lanesAt)
+                o << "    J::markVfAt<" << reg << ", " << lanes << ">(vu, cyc + " << ready << "u);\n";
+        }
+        for (uint32_t reg = 1; reg < 16u; ++reg)
+            if (times.vi[reg])
+                o << "    J::markViAt<" << reg << ">(vu, cyc + " << times.vi[reg] << "u);\n";
+    }
+
+    // Writes the function for a loop or a run into m_fastText; says why not.
+    // `known`: for a run, what the dataflow knows at its start.
+    const char *makeFast(const Fast &fast, const Rel *known)
+    {
+        const std::vector<uint32_t> &pcs = fast.pcs;
+        const uint32_t head = pcs.front();
+        const bool loop = fast.loop;
+        if (m_eagerFlags)
+            return "flag writes";
+        uint32_t vfWritten = 0u, viTouched = 0u, viWritten = 0u;
+        bool accWritten = false, accUsed = false, iUsed = false, iWritten = false, qUsed = false;
+        for (uint32_t pc : pcs)
+        {
+            if (const char *why = fastObstacle(pc, pc == fast.branch))
+                return why;
+            const Decoded d = decode(pc);
+            const UpperOp op = upperOp(d.upper);
+            if (d.suppressedLowerVf != d.lowerUsage.vfWrite.reg)
+                vfWritten |= 1u << (d.lowerUsage.vfWrite.reg & 31u);
+            vfWritten |= 1u << (d.upperUsage.vfWrite.reg & 31u);
+            accWritten |= op.toAcc && op.kind != Nop;
+            accUsed |= accWritten || op.kind == Madd || op.kind == Msub || op.kind == OpMsub;
+            viTouched |= d.lowerUsage.viRead | d.lowerUsage.viWrite;
+            viWritten |= d.lowerUsage.viWrite;
+            iUsed |= op.other == "i" || d.iBit;
+            iWritten |= d.iBit;
+            qUsed |= usesQ(d);
+        }
+        vfWritten &= ~1u;
+        viWritten &= 0xFFFEu;
+        viTouched &= 0xFFFEu;
+
+        // The schedule: `first` with nothing in flight, `next` after a pass.
+        const FastSchedule first = fastSchedule(pcs, FastTimes{});
+        const FastSchedule next = loop ? fastSchedule(pcs, first.end) : first;
+        const FastSchedule then = loop ? fastSchedule(pcs, next.end) : first;
+        const bool leavesQ = next.end.q != 0u;     // a DIV's result is still to come at the end,
+        const bool carriesQ = loop && leavesQ;     // for the next pass
+        if (!(next.end == then.end) || next.start != then.start || next.qArrives != then.qArrives)
+            return "schedule does not settle";
+        if (!carriesQ && (!(first.end == next.end) || first.qArrives != next.qArrives))
+            return "schedule depends on the start";
+        if (next.cycles < 4u || first.cycles < 4u)
+            return "too short";
+
+        std::string waits, common;
+        const std::vector<FastEntry> entries = fastEntries(fast, first, next, waits, common);
+        if (entries.empty())
+            return "no entry state fits";
+
+        // Which components are PS2 numbers when a pass begins: as many as stay so.
+        bool headNormal[33][4];
+        for (int reg = 0; reg <= 32; ++reg)
+            for (int c = 0; c < 4; ++c)
+                headNormal[reg][c] = loop || (reg == 32 ? known->accNorm[c] : known->norm[reg][c]);
+        FastBody b;
+        bool headTame[33][4]; // the same for their size, as far as it helps
+        std::memset(headTame, 1, sizeof(headTame));
+        const auto prepare = [&]()
+        {
+            b = FastBody{};
+            std::memcpy(b.headTame, headTame, sizeof(headTame));
+            for (size_t j = 0; j < pcs.size(); ++j)
+            {
+                b.flagged |= usesFlagQueue(pcs[j]);
+                b.beforeEnd.push_back(next.cycles - next.start[j]);
+            }
+        };
+        prepare();
+        if (!loop)
+            fastPass(b, pcs, next.qArrives, ~1u, headNormal);
+        for (bool changed = loop; changed;)
+        {
+            prepare();
+            fastPass(b, pcs, next.qArrives, vfWritten, headNormal);
+            changed = false;
+            for (int reg = 1; reg <= 32; ++reg)
+                for (int c = 0; c < 4; ++c)
+                {
+                    const bool written = reg == 32 ? accWritten : (vfWritten & (1u << reg)) != 0u;
+                    const bool stays = written ? fastNormal(reg == 32 ? b.acc : b.vf[reg], c, headNormal) : reg == 32;
+                    if (headNormal[reg][c] && !stays)
+                    {
+                        headNormal[reg][c] = false;
+                        changed = true;
+                    }
+                    if (headTame[reg][c] && written && (reg == 32 ? b.acc : b.vf[reg]).range[c].limit > kTame)
+                    {
+                        headTame[reg][c] = false;
+                        changed = true;
+                    }
+                }
+        }
+        // What has to be checked at entry: those used, and those they come from.
+        if (!loop)
+            std::memset(b.needNormal, 0, sizeof(b.needNormal));
+        for (bool changed = loop; changed;)
+        {
+            changed = false;
+            for (int reg = 1; reg <= 32; ++reg)
+                for (int c = 0; c < 4; ++c)
+                {
+                    const FastValue &end = reg == 32 ? b.acc : b.vf[reg];
+                    if (!b.needNormal[reg][c] || end.head[c] < 0 || b.needNormal[end.head[c]][end.lane[c]])
+                        continue;
+                    b.needNormal[end.head[c]][end.lane[c]] = true;
+                    changed = true;
+                }
+        }
+
+        for (bool changed = loop; changed;)
+        {
+            changed = false;
+            for (int reg = 1; reg <= 32; ++reg)
+                for (int c = 0; c < 4; ++c)
+                    if (b.needTame[reg][c] && (reg == 32 ? accWritten : (vfWritten & (1u << reg)) != 0u))
+                        for (int head : (reg == 32 ? b.acc : b.vf[reg]).range[c].heads)
+                            if (!b.needTame[head / 4][head % 4])
+                                b.needTame[head / 4][head % 4] = changed = true;
+        }
+
+        std::ostringstream o;
+        o << (loop ? "// Loop 0x" : "// Block 0x") << std::hex << head << "-0x" << pcs.back() << std::dec << ", " << next.cycles
+          << " cycles (\"fast loops\" in vu1_recomp).\n"
+          << "static __attribute__((noinline)) int " << fastFunction(head) << "(VU1Interpreter &vu, uint64_t cyc, const uint64_t budgetEnd)\n{\n"
+          << "    using J = VU1Jit;\n    VU1State &S = J::st(vu);\n    PS2X_VU1_FAST_ENTER;\n    if (!J::fastReady(vu))\n        return PS2X_VU1_REFUSE;\n";
+        o << waits;
+        if (!common.empty())
+            o << "    if (!(" << common << "))\n        return PS2X_VU1_REFUSE;\n";
+        o << "    uint32_t cycles;\n    ";
+        bool open = true; // still a state that no test took
+        for (const FastEntry &entry : entries)
+        {
+            if (!entry.test.empty())
+                o << "if (" << entry.test << ")\n        ";
+            o << "cycles = " << entry.schedule.cycles << "u;\n    ";
+            open = !entry.test.empty();
+            if (!open)
+                break;
+            o << "else ";
+        }
+        if (open)
+            o << "return PS2X_VU1_REFUSE;\n    ";
+        o << "if (cyc + cycles >= budgetEnd)\n        return PS2X_VU1_REFUSE;\n";
+        o << "    uint8_t *const data = J::data(vu);\n    const uint32_t mask = J::dataSize(vu) - 1u;\n    (void)data;\n    (void)mask;\n";
+        const std::string body = b.o.str();
+        const auto mentions = [](const std::string &text, const std::string &word)
+        {
+            for (size_t at = text.find(word); at != std::string::npos; at = text.find(word, at + 1))
+            {
+                const auto part = [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_'; };
+                if ((at == 0 || !part(text[at - 1])) && (at + word.size() >= text.size() || !part(text[at + word.size()])))
+                    return true;
+            }
+            return false;
+        };
+        for (int reg = 0; reg < 32; ++reg)
+        {
+            const bool written = (vfWritten & (1u << reg)) != 0u;
+            bool used = written || b.normalised.count(reg) || mentions(body, fastName(reg));
+            for (int other = 1; other <= 32; ++other)
+                used |= (other == 32 ? b.acc : b.vf[other]).name == fastName(reg) && other != reg;
+            for (const auto &[from, c] : b.splats)
+                used |= from == reg;
+            if (used)
+                o << (written ? "    __m128 " : "    const __m128 ") << fastName(reg) << " = J::load4(S.vf[" << reg << "]);\n";
+        }
+        if (accUsed)
+            o << (accWritten ? "    __m128 " : "    const __m128 ") << "fAcc = J::load4(S.acc);\n";
+        std::string check;
+        for (int reg = 1; reg <= 32; ++reg)
+        {
+            int components = 0;
+            for (int c = 0; c < 4; ++c)
+                if (b.needNormal[reg][c])
+                    components |= 1 << c;
+            if (components)
+                check += (check.empty() ? "" : " && ") + std::string("J::isNormal<") + std::to_string(components) + ">(" + fastName(reg) + ")";
+            components = 0;
+            for (int c = 0; c < 4; ++c)
+                if (b.needTame[reg][c])
+                    components |= 1 << c;
+            if (components)
+                check += (check.empty() ? "" : " && ") + std::string("J::isTame<") + std::to_string(components) + ">(" + fastName(reg) + ")";
+        }
+        if (!check.empty())
+            o << "    if (!(" << check << "))\n        return PS2X_VU1_REFUSE;\n";
+        for (int reg : b.normalised)
+            o << "    const __m128 n" << reg << " = J::N4(f" << reg << ");\n";
+        for (const auto &[reg, c] : b.splats)
+            o << "    const __m128 n" << reg << "_" << c << " = J::splat<" << c << ">(" << (reg == 0 ? "f" : "n") << reg << ");\n";
+        for (uint32_t reg = 1; reg < 16u; ++reg)
+            if (viTouched & (1u << reg))
+                o << ((viWritten & (1u << reg)) ? "    int32_t i" : "    const int32_t i") << reg << " = S.vi[" << reg << "];\n";
+        if (iUsed)
+            o << (iWritten ? "    float iReg = J::N(S.i);\n" : "    const float iReg = J::N(S.i);\n");
+        if (b.backupReg)
+            o << "    int32_t backup = 0;\n";
+        const bool stores = b.storesAnywhere || !b.stores.empty();
+        if (stores)
+        {
+            // Whether the pass's stores miss what PATH1 still has to read.
+            o << "    uint32_t kickAt = 0u, kickSize = 0u;\n"
+              << "    const auto look = [&]() { const uint64_t region = J::kickRegion(vu, cyc); kickAt = static_cast<uint32_t>(region); kickSize = static_cast<uint32_t>(region >> 32); };\n"
+              << "    const auto clear = [&]() { return kickSize == 0u";
+            if (!b.storesAnywhere)
+            {
+                o << " || (";
+                bool more = false;
+                for (const auto &[base, range] : b.stores)
+                {
+                    const uint32_t extra = static_cast<uint32_t>(range.second - range.first) * 16u;
+                    o << (more ? " && " : "") << "((static_cast<uint32_t>(" << (base == 0 ? "0" : "i" + std::to_string(base)) << " + (" << range.first
+                      << ")) * 16u - kickAt + " << extra << "u) & mask) >= kickSize + " << extra << "u";
+                    more = true;
+                }
+                o << ")";
+            }
+            o << "; };\n    if (J::kicking(vu))\n    {\n        look();\n        if (!clear())\n            return PS2X_VU1_REFUSE;\n    }\n";
+        }
+        // Nothing refuses from here on.
+        if (qUsed)
+        {
+            o << "    float q = J::N(S.q);\n";
+            if (!b.flagged)
+                o << "    uint32_t status = S.status;\n";
+            if (carriesQ)
+                o << "    float qNext = J::qValue(vu);\n    uint32_t di = J::qStatus(vu);\n";
+            else
+                o << "    if (J::qPending(vu))\n    {\n        q = J::qValue(vu);\n        " << (b.flagged ? "S.status = J::statusAfterQ(S.status" : "status = J::statusAfterQ(status")
+                  << ", J::qStatus(vu));\n    }\n";
+        }
+        const std::string top = b.flagged ? "        const uint64_t end = cyc + cycles;\n" : "";
+        if (!loop)
+        {
+            o << "    {\n" << top << body << "        cyc += cycles;\n";
+            const auto put = [&](const std::string &to, const std::string &name, const std::string &from)
+            {
+                if (name != from || b.flagged) // (flags: fmacFlags may have written an earlier value)
+                    o << "        " << to << from << ");\n";
+            };
+            for (int reg = 1; reg < 32; ++reg)
+                if (vfWritten & (1u << reg))
+                    put("_mm_storeu_ps(S.vf[" + std::to_string(reg) + "], ", fastName(reg), b.vf[reg].name);
+            if (accWritten)
+                put("_mm_storeu_ps(S.acc, ", "fAcc", b.acc.name);
+            for (uint32_t reg = 1; reg < 16u; ++reg)
+                if (viWritten & (1u << reg))
+                    put("S.vi[" + std::to_string(reg) + "] = (", "i" + std::to_string(reg), b.vi[reg].name);
+            if (iWritten)
+                o << "        S.i = " << b.i << ";\n";
+            if (qUsed)
+            {
+                o << "        S.q = " << b.q << ";\n";
+                if (!b.flagged)
+                    o << "        S.status = " << b.status << ";\n";
+                if (leavesQ)
+                    o << "        J::setQPending(vu, cyc + " << next.end.q << "u, " << b.qNext << ", " << b.di << ");\n";
+                else
+                    o << "        J::clearQPending(vu);\n";
+            }
+            o << "        J::clearBranchBackup(vu);\n";
+            if (b.backupReg)
+                o << "        J::recordBranchBackup<" << b.backupReg << ">(vu, " << b.backup << ");\n";
+            writeReadyMarks(o, next.end);
+            o << "        J::fastLeave(vu, cyc);\n        return " << (fast.branch != ~0u ? "taken ? 2 : 1" : "1") << ";\n    }\n}\n\n";
+            m_fastText += o.str();
+            return nullptr;
+        }
+        o << "    int result = 0;\n    for (;;)\n    {\n" << top << body;
+        // The registers for the next pass, all at once.
+        std::vector<std::pair<std::string, std::string>> assign;
+        for (int reg = 1; reg < 32; ++reg)
+            if (vfWritten & (1u << reg))
+                assign.emplace_back(fastName(reg), b.vf[reg].name);
+        if (accWritten)
+            assign.emplace_back("fAcc", b.acc.name);
+        for (uint32_t reg = 1; reg < 16u; ++reg)
+            if (viWritten & (1u << reg))
+                assign.emplace_back("i" + std::to_string(reg), b.vi[reg].name);
+        if (qUsed)
+        {
+            assign.emplace_back("q", b.q);
+            if (!b.flagged)
+                assign.emplace_back("status", b.status);
+        }
+        if (carriesQ)
+        {
+            assign.emplace_back("qNext", b.qNext);
+            assign.emplace_back("di", b.di);
+        }
+        if (iWritten)
+            assign.emplace_back("iReg", b.i);
+        if (b.backupReg)
+            assign.emplace_back("backup", b.backup);
+        std::ostringstream moves;
+        uint32_t copies = 0;
+        for (const auto &[to, from] : assign)
+        {
+            if (to == from)
+                continue;
+            bool changes = false;
+            for (const auto &other : assign)
+                changes |= other.first == from && other.second != from;
+            if (changes)
+            {
+                o << "        const auto old" << copies << " = " << from << ";\n";
+                moves << "        " << to << " = old" << copies++ << ";\n";
+            }
+            else
+                moves << "        " << to << " = " << from << ";\n";
+        }
+        o << moves.str() << "        cyc += cycles;\n        cycles = " << next.cycles << "u;\n"
+          << "        if (!taken) { result = 1; break; }\n"
+          << "        if (cyc + cycles >= budgetEnd) { result = 2; break; }\n";
+        if (stores)
+            o << "        if (!clear()) { look(); if (!clear()) { result = 2; break; } }\n";
+        o << "    }\n";
+        for (int reg = 1; reg < 32; ++reg)
+            if (vfWritten & (1u << reg))
+                o << "    _mm_storeu_ps(S.vf[" << reg << "], " << fastName(reg) << ");\n";
+        if (accWritten)
+            o << "    _mm_storeu_ps(S.acc, fAcc);\n";
+        for (uint32_t reg = 1; reg < 16u; ++reg)
+            if (viWritten & (1u << reg))
+                o << "    S.vi[" << reg << "] = i" << reg << ";\n";
+        if (iWritten)
+            o << "    S.i = iReg;\n";
+        writeReadyMarks(o, next.end);
+        if (qUsed)
+        {
+            o << "    S.q = q;\n";
+            if (!b.flagged)
+                o << "    S.status = status;\n";
+            if (carriesQ)
+                o << "    J::setQPending(vu, cyc + " << next.end.q << "u, qNext, di);\n";
+            else
+                o << "    J::clearQPending(vu);\n";
+        }
+        o << "    J::clearBranchBackup(vu);\n";
+        if (b.backupReg)
+            o << "    J::recordBranchBackup<" << b.backupReg << ">(vu, backup);\n";
+        o << "    J::fastLeave(vu, cyc);\n    return result;\n}\n\n";
+        m_fastText += o.str();
+        return nullptr;
+    }
+
+    // The call, before the exact code of the run's first pair (`steady`: in the
+    // steady copy of the loop). It goes on where the exact code would.
+    std::string fastCall(uint32_t head, bool steady) const
+    {
+        const auto found = m_fast.find(head);
+        if (found == m_fast.end())
+            return {};
+        const Fast &fast = found->second;
+        const uint32_t last = fast.pcs.back();
+        std::ostringstream o;
+        // The run may go on into code of another upload: is that still there?
+        bool checks = false;
+        uint64_t mask = 0u;
+        for (uint32_t pc : fast.pcs)
+        {
+            checks |= pc != head && segmentOfCode(pc) != segmentOfCode(head);
+            if (m_regionEnd > m_regionStart)
+                mask |= 1ull << std::min(63u, (pc - m_regionStart) / 256u) | 1ull << std::min(63u, (pc + 7u - m_regionStart) / 256u);
+        }
+        o << "    ";
+        if (checks)
+        {
+            char text[240];
+            std::snprintf(text, sizeof(text),
+                          "if (intactChunks = J::regionChunks(vu, s_regionGeneration, s_regionChunks, %uu, %uu, k_chunkHash); (intactChunks & 0x%016llxull) == 0x%016llxull)\n    ",
+                          m_regionStart, m_delayEnd, static_cast<unsigned long long>(mask), static_cast<unsigned long long>(mask));
+            o << text;
+        }
+        const uint32_t from = fast.branch != ~0u ? fast.branch : last;
+        o << "switch (" << fastFunction(head) << "(vu, cyc, budgetEnd))\n    {\n    case 1: cyc = J::now(vu); " << go(from, nextPc(last)) << "\n";
+        if (steady)
+            o << "    case 2: cyc = J::now(vu); break;\n";
+        else if (fast.branch != ~0u)
+        {
+            const uint32_t target = (fast.branch + 8u + static_cast<uint32_t>(IMM11(decode(fast.branch).lower) * 8)) & 0x3FFFu;
+            o << "    case 2: cyc = J::now(vu); ";
+            if (m_loopBack.count(fast.branch))
+                o << "{ /*PS2X_HOIST_" << target << "*/ " << goSteady(fast.branch, target) << " }\n";
+            else
+                o << go(fast.branch, target) << "\n";
+        }
+        o << "    default: break;\n    }\n";
+        return o.str();
+    }
+    uint32_t segmentOfCode(uint32_t pc) const { return m_regionEnd > m_regionStart ? segmentOf(pc) : 0u; }
 
     uint32_t m_regionStart = 0, m_regionEnd = 0;
 
@@ -1542,34 +2975,38 @@ private:
         return (m_hist && m_hist->accNorm[c]) ? raw : "J::N(" + raw + ")";
     }
 
-    void emitUpper(std::ostringstream &o, uint32_t instr)
+    enum Kind
     {
-        const uint32_t op = instr & 0x3Fu;
-        const uint32_t dest = DEST(instr), fs = FS(instr), ft = FT(instr), fd = FD(instr);
-        enum Kind
-        {
-            Add,
-            Sub,
-            Madd,
-            Msub,
-            Mul,
-            Max,
-            Mini,
-            OpMsub,
-            OpMula,
-            Itof,
-            Ftoi,
-            Abs,
-            Nop,
-            Fallback
-        };
+        Add,
+        Sub,
+        Madd,
+        Msub,
+        Mul,
+        Max,
+        Mini,
+        OpMsub,
+        OpMula,
+        Itof,
+        Ftoi,
+        Abs,
+        Clip,
+        Nop,
+        Fallback
+    };
+    struct UpperOp
+    {
         Kind kind = Fallback;
-        std::string other;   // second operand per lane ("" -> vector vt)
+        std::string other; // second operand per lane ("" -> vector vt)
         bool bcOperand = false;
         uint32_t bc = 0;
         bool toAcc = false;
         uint32_t scaleIndex = 0;
-
+    };
+    static UpperOp upperOp(uint32_t instr)
+    {
+        const uint32_t op = instr & 0x3Fu;
+        UpperOp result;
+        auto &[kind, other, bcOperand, bc, toAcc, scaleIndex] = result;
         if (op < 0x3Cu)
         {
             if (op <= 0x1Bu && !(op >= 0x10u && op <= 0x17u))
@@ -1648,14 +3085,23 @@ private:
                 case 0x2Du: kind = Msub; break;
                 case 0x2Eu: kind = OpMula; break;
                 case 0x2Fu: case 0x30u: kind = Nop; break;
-                case 0x1Fu:
-                    o << "        J::clip(vu, cyc, S.vf[" << fs << "], S.vf[" << ft << "]);\n";
-                    return;
+                case 0x1Fu: kind = Clip; break;
                 default: kind = Fallback; break;
                 }
             }
         }
+        return result;
+    }
 
+    void emitUpper(std::ostringstream &o, uint32_t instr)
+    {
+        const uint32_t dest = DEST(instr), fs = FS(instr), ft = FT(instr), fd = FD(instr);
+        const auto [kind, other, bcOperand, bc, toAcc, scaleIndex] = upperOp(instr);
+        if (kind == Clip)
+        {
+            o << "        J::clip(vu, cyc, S.vf[" << fs << "], S.vf[" << ft << "]);\n";
+            return;
+        }
         if (kind == Nop)
             return;
         if (kind == Fallback)
@@ -2232,6 +3678,7 @@ int main(int argc, char **argv)
         std::vector<uint32_t> roots;
         std::string text;
         bool flagless = false;
+        std::string helpers; // functions `text` calls
         uint32_t regionStart = 0, regionEnd = 0, codeSize = 0, delayEnd = 0; // regions only
         std::vector<uint32_t> entries;                                       // regions only, sorted
         std::vector<uint64_t> entryKeys;                                     // per entry
@@ -2464,6 +3911,7 @@ int main(int argc, char **argv)
             continue;
         }
         Variant variant{baseKey, std::move(roots), std::move(text), recompiler.m_flagless};
+        variant.helpers = recompiler.helpers();
         if (job.regionEnd != 0u)
         {
             variant.regionStart = job.startPC;
@@ -2521,7 +3969,7 @@ int main(int argc, char **argv)
     {
         char name[64];
         std::snprintf(name, sizeof(name), "%llx", static_cast<unsigned long long>(key));
-        std::string text = prologue;
+        std::string text = prologue + variant.helpers;
         std::string function = variant.text;
         function.replace(0, std::strlen("static int"), "int");
         text += function;

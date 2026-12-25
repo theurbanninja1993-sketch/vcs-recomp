@@ -119,6 +119,9 @@ public:
     explicit VU1Interpreter(Unit unit = Unit::VU1);
 
     void reset();
+    // The last run stopped at a reserved instruction or a broken XGKICK packet
+    // (compiled programs notice a few pairs later than the interpreter).
+    bool aborted() const { return m_stopRequested; }
     // reset() without the state and pipeline clears, for a caller that rebuilds
     // the whole state itself and then calls execute(), which clears the
     // pipelines (VU0 VCALLMS: ~200k calls a second in LCS gameplay, where

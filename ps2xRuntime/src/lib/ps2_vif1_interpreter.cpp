@@ -271,8 +271,119 @@ namespace
     // Indexed by vn | vl << 2 | mode << 4.
     constexpr auto kUnpackMasked = unpackMaskedTable(std::make_integer_sequence<uint32_t, 64>{});
 
+    // UNPACK with CL == WL, no STMOD mode, and one mask row for all vectors (no
+    // mask, or WL == 1): nearly everything both games send (masked V2-8 and V3-16,
+    // plain V4-5 and V3-8, about 45 vectors each). As unpackLinear and unpackMasked,
+    // with everything that is the same for all vectors worked out before: per lane
+    // the data, the old value or a fixed one (ROW, COL).
+    struct UnpackLanes
+    {
+        __m128i take, keep, fixed;
+    };
+    template <uint32_t VN, uint32_t VL, bool ZeroExtend>
+    __attribute__((always_inline)) inline void unpackRun(uint8_t *dest, const uint8_t *src, uint32_t count, const UnpackLanes &lanes)
+    {
+        constexpr uint32_t bytesPerVector = VL == 3u ? 2u : (VN + 1u) * (VL == 0u ? 4u : VL == 1u ? 2u : 1u);
+        const __m128i take = lanes.take, keep = lanes.keep, fixed = lanes.fixed;
+        const auto put = [&](uint32_t i, __m128i data) __attribute__((always_inline))
+        {
+            __m128i *at = reinterpret_cast<__m128i *>(dest + i * 16u);
+            _mm_storeu_si128(at, _mm_or_si128(_mm_or_si128(_mm_and_si128(data, take), _mm_and_si128(_mm_loadu_si128(at), keep)), fixed));
+        };
+        uint32_t i = 0;
+        if constexpr (VL == 3u) // RGBA 5551: four at a time, first to 8888
+        {
+            for (; i + 4u <= count; i += 4u)
+            {
+                const __m128i packed = _mm_cvtepu16_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(src + i * 2u)));
+                const __m128i rgba = _mm_or_si128(
+                    _mm_or_si128(_mm_and_si128(_mm_slli_epi32(packed, 3), _mm_set1_epi32(0xF8)),
+                                 _mm_and_si128(_mm_slli_epi32(packed, 6), _mm_set1_epi32(0xF800))),
+                    _mm_or_si128(_mm_and_si128(_mm_slli_epi32(packed, 9), _mm_set1_epi32(0xF80000)),
+                                 _mm_and_si128(_mm_slli_epi32(packed, 16), _mm_set1_epi32(INT32_MIN))));
+                put(i, _mm_cvtepu8_epi32(rgba));
+                put(i + 1u, _mm_cvtepu8_epi32(_mm_srli_si128(rgba, 4)));
+                put(i + 2u, _mm_cvtepu8_epi32(_mm_srli_si128(rgba, 8)));
+                put(i + 3u, _mm_cvtepu8_epi32(_mm_srli_si128(rgba, 12)));
+            }
+        }
+        else if constexpr (VL != 0u && VN != 0u)
+        {
+            // Whole loads, past the vector's end where a next one follows; the lanes
+            // the format does not have are not taken.
+            constexpr uint32_t loadBytes = VL == 1u ? 8u : 4u;
+            for (; (i + 1u) * bytesPerVector + (loadBytes - bytesPerVector) <= count * bytesPerVector; ++i)
+            {
+                __m128i raw;
+                if constexpr (VL == 1u)
+                    raw = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(src + i * bytesPerVector));
+                else
+                {
+                    int32_t bytes;
+                    std::memcpy(&bytes, src + i * bytesPerVector, 4);
+                    raw = _mm_cvtsi32_si128(bytes);
+                }
+                if constexpr (VL == 1u)
+                    put(i, ZeroExtend ? _mm_cvtepu16_epi32(raw) : _mm_cvtepi16_epi32(raw));
+                else
+                    put(i, ZeroExtend ? _mm_cvtepu8_epi32(raw) : _mm_cvtepi8_epi32(raw));
+            }
+        }
+        for (; i < count; ++i)
+            put(i, decodeUnpackVector<VN, VL>(src + i * bytesPerVector, _mm_setzero_si128(), ZeroExtend));
+    }
+    template <uint32_t VN, uint32_t VL>
+    void unpackSimple(uint8_t *vu, uint32_t vuAddr, const uint8_t *src, uint32_t count, bool zeroExtend, bool maskEnable, uint32_t mask,
+                      const uint32_t *row, const uint32_t *col)
+    {
+        constexpr uint32_t bytesPerVector = VL == 3u ? 2u : (VN + 1u) * (VL == 0u ? 4u : VL == 1u ? 2u : 1u);
+        // Lanes the format has (a single component fills all four).
+        const __m128i has = VN == 1u ? _mm_setr_epi32(-1, -1, 0, 0) : VN == 2u ? _mm_setr_epi32(-1, -1, -1, 0) : _mm_set1_epi32(-1);
+        UnpackLanes lanes{has, _mm_andnot_si128(has, _mm_set1_epi32(-1)), _mm_setzero_si128()};
+        if (maskEnable)
+        {
+            // The first row's selector of each lane: 0 data, 1 ROW, 2 COL, 3 old value.
+            const __m128i spec = _mm_and_si128(_mm_set1_epi32(static_cast<int>(mask)), _mm_setr_epi32(3, 3 << 2, 3 << 4, 3 << 6));
+            const auto is = [&](int value) { return _mm_cmpeq_epi32(spec, _mm_setr_epi32(value, value << 2, value << 4, value << 6)); };
+            const __m128i data = is(0);
+            lanes.take = _mm_and_si128(data, has);
+            lanes.keep = _mm_or_si128(is(3), _mm_andnot_si128(has, data));
+            lanes.fixed = _mm_or_si128(_mm_and_si128(is(1), _mm_loadu_si128(reinterpret_cast<const __m128i *>(row))),
+                                       _mm_and_si128(is(2), _mm_set1_epi32(static_cast<int>(col[0]))));
+        }
+        while (count != 0u) // twice when it wraps around the end of VU memory
+        {
+            const uint32_t run = std::min(count, 0x400u - vuAddr);
+            if (zeroExtend && VL != 0u && VL != 3u)
+                unpackRun<VN, VL, true>(vu + vuAddr * 16u, src, run, lanes);
+            else
+                unpackRun<VN, VL, false>(vu + vuAddr * 16u, src, run, lanes);
+            src += run * bytesPerVector;
+            count -= run;
+            vuAddr = 0u;
+        }
+    }
+
+    using UnpackSimpleFn = void (*)(uint8_t *, uint32_t, const uint8_t *, uint32_t, bool, bool, uint32_t, const uint32_t *, const uint32_t *);
+    template <uint32_t Index>
+    constexpr UnpackSimpleFn unpackSimpleAt()
+    {
+        constexpr uint32_t vn = Index & 3u, vl = Index >> 2;
+        if constexpr (vl == 3u && vn != 3u)
+            return nullptr; // not a format
+        else
+            return &unpackSimple<vn, vl>;
+    }
+    template <uint32_t... I>
+    constexpr std::array<UnpackSimpleFn, sizeof...(I)> unpackSimpleTable(std::integer_sequence<uint32_t, I...>)
+    {
+        return {unpackSimpleAt<I>()...};
+    }
+    // Indexed by vn | vl << 2.
+    constexpr auto kUnpackSimple = unpackSimpleTable(std::make_integer_sequence<uint32_t, 16>{});
+
     // PS2X_VIF_UNPACK_STATS=1: VIF1 UNPACK commands and vectors by the path that
-    // wrote them (0 copy, 1 linear, 2 general loop, 3 masked), format, mask, mode and write
+    // wrote them (0 copy, 1 linear, 2 general loop, 3 masked, 4 simple), format, mask, mode and write
     // cycle, every 1200 presented frames: which forms reach the general loop.
     const bool s_unpackStats = std::getenv("PS2X_VIF_UNPACK_STATS") != nullptr;
     void recordUnpackStats(uint32_t path, uint32_t vn, uint32_t vl, bool mask, uint32_t mode, uint32_t cl, uint32_t wl,
@@ -1065,6 +1176,18 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     continue;
                 }
                 static const bool s_linearUnpack = std::getenv("PS2X_VIF_GENERAL_UNPACK") == nullptr; // testing
+                if (cl == wl && (writeMode == 0u || writeMode == 3u) && (!maskEnable || wl == 1u) && s_linearUnpack)
+                {
+                    if (const UnpackSimpleFn unpack = kUnpackSimple[vn | (vl << 2)])
+                    {
+                        if (s_unpackStats)
+                            recordUnpackStats(4u, vn, vl, maskEnable, writeMode, cl, wl, writeVectorCount);
+                        unpack(m_vu1Data, vuAddr, data + pos, writeVectorCount, zeroExtend, maskEnable, vif1_regs.mask, vif1_regs.row,
+                               vif1_regs.col);
+                        pos += totalBytes;
+                        continue;
+                    }
+                }
                 if (!maskEnable && cl == wl && s_linearUnpack)
                 {
                     if (const UnpackLinearFn unpack = kUnpackLinear[vn | (vl << 2) | (writeMode << 4)])

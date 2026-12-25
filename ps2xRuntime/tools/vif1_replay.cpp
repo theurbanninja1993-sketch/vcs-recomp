@@ -264,6 +264,13 @@ int main(int argc, char **argv)
                 std::printf("parallel batches %llu tasks %llu; one piece %llu, recordings %llu\n", (unsigned long long)st.batches,
                             (unsigned long long)st.tasks, (unsigned long long)st.onePiece, (unsigned long long)st.recordings);
             }
+            if (h == ~0u) // for comparing builds
+            {
+                uint64_t all = 1469598103934665603ull;
+                for (uint64_t packet : m.packets)
+                    all = (all ^ packet) * 1099511628211ull, all ^= all >> 29;
+                std::printf("packets hash %016llx\n", static_cast<unsigned long long>(all));
+            }
             std::printf("%d helpers: %.2f ms per batch, %zu packets, %zu differ%s\n", static_cast<int>(h), ms / passes / batches.size(),
                         m.packets.size(), wrong, m.packets.size() != reference.size() ? " (COUNT DIFFERS)" : "");
         }
