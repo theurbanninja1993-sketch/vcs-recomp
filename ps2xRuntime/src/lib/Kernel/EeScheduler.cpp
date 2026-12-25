@@ -236,7 +236,7 @@ void EeScheduler::run()
             {
                 copyMainContextToRuntime();
                 publishIdleDebugContext();
-                publishSnapshot();
+                publishSnapshot(true);
                 waitForEvent();
                 continue;
             }
@@ -1950,16 +1950,21 @@ EeKernelSnapshot EeScheduler::snapshot() const
 {
     // Ask for a fresh one: the next publish fills it. The caller gets the last
     // one for now, which is at most one scheduler operation stale.
+    // The next idle state is wanted, too: a scheduler that sleeps from VBlank to
+    // VBlank publishes next while it wakes a thread, so a reader slower than
+    // that never saw one waiting.
+    m_idleSnapshotWanted.store(true, std::memory_order_release);
     m_snapshotWanted.store(true, std::memory_order_release);
     std::lock_guard lock(m_snapshotMutex);
     return m_snapshot;
 }
 
-void EeScheduler::publishSnapshot()
+void EeScheduler::publishSnapshot(bool idle)
 {
     // Demand-driven: only build when a reader asked. Called from every scheduler
     // operation (37 sites) and each build allocated and sorted three vectors.
-    if (!m_snapshotWanted.exchange(false, std::memory_order_acq_rel))
+    const bool idleWanted = idle && m_idleSnapshotWanted.exchange(false, std::memory_order_acq_rel);
+    if (!m_snapshotWanted.exchange(false, std::memory_order_acq_rel) && !idleWanted)
         return;
     EeKernelSnapshot next{};
     next.sequence = ++m_snapshotSequence;

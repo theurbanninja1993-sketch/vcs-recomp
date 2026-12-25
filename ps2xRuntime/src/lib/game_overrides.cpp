@@ -8803,7 +8803,7 @@ namespace
         }
         if (written.empty())
             return false;
-        const std::filesystem::path autosave = dir / ps2_stubs::memoryCardHostName("1: Autosave");
+        const std::filesystem::path autosave = ps2_stubs::memoryCardHostPath(dir, "1: Autosave");
         std::filesystem::remove(autosave, ec);
         std::filesystem::rename(written, autosave, ec);
         std::cerr << "[autosave] saved to slot 1 (" << ps2_stubs::memoryCardName(written) << " -> 1: Autosave)"

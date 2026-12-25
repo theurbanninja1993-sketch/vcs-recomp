@@ -583,6 +583,71 @@ void register_ps2_runtime_io_tests()
                      "sceMcGetDir file entries should carry the closed-file attribute");
         });
 
+        tc.Run("a memory card copied from Windows lists and opens its saves", [](TestCase &t)
+        {
+            TestContext test;
+            const std::filesystem::path dir = test.paths.mcRoot / "SAVEDATA";
+            std::filesystem::create_directories(dir);
+            const auto write = [&](const std::string &name, const std::string &text)
+            { std::ofstream(dir / name, std::ios::binary) << text; };
+            write("1%3A Autosave", "windows");
+            write("2%3A Home", "old copy");
+#ifndef _WIN32
+            write("2: Home", "here"); // there twice: the plain name counts
+            write("50% off", "x");    // not a name we would have written
+#endif
+
+            const uint32_t pathAddr = GUEST_STRING_AREA_START + 0x700;
+            const auto list = [&]
+            {
+                writeGuestString(test.rdram.data(), pathAddr, "/SAVEDATA/*");
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 6, pathAddr);
+                setRegU32(test.ctx, 8, 16u);
+                setRegU32(test.ctx, 9, GUEST_MC_TABLE_ADDR);
+                ps2_stubs::sceMcGetDir(test.rdram.data(), &test.ctx, nullptr);
+                int32_t cmd = 0;
+                const int32_t count = syncMc(test.rdram, &cmd);
+                const auto *entries = reinterpret_cast<const SceMcTblGetDir *>(test.rdram.data() + GUEST_MC_TABLE_ADDR);
+                std::string names;
+                for (int32_t i = 2; i < count; ++i)
+                    names += std::string(entries[i].entryName) + "|";
+                return names;
+            };
+#ifdef _WIN32
+            t.Equals(list(), std::string("1: Autosave|2: Home|"), "the names on the card");
+#else
+            t.Equals(list(), std::string("1: Autosave|2: Home|50% off|"), "the names on the card, each once");
+#endif
+
+            const auto open = [&](const char *path, uint32_t flags)
+            {
+                writeGuestString(test.rdram.data(), pathAddr, path);
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 6, pathAddr);
+                setRegU32(test.ctx, 7, flags);
+                ps2_stubs::sceMcOpen(test.rdram.data(), &test.ctx, nullptr);
+                int32_t cmd = 0;
+                const int32_t fd = syncMc(test.rdram, &cmd);
+                if (fd > 0)
+                {
+                    clearContext(test.ctx);
+                    setRegU32(test.ctx, 4, static_cast<uint32_t>(fd));
+                    ps2_stubs::sceMcClose(test.rdram.data(), &test.ctx, nullptr);
+                    syncMc(test.rdram, &cmd);
+                }
+                return fd > 0;
+            };
+            t.IsTrue(open("/SAVEDATA/1: Autosave", PS2_FIO_O_RDONLY), "the save opens under its own name");
+            t.IsTrue(!open("/SAVEDATA/3: None", PS2_FIO_O_RDONLY), "a save that is not there does not");
+            // Writing it again must not leave the old file beside a new one.
+            t.IsTrue(open("/SAVEDATA/1: Autosave", PS2_FIO_O_RDWR | PS2_FIO_O_CREAT | PS2_FIO_O_TRUNC), "it can be overwritten");
+            t.Equals(static_cast<uint32_t>(std::filesystem::file_size(dir / "1%3A Autosave")), 0u, "the same file was used");
+#ifndef _WIN32
+            t.IsTrue(!std::filesystem::exists(dir / "1: Autosave"), "and no second one made");
+#endif
+        });
+
         tc.Run("sceMcGetInfo reports formatted and unformatted states", [](TestCase &t)
         {
             TestContext test;

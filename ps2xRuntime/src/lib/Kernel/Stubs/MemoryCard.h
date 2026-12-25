@@ -24,9 +24,13 @@ namespace ps2_stubs
     // "1: <mission>", and NTFS takes what follows a colon for a second data
     // stream of a file named "1" - a folder listing then shows "1", 0 bytes.
     // The characters are stored as %3A and so on. PS2X_MC_SAFE_NAMES=1 does the
-    // same elsewhere (tests).
+    // same elsewhere (tests). A card copied from Windows works elsewhere, too:
+    // its names are read the same way, and a file that is there under such a
+    // name is used and keeps it.
     std::string memoryCardHostName(const std::string &cardName);
     std::string memoryCardName(const std::filesystem::path &hostPath); // of its last part
+    // Where `cardName` is, or would be created, in the host folder `dir`.
+    std::filesystem::path memoryCardHostPath(const std::filesystem::path &dir, const std::string &cardName);
 
     struct MemoryCardDebugOpenFile
     {

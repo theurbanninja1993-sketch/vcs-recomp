@@ -409,7 +409,7 @@ public:
     void bindMainContextForSyscall(R5900Context &ctx, uint8_t *rdram);
 
     [[nodiscard]] EeKernelSnapshot snapshot() const;
-    void publishSnapshot();
+    void publishSnapshot(bool idle = false);
 
 private:
     struct ScheduledEvent
@@ -464,6 +464,7 @@ private:
     // to allocate and sort three vectors, while the readers (the F2 CPU tab and
     // an opt-in run log) are almost always idle.
     mutable std::atomic<bool> m_snapshotWanted{false};
+    mutable std::atomic<bool> m_idleSnapshotWanted{false};
     std::unordered_map<int, EeSemaphore> m_semaphores;
     std::unordered_map<int, EeEventFlag> m_eventFlags;
     std::unordered_map<int, EeAlarm> m_alarms;

@@ -250,7 +250,7 @@ namespace ps2_stubs
             if (guestPath.size() > 1u)
             {
                 for (const std::string &part : splitMcPathComponents(guestPath.substr(1)))
-                    resolved /= memoryCardHostName(part);
+                    resolved = memoryCardHostPath(resolved, part);
             }
             return resolved.lexically_normal();
         }
@@ -492,34 +492,45 @@ namespace ps2_stubs
             return s_on;
 #endif
         }
+
+        std::string mcEscapedName(const std::string &cardName)
+        {
+            std::string out;
+            for (size_t i = 0; i < cardName.size(); ++i)
+            {
+                const unsigned char c = static_cast<unsigned char>(cardName[i]);
+                // Windows also drops a dot or space at the end of a name.
+                const bool trimmed = i + 1u == cardName.size() && (c == '.' || c == ' ');
+                if (c < 0x20u || trimmed || std::strchr("<>:\"|?*%", c) != nullptr)
+                {
+                    static const char kHex[] = "0123456789ABCDEF";
+                    out += {'%', kHex[c >> 4], kHex[c & 15u]};
+                }
+                else
+                    out += static_cast<char>(c);
+            }
+            return out;
+        }
     }
 
     std::string memoryCardHostName(const std::string &cardName)
     {
-        if (!mcSafeNames())
-            return cardName;
-        std::string out;
-        for (size_t i = 0; i < cardName.size(); ++i)
-        {
-            const unsigned char c = static_cast<unsigned char>(cardName[i]);
-            // Windows also drops a dot or space at the end of a name.
-            const bool trimmed = i + 1u == cardName.size() && (c == '.' || c == ' ');
-            if (c < 0x20u || trimmed || std::strchr("<>:\"|?*%", c) != nullptr)
-            {
-                static const char kHex[] = "0123456789ABCDEF";
-                out += {'%', kHex[c >> 4], kHex[c & 15u]};
-            }
-            else
-                out += static_cast<char>(c);
-        }
-        return out;
+        return mcSafeNames() ? mcEscapedName(cardName) : cardName;
+    }
+
+    std::filesystem::path memoryCardHostPath(const std::filesystem::path &dir, const std::string &cardName)
+    {
+        const std::filesystem::path path = dir / memoryCardHostName(cardName);
+        std::error_code ec;
+        if (mcSafeNames() || std::filesystem::exists(path, ec))
+            return path;
+        const std::filesystem::path escaped = dir / mcEscapedName(cardName);
+        return std::filesystem::exists(escaped, ec) ? escaped : path;
     }
 
     std::string memoryCardName(const std::filesystem::path &hostPath)
     {
         const std::string name = hostPath.filename().string();
-        if (!mcSafeNames())
-            return name;
         const auto digit = [](char c)
         { return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
         std::string out;
@@ -533,7 +544,8 @@ namespace ps2_stubs
             else
                 out += name[i];
         }
-        return out;
+        // Elsewhere a name may hold a % of its own: only what we would write.
+        return mcSafeNames() || mcEscapedName(out) == name ? out : name;
     }
 
     MemoryCardDebugSnapshot getMemoryCardDebugSnapshot()
@@ -811,12 +823,7 @@ namespace ps2_stubs
                         pattern = "*";
                     }
 
-                    std::filesystem::path hostDir = getMcRootPath(port);
-                    if (!parentRel.empty())
-                    {
-                        hostDir /= parentRel;
-                    }
-                    hostDir = hostDir.lexically_normal();
+                    const std::filesystem::path hostDir = guestMcPathToHostPath(port, "/" + parentRel.generic_string());
 
                     std::error_code ec;
                     if (std::filesystem::exists(hostDir, ec) && !ec &&
@@ -873,6 +880,12 @@ namespace ps2_stubs
                         {
                             const std::string name = memoryCardName(entry.path());
                             if (!wildcardMatch(pattern, name))
+                            {
+                                continue;
+                            }
+                            // There twice, under its own and its Windows name:
+                            // list the one that opening it would use.
+                            if (memoryCardHostPath(hostDir, name).filename() != entry.path().filename())
                             {
                                 continue;
                             }
