@@ -482,7 +482,7 @@ layout(std140, binding = 0) uniform DrawParams
     ivec4 p_flags1;  // ATE, ATST, AREF, AFAIL
     ivec4 p_flags2;  // ABE, CSEL, PABE, DATE
     ivec4 p_flags3;  // DATM, FBA, replace, rtScale
-    ivec4 p_clut;    // first entry of the palette slot in the pool
+    ivec4 p_clut;    // first entry of the palette slot in the pool; first texel of a decoded texture
     ivec4 p_ovl;     // block overlay: table word offset, first block, block count
 };
 #define u_tex p_tex
@@ -542,9 +542,25 @@ layout(binding = 1) uniform sampler2D u_target;
 uniform int u_alphaPass; // 0 all, 1 alpha pass, 2 alpha fail
 layout(binding = 3) uniform sampler2D u_rtTex;
 layout(binding = 4) uniform sampler2D u_replTex;
-layout(binding = 5) uniform usampler2D u_decTex; // u_replace 2: the texture, decoded (Renderer::decodedTexture)
 // u_replace: 1, the texture is a replacement image (texels with GS-scale alpha);
-// 2, it is in u_decTex as packed texels (what texel() would decode).
+// 2, it is there decoded, as packed texels (what texel() would decode;
+// Renderer::decodedTexture), from texel p_clut.y of the pool; 3, a run of draws:
+// as 2, but v_texel says where the primitive's texture is and how it is read.
+#if TEXEL_POOL
+layout(std430, binding = 5) readonly buffer TexelPool { uint pool[]; };
+flat in uint v_texel; // kRunTexel*
+ivec2 textureSizeGs()
+{
+    return u_replace == 3 ? ivec2(1 << int((v_texel >> 20) & 15u), 1 << int((v_texel >> 24) & 15u)) : u_texSize;
+}
+bool textureLinear() { return u_replace == 3 ? (v_texel & 0x40000000u) != 0u : u_tex2.w != 0u; }
+bool textureAlpha() { return u_replace == 3 ? (v_texel & 0x80000000u) != 0u : u_tcc != 0; }
+#else
+layout(binding = 5) uniform usampler2D u_decTex;
+ivec2 textureSizeGs() { return u_texSize; }
+bool textureLinear() { return u_tex2.w != 0u; }
+bool textureAlpha() { return u_tcc != 0; }
+#endif
 // u_rtScale: 0, texture read from local memory; else sampled from a render target at this scale.
 // u_blend: s_k, s_c, d_k, d_c (alpha_s = C*s_k + s_c, alpha_d = C*d_k + d_c). All in DrawParams.
 layout(std430, binding = 2) readonly buffer ClutBuffer { uint clut[]; };
@@ -612,10 +628,24 @@ int wrapCoordinate(int coordinate, int size, uint mode, int regionMin, int regio
 
 uint texel(int u, int v)
 {
+#if TEXEL_POOL
+    if (u_replace == 3)
+    {
+        uint widthLog2 = (v_texel >> 20) & 15u;
+        int maxU = (1 << int(widthLog2)) - 1, maxV = (1 << int((v_texel >> 24) & 15u)) - 1;
+        u = (v_texel & 0x10000000u) != 0u ? clamp(u, 0, maxU) : u & maxU;
+        v = (v_texel & 0x20000000u) != 0u ? clamp(v, 0, maxV) : v & maxV;
+        return pool[((v_texel & 0xFFFFFu) << 6) + (uint(v) << widthLog2) + uint(u)];
+    }
+#endif
     u = wrapCoordinate(u, u_texSize.x, u_tex2.z & 3u, u_region.x, u_region.y);
     v = wrapCoordinate(v, u_texSize.y, (u_tex2.z >> 2) & 3u, u_region.z, u_region.w);
     if (u_replace == 2)
+#if TEXEL_POOL
+        return pool[uint(p_clut.y) + uint(v) * uint(u_texSize.x) + uint(u)];
+#else
         return texelFetch(u_decTex, ivec2(u, v), 0).r;
+#endif
     uint psm = u_tex.z;
     uint raw = readTexVram(psm, u_tex.x, u_tex.y, uint(u), uint(v));
     switch (psm)
@@ -671,7 +701,7 @@ uint sampleTexture(vec2 uv)
                          lerp2((c01 >> 8) & 0x00FF00FFu, (c11 >> 8) & 0x00FF00FFu, wx), wy);
         return even | (odd << 8);
     }
-    if (u_tex2.w == 0u)
+    if (!textureLinear())
         return texel(int(uv.x), int(uv.y));
     vec2 s = uv - 0.5;
     int u0 = int(floor(s.x)), v0 = int(floor(s.y));
@@ -691,7 +721,7 @@ void main()
     if (u_tme != 0)
     {
         float q = abs(v_stq.z) > 1.0e-8 ? v_stq.z : 1.0;
-        vec2 uv = v_stq.xy * (1.0 / q) * vec2(u_texSize);
+        vec2 uv = v_stq.xy * (1.0 / q) * vec2(textureSizeGs());
         vec4 ct;
         if (u_replace == 1)
         {
@@ -705,17 +735,17 @@ void main()
         if (u_tfx == 0)
         {
             c.rgb = min(floor(ct.rgb * cf.rgb / 128.0), 255.0);
-            c.a = (u_tcc != 0) ? min(floor(ct.a * cf.a / 128.0), 255.0) : cf.a;
+            c.a = textureAlpha() ? min(floor(ct.a * cf.a / 128.0), 255.0) : cf.a;
         }
         else if (u_tfx == 1)
         {
             c.rgb = ct.rgb;
-            c.a = (u_tcc != 0) ? ct.a : cf.a;
+            c.a = textureAlpha() ? ct.a : cf.a;
         }
         else
         {
             c.rgb = min(floor(ct.rgb * cf.rgb / 128.0) + cf.a, 255.0);
-            c.a = (u_tcc != 0) ? ((u_tfx == 2) ? min(ct.a + cf.a, 255.0) : ct.a) : cf.a;
+            c.a = textureAlpha() ? ((u_tfx == 2) ? min(ct.a + cf.a, 255.0) : ct.a) : cf.a;
         }
     }
     if (u_fge != 0)
@@ -1304,6 +1334,7 @@ void main()
         {
             destroyReadbackRing();
             destroyStreamRing(m_vertexRing);
+            destroyStreamRing(m_indexRing);
             destroyStreamRing(m_stagingRing);
             destroyStreamRing(m_uniformRing);
             destroyStreamRing(m_ovlRing);
@@ -1315,12 +1346,15 @@ void main()
                           << " uncached=" << m_statDecodeSkips << " entries=" << m_decoded.size()
                           << " MB=" << (m_decodedBytes >> 20) << std::endl;
             clearDecodedTextures();
+            if (m_texelBuffer != 0)
+                m_context.gl.glDeleteBuffers(1, &m_texelBuffer);
+            m_texelBuffer = 0;
         }
         if (std::getenv("PS2X_TEXREPL_STATS") && replacementsActive())
             emitTexreplStats();
         if (std::getenv("PS2X_GS_GPU_STATS"))
         {
-            std::cerr << "[gs:gpu] draws=" << m_statDraws << " resolves=" << m_statResolves << " loads=" << m_statLoads
+            std::cerr << "[gs:gpu] draws=" << m_statDraws << " merged=" << m_statParts << " resolves=" << m_statResolves << " loads=" << m_statLoads
                       << " readbacks=" << m_statReadbacks << " clutLoads=" << m_statClutLoads << " repeatUploads=" << m_statRepeatUploads
                       << " transfers=" << m_statTransfers << " overlayUploads=" << m_statOvlUploads
                       << " overlaySyncs=" << m_statOvlSyncs << " overlayTables=" << m_statOvlSnapshots << std::endl;
@@ -1409,13 +1443,39 @@ void main()
 
         const std::string header = std::string("#version 450 core\n") + kVramGlsl;
         {
+            // The decoded textures' buffer (decodedTexture): 128 MiB, which is
+            // enough for a district with Ultra detail; it can grow once.
+            const char *env = std::getenv("PS2X_GS_TEXEL_POOL");
+            m_decoded.clear(); // of an earlier context
+            m_decodedBytes = 0;
+            m_texelRoom.clear();
+            m_texelBuffer = 0;
+            if ((env == nullptr || std::atoi(env) != 0) && !m_isGeomWorker)
+            {
+                const char *budget = std::getenv("PS2X_GS_GPU_TEX_CACHE_MB");
+                const uint32_t mib = budget != nullptr ? std::clamp(std::atoi(budget), 16, 128) : 128;
+                m_texelRoom.grow(BuddyAllocator::orderOf(mib * ((1u << 20) / (kTexelUnit * 4u)) / 2u + 1u));
+                gl.glCreateBuffers(1, &m_texelBuffer);
+                gl.glNamedBufferStorage(m_texelBuffer, static_cast<GLsizeiptr>(m_texelRoom.units()) * kTexelUnit * 4, nullptr,
+                                        GL_DYNAMIC_STORAGE_BIT);
+                gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, m_texelBuffer);
+            }
+        }
+        {
             // The draw program's vertex stage reads u_targetSize from DrawParams;
             // the mask programs keep the plain-uniform kVertexShader.
             std::string drawVertex = kVertexShader;
             const std::string plain = "uniform vec2 u_targetSize;\n";
             drawVertex.replace(drawVertex.find(plain), plain.size(), kDrawParamsGlsl);
+            const std::string body = "void main()\n{\n";
+            if (m_texelBuffer != 0)
+                drawVertex.replace(drawVertex.find(body), body.size(),
+                                   "layout(location = 5) in uint a_texel;\nflat out uint v_texel;\n" + body +
+                                       "    v_texel = a_texel;\n");
             m_draw.id = linkProgram(gl, {compileShader(gl, GL_VERTEX_SHADER, drawVertex.c_str()),
-                                         compileShader(gl, GL_FRAGMENT_SHADER, header + kDrawParamsGlsl + kFragmentShader)});
+                                         compileShader(gl, GL_FRAGMENT_SHADER,
+                                                       header + (m_texelBuffer != 0 ? "#define TEXEL_POOL 1\n" : "#define TEXEL_POOL 0\n") +
+                                                           kDrawParamsGlsl + kFragmentShader)});
         }
         m_loadColor.id = linkProgram(gl, {compileShader(gl, GL_VERTEX_SHADER, kFullscreenVertexShader),
                                           compileShader(gl, GL_FRAGMENT_SHADER, header + kLoadColorShader)});
@@ -1500,6 +1560,34 @@ void main()
         gl.glVertexArrayAttribFormat(m_vao, 4, 1, GL_FLOAT, GL_FALSE, offsetof(Vertex, fog));
         for (GLuint attr = 0; attr < 5; ++attr)
             gl.glVertexArrayAttribBinding(m_vao, attr, 0);
+        // Runs of draws: the same, and where the texture is.
+        gl.glCreateVertexArrays(1, &m_runVao);
+        for (GLuint attr = 0; attr < 6; ++attr)
+        {
+            gl.glEnableVertexArrayAttrib(m_runVao, attr);
+            gl.glVertexArrayAttribBinding(m_runVao, attr, attr < 5u ? 0u : 1u);
+        }
+        gl.glVertexArrayAttribFormat(m_runVao, 0, 2, GL_FLOAT, GL_FALSE, offsetof(Vertex, x));
+        gl.glVertexArrayAttribIFormat(m_runVao, 1, 1, GL_UNSIGNED_INT, offsetof(Vertex, z));
+        gl.glVertexArrayAttribFormat(m_runVao, 2, 4, GL_UNSIGNED_BYTE, GL_TRUE, offsetof(Vertex, rgba));
+        gl.glVertexArrayAttribFormat(m_runVao, 3, 3, GL_FLOAT, GL_FALSE, offsetof(Vertex, s));
+        gl.glVertexArrayAttribFormat(m_runVao, 4, 1, GL_FLOAT, GL_FALSE, offsetof(Vertex, fog));
+        gl.glVertexArrayAttribIFormat(m_runVao, 5, 1, GL_UNSIGNED_INT, 0);
+    }
+
+    // After a ring's buffer was made anew.
+    void Renderer::bindRings()
+    {
+        GL &gl = m_context.gl;
+        if (m_vertexRing.buffer != 0)
+        {
+            gl.glVertexArrayVertexBuffer(m_vao, 0, m_vertexRing.buffer, 0, sizeof(Vertex));
+            gl.glVertexArrayElementBuffer(m_vao, m_vertexRing.buffer);
+            gl.glVertexArrayVertexBuffer(m_runVao, 0, m_vertexRing.buffer, 0, sizeof(Vertex));
+            gl.glVertexArrayVertexBuffer(m_runVao, 1, m_vertexRing.buffer, static_cast<GLintptr>(m_vertexRing.size), sizeof(uint32_t));
+        }
+        if (m_indexRing.buffer != 0)
+            gl.glVertexArrayElementBuffer(m_runVao, m_indexRing.buffer);
     }
 
     // ------------------------------------------------------------------ targets
@@ -2133,13 +2221,14 @@ void main()
         // otherwise it is read from VRAM, where targets drawn over it go first.
         GLuint textureSource = 0;
         GLuint replacement = 0;
-        GLuint decoded = 0;
+        const DecodedTexture *decoded = nullptr;
         bool readsVram = false; // the draw shader reads the texture from local memory
         m_textureSourceTarget = nullptr;
         m_textureSourceWidth = m_textureSourceHeight = 0;
-        if (state.prim.tme)
+        const bool run = m_drawingRun; // its textures are in the pool, named by the vertices
+        if (state.prim.tme && !run)
         {
-            if (replacementsActive())
+            if (replacementsActive() && !m_partReplacementKnown)
                 uploadLoadedReplacements();
             static const bool s_vramTextures = std::getenv("PS2X_GS_GPU_NO_RT_TEXTURE") != nullptr;
             // The rows the batch samples, from its texture coordinates (texel
@@ -2187,7 +2276,8 @@ void main()
                 m_textureSourceHeight = state.textureHeight;
                 textureSource = source == &color ? feedbackCopy(color) : source->texture;
             }
-            else if (replacementsActive() && (replacement = replacementTexture(state)) != 0)
+            else if (replacementsActive() &&
+                     (replacement = m_partReplacementKnown ? m_partReplacement : replacementTexture(state)) != 0)
             {
                 // Sampled from the replacement image, not local memory.
             }
@@ -2198,7 +2288,7 @@ void main()
                 m_syncReason = "texture";
                 resolveRange(begin, end);
                 decoded = decodedTexture(state, begin, end);
-                readsVram = decoded == 0;
+                readsVram = decoded == nullptr;
                 if (readsVram)
                     lazyUploadNeeded();
             }
@@ -2328,12 +2418,12 @@ void main()
         // Texture.
         params.flags0[0] = state.prim.tme ? 1 : 0;
         params.flags0[1] = static_cast<int32_t>(ctx.tex0.tfx);
-        params.flags0[2] = static_cast<int32_t>(ctx.tex0.tcc);
+        params.flags0[2] = run ? 0 : static_cast<int32_t>(ctx.tex0.tcc);
         params.flags0[3] = state.prim.fge ? 1 : 0;
         params.fog[0] = float(state.fogR);
         params.fog[1] = float(state.fogG);
         params.fog[2] = float(state.fogB);
-        if (state.prim.tme)
+        if (state.prim.tme && !run)
         {
             const uint64_t clamp = ctx.clamp;
             params.tex[0] = ctx.tex0.tbp0;
@@ -2357,13 +2447,16 @@ void main()
         params.flags3[3] = textureSource != 0 ? scale : 0;
         if (textureSource != 0)
             gl.glBindTextureUnit(3, textureSource);
-        params.flags3[2] = replacement != 0 ? 1 : decoded != 0 ? 2 : 0;
-        if (decoded != 0 && m_glState.decodedTexture != decoded)
+        params.flags3[2] = run ? 3 : replacement != 0 ? 1 : decoded != nullptr ? 2 : 0;
+        if (decoded != nullptr && m_texelBuffer != 0)
+            params.clut[1] = static_cast<int32_t>(decoded->place * kTexelUnit);
+        else if (decoded != nullptr && m_glState.decodedTexture != decoded->texture)
         {
-            m_glState.decodedTexture = decoded;
-            gl.glBindTextureUnit(5, decoded);
+            m_glState.decodedTexture = decoded->texture;
+            gl.glBindTextureUnit(5, decoded->texture);
         }
-        params.clut[0] = static_cast<int32_t>(m_currentClutSlot * 512u);
+        if (!run)
+            params.clut[0] = static_cast<int32_t>(m_currentClutSlot * 512u);
         if (readsVram)
             overlayParams(params);
         setDrawParams(params);
@@ -2374,10 +2467,18 @@ void main()
             // every draw costs the driver a revalidation each time.
             const bool linear = state.linearFilter;
             const int sampler = (linear ? 4 : 0) | ((ctx.clamp & 3u) == 1u ? 2 : 0) | (((ctx.clamp >> 2) & 3u) == 1u ? 1 : 0);
-            gl.glBindSampler(4, m_replSamplers[sampler]);
-            gl.glBindTextureUnit(4, replacement);
+            if (m_glState.replSampler != m_replSamplers[sampler])
+            {
+                m_glState.replSampler = m_replSamplers[sampler];
+                gl.glBindSampler(4, m_replSamplers[sampler]);
+            }
+            if (m_glState.replacement != replacement)
+            {
+                m_glState.replacement = replacement;
+                gl.glBindTextureUnit(4, replacement);
+            }
         }
-        bindVao(m_vao);
+        bindVao(run ? m_runVao : m_vao);
     }
 
     // Creates the target's overlay mask if needed, clears it once per frame, and
@@ -2560,6 +2661,12 @@ void main()
 
     void Renderer::flushBatch()
     {
+        closePart();
+        drawRun();
+    }
+
+    void Renderer::closePart()
+    {
         const Ps2SamplerPhase samplerPhase{"flushBatch"};
         if (!m_gpu || m_vertices.empty())
         {
@@ -2587,6 +2694,360 @@ void main()
             ++m_statBlurSkipped;
             return;
         }
+        m_partReplacementKnown = false;
+        if (!mergePart())
+        {
+            drawRun();
+            drawPart();
+        }
+        m_partReplacementKnown = false;
+        clearBatch();
+        m_haveKey = false;
+    }
+
+    namespace
+    {
+        // A vertex of a run: the unit of the pool its texture starts at (20 bits),
+        // log2 of the size (4 bits each), and how it is read.
+        constexpr uint32_t kRunTexelWidth = 20u, kRunTexelHeight = 24u;
+        constexpr uint32_t kRunTexelClampS = 1u << 28, kRunTexelClampT = 1u << 29, kRunTexelLinear = 1u << 30,
+                           kRunTexelAlpha = 1u << 31;
+
+        uint32_t log2Of(uint32_t size)
+        {
+            uint32_t bits = 0;
+            while ((1u << bits) < size)
+                ++bits;
+            return bits;
+        }
+    }
+
+    // Whether the run under way may draw to that memory.
+    bool Renderer::runDraws(uint32_t beginByte, uint32_t endByte) const
+    {
+        return m_run.open && ((m_run.draws[0][0] < endByte && beginByte < m_run.draws[0][1]) ||
+                              (m_run.draws[1][0] < endByte && beginByte < m_run.draws[1][1]));
+    }
+
+    // Adds the pending vertices to the run of draws under way, starting another
+    // one if theirs differs in more than the texture. A street in LCS is 2000
+    // to 3000 draws a picture, nearly all of them the same but for a texture that
+    // was uploaded just before to the same place: 240 to 660 as runs. What each
+    // draw costs the driver is the limit on slower PCs (Windows, RX 580: its thread
+    // at 89-98% of a core).
+    // False: they need a draw of their own, after the run.
+    bool Renderer::mergePart()
+    {
+        // PS2X_GS_MERGE_DRAWS=0: every draw on its own; 2: only those that need
+        // two passes (see twoPasses below), which keep the game's order then.
+        static const int s_mode = []()
+        {
+            const char *env = std::getenv("PS2X_GS_MERGE_DRAWS");
+            const bool on = std::getenv("PS2X_GS_MERGE_TEST") == nullptr && std::getenv("PS2X_GS_ORDERED_ALPHA_FAIL") == nullptr &&
+                            std::getenv("PS2X_GS_TRACE_DRAWS") == nullptr && std::getenv("PS2X_GS_TRACE_FULLSCREEN") == nullptr &&
+                            std::getenv("PS2X_FRAME_INTERP_TEST") == nullptr;
+            return !on ? 0 : env == nullptr ? 1 : std::atoi(env);
+        }();
+        // The overlay mask and frame interpolation want to see every draw.
+        if (s_mode == 0 || m_texelBuffer == 0 || !m_streamRing || m_isGeomWorker || m_maskEnabled || geomMode() != 0 ||
+            g_gsFrameInterp.load(std::memory_order_relaxed) || m_vertices.size() > 65536u)
+            return false;
+        const GSDrawState &state = m_keyState;
+        const GSContext &ctx = state.context;
+        const bool readsTarget = ((ctx.test >> 14) & 1u) != 0u || (state.prim.abe && ((ctx.alpha >> 4) & 3u) == 1u);
+        if (readsTarget || (state.prim.tme && ((ctx.clamp & 3u) > 1u || ((ctx.clamp >> 2) & 3u) > 1u)))
+            return false;
+
+        // Bounds, and the range of the colours' alpha (the top byte of lane 3).
+        __m128 low = _mm_loadu_ps(&m_vertices[0].x), high = low;
+        __m128i lowBytes = _mm_castps_si128(low), highBytes = lowBytes;
+        for (const Vertex &v : m_vertices)
+        {
+            const __m128 xyzc = _mm_loadu_ps(&v.x);
+            low = _mm_min_ps(xyzc, low);
+            high = _mm_max_ps(xyzc, high);
+            lowBytes = _mm_min_epu8(lowBytes, _mm_castps_si128(xyzc));
+            highBytes = _mm_max_epu8(highBytes, _mm_castps_si128(xyzc));
+        }
+        uint32_t alphaLow = static_cast<uint32_t>(_mm_extract_epi16(lowBytes, 7)) >> 8;
+        uint32_t alphaHigh = static_cast<uint32_t>(_mm_extract_epi16(highBytes, 7)) >> 8;
+
+        uint32_t texel = 0u;
+        uint32_t begin = 0u, end = 0u;
+        if (state.prim.tme)
+        {
+            if (!replacementsActive())
+                return false; // no decoded textures
+            bufferRange(m_key.tbp0, m_key.tbw, state.textureHeight, static_cast<uint8_t>(m_key.tpsm), begin, end);
+            for (uint32_t page = begin / kPageBytes; page * kPageBytes < end; ++page)
+                if (m_targetPages[page] != 0u)
+                    return false; // from a render target, or resolved first
+            if (runDraws(begin, end))
+                return false;
+            uploadLoadedReplacements();
+            m_partReplacement = replacementTexture(state);
+            m_partReplacementKnown = true;
+            if (m_partReplacement != 0)
+                return false;
+            const DecodedTexture *decoded = decodedTexture(state, begin, end);
+            if (decoded == nullptr)
+                return false;
+            texel = decoded->place | (log2Of(state.textureWidth) << kRunTexelWidth) |
+                    (log2Of(state.textureHeight) << kRunTexelHeight) | ((ctx.clamp & 3u) == 1u ? kRunTexelClampS : 0u) |
+                    (((ctx.clamp >> 2) & 3u) == 1u ? kRunTexelClampT : 0u) | (state.linearFilter ? kRunTexelLinear : 0u) |
+                    (ctx.tex0.tcc ? kRunTexelAlpha : 0u);
+            if (ctx.tex0.tcc)
+            {
+                // As the draw shader works out a pixel's alpha.
+                const uint32_t texLow = decoded->alphaLow, texHigh = decoded->alphaHigh;
+                if (ctx.tex0.tfx == 0u)
+                {
+                    alphaLow = std::min(texLow * alphaLow / 128u, 255u);
+                    alphaHigh = std::min(texHigh * alphaHigh / 128u, 255u);
+                }
+                else if (ctx.tex0.tfx == 2u)
+                {
+                    alphaLow = std::min(texLow + alphaLow, 255u);
+                    alphaHigh = std::min(texHigh + alphaHigh, 255u);
+                }
+                else
+                {
+                    alphaLow = texLow;
+                    alphaHigh = texHigh;
+                }
+            }
+        }
+
+        // The state they need, given that range: three in four of LCS's
+        // alpha-tested, blended draws are solid through and through.
+        DrawKey key = m_key;
+        key.tex1 = key.clamp = key.clutVersion = 0u;
+        key.tbp0 = key.tbw = key.tpsm = key.tw = key.th = key.tcc = 0u;
+        key.cbp = key.cpsm = key.csm = key.csa = 0u;
+        key.ta0 = key.ta1 = key.aem = key.linear = 0u;
+        const DrawKey original = key;
+        constexpr uint64_t kAlphaTestBits = 0x3FFFu;
+        // With the tree fix: whether a draw with the original state takes two
+        // passes, and whether these vertices have anything in the second one.
+        bool twoPasses = false, second = false;
+        bool originalWorks = true; // with the original state in a run
+        if ((key.test & 1u) == 0u)
+            key.test &= ~kAlphaTestBits;
+        else
+        {
+            const uint32_t atst = static_cast<uint32_t>(key.test >> 1) & 7u, aref = static_cast<uint32_t>(key.test >> 4) & 0xFFu,
+                           afail = static_cast<uint32_t>(key.test >> 12) & 3u;
+            const bool splits = g_gsFixTreeTransparency.load(std::memory_order_relaxed) && afail == 1u && key.zmask == 0u;
+            // drawAlphaBatch draws its foliageState in two passes, and others
+            // group by group to keep the order of the primitives: not in a run.
+            const bool foliage = splits && state.prim.tme && state.prim.abe && (ctx.alpha & 0xFFu) == 0x44u &&
+                                 ((ctx.test >> 17) & 3u) == 2u && atst == 5u && aref == 120u;
+            originalWorks = !splits || foliage;
+            const int result = alphaTestRange(atst, aref, alphaLow, alphaHigh);
+            if (result == 1)
+                key.test &= ~kAlphaTestBits;
+            else if (result == 0 && (afail == 0u || afail == 2u))
+                return true; // nothing of them is seen
+            else if (result == 0 && afail == 1u)
+            {
+                key.test &= ~kAlphaTestBits;
+                if (splits)
+                    key.zmask = 1u; // colour only
+                second = splits;
+            }
+            else if (splits)
+            {
+                if (!foliage || s_mode == 2)
+                    return false;
+                second = true;
+            }
+            twoPasses = foliage;
+        }
+        if (key.abe != 0u)
+        {
+            const uint32_t a = key.alpha & 3u, b = (key.alpha >> 2) & 3u, c = (key.alpha >> 4) & 3u, d = (key.alpha >> 6) & 3u;
+            const uint32_t fix = static_cast<uint32_t>(key.alpha >> 32) & 0xFFu;
+            // A factor of 1: (A - B) + D, which is the source for A = Cs, B = D.
+            if ((c == 0u ? alphaLow == 128u && alphaHigh == 128u : fix == 128u) && a == 0u && b == d)
+            {
+                key.abe = key.pabe = 0u;
+                key.alpha = 0u;
+            }
+        }
+        else
+            key.pabe = 0u;
+
+        const size_t vertexBytes = m_vertices.size() * sizeof(Vertex);
+        const size_t indexCount = m_indices.empty() ? m_vertices.size() : m_indices.size();
+        const size_t indexBytes = indexCount * sizeof(uint16_t);
+        bool fresh = false;
+        // Solid and see-through textures alternate all the time, so a run whose
+        // draws had the same original state goes back to that state rather than
+        // end: it is right for all of them.
+        bool joins = m_run.open && m_run.vertices + m_vertices.size() <= 65536u &&
+                     ringFollows(m_vertexRing, m_run.vertexEnd, vertexBytes) && ringFollows(m_indexRing, m_run.indexEnd, indexBytes);
+        if (joins && !(m_run.key == key))
+        {
+            joins = originalWorks && ((m_run.key == original) || (m_run.oneOriginal && m_run.original == original));
+            if (joins && !(m_run.key == original))
+                setRunKey(original, twoPasses);
+        }
+        if (joins)
+            m_run.oneOriginal = m_run.oneOriginal && m_run.original == original;
+        else
+        {
+            drawRun();
+            m_run.state = state;
+            m_run.original = original;
+            m_run.oneOriginal = originalWorks;
+            m_run.second.clear();
+            setRunKey(key, twoPasses && key == original);
+            const GSContext &to = state.context;
+            // The memory it may draw to: what comes before the run is drawn and
+            // reads or writes that must not overtake it.
+            const auto drawnRange = [&](Target &target, uint32_t (&range)[2])
+            {
+                const int32_t last = static_cast<int32_t>(target.height) - 1;
+                rowsToBytes(target, static_cast<uint32_t>(std::clamp(original.scissor[1], 0, last)),
+                            static_cast<uint32_t>(std::clamp(original.scissor[3], 0, last)), range[0], range[1]);
+            };
+            m_inFlush = true;
+            drawnRange(colorTarget(to.frame), m_run.draws[0]);
+            m_run.draws[1][0] = m_run.draws[1][1] = 0u;
+            if (((original.test >> 17) & 3u) != 1u || original.zmask == 0u)
+                drawnRange(depthTarget(to.zbuf, to.frame.fbw), m_run.draws[1]);
+            m_inFlush = false;
+            m_run.open = true;
+            fresh = true;
+            if (state.prim.tme && runDraws(begin, end))
+            {
+                m_run.open = false; // it reads what it draws to
+                return false;
+            }
+            m_run.vertices = 0u;
+            m_run.x0 = m_run.y0 = INT32_MAX;
+            m_run.x1 = m_run.y1 = INT32_MIN;
+        }
+
+        bool vertexRingNew = false, indexRingNew = false;
+        const size_t vertexAt = ringAlloc(m_vertexRing, vertexBytes, sizeof(Vertex), 64u << 20, vertexRingNew);
+        const size_t indexAt = vertexAt == SIZE_MAX ? SIZE_MAX : ringAlloc(m_indexRing, indexBytes, sizeof(uint16_t), 16u << 20, indexRingNew);
+        if (vertexAt == SIZE_MAX || indexAt == SIZE_MAX)
+        {
+            m_streamRing = false; // could not map: no runs from here on
+            m_run.open = m_run.open && !fresh;
+            return false;
+        }
+        if (vertexRingNew || indexRingNew)
+            bindRings();
+        if (fresh)
+        {
+            m_run.vertexBegin = vertexAt;
+            m_run.indexBegin = indexAt;
+        }
+        std::memcpy(m_vertexRing.base + vertexAt, m_vertices.data(), vertexBytes);
+        std::fill_n(reinterpret_cast<uint32_t *>(m_vertexRing.base + m_vertexRing.size) + vertexAt / sizeof(Vertex), m_vertices.size(), texel);
+        uint16_t *to = reinterpret_cast<uint16_t *>(m_indexRing.base + indexAt);
+        const uint16_t base = static_cast<uint16_t>(m_run.vertices);
+        if (m_indices.empty())
+            for (size_t i = 0; i < indexCount; ++i)
+                to[i] = static_cast<uint16_t>(base + i);
+        else
+            for (size_t i = 0; i < indexCount; ++i)
+                to[i] = static_cast<uint16_t>(base + m_indices[i]);
+        if (second) // not copied from `to`: reading mapped memory can be very slow
+            for (size_t i = 0; i < indexCount; ++i)
+                m_run.second.push_back(static_cast<uint16_t>(base + (m_indices.empty() ? i : m_indices[i])));
+        m_run.vertexEnd = vertexAt + vertexBytes;
+        m_run.indexEnd = indexAt + indexBytes;
+        m_run.vertices += static_cast<uint32_t>(m_vertices.size());
+        float lowXy[4], highXy[4];
+        _mm_storeu_ps(lowXy, low);
+        _mm_storeu_ps(highXy, high);
+        m_run.x0 = std::min(m_run.x0, static_cast<int32_t>(std::floor(lowXy[0])));
+        m_run.y0 = std::min(m_run.y0, static_cast<int32_t>(std::floor(lowXy[1])));
+        m_run.x1 = std::max(m_run.x1, static_cast<int32_t>(std::ceil(highXy[0])) - 1);
+        m_run.y1 = std::max(m_run.y1, static_cast<int32_t>(std::ceil(highXy[1])) - 1); // an edge at y covers rows < y
+        ++m_statParts;
+        return true;
+    }
+
+    void Renderer::setRunKey(const DrawKey &key, bool twoPasses)
+    {
+        m_run.key = key;
+        m_run.twoPasses = twoPasses;
+        GSContext &to = m_run.state.context;
+        to.test = key.test;
+        to.alpha = key.alpha;
+        to.zbuf.zmask = key.zmask != 0u;
+        m_run.state.prim.abe = key.abe != 0u;
+        m_run.state.pabe = key.pabe != 0u;
+    }
+
+    // Draws the run under way, if there is one.
+    void Renderer::drawRun()
+    {
+        if (!m_run.open)
+            return;
+        m_run.open = false;
+        const Ps2SamplerPhase samplerPhase{"drawRun"};
+        m_batchX0 = m_run.x0;
+        m_batchX1 = m_run.x1;
+        m_batchY0 = m_run.y0;
+        m_batchY1 = m_run.y1;
+        m_inFlush = m_drawingRun = true;
+        applyDrawState(m_run.key, m_run.state);
+        m_inFlush = m_drawingRun = false;
+
+        ScopeTimer timer{m_timeDraw};
+        gpuMark(GpuWork::Draw);
+        GL &gl = m_context.gl;
+        const auto draw = [&](size_t indexBegin, size_t indexEnd)
+        {
+            gl.glDrawElementsBaseVertex(GL_TRIANGLES, static_cast<GLsizei>((indexEnd - indexBegin) / sizeof(uint16_t)),
+                                        GL_UNSIGNED_SHORT, reinterpret_cast<const void *>(indexBegin),
+                                        static_cast<GLint>(m_run.vertexBegin / sizeof(Vertex)));
+        };
+        if (m_run.twoPasses)
+        {
+            // As drawAlphaBatch: the solid texels of all of them, then the
+            // others of the draws that have such, against that depth.
+            const GLint alphaPass = uniform(m_draw, "u_alphaPass");
+            gl.glProgramUniform1i(m_draw.id, alphaPass, 1);
+            draw(m_run.indexBegin, m_run.indexEnd);
+            if (!m_run.second.empty())
+            {
+                const size_t bytes = m_run.second.size() * sizeof(uint16_t);
+                bool recreated = false;
+                size_t at = ringAlloc(m_indexRing, bytes, sizeof(uint16_t), 16u << 20, recreated);
+                if (recreated)
+                    bindRings();
+                if (at != SIZE_MAX)
+                    std::memcpy(m_indexRing.base + at, m_run.second.data(), bytes);
+                setDepthMask(GL_FALSE);
+                gl.glProgramUniform1i(m_draw.id, alphaPass, 2);
+                if (at != SIZE_MAX)
+                    draw(at, at + bytes);
+                else
+                    draw(m_run.indexBegin, m_run.indexEnd);
+                setDepthMask(GL_TRUE);
+            }
+            gl.glProgramUniform1i(m_draw.id, alphaPass, 0);
+        }
+        else
+            draw(m_run.indexBegin, m_run.indexEnd);
+        m_framebufferWriteSinceBarrier = true;
+        ++m_statDraws;
+        gpuStat(g_gsGpuDraws, 1u);
+        gpuStat(g_gsGpuDrawRows, static_cast<uint64_t>(std::max(0, m_batchY1 - m_batchY0 + 1)));
+        g_gsGpuTargets.store(static_cast<uint64_t>(m_targets.size()), std::memory_order_relaxed);
+        markDrawn(m_run.key.zmask == 0u);
+    }
+
+
+    // The pending vertices as a draw of their own.
+    void Renderer::drawPart()
+    {
         float minY = m_vertices[0].y, maxY = m_vertices[0].y;
         float minX = m_vertices[0].x, maxX = m_vertices[0].x;
         // A screen-space overlay has no perspective, so its STQ q stays exactly 1:
@@ -2765,10 +3226,7 @@ void main()
             if (ringOffset != SIZE_MAX)
             {
                 if (recreated)
-                {
-                    gl.glVertexArrayVertexBuffer(m_vao, 0, m_vertexRing.buffer, 0, sizeof(Vertex));
-                    gl.glVertexArrayElementBuffer(m_vao, m_vertexRing.buffer);
-                }
+                    bindRings();
                 std::memcpy(m_vertexRing.base + ringOffset, m_vertices.data(), bytes);
                 m_indexOffset = ringOffset + bytes;
                 if (indexBytes != 0u)
@@ -2828,7 +3286,12 @@ void main()
         gpuStat(g_gsGpuDrawRows, static_cast<uint64_t>(std::max(0, m_batchY1 - m_batchY0 + 1)));
         g_gsGpuTargets.store(static_cast<uint64_t>(m_targets.size()), std::memory_order_relaxed);
 
-        // The targets now hold data VRAM lacks in the drawn rows.
+        markDrawn(!m_keyState.context.zbuf.zmask);
+    }
+
+    // The targets now hold data VRAM lacks in the drawn rows.
+    void Renderer::markDrawn(bool depthWritten)
+    {
         auto markDirty = [&](Target *target)
         {
             if (!target)
@@ -2845,11 +3308,8 @@ void main()
             }
         };
         markDirty(m_drawColor);
-        if (m_drawDepth && !m_keyState.context.zbuf.zmask)
+        if (depthWritten)
             markDirty(m_drawDepth);
-
-        clearBatch();
-        m_haveKey = false;
     }
 
     void Renderer::clearBatch()
@@ -2874,7 +3334,7 @@ void main()
     {
         if (m_vertices.size() + count <= 65536u)
             return;
-        flushBatch();
+        closePart();
         prepareSubmitKey(state, false);
     }
 
@@ -3000,7 +3460,7 @@ void main()
             m_submitKeyClut = m_clutVersion;
             m_submitKeyScale = m_scale;
             if (m_haveKey && !(m_submitKey == m_key))
-                flushBatch();
+                closePart();
         }
         // Unchanged since the last submit: the batch under way, if any, was started
         // with this same key.
@@ -3068,7 +3528,7 @@ void main()
         prepareSubmitKey(state, stateChanged);
         if (m_vertices.size() + vertexCount > 65536u)
         {
-            flushBatch();
+            closePart();
             prepareSubmitKey(state, false);
         }
         const size_t base = m_vertices.size();
@@ -3517,7 +3977,8 @@ void main()
                                        static_cast<uint32_t>(texclut.cou) * 16u, texclut.cov, entries, 1u, m_clutBlocks);
         }
         const bool unchanged = trackable && m_lastClutValid && key == m_lastClut &&
-                               maxBlockWriteSeq(m_clutBlocks) <= m_lastClutSeq && !dirtyTargetOverlaps(begin, end);
+                               maxBlockWriteSeq(m_clutBlocks) <= m_lastClutSeq && !dirtyTargetOverlaps(begin, end) &&
+                               !runDraws(begin, end);
         if (replacementsActive())
         {
             // The palette hash reads the CPU CLUT, which follows the same loads.
@@ -3532,7 +3993,7 @@ void main()
             return;
 
         m_syncReason = "clut";
-        if (dirtyTargetOverlaps(begin, end))
+        if (dirtyTargetOverlaps(begin, end) || runDraws(begin, end))
             resolveRange(begin, end); // flushes the batch itself
         // Recorded after the resolve: a target resolved into the palette's blocks
         // above is part of what this load read.
@@ -3685,7 +4146,7 @@ void main()
         const uint64_t version = (static_cast<uint64_t>(m_clutSlotGeneration[slot]) << 13) | (slot + 1u);
         if (version == m_clutVersion)
             return;
-        flushBatch(); // queued draws read the current slot (DrawParams)
+        closePart(); // queued draws read the current slot (DrawParams)
         m_currentClutSlot = slot;
         // Batch key and palette hash cache (hashClut): equal for equal palettes.
         m_clutVersion = version;
@@ -3991,7 +4452,9 @@ void main()
             ++m_statRepeatUploads;
         else
         {
-            flushBatch(); // the draws so far read what was there
+            closePart(); // the draws so far read what was there
+            if (runDraws(place.firstPage * kPageBytes, (place.lastPage + 1u) * kPageBytes))
+                drawRun();
             if (!clear() || !m_cpu->WriteWholeImage(command, data, sizeBytes))
                 return false;
             ++m_writeSeq;
@@ -4586,7 +5049,11 @@ void main()
                 continue;
             }
             if (it->second.texture != 0)
+            {
+                if (m_glState.replacement == it->second.texture)
+                    m_glState.replacement = ~0u; // deleting a bound texture unbinds it
                 gl.glDeleteTextures(1, &it->second.texture);
+            }
             it = m_replacements.erase(it);
         }
         m_textureHashes.clear();
@@ -5113,13 +5580,47 @@ void main()
     void Renderer::clearDecodedTextures()
     {
         for (auto &entry : m_decoded)
-            m_context.gl.glDeleteTextures(1, &entry.second.texture);
+            forgetDecoded(entry.second);
         m_decoded.clear();
         m_glState.decodedTexture = ~0u;
         m_decodedBytes = 0;
     }
 
-    GLuint Renderer::decodedTexture(const GSDrawState &state, uint32_t begin, uint32_t end)
+    void Renderer::forgetDecoded(DecodedTexture &entry)
+    {
+        if (entry.texture != 0)
+        {
+            if (m_glState.decodedTexture == entry.texture)
+                m_glState.decodedTexture = ~0u; // deleting a bound texture unbinds it
+            m_context.gl.glDeleteTextures(1, &entry.texture);
+        }
+        else if (m_texelBuffer != 0)
+            m_texelRoom.release(entry.place, entry.order);
+    }
+
+    bool Renderer::growTexels(size_t budget)
+    {
+        const uint32_t units = m_texelRoom.units();
+        const size_t bytes = static_cast<size_t>(units) * kTexelUnit * 4u;
+        // A place in a run's vertices has 20 bits.
+        if (bytes * 2u > budget || units * 2u > (1u << 20))
+            return false;
+        // The run under way finds its textures at the same places in the copy.
+        GL &gl = m_context.gl;
+        GLuint larger = 0;
+        gl.glCreateBuffers(1, &larger);
+        gl.glNamedBufferStorage(larger, static_cast<GLsizeiptr>(bytes * 2u), nullptr, GL_DYNAMIC_STORAGE_BIT);
+        gl.glCopyNamedBufferSubData(m_texelBuffer, larger, 0, 0, static_cast<GLsizeiptr>(bytes));
+        gl.glDeleteBuffers(1, &m_texelBuffer);
+        m_texelBuffer = larger;
+        gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, m_texelBuffer);
+        m_texelRoom.grow(BuddyAllocator::orderOf(units * 2u));
+        std::fprintf(stderr, "[gs:gpu] room for decoded textures: %zu MiB (picture %llu)\n", bytes * 2u >> 20,
+                     static_cast<unsigned long long>(m_presentIndex));
+        return true;
+    }
+
+    const Renderer::DecodedTexture *Renderer::decodedTexture(const GSDrawState &state, uint32_t begin, uint32_t end)
     {
         const Ps2SamplerPhase samplerPhase{"decodedTexture"};
         static const bool s_enabled = []()
@@ -5151,13 +5652,13 @@ void main()
         // The CPU copy is only kept in step (and its pages' staleness tracked)
         // while replacements are active.
         if (!s_enabled || m_isGeomWorker || !m_vram || !replacementsActive())
-            return 0;
+            return nullptr;
         ++m_statDecodeSkips; // undone below when cached
         const GSContext &ctx = state.context;
         const GSTex0Reg &tex0 = ctx.tex0;
         const uint32_t width = state.textureWidth, height = state.textureHeight;
         if (width == 0u || height == 0u || static_cast<uint64_t>(width) * height > (1u << 20))
-            return 0;
+            return nullptr;
         // Every texel the wrap modes can reach must lie inside the texture:
         // region clamp/repeat can address past it (the VRAM path reads there).
         const uint64_t clamp = ctx.clamp;
@@ -5167,7 +5668,7 @@ void main()
                     static_cast<uint32_t>((clamp >> 14) & 0x3FFu), width) ||
             !inside(static_cast<uint32_t>((clamp >> 2) & 3u), static_cast<uint32_t>((clamp >> 24) & 0x3FFu),
                     static_cast<uint32_t>((clamp >> 34) & 0x3FFu), height))
-            return 0;
+            return nullptr;
         // The texels must lie in [begin, end): no wider than the buffer's row of
         // pages, and the range not cut at the end of local memory.
         const uint8_t psm = static_cast<uint8_t>(tex0.psm);
@@ -5177,7 +5678,7 @@ void main()
         const uint64_t needBytes = static_cast<uint64_t>(pagesWide) * pagesHigh * kPageBytes +
                                    (((tex0.tbp0 * 256u) & (kPageBytes - 1u)) != 0u ? kPageBytes : 0u);
         if (width > pagesWide * shape.width || end - begin < needBytes || !cpuVramCurrent(begin, end))
-            return 0;
+            return nullptr;
         // The palette, by its contents: only slots filled from the CPU table. A
         // decode also needs the CPU table to still equal the slot (it can move
         // on while the GPU keeps the slot, see below).
@@ -5188,7 +5689,7 @@ void main()
         if (palettized)
         {
             if (!m_clutSlotKeyed[m_currentClutSlot] || m_clutUntrusted != 0u)
-                return 0;
+                return nullptr;
             clutKey = m_clutSlotHash[m_currentClutSlot];
         }
         // The bytes: per-block hashes, refreshed for blocks written since.
@@ -5240,46 +5741,83 @@ void main()
                               << (XXH3_64bits(m_vram + begin, end - begin) == found->second.checkBytes)
                               << std::endl;
             }
-            return found->second.texture;
+            return &found->second;
         }
 
         // The CPU table has been seen to differ from the slot the GPU still
         // uses (a load the GPU skipped): the decode would not match the draw.
         if (!cpuClutMatches())
-            return 0;
+            return nullptr;
         // Decode it. Over budget first: drop what the longest time unused (not
         // this present's, which queued draws may still sample).
         const uint32_t bytes = width * height * 4u;
-        if (m_decodedBytes + bytes > s_budget)
+        // The longest unused first, those not used since picture `before`.
+        const auto drop = [&](uint64_t before, auto &&enough)
         {
+            drawRun(); // it may use some of them
             std::vector<std::pair<uint64_t, uint64_t>> byAge;
             byAge.reserve(m_decoded.size());
             for (const auto &entry : m_decoded)
-                if (entry.second.lastUse < m_presentIndex)
+                if (entry.second.lastUse < before)
                     byAge.emplace_back(entry.second.lastUse, entry.first);
             std::sort(byAge.begin(), byAge.end());
             for (const auto &old : byAge)
             {
-                if (m_decodedBytes + bytes <= s_budget * 3u / 4u)
+                if (enough())
                     break;
                 auto it = m_decoded.find(old.second);
-                if (m_glState.decodedTexture == it->second.texture)
-                    m_glState.decodedTexture = ~0u; // deleting a bound texture unbinds it
-                gl.glDeleteTextures(1, &it->second.texture);
+                forgetDecoded(it->second);
                 m_decodedBytes -= it->second.bytes;
                 m_decoded.erase(it);
             }
+        };
+        if (m_decodedBytes + bytes > s_budget)
+            drop(m_presentIndex, [&]() { return m_decodedBytes + bytes <= s_budget * 3u / 4u; });
+        DecodedTexture entry;
+        if (m_texelBuffer != 0)
+        {
+            entry.order = static_cast<uint8_t>(BuddyAllocator::orderOf((width * height + kTexelUnit - 1u) / kTexelUnit));
+            entry.place = m_texelRoom.allocate(entry.order);
+            if (entry.place == BuddyAllocator::kNone)
+            {
+                // Rather than let the pool grow, which costs a few pictures
+                // (RTX 2070 Super: three), textures of a street left behind go.
+                constexpr uint64_t kOldPictures = 1800u;
+                if (m_presentIndex > kOldPictures)
+                    drop(m_presentIndex - kOldPictures, []() { return false; });
+                entry.place = m_texelRoom.allocate(entry.order);
+            }
+            if (entry.place == BuddyAllocator::kNone && growTexels(s_budget))
+                entry.place = m_texelRoom.allocate(entry.order);
+            if (entry.place == BuddyAllocator::kNone)
+                drop(m_presentIndex, [&]()
+                     { return entry.place != BuddyAllocator::kNone ||
+                              (entry.place = m_texelRoom.allocate(entry.order)) != BuddyAllocator::kNone; });
+            if (entry.place == BuddyAllocator::kNone && (entry.place = m_texelRoom.allocate(entry.order)) == BuddyAllocator::kNone)
+                return nullptr;
         }
         m_decodeBuffer.resize(static_cast<size_t>(width) * height);
         m_cpu->DecodeTexture(state, width, height, m_decodeBuffer.data());
-        DecodedTexture entry;
-        gl.glCreateTextures(GL_TEXTURE_2D, 1, &entry.texture);
-        gl.glTextureStorage2D(entry.texture, 1, GL_R32UI, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
-        // An integer texture is only complete with nearest filtering.
-        gl.glTextureParameteri(entry.texture, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        gl.glTextureParameteri(entry.texture, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        gl.glTextureSubImage2D(entry.texture, 0, 0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height),
-                               GL_RED_INTEGER, GL_UNSIGNED_INT, m_decodeBuffer.data());
+        uint32_t alphaLow = ~0u, alphaHigh = 0u;
+        for (const uint32_t texel : m_decodeBuffer)
+        {
+            alphaLow = std::min(alphaLow, texel);
+            alphaHigh = std::max(alphaHigh, texel);
+        }
+        entry.alphaLow = static_cast<uint8_t>(alphaLow >> 24);
+        entry.alphaHigh = static_cast<uint8_t>(alphaHigh >> 24);
+        if (m_texelBuffer != 0)
+            gl.glNamedBufferSubData(m_texelBuffer, static_cast<GLintptr>(entry.place) * kTexelUnit * 4, bytes, m_decodeBuffer.data());
+        else
+        {
+            gl.glCreateTextures(GL_TEXTURE_2D, 1, &entry.texture);
+            gl.glTextureStorage2D(entry.texture, 1, GL_R32UI, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+            // An integer texture is only complete with nearest filtering.
+            gl.glTextureParameteri(entry.texture, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            gl.glTextureParameteri(entry.texture, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            gl.glTextureSubImage2D(entry.texture, 0, 0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height),
+                                   GL_RED_INTEGER, GL_UNSIGNED_INT, m_decodeBuffer.data());
+        }
         entry.bytes = bytes;
         entry.lastUse = m_presentIndex;
         if (s_verify)
@@ -5288,10 +5826,9 @@ void main()
             entry.checkBytes = XXH3_64bits(m_vram + begin, end - begin);
         }
         m_decodedBytes += bytes;
-        m_decoded.emplace(key, entry);
         --m_statDecodeSkips;
         ++m_statDecodeMisses;
-        return entry.texture;
+        return &m_decoded.emplace(key, entry).first->second;
     }
 
     GLuint Renderer::replacementTexture(const GSDrawState &state)
@@ -7342,10 +7879,7 @@ namespace gsgpu
             if (ringOffset != SIZE_MAX)
             {
                 if (recreated)
-                {
-                    gl.glVertexArrayVertexBuffer(m_vao, 0, m_vertexRing.buffer, 0, sizeof(Vertex));
-                    gl.glVertexArrayElementBuffer(m_vao, m_vertexRing.buffer);
-                }
+                    bindRings();
                 std::memcpy(m_vertexRing.base + ringOffset, m_shadowVertices.data(), bytes);
                 first = static_cast<GLint>(ringOffset / sizeof(Vertex));
             }
@@ -8891,9 +9425,10 @@ namespace gsgpu
             const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT |
                                      (s_cached ? GL_MAP_READ_BIT : 0u);
             gl.glCreateBuffers(1, &ring.buffer);
-            gl.glNamedBufferStorage(ring.buffer, static_cast<GLsizeiptr>(size), nullptr,
+            const size_t whole = size + (&ring == &m_vertexRing ? size / 8u : 0u); // see m_vertexRing
+            gl.glNamedBufferStorage(ring.buffer, static_cast<GLsizeiptr>(whole), nullptr,
                                     flags | (s_cached ? GL_CLIENT_STORAGE_BIT : 0u));
-            ring.base = static_cast<uint8_t *>(gl.glMapNamedBufferRange(ring.buffer, 0, static_cast<GLsizeiptr>(size), flags));
+            ring.base = static_cast<uint8_t *>(gl.glMapNamedBufferRange(ring.buffer, 0, static_cast<GLsizeiptr>(whole), flags));
             if (ring.base == nullptr)
             {
                 std::cerr << "[gs:gpu] persistent buffer mapping failed; streaming with glBufferSubData" << std::endl;
@@ -8931,6 +9466,13 @@ namespace gsgpu
         }
         ring.head = offset + bytes;
         return offset;
+    }
+
+    bool Renderer::ringFollows(const StreamRing &ring, size_t end, size_t bytes)
+    {
+        const size_t segment = ring.size / 8u;
+        return ring.buffer != 0 && ring.head == end && end / segment == static_cast<size_t>(ring.segment) &&
+               (end + bytes - 1u) / segment == static_cast<size_t>(ring.segment);
     }
 
     void Renderer::destroyStreamRing(StreamRing &ring)

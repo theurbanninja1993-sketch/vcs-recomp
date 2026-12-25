@@ -5,6 +5,8 @@
 #include "ps2_syscalls.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gpu/gs_alpha_range.h"
+#include "runtime/gs/gpu/gs_buddy_allocator.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -453,6 +455,103 @@ void register_ps2_gs_tests()
 {
     MiniTest::Case("PS2GS", [](TestCase &tc)
     {
+        tc.Run("texel pool pieces are aligned, never overlap and join again when freed", [](TestCase &t)
+        {
+            gsgpu::BuddyAllocator pool;
+            pool.grow(6u);
+            struct Piece
+            {
+                uint32_t place, order;
+            };
+            std::vector<Piece> pieces;
+            std::vector<uint8_t> taken(1u << 10, 0u);
+            uint32_t seed = 12345u, used = 0u;
+            const auto next = [&seed](uint32_t count)
+            {
+                seed = seed * 1664525u + 1013904223u;
+                return (seed >> 16) % count;
+            };
+            bool aligned = true, apart = true, counted = true;
+            const auto drop = [&](size_t index)
+            {
+                const Piece piece = pieces[index];
+                pieces[index] = pieces.back();
+                pieces.pop_back();
+                std::fill_n(taken.begin() + piece.place, 1u << piece.order, uint8_t{0});
+                pool.release(piece.place, piece.order);
+                used -= 1u << piece.order;
+            };
+            for (int step = 0; step < 20000; ++step)
+            {
+                if (pieces.empty() || next(5u) < 3u)
+                {
+                    const uint32_t order = next(5u);
+                    uint32_t place = pool.allocate(order);
+                    if (place == gsgpu::BuddyAllocator::kNone)
+                    {
+                        if (pool.units() < taken.size())
+                            pool.grow(gsgpu::BuddyAllocator::orderOf(pool.units() * 2u)); // what is in use stays
+                        else
+                            for (int i = 0; i < 8 && !pieces.empty(); ++i)
+                                drop(next(static_cast<uint32_t>(pieces.size())));
+                        continue;
+                    }
+                    aligned = aligned && (place & ((1u << order) - 1u)) == 0u && place + (1u << order) <= pool.units();
+                    for (uint32_t i = 0; i < (1u << order); ++i)
+                    {
+                        apart = apart && taken[place + i] == 0u;
+                        taken[place + i] = 1u;
+                    }
+                    pieces.push_back({place, order});
+                    used += 1u << order;
+                }
+                else
+                    drop(next(static_cast<uint32_t>(pieces.size())));
+                counted = counted && pool.used() == used;
+            }
+            t.IsTrue(aligned, "a piece should lie at a multiple of its size, inside the pool");
+            t.IsTrue(apart, "pieces should never overlap");
+            t.IsTrue(counted, "the units in use should add up");
+            t.Equals(pool.units(), 1024u, "the pool should have grown to its limit");
+            while (!pieces.empty())
+                drop(0);
+            t.Equals(pool.used(), 0u, "nothing should be in use");
+            t.Equals(pool.allocate(10u), 0u, "the freed pieces should have joined into the whole pool");
+        });
+
+        tc.Run("alpha test of a range agrees with the test of every alpha in it", [](TestCase &t)
+        {
+            const auto passes = [](uint32_t atst, uint32_t aref, uint32_t alpha)
+            {
+                switch (atst)
+                {
+                case 0u: return false;
+                case 1u: return true;
+                case 2u: return alpha < aref;
+                case 3u: return alpha <= aref;
+                case 4u: return alpha == aref;
+                case 5u: return alpha >= aref;
+                case 6u: return alpha > aref;
+                default: return alpha != aref;
+                }
+            };
+            int wrong = 0;
+            for (uint32_t atst = 0; atst < 8u; ++atst)
+                for (uint32_t aref : {0u, 1u, 7u, 120u, 128u, 254u, 255u})
+                    for (uint32_t low = 0; low < 256u; low += 1u + (low % 3u))
+                    {
+                        bool any = false, all = true;
+                        for (uint32_t high = low; high < 256u; ++high)
+                        {
+                            const bool pass = passes(atst, aref, high);
+                            any = any || pass;
+                            all = all && pass;
+                            wrong += gsgpu::alphaTestRange(atst, aref, low, high) != (all ? 1 : any ? 2 : 0);
+                        }
+                    }
+            t.Equals(wrong, 0, "all pass, none does, or it depends");
+        });
+
         tc.Run("GS CSR/IMR support coherent 64-bit and 32-bit access", [](TestCase &t)
         {
             PS2Memory mem;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/gs/gpu/gs_alpha_range.h"
+#include "runtime/gs/gpu/gs_buddy_allocator.h"
 #include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gpu/gl_context.h"
 #include "runtime/gs/gs_texture_replacements.h"
@@ -308,7 +310,20 @@ namespace gsgpu
                                &m_clutLoad, &m_compose, &m_mask, &m_maskCopy, &m_blur, &m_synth})
                 p->uniforms.clear();
         }
+        // Draws what has been submitted so far.
         void flushBatch();
+        // The vertices since the last call are complete: they had one state and
+        // one texture. Most of them join the run of draws under way (m_run),
+        // which is one draw for the GPU. To be called before the memory they
+        // read their texture from, or the palette, changes; what depends on
+        // render targets needs flushBatch.
+        void closePart();
+        bool mergePart();
+        void drawPart();
+        void drawRun();
+        void markDrawn(bool depthWritten);
+        bool runDraws(uint32_t beginByte, uint32_t endByte) const;
+        void bindRings();
         // Creates the target's overlay mask if needed and clears it once per
         // frame; returns its framebuffer (0 if the target cannot have one).
         GLuint ensureTargetMask(GL &gl, Target &target);
@@ -521,11 +536,18 @@ namespace gsgpu
         // palette lookups; the filtering math is unchanged, so the result is
         // the same. 0: not cached (the draw reads local memory as before).
         // PS2X_GS_GPU_TEX_CACHE=0 turns it off.
-        GLuint decodedTexture(const GSDrawState &state, uint32_t begin, uint32_t end);
+        // They live in one buffer (m_texelBuffer), so that draws with different
+        // textures can go out as one (mergePart); PS2X_GS_TEXEL_POOL=0: in GL
+        // textures of their own.
+        struct DecodedTexture;
+        const DecodedTexture *decodedTexture(const GSDrawState &state, uint32_t begin, uint32_t end);
         void clearDecodedTextures();
         struct DecodedTexture
         {
-            GLuint texture = 0;
+            GLuint texture = 0;               // without the pool
+            uint32_t place = 0;               // in the pool, in units
+            uint8_t order = 0;                // its size there
+            uint8_t alphaLow = 0, alphaHigh = 255; // of its texels
             uint32_t bytes = 0;
             uint64_t lastUse = 0; // m_presentIndex
             uint64_t check = 0;   // hash of the decoded texels (PS2X_GS_GPU_TEX_CACHE_VERIFY)
@@ -533,6 +555,12 @@ namespace gsgpu
         };
         std::unordered_map<uint64_t, DecodedTexture> m_decoded;
         size_t m_decodedBytes = 0;
+        static constexpr uint32_t kTexelUnit = 64u; // texels per unit of the pool
+        GLuint m_texelBuffer = 0;
+        BuddyAllocator m_texelRoom;
+        // Doubles the pool, if it may get that large.
+        bool growTexels(size_t budget);
+        void forgetDecoded(DecodedTexture &entry);
         // Per 256-byte block of the CPU copy: content hash, and m_writeSeq + 1
         // when it was taken (0: none). Stale once m_blockWriteSeq reaches it.
         std::vector<uint64_t> m_blockHash = std::vector<uint64_t>(16384, 0u);
@@ -862,10 +890,15 @@ namespace gsgpu
             int segment = 0;
             GLsync fence[8] = {};
         };
-        StreamRing m_vertexRing, m_stagingRing, m_uniformRing;
+        // The vertex ring's buffer goes on for size / 8 bytes: a word for each
+        // vertex, where its texture is (kRunTexel*; read by runs only).
+        StreamRing m_vertexRing, m_indexRing, m_stagingRing, m_uniformRing;
         // Offset of `bytes` in the ring (aligned, within one segment), or
         // SIZE_MAX if it cannot be mapped. `recreated`: the buffer is new.
         size_t ringAlloc(StreamRing &ring, size_t bytes, size_t align, size_t initialSize, bool &recreated);
+        // Whether `bytes` more would come right after `end`, the end of the last
+        // allocation, in the same segment.
+        static bool ringFollows(const StreamRing &ring, size_t end, size_t bytes);
         void destroyStreamRing(StreamRing &ring);
         bool m_streamRing = true;
         GLint m_ssboAlign = 256;
@@ -893,6 +926,31 @@ namespace gsgpu
         // Replacement texture filtering/wrap as sampler objects (index: linear*4
         // + clampS*2 + clampT) rather than texture parameters changed per draw.
         GLuint m_replSamplers[8] = {};
+        // Draws that only differ in their textures (and in how those are read),
+        // in the rings already, waiting for more of them.
+        struct Run
+        {
+            bool open = false;
+            bool twoPasses = false; // alpha test: solid texels first, then the others without depth
+            // The state it is drawn with, and the one the game set. `key` is
+            // simpler while no draw in it needs more; `original` holds for all
+            // of them as long as `oneOriginal`.
+            DrawKey key{}, original{};
+            bool oneOriginal = false;
+            GSDrawState state{};
+            std::vector<uint16_t> second; // indices of the draws with texels for the second pass
+            size_t vertexBegin = 0, vertexEnd = 0, indexBegin = 0, indexEnd = 0; // bytes in the rings
+            uint32_t vertices = 0;
+            int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+            // Local memory it may draw to (colour, depth): begin, end.
+            uint32_t draws[2][2] = {};
+        };
+        Run m_run;
+        GLuint m_runVao = 0;
+        bool m_drawingRun = false;
+        void setRunKey(const DrawKey &key, bool twoPasses);
+        bool m_partReplacementKnown = false; // mergePart has looked for one already
+        GLuint m_partReplacement = 0;
         VertexList m_vertices;
         std::vector<uint16_t> m_indices; // empty: m_vertices are the corners in drawing order
         size_t m_indexOffset = 0;        // of the batch's indices in the vertex ring
@@ -930,6 +988,7 @@ namespace gsgpu
             int32_t depthFunc = -1, depthMask = -1;
             int32_t colorMask[4] = {-1, -1, -1, -1};
             uint32_t decodedTexture = ~0u; // on unit 5 (decodedTexture)
+            uint32_t replacement = ~0u, replSampler = ~0u; // on unit 4
         };
         GlStateCache m_glState;
         uint64_t m_glStateSkips = 0; // GL state calls the cache avoided
@@ -1245,7 +1304,7 @@ namespace gsgpu
         bool m_cpuTransfer = false; // local->host: served by m_cpu
 
         uint64_t m_statBlurSkipped = 0; // motion-blur draws dropped
-        uint64_t m_statDraws = 0, m_statResolves = 0, m_statLoads = 0, m_statReadbacks = 0, m_statClutLoads = 0, m_statRepeatUploads = 0, m_statClutSkips = 0, m_statClutPoolHits = 0,
+        uint64_t m_statDraws = 0, m_statParts = 0, m_statResolves = 0, m_statLoads = 0, m_statReadbacks = 0, m_statClutLoads = 0, m_statRepeatUploads = 0, m_statClutSkips = 0, m_statClutPoolHits = 0,
                  m_statTransfers = 0;
         const char *m_syncReason = "other";
         std::unordered_map<std::string, uint64_t> m_statResolveReasons;

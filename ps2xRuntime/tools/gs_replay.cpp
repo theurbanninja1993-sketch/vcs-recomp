@@ -114,6 +114,9 @@ int main(int argc, char **argv)
     // are first read. Without this a replay ignores the motion blur (and anything
     // else the settings drive), which silently tests a different renderer.
     ps2HostSettingsApplyRenderer();
+    // GS_REPLAY_FIX_TREES=1: with the "Fix tree transparency" setting.
+    if (std::getenv("GS_REPLAY_FIX_TREES") != nullptr)
+        g_gsFixTreeTransparency.store(true, std::memory_order_relaxed);
 
     // Optional stress of binding invalidation when targets are recreated.
     // No effect on normal replay. Each present selects the next scale.
