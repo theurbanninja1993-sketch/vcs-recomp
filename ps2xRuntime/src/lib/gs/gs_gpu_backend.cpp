@@ -101,8 +101,12 @@ namespace
     // backlog every vertex had left the CPU caches again when it was drawn, and
     // a GPU thread that fell behind stayed behind (see waitForVif1BundleSpace).
     // A SubmitRun counts as one command, so its vertices have their own bound.
+    // The GS frontend waits at these bounds between packets (WaitForSpace), others
+    // and a long packet at kHardBound times as much: that wait is with the GS's
+    // locks held, and at a VBlank the game thread waited behind it.
     constexpr size_t kMaxQueuedCommands = 8192u;
     constexpr size_t kMaxQueuedVertices = 1u << 16;
+    constexpr size_t kHardBound = 4u;
     // With geometry pairing each primitive is a command of its own.
     constexpr size_t kMaxPairedCommands = 65536u;
 }
@@ -249,8 +253,7 @@ void GSGpuBackend::flushPendingLocked(bool urgent)
     {
         std::unique_lock<std::mutex> lock(m_mutex);
         m_space.wait(lock, [this]()
-                     { return m_queue.size() < kMaxQueuedCommands && m_queueVertices.size() < kMaxQueuedVertices &&
-                              m_queueIndices.size() < kMaxQueuedVertices; });
+                     { return !queueFullLocked(kHardBound); });
         takeSpentLocked();
         if (m_queue.empty())
         {
@@ -278,6 +281,9 @@ void GSGpuBackend::flushPendingLocked(bool urgent)
         m_pending.clear();
         m_pendingVertices.clear();
         m_pendingIndices.clear();
+        if (queueFullLocked(1u))
+            m_queueFull.store(true, std::memory_order_relaxed);
+        m_urgent = m_urgent || urgent;
         // A wake-up is a system call here and a sleep there, and the render
         // thread is through a batch before the next one comes: woken for some
         // work at once, or for what somebody waits for. It also looks by itself
@@ -288,6 +294,19 @@ void GSGpuBackend::flushPendingLocked(bool urgent)
     }
     if (wake)
         m_workAvailable.notify_one();
+}
+
+bool GSGpuBackend::queueFullLocked(size_t times) const
+{
+    return m_queue.size() >= times * kMaxQueuedCommands || m_queueVertices.size() >= times * kMaxQueuedVertices ||
+           m_queueIndices.size() >= times * kMaxQueuedVertices;
+}
+
+void GSGpuBackend::WaitForSpace()
+{
+    std::unique_lock<std::mutex> lock(m_mutex);
+    m_space.wait(lock, [this]()
+                 { return !m_queueFull.load(std::memory_order_relaxed); });
 }
 
 void GSGpuBackend::toRenderQueue(std::vector<Command> &batch)
@@ -455,6 +474,16 @@ void GSGpuBackend::renderLoop()
             if (!ready())
             {
                 m_renderWait = RenderWait::Briefly;
+                // PS2X_GS_RENDER_NAP=<ms>: longer, for fewer and larger portions
+                // of work to the driver (a test, see driverWithoutThreads).
+                static const int s_nap = []()
+                {
+                    const char *env = std::getenv("PS2X_GS_RENDER_NAP");
+                    return env != nullptr ? std::clamp(std::atoi(env), 1, 16) : 1;
+                }();
+                if (s_nap > 1)
+                    m_workAvailable.wait_for(lock, std::chrono::milliseconds(s_nap), [this]()
+                                             { return m_stop || m_urgent || m_queueFull.load(std::memory_order_relaxed); });
                 if (!m_workAvailable.wait_for(lock, std::chrono::milliseconds(1), ready))
                 {
                     m_renderWait = RenderWait::ForAnything;
@@ -467,6 +496,8 @@ void GSGpuBackend::renderLoop()
             batch.swap(m_queue);
             batchVertices.swap(m_queueVertices);
             batchIndices.swap(m_queueIndices);
+            m_queueFull.store(false, std::memory_order_relaxed);
+            m_urgent = false;
         }
         if (batch.size() >= kMaxQueuedCommands || batchVertices.size() >= kMaxQueuedVertices ||
             batchIndices.size() >= kMaxQueuedVertices)

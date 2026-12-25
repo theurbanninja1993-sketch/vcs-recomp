@@ -81,6 +81,8 @@ public:
     void EndStableImages() override;
 
     void Flush() override;
+    bool QueueFull() const override { return m_queueFull.load(std::memory_order_relaxed); }
+    void WaitForSpace() override;
     void TextureFlush() override;
     void Sync(GSSyncReason reason) override;
     PresentationFrame Present(const GSPresentationRequest &request) override;
@@ -257,6 +259,9 @@ private:
     enum class RenderWait : uint8_t { No, Briefly, ForAnything };
     RenderWait m_renderWait = RenderWait::No;
     mutable std::condition_variable m_space;
+    std::atomic<bool> m_queueFull{false}; // changed under m_mutex
+    bool m_urgent = false; // under m_mutex: somebody waits for what is queued
+    bool queueFullLocked(size_t times) const; // m_mutex held: at `times` the usual bounds
     mutable std::vector<Command> m_queue;
     // SubmitRun vertices travel beside the commands, one stream per batch (no
     // allocation per run): m_pendingVertices with m_pending, m_queueVertices

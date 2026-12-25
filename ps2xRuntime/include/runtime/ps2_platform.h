@@ -19,6 +19,16 @@ std::filesystem::path ps2ExecutableDirectory();
 // The folder is created if missing.
 std::filesystem::path ps2ConfigDirectory();
 
+// The further data streams of a file (NTFS only; none elsewhere): what a program
+// gets that opens "name:stream" there. `path` can be opened like a file.
+struct Ps2FileStream
+{
+    std::string name;
+    uint64_t bytes = 0;
+    std::filesystem::path path;
+};
+std::vector<Ps2FileStream> ps2FileStreams(const std::filesystem::path &file);
+
 // Marks the calling thread as the host frame loop (raylib's). Some work is far
 // too slow to run from the emulated game thread - a stall there is a dropped
 // frame and a gap in the audio - so it is deferred to the host thread.

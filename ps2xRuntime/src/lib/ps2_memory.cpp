@@ -2427,6 +2427,8 @@ void PS2Memory::gsFrontendLoop()
             if (memory.m_packetRunEndCallback)
                 memory.m_packetRunEndCallback();
             memory.m_gifArbiterMutex.unlock();
+            if (memory.m_packetRunAfterCallback)
+                memory.m_packetRunAfterCallback();
         }
     } run{*this};
     for (;;)

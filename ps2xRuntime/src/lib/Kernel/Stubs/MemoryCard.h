@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps2_stubs.h"
+#include "runtime/ps2_platform.h"
 
 #include <array>
 #include <cstdint>
@@ -31,6 +32,15 @@ namespace ps2_stubs
     std::string memoryCardName(const std::filesystem::path &hostPath); // of its last part
     // Where `cardName` is, or would be created, in the host folder `dir`.
     std::filesystem::path memoryCardHostPath(const std::filesystem::path &dir, const std::string &cardName);
+
+    // Versions before that one did write "1: <mission>" on Windows, so there the
+    // save is in the stream " <mission>" of an empty file "1", which no listing
+    // shows. Given that file and its streams: copies the save to the name it has
+    // now and moves the empty file, with the original in it, to `backupDir`.
+    // Nothing is deleted. A number that has a newer save keeps that one. True: the
+    // empty file is gone from the card.
+    bool memoryCardRescueStreams(const std::filesystem::path &file, const std::vector<Ps2FileStream> &streams,
+                                 const std::filesystem::path &backupDir);
 
     struct MemoryCardDebugOpenFile
     {

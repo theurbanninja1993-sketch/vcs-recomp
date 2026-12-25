@@ -66,6 +66,24 @@ namespace gsgpu
         }
     }
 
+    void driverWithoutThreads(uint32_t context, PFNGLENABLEPROC enable, PFNGLDEBUGMESSAGECALLBACKPROC callback)
+    {
+        static const uint32_t s_which = []()
+        {
+            const char *env = std::getenv("PS2X_GL_DRIVER_SYNC");
+            return env != nullptr ? static_cast<uint32_t>(std::atoi(env)) : 0u;
+        }();
+        if ((s_which & context) == 0u || enable == nullptr)
+            return;
+        if ((s_which & 4u) == 0u && callback != nullptr)
+        {
+            callback([](GLenum, GLenum, GLuint, GLenum, GLsizei, const GLchar *, const void *) {}, nullptr);
+            enable(GL_DEBUG_OUTPUT);
+        }
+        enable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+        std::fprintf(stderr, "[gl] %s context: driver asked to work without threads\n", context == 1u ? "renderer's" : "window's");
+    }
+
     void reportGlCalls(uint32_t presents)
     {
         if (presents == 0u)

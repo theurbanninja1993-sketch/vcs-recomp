@@ -205,6 +205,8 @@ public:
     // Others wait for the lock that long, so a run should be a few packets.
     void beginPacketRun();
     void endPacketRun();
+    // After endPacketRun, with no lock held: until the backend has room for more.
+    void waitForBackendSpace();
 
 private:
     void snapshotVRAM();
@@ -264,6 +266,7 @@ private:
     struct GSRegisters *m_privRegs = nullptr;
     mutable Ps2SpinLock m_stateMutex;
     bool m_inPacketRun = false; // only the owner of m_stateMutex touches this
+    std::atomic<bool> m_backendFull{false}; // from endPacketRun until the wait is over: the backend stays
     mutable std::mutex m_backendLifetimeMutex;
     mutable std::mutex m_presentationMutex;
 

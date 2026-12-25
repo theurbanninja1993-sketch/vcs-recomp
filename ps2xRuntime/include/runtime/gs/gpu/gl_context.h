@@ -135,6 +135,14 @@ namespace gsgpu
     // report (and resets the counts). Does nothing otherwise.
     void reportGlCalls(uint32_t presents);
 
+    // PS2X_GL_DRIVER_SYNC=<n>, a test: asks the driver to do its work in our calls
+    // instead of on threads of its own, as debug messages in order need it.
+    // 1: the renderer's context, 2: the window's, 3: both; 4 more: without
+    // switching the messages themselves on. On the RX 580 under Windows those
+    // threads take ~90% and ~40% of a core however little there is to draw.
+    // Call with the context current. `context`: 1 or 2.
+    void driverWithoutThreads(uint32_t context, PFNGLENABLEPROC enable, PFNGLDEBUGMESSAGECALLBACKPROC callback);
+
     // The host window's native GL context (raylib's), published by the main
     // thread before the renderer starts. When set, the renderer creates its
     // context in that context's share group, so the composed display texture

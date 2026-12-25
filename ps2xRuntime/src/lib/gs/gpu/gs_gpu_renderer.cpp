@@ -1325,6 +1325,7 @@ void main()
             std::snprintf(g_gsGpuInfo, sizeof(g_gsGpuInfo), "OpenGL %s on %s%s", version ? version : "?",
                           renderer ? renderer : "?", m_context.sharedWithHost() ? ", sharing the window's context" : "");
             m_gpu = std::getenv("PS2X_GS_GPU_CPU") == nullptr; // debug: keep the CPU path
+            gsgpu::driverWithoutThreads(1u, m_context.gl.glEnable, m_context.gl.glDebugMessageCallback);
             if (m_gpu)
                 initGpuObjects();
             g_gsGpuActive.store(m_gpu, std::memory_order_relaxed);

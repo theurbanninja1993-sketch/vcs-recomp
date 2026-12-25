@@ -548,6 +548,72 @@ namespace ps2_stubs
         return mcSafeNames() || mcEscapedName(out) == name ? out : name;
     }
 
+    bool memoryCardRescueStreams(const std::filesystem::path &file, const std::vector<Ps2FileStream> &streams,
+                                 const std::filesystem::path &backupDir)
+    {
+        const std::filesystem::path dir = file.parent_path();
+        const std::string number = file.filename().string();
+        const Ps2FileStream *save = nullptr;
+        for (const Ps2FileStream &stream : streams)
+            // Windows itself notes in "Zone.Identifier" where a file came from.
+            if (stream.bytes != 0u && stream.name != "Zone.Identifier" && (save == nullptr || stream.bytes > save->bytes))
+                save = &stream;
+        if (save == nullptr)
+            return false;
+
+        std::error_code ec;
+        const std::string prefix = mcEscapedName(number + ":");
+        bool taken = false;
+        for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+            taken = taken || it->path().filename().string().rfind(prefix, 0) == 0;
+        if (ec)
+            return false;
+        const std::string cardName = number + ":" + save->name;
+        if (!taken)
+        {
+            std::vector<char> bytes(static_cast<size_t>(save->bytes)), check(bytes.size());
+            const std::filesystem::path to = dir / mcEscapedName(cardName);
+            const std::filesystem::path part = dir / (mcEscapedName(cardName) + ".part");
+            bool copied = std::ifstream(save->path, std::ios::binary).read(bytes.data(), static_cast<std::streamsize>(bytes.size())).good();
+            if (copied)
+            {
+                std::ofstream out(part, std::ios::binary | std::ios::trunc);
+                out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+                out.close();
+                copied = out.good() &&
+                         std::ifstream(part, std::ios::binary).read(check.data(), static_cast<std::streamsize>(check.size())).good() &&
+                         check == bytes;
+            }
+            if (copied)
+            {
+                // The game shows and sorts by the date.
+                const auto written = std::filesystem::last_write_time(file, ec);
+                if (!ec)
+                    std::filesystem::last_write_time(part, written, ec);
+                ec.clear();
+                std::filesystem::rename(part, to, ec);
+                copied = !ec;
+            }
+            if (!copied)
+            {
+                std::filesystem::remove(part, ec); // ours, incomplete
+                std::cerr << "[MC] an old save could not be read: " << cardName << std::endl;
+                return false;
+            }
+        }
+
+        // Out of the card, or it would come back after the player deletes the save.
+        std::filesystem::create_directories(backupDir, ec);
+        std::filesystem::path kept = backupDir / number;
+        for (int i = 2; std::filesystem::exists(kept, ec) && i < 100; ++i)
+            kept = backupDir / (number + "-" + std::to_string(i));
+        std::filesystem::rename(file, kept, ec);
+        std::cerr << "[MC] a save of an older version: " << cardName
+                  << (taken ? " (not used, there is a newer one)" : " (carried over)") << ", the original is "
+                  << (ec ? file : kept) << std::endl;
+        return !ec;
+    }
+
     MemoryCardDebugSnapshot getMemoryCardDebugSnapshot()
     {
         MemoryCardDebugSnapshot snapshot{};
@@ -845,15 +911,39 @@ namespace ps2_stubs
                         appendSpecial("..");
 
                         std::vector<std::filesystem::directory_entry> dirEntries;
-                        for (const auto &entry : std::filesystem::directory_iterator(
-                                 hostDir, std::filesystem::directory_options::skip_permission_denied, ec))
+                        const auto readEntries = [&]()
                         {
-                            if (ec)
+                            dirEntries.clear();
+                            for (const auto &entry : std::filesystem::directory_iterator(
+                                     hostDir, std::filesystem::directory_options::skip_permission_denied, ec))
                             {
-                                break;
+                                if (ec)
+                                {
+                                    break;
+                                }
+                                dirEntries.push_back(entry);
                             }
-                            dirEntries.push_back(entry);
+                        };
+                        readEntries();
+
+                        // Saves of older Windows versions (memoryCardRescueStreams).
+                        bool rescued = false;
+                        for (const auto &entry : dirEntries)
+                        {
+                            std::error_code entryEc;
+                            if (!entry.is_regular_file(entryEc) || entry.file_size(entryEc) != 0u || entryEc)
+                                continue;
+                            const std::vector<Ps2FileStream> streams = ps2FileStreams(entry.path());
+                            if (streams.empty())
+                                continue;
+                            const std::filesystem::path root = getMcRootPath(port);
+                            rescued |= memoryCardRescueStreams(
+                                entry.path(), streams,
+                                root.parent_path() / (root.filename().string() + "-old-saves") /
+                                    hostDir.lexically_relative(root));
                         }
+                        if (rescued)
+                            readEntries();
 
                         // A real card lists a directory in the order its entries were
                         // created: the game's fixed files first, numbered saves last.

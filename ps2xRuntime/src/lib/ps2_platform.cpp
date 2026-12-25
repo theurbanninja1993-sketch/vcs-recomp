@@ -53,6 +53,35 @@ std::filesystem::path ps2ExecutableDirectory()
 #endif
 }
 
+std::vector<Ps2FileStream> ps2FileStreams(const std::filesystem::path &file)
+{
+    std::vector<Ps2FileStream> out;
+#if defined(_WIN32)
+    WIN32_FIND_STREAM_DATA data{};
+    const HANDLE find = FindFirstStreamW(file.c_str(), FindStreamInfoStandard, &data, 0);
+    if (find == INVALID_HANDLE_VALUE)
+        return out;
+    do
+    {
+        // ":name:$DATA"; the file's own content is "::$DATA".
+        const std::wstring full(data.cStreamName);
+        const size_t end = full.rfind(L':');
+        if (end == std::wstring::npos || end <= 1u || full.compare(end, std::wstring::npos, L":$DATA") != 0)
+            continue;
+        const std::wstring name = full.substr(1u, end - 1u);
+        Ps2FileStream stream;
+        stream.name = std::filesystem::path(name).string();
+        stream.bytes = static_cast<uint64_t>(data.StreamSize.QuadPart);
+        stream.path = std::filesystem::path(file.wstring() + L":" + name);
+        out.push_back(std::move(stream));
+    } while (FindNextStreamW(find, &data));
+    FindClose(find);
+#else
+    (void)file;
+#endif
+    return out;
+}
+
 namespace
 {
     std::thread::id g_hostThread;
@@ -75,10 +104,6 @@ std::vector<Ps2ThreadCpu> ps2ThreadCpuTicks()
 {
     std::vector<Ps2ThreadCpu> out;
 #if defined(_WIN32)
-    const DWORD pid = GetCurrentProcessId();
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snapshot == INVALID_HANDLE_VALUE)
-        return out;
     // GetThreadDescription is Windows 10 1607+; resolve it at run time so older
     // systems simply report ids.
     using GetThreadDescriptionFn = HRESULT(WINAPI *)(HANDLE, PWSTR *);
@@ -89,6 +114,97 @@ std::vector<Ps2ThreadCpu> ps2ThreadCpuTicks()
                    ? reinterpret_cast<GetThreadDescriptionFn>(GetProcAddress(kernel32, "GetThreadDescription"))
                    : nullptr;
     }();
+    const auto add = [&](HANDLE thread)
+    {
+        FILETIME creation{}, exitTime{}, kernel{}, user{};
+        if (GetThreadTimes(thread, &creation, &exitTime, &kernel, &user))
+        {
+            const auto ticksOf = [](const FILETIME &t)
+            { return ((static_cast<uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime) / 100000ull; };
+            Ps2ThreadCpu cpu;
+            cpu.id = GetThreadId(thread);
+            cpu.ticks = ticksOf(kernel) + ticksOf(user);
+            // Which module owns the thread's entry point, whatever else is known
+            // about it. A thread that named itself but belongs to neither us nor
+            // a library we know is the case worth naming: on the owner's Windows
+            // laptop one such thread held 58% of a core, and with no module there
+            // was nothing to go on. It cost a release cycle to find that out.
+            using NtQueryInformationThreadFn = LONG(WINAPI *)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+            static const auto s_query = []() -> NtQueryInformationThreadFn
+            {
+                HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+                return ntdll != nullptr
+                           ? reinterpret_cast<NtQueryInformationThreadFn>(GetProcAddress(ntdll, "NtQueryInformationThread"))
+                           : nullptr;
+            }();
+            void *start = nullptr;
+            if (s_query != nullptr)
+                s_query(thread, 9u /* ThreadQuerySetWin32StartAddress */, &start, sizeof(start), nullptr);
+            std::string module;
+            if (start != nullptr)
+            {
+                HMODULE owner = nullptr;
+                if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       reinterpret_cast<LPCWSTR>(start), &owner) &&
+                    owner != nullptr)
+                {
+                    wchar_t name[MAX_PATH] = {};
+                    if (GetModuleBaseNameW(GetCurrentProcess(), owner, name, MAX_PATH) > 0)
+                    {
+                        std::wstring wide(name);
+                        module.assign(wide.begin(), wide.end());
+                    }
+                }
+            }
+            if (s_getDescription != nullptr)
+            {
+                PWSTR description = nullptr;
+                if (SUCCEEDED(s_getDescription(thread, &description)) && description != nullptr)
+                {
+                    std::wstring wide(description);
+                    LocalFree(description);
+                    cpu.label.assign(wide.begin(), wide.end());
+                }
+            }
+            // "module:what it calls itself", or "module:id" when it does not name
+            // itself. We name every thread we create, so a module we do not know
+            // is the OS, an injected hook, the audio device or the GPU driver.
+            if (cpu.label.empty())
+                cpu.label = module.empty() ? ("thread" + std::to_string(cpu.id)) : (module + ":" + std::to_string(cpu.id));
+            else if (!module.empty())
+                cpu.label = module + ":" + cpu.label;
+            out.push_back(std::move(cpu));
+        }
+    };
+    // Our threads only. The documented way (below) goes through every thread of
+    // every program: 10-20 ms on a busy PC, once a second on the game thread
+    // when the performance log is on, which cost a picture each time.
+    using NtGetNextThreadFn = LONG(WINAPI *)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+    static const auto s_nextThread = []() -> NtGetNextThreadFn
+    {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll != nullptr ? reinterpret_cast<NtGetNextThreadFn>(GetProcAddress(ntdll, "NtGetNextThread")) : nullptr;
+    }();
+    if (s_nextThread != nullptr)
+    {
+        HANDLE thread = nullptr, next = nullptr;
+        while (s_nextThread(GetCurrentProcess(), thread, THREAD_QUERY_INFORMATION, 0u, 0u, &next) >= 0)
+        {
+            if (thread != nullptr)
+                CloseHandle(thread);
+            thread = next;
+            add(thread);
+        }
+        if (thread != nullptr)
+            CloseHandle(thread);
+        if (!out.empty())
+            return out;
+    }
+    const DWORD pid = GetCurrentProcessId();
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return out;
     THREADENTRY32 entry{};
     entry.dwSize = sizeof(entry);
     if (Thread32First(snapshot, &entry))
@@ -103,66 +219,7 @@ std::vector<Ps2ThreadCpu> ps2ThreadCpuTicks()
                 thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
             if (thread == nullptr)
                 continue;
-            FILETIME creation{}, exitTime{}, kernel{}, user{};
-            if (GetThreadTimes(thread, &creation, &exitTime, &kernel, &user))
-            {
-                const auto ticksOf = [](const FILETIME &t)
-                { return ((static_cast<uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime) / 100000ull; };
-                Ps2ThreadCpu cpu;
-                cpu.id = entry.th32ThreadID;
-                cpu.ticks = ticksOf(kernel) + ticksOf(user);
-                // Which module owns the thread's entry point, whatever else is known
-                // about it. A thread that named itself but belongs to neither us nor
-                // a library we know is the case worth naming: on the owner's Windows
-                // laptop one such thread held 58% of a core, and with no module there
-                // was nothing to go on. It cost a release cycle to find that out.
-                using NtQueryInformationThreadFn = LONG(WINAPI *)(HANDLE, ULONG, PVOID, ULONG, PULONG);
-                static const auto s_query = []() -> NtQueryInformationThreadFn
-                {
-                    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-                    return ntdll != nullptr
-                               ? reinterpret_cast<NtQueryInformationThreadFn>(GetProcAddress(ntdll, "NtQueryInformationThread"))
-                               : nullptr;
-                }();
-                void *start = nullptr;
-                if (s_query != nullptr)
-                    s_query(thread, 9u /* ThreadQuerySetWin32StartAddress */, &start, sizeof(start), nullptr);
-                std::string module;
-                if (start != nullptr)
-                {
-                    HMODULE owner = nullptr;
-                    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                           reinterpret_cast<LPCWSTR>(start), &owner) &&
-                        owner != nullptr)
-                    {
-                        wchar_t name[MAX_PATH] = {};
-                        if (GetModuleBaseNameW(GetCurrentProcess(), owner, name, MAX_PATH) > 0)
-                        {
-                            std::wstring wide(name);
-                            module.assign(wide.begin(), wide.end());
-                        }
-                    }
-                }
-                if (s_getDescription != nullptr)
-                {
-                    PWSTR description = nullptr;
-                    if (SUCCEEDED(s_getDescription(thread, &description)) && description != nullptr)
-                    {
-                        std::wstring wide(description);
-                        LocalFree(description);
-                        cpu.label.assign(wide.begin(), wide.end());
-                    }
-                }
-                // "module:what it calls itself", or "module:id" when it does not name
-                // itself. We name every thread we create, so a module we do not know
-                // is the OS, an injected hook, the audio device or the GPU driver.
-                if (cpu.label.empty())
-                    cpu.label = module.empty() ? ("thread" + std::to_string(cpu.id)) : (module + ":" + std::to_string(cpu.id));
-                else if (!module.empty())
-                    cpu.label = module + ":" + cpu.label;
-                out.push_back(std::move(cpu));
-            }
+            add(thread);
             CloseHandle(thread);
         } while (Thread32Next(snapshot, &entry));
     }
@@ -502,6 +559,28 @@ namespace
                 // cannot be symbolized anyway.
                 static const char *kWanted[] = {"GameThread", "Vu1Worker", "GsGpu", "GsFrontend"};
                 bool wanted = t.label.rfind("Vu1Lane", 0) == 0;
+                // PS2X_HOST_PROFILE_DRIVER=1: the graphics driver's own threads as
+                // well, by module and id. Their functions have no names, but a few
+                // places only, over and over, are a loop that waits for work.
+                static const bool s_driver = std::getenv("PS2X_HOST_PROFILE_DRIVER") != nullptr;
+                if (s_driver && !wanted)
+                {
+                    using NtQueryStartFn = LONG(WINAPI *)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+                    static const auto s_queryStart =
+                        reinterpret_cast<NtQueryStartFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
+                    void *start = nullptr;
+                    uint64_t base = 0;
+                    if (s_queryStart != nullptr)
+                        s_queryStart(handle, 9u /* ThreadQuerySetWin32StartAddress */, &start, sizeof(start), nullptr);
+                    const std::string module = start != nullptr ? profModuleOf(reinterpret_cast<uint64_t>(start), base) : std::string();
+                    for (const char *driver : {"atio", "atig", "amd", "nvogl", "nvw", "ig"})
+                        if (module.rfind(driver, 0) == 0)
+                        {
+                            wanted = true;
+                            t.label = module + ":" + std::to_string(t.id);
+                            break;
+                        }
+                }
                 for (const char *name : kWanted)
                     wanted = wanted || t.label == name;
                 // Under Wine a suspended GL thread can be mid X request, and

@@ -3,6 +3,7 @@
 #include "runtime/ps2_memory.h"
 #include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -780,6 +781,51 @@ namespace
     // PS2X_GS_PRESENT_STATS=1: report why presents were new (diagnostics).
     const bool g_presentStats = std::getenv("PS2X_GS_PRESENT_STATS") != nullptr;
 
+    // PS2X_GS_PRESENT_STATS: how long a VBlank holds the game thread up in
+    // latchHostPresentationFrame, and how much of that is the wait for the
+    // state lock, which the GS frontend holds for runs of packets.
+    class LatchTimer
+    {
+    public:
+        LatchTimer()
+        {
+            if (g_presentStats)
+                m_start = m_locked = Clock::now();
+        }
+        void locked()
+        {
+            if (g_presentStats)
+                m_locked = Clock::now();
+        }
+        ~LatchTimer()
+        {
+            if (!g_presentStats)
+                return;
+            static std::vector<float> s_wait, s_all; // one thread latches
+            s_wait.push_back(std::chrono::duration<float, std::micro>(m_locked - m_start).count());
+            s_all.push_back(std::chrono::duration<float, std::micro>(Clock::now() - m_start).count());
+            if (s_all.size() < 600u)
+                return;
+            std::fprintf(stderr, "[gs:latch] 600 latches, us:");
+            for (std::vector<float> *times : {&s_wait, &s_all})
+            {
+                std::sort(times->begin(), times->end());
+                double sum = 0.0;
+                for (const float time : *times)
+                    sum += time;
+                std::fprintf(stderr, " %s mean %.0f p90 %.0f p99 %.0f max %.0f", times == &s_wait ? "lock" : "| all",
+                             sum / times->size(), (*times)[times->size() * 9u / 10u],
+                             (*times)[times->size() * 99u / 100u], times->back());
+                times->clear();
+            }
+            std::fprintf(stderr, "\n");
+        }
+
+    private:
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point m_start, m_locked;
+    };
+
     // What the compose reads: a change here is a new picture even without a
     // write into the displayed buffers (vsyncTick and the context frames are
     // left out; the context-frame fallback is handled by the caller).
@@ -942,8 +988,10 @@ void GS::latchHostPresentationFrame()
     GSPresentationRequest request{};
     const uint64_t inputSeq = m_gsInputSeq;
     bool repeat = false;
+    LatchTimer timer;
     {
         std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+        timer.locked();
         if (m_privRegs && gsCaptureActive(m_backend.get(), m_localMemoryStorage != nullptr))
             gsCaptureRecord(3u, m_privRegs, sizeof(GSRegisters));
         if (!m_backend || !m_privRegs)
@@ -1390,7 +1438,17 @@ void GS::endPacketRun()
 {
     m_inPacketRun = false;
     flushStagedDraws();
+    if (m_backend && m_backend->QueueFull())
+        m_backendFull.store(true, std::memory_order_relaxed);
     m_stateMutex.unlock();
+}
+
+void GS::waitForBackendSpace()
+{
+    if (!m_backendFull.load(std::memory_order_relaxed))
+        return;
+    m_backend->WaitForSpace();
+    m_backendFull.store(false, std::memory_order_release);
 }
 
 void GS::processStableImage(const uint8_t *data, uint32_t sizeBytes)
@@ -2545,6 +2603,8 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
         backend = gsMakeDefaultBackend();
 
     std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+    while (m_backendFull.load(std::memory_order_acquire))
+        std::this_thread::yield(); // waitForBackendSpace still uses it
     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
     flushStagedDraws(); // to the backend they were drawn for
     if (m_backend)

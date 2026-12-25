@@ -69,6 +69,11 @@ public:
     virtual void EndStableImages() {}
 
     virtual void Flush() = 0;
+    // For a backend that queues its work: more is queued than should be, and
+    // WaitForSpace returns when that is over. Asked and waited for between
+    // packets, without the GS's locks, which the VBlank needs.
+    virtual bool QueueFull() const { return false; }
+    virtual void WaitForSpace() {}
     virtual void TextureFlush() = 0;
     virtual void Sync(GSSyncReason reason) = 0;
     virtual PresentationFrame Present(const GSPresentationRequest &request) = 0;

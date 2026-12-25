@@ -33,6 +33,8 @@ extern std::atomic<uint64_t> g_gsComposedFrames;
 #include "ps2_host_backend.h"
 #include "ps2_iop_host.h"
 
+extern "C" void *glfwGetProcAddress(const char *name);
+
 // Defined in ps2_iop_worker.cpp. The PC sampler runs process-wide (ITIMER_PROF),
 // so it uses this to skip samples taken on the IOP worker's own thread.
 extern thread_local bool t_onIopWorker;
@@ -1251,7 +1253,8 @@ bool PS2Runtime::syncCoreSubsystems()
     m_memory.setGifArbiter(&m_gifArbiter);
     m_memory.setStableImageCallbacks([this](const uint8_t *data, uint32_t size) { m_gs.processStableImage(data, size); },
                                      [this]() { m_gs.endStableImages(); });
-    m_memory.setPacketRunCallbacks([this]() { m_gs.beginPacketRun(); }, [this]() { m_gs.endPacketRun(); });
+    m_memory.setPacketRunCallbacks([this]() { m_gs.beginPacketRun(); }, [this]() { m_gs.endPacketRun(); },
+                                   [this]() { m_gs.waitForBackendSpace(); });
     auto asyncVif1EeContext = [this]() -> R5900Context *
     {
         if (PS2Memory::onAsyncVif1Worker())
@@ -1480,6 +1483,8 @@ bool PS2Runtime::initialize(const char *title)
         ps2ModsRefresh();
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
         ps2ApplyGamepadMappings(); // GLFW is up now: install the extra pad mappings
+        gsgpu::driverWithoutThreads(2u, reinterpret_cast<PFNGLENABLEPROC>(glfwGetProcAddress("glEnable")),
+                                    reinterpret_cast<PFNGLDEBUGMESSAGECALLBACKPROC>(glfwGetProcAddress("glDebugMessageCallback")));
         gsgpu::publishHostGlContext(); // the renderer joins the window's GL share group
         SetWindowMinSize(320, 240);
         // PS2X_NO_AUDIO=1: run without an audio device (silent test runs).

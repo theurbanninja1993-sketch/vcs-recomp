@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <mutex>
 #include <thread>
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 // Recursive spinlock for the locks taken on the emulation's hot paths - the GS
 // registers, the GIF arbiter, SIF RPC and the IOP call gate. They are taken
@@ -25,16 +28,14 @@ public:
             ++m_depth;
             return;
         }
+        if (m_waiting.load(std::memory_order_relaxed) != 0u) [[unlikely]]
+            letWaiterGoFirst();
         // Compare-exchange, not exchange: a waiter that swapped its token in
         // would overwrite the owner's, and an owner that then re-entered would
         // no longer see itself as the owner and wait for its own release.
         uintptr_t expected = 0u;
-        while (!m_owner.compare_exchange_weak(expected, self, std::memory_order_acquire, std::memory_order_relaxed))
-        {
-            while (m_owner.load(std::memory_order_relaxed) != 0u)
-                std::this_thread::yield();
-            expected = 0u;
-        }
+        if (!m_owner.compare_exchange_strong(expected, self, std::memory_order_acquire, std::memory_order_relaxed)) [[unlikely]]
+            wait(self);
         m_depth = 1;
     }
 
@@ -52,7 +53,49 @@ private:
         return s_token;
     }
 
+    static void pause()
+    {
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
+        _mm_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline, cold))
+#endif
+    void wait(uintptr_t self)
+    {
+        m_waiting.fetch_add(1u, std::memory_order_relaxed);
+        uintptr_t expected = 0u;
+        for (uint32_t tries = 0u; !m_owner.compare_exchange_weak(expected, self, std::memory_order_acquire, std::memory_order_relaxed);)
+        {
+            while (m_owner.load(std::memory_order_relaxed) != 0u)
+                if (++tries < 256u)
+                    pause();
+                else
+                    std::this_thread::yield();
+            expected = 0u;
+        }
+        m_waiting.fetch_sub(1u, std::memory_order_relaxed);
+    }
+
+    // The GS frontend lets go of its lock and takes it again at once, for as long
+    // as there are packets: the game thread, waiting at a VBlank, hardly ever hit
+    // the moment between and waited until the queue was empty. A bounded wait:
+    // the waiter may not be running just now.
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline, cold))
+#endif
+    void letWaiterGoFirst()
+    {
+        for (uint32_t i = 0u; i < 512u && m_waiting.load(std::memory_order_relaxed) != 0u; ++i)
+            pause();
+    }
+
     std::atomic<uintptr_t> m_owner{0u};
+    std::atomic<uint32_t> m_waiting{0u};
     uint32_t m_depth = 0u; // only the owner touches this
 };
 

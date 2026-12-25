@@ -369,11 +369,13 @@ public:
     void setGifArbiter(GifArbiter *arbiter) { m_gifArbiter = arbiter; }
     // PATH2 image data that stays where it is until `end` (GS::processStableImage).
     // Without these it goes as packets like everything else.
-    // Around some packets in a row on the GS frontend thread (GS::beginPacketRun).
-    void setPacketRunCallbacks(std::function<void()> begin, std::function<void()> end)
+    // Around some packets in a row on the GS frontend thread (GS::beginPacketRun),
+    // and after them, when no lock is held (GS::waitForBackendSpace).
+    void setPacketRunCallbacks(std::function<void()> begin, std::function<void()> end, std::function<void()> after)
     {
         m_packetRunBeginCallback = std::move(begin);
         m_packetRunEndCallback = std::move(end);
+        m_packetRunAfterCallback = std::move(after);
     }
     void setStableImageCallbacks(GifPacketCallback image, std::function<void()> end)
     {
@@ -609,7 +611,7 @@ public:
     }
     GifPacketCallback m_stableImageCallback;
     std::function<void()> m_stableImagesEndCallback;
-    std::function<void()> m_packetRunBeginCallback, m_packetRunEndCallback;
+    std::function<void()> m_packetRunBeginCallback, m_packetRunEndCallback, m_packetRunAfterCallback;
     bool m_asyncGs = false;
     std::thread m_gsThread;
     std::mutex m_gsQueueMutex;
