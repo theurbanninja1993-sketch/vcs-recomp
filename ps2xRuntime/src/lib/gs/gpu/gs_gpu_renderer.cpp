@@ -5161,6 +5161,8 @@ void main()
         if (version == m_replVersion)
             return;
         m_replVersion = version;
+        if (!m_gpu)
+            return; // the CPU rasterizer has no packs, and there are no GL functions
         flushBatch(); // it may use what goes now
         const bool wasActive = replacementsActive();
         m_replIndex = gsrepl::current();
