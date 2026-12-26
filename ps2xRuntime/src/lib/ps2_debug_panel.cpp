@@ -2543,7 +2543,8 @@ void PS2DebugPanel::drawSettingsHint()
                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav))
     {
         ImGui::PushFont(ps2menu::textFont(), std::round(14.0f * scale));
-        ImGui::TextUnformatted(ps2ActiveGamepad() >= 0 ? "F2 / Select + Start: Settings" : "F2: Settings");
+        ImGui::TextUnformatted(ps2ActiveGamepad() >= 0 ? "F2 / Select + Start: Settings (also in the pause menu: Display and PC > PC Options)"
+                                                          : "F2: Settings (also in the pause menu: Display and PC > PC Options)");
         ImGui::PopFont();
     }
     ImGui::End();
@@ -3569,7 +3570,7 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
         if (const char *page = std::exchange(s_first, false) ? std::getenv("PS2X_SETTINGS_PAGE") : nullptr)
             if (std::sscanf(page, "%d.%d", &m_menuPage, &m_menuTab) >= 1)
                 m_menuPage = std::clamp(m_menuPage, -1, kPageCount - 1);
-        menu::focusList();
+        menu::focusList(true);
         if (!launch)
             menu::sound(menu::Cue::Open);
     }
@@ -3719,6 +3720,7 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
     if (!open)
     {
         m_captureAction = -1;
+        m_menuShown = false; // the game may open it again before the next frame
         g_ps2SettingsMenuOpen.store(false, std::memory_order_relaxed);
     }
 }

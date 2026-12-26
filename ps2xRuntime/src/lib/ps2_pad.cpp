@@ -971,12 +971,12 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         }
     }
 
-    // Controller buttons still held when the menu closes (Circle / Options
-    // closing it) stay with the menu until released.
-    static bool s_padHeldByMenu = false;
+    // Controller buttons and keys still held when the menu closes (Circle /
+    // Options closing it, Enter on Resume) stay with the menu until released.
+    static bool s_padHeldByMenu = false, s_keysHeldByMenu = false;
     if (g_ps2SettingsMenuOpen.load(std::memory_order_relaxed))
     {
-        s_padHeldByMenu = true;
+        s_padHeldByMenu = s_keysHeldByMenu = true;
         return true; // the settings menu has the keyboard, mouse and controller
     }
 
@@ -1186,13 +1186,19 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     {
         namespace pc = ps2controls;
         const bool captured = m_mouseCaptured.load(std::memory_order_relaxed);
+        if (s_keysHeldByMenu)
+        {
+            s_keysHeldByMenu = false;
+            for (int key = KEY_SPACE; key <= KEY_KB_MENU && !s_keysHeldByMenu; ++key)
+                s_keysHeldByMenu = IsKeyDown(key);
+        }
         auto bindingDown = [captured](int binding)
         {
             if (binding == pc::kNone)
                 return false;
             if (binding >= pc::kMouseBase)
                 return captured && IsMouseButtonDown(binding - pc::kMouseBase); // a click first captures the mouse
-            return IsKeyDown(binding);
+            return !s_keysHeldByMenu && IsKeyDown(binding);
         };
         auto held = [&](int action)
         { return bindingDown(settings.keys[action][0]) || bindingDown(settings.keys[action][1]); };

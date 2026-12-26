@@ -45,7 +45,7 @@ namespace ps2menu
     void beginRows(const char *id);
     void endRows();
     void focusRows(); // the pad's cursor goes to the first row
-    void focusList(); // ...and back to the list
+    void focusList(bool opening = false); // ...and back to the list
     bool rowsHaveFocus();
     // The strip at the bottom: what the pointed at row does, else `idle`.
     void helpStrip(const char *idle);

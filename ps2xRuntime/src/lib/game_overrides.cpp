@@ -54,6 +54,7 @@ void ps2InterpEvent(char event); // gs_frontend.cpp
 
 extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 extern std::atomic<bool> g_ps2Crosshair;
+extern std::atomic<bool> g_ps2SettingsMenuOpen; // ps2_host_settings.cpp
 
 // Set when the running game has the 60 FPS patch (the menu shows the option).
 std::atomic<bool> g_ps2Fps60Available{false};
@@ -6365,7 +6366,7 @@ namespace
     struct LcsTabBox { int tab; float x0, x1, y0, y1; };
     const LcsTabBox kLcsTabs[] = {
         {1, 193, 239, 382, 407}, {2, 239, 305, 382, 407}, {3, 305, 363, 382, 407}, {4, 363, 427, 382, 407},
-        {5, 197, 287, 407, 432}, {6, 287, 347, 407, 432}, {7, 347, 427, 407, 432}};
+        {5, 167, 255, 407, 432}, {6, 255, 316, 407, 432}, {7, 316, 456, 407, 432}}; // the lower row with "Display and PC"
     float g_lcsCursorX = 320.0f, g_lcsCursorY = 224.0f;
     // The frontend's current screen (word 0x634B98). Each tab's own page:
     // Map 7, Brief 2, Game 1, Stats 0, Controls 3, Audio 4, Display 5
@@ -6619,6 +6620,85 @@ namespace
         s_lastAt = now;
     }
 
+    // "PC Options" in the games' own pause menu: the Display page's "Screen
+    // Position" row (it moved the picture on a television) opens the settings
+    // menu instead. The row keeps its place, font and cursor; its name and the
+    // page's are changed in the loaded GXT, whose entries are {uint32 text,
+    // char[8] key}. The new texts lie at the end of the memory below the game
+    // (the runtime's own guest allocations start at its other end).
+    struct GxtRename
+    {
+        const char *key, *from, *to;
+        uint32_t text;      // where the new text goes
+        uint32_t entry = 0; // found
+        int cooldown = 0;
+    };
+    void gxtRename(uint8_t *rdram, GxtRename &r)
+    {
+        const auto isKey = [&](uint32_t entry)
+        { return std::strncmp(reinterpret_cast<const char *>(rdram + entry + 4u), r.key, 8u) == 0; };
+        if (r.entry != 0u && isKey(r.entry) && vcsRead32(rdram, r.entry) == r.text)
+            return;
+        r.entry = 0; // not loaded yet, or loaded again
+        if (r.cooldown-- > 0)
+            return;
+        r.cooldown = 60;
+        const size_t length = std::strlen(r.from) + 1u;
+        for (uint32_t a = 0x00100000u; a + 12u < PS2_GUEST_RAM_SIZE; a += 4u)
+        {
+            if (rdram[a + 4u] != static_cast<uint8_t>(r.key[0]) || !isKey(a))
+                continue;
+            const uint32_t text = vcsRead32(rdram, a);
+            if (text < 0x00100000u || text > PS2_RAM_SIZE - length * 2u)
+                continue;
+            bool same = true;
+            for (size_t i = 0; i < length && same; ++i)
+                same = rdram[text + i * 2u] == static_cast<uint8_t>(r.from[i]) && rdram[text + i * 2u + 1u] == 0u;
+            if (!same)
+                continue;
+            for (size_t i = 0; i <= std::strlen(r.to); ++i)
+            {
+                rdram[r.text + i * 2u] = static_cast<uint8_t>(r.to[i]);
+                rdram[r.text + i * 2u + 1u] = 0u;
+            }
+            std::memcpy(rdram + a, &r.text, 4);
+            r.entry = a;
+            r.cooldown = 0;
+            std::cerr << "[menu] pause menu: \"" << r.from << "\" is now \"" << r.to << "\"" << std::endl;
+            return;
+        }
+    }
+    void pcOptionsOpen()
+    {
+        g_ps2SettingsMenuOpen.store(true, std::memory_order_relaxed);
+        std::cerr << "[menu] settings opened from the pause menu" << std::endl;
+    }
+    PS2Runtime::RecompiledFunction g_lcsOrigMenuProcess = nullptr; // 0x339200, each frame of the pause menu
+    void lcsPcOptionsFrame(uint8_t *rdram)
+    {
+        if (rdram[0x003D9CB4u] == 0u)
+            return;
+        static GxtRename s_texts[] = {{"FED_POS", "SCREEN POSITION", "PC OPTIONS", 0x000FFF00u},
+                                      {"FEP_DIS", "DISPLAY", "DISPLAY AND PC", 0x000FFF40u},
+                                      {"FEH_DIS", "DISPLAY", "DISPLAY AND PC", 0x000FFF80u}};
+        for (GxtRename &text : s_texts)
+            gxtRename(rdram, text);
+        // Choosing the row (5 of the Display page, screen 5) sets both words
+        // while the picture is being moved.
+        if (vcsRead32(rdram, 0x00634B98u) == 5u && vcsRead32(rdram, 0x00634B9Cu) == 5u && vcsRead32(rdram, 0x00634BA0u) == 1u)
+        {
+            const uint32_t none = 0;
+            std::memcpy(rdram + 0x00634BA0u, &none, 4);
+            std::memcpy(rdram + 0x00634758u, &none, 4);
+            pcOptionsOpen();
+        }
+    }
+    void lcsMenuProcess(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        lcsPcOptionsFrame(rdram);
+        g_lcsOrigMenuProcess(rdram, ctx, runtime);
+    }
+
     constexpr uint32_t kVcsMapMenu = 0x0048F3D0u;
     constexpr uint32_t kVcsMapTargetHandle = 0x24u;
     std::atomic<int64_t> g_vcsMapDrawnAtMs{0};
@@ -6773,7 +6853,7 @@ namespace
             // positions. Setting labels extend to the left of their values.
             const bool slot = !master && hasHighlight && left < 100.0f && width >= 300.0f;
             const float x0 = master ? left - 3.0f : adjusts ? left - 150.0f : left;
-            const float x1 = master ? left + (left == 146.0f ? 69.0f : 51.0f) : left + width;
+            const float x1 = master ? left + (left == 146.0f ? 69.0f : left == 295.0f ? 78.0f : 51.0f) : left + width;
             const float centerY = slot ? top + 8.0f : top + 7.0f;
             const float toleranceY = slot ? 9.0f : 10.0f;
             const float distance = std::fabs(y - centerY);
@@ -6885,6 +6965,37 @@ namespace
         return true;
     }
 
+    // The row's Select moves the page's selection to the item that moves the
+    // picture, "screen_pos_MA" (the row itself is "screen_pos_MI").
+    void vcsPcOptionsFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp)
+    {
+        if (!vcsPauseMenuOpen(rdram))
+            return;
+        // (No "&": the title font has none.)
+        static GxtRename s_texts[] = {{"FEP_POS", "SCREEN POSITION", "PC OPTIONS", 0x000FFF00u},
+                                      {"FEB_DIS", "Display", "Display and PC", 0x000FFF40u}};
+        for (GxtRename &text : s_texts)
+            gxtRename(rdram, text);
+        const uint32_t page = vcsMenuPage(rdram, false);
+        const auto named = [&](uint32_t item, const char *name)
+        {
+            const uint32_t text = vcsMenuAddress(item, 0xD4u) ? vcsRead32(rdram, item) : 0u;
+            return text >= 0x00100000u && text < PS2_RAM_SIZE - 16u && std::memcmp(rdram + text, name, 14u) == 0;
+        };
+        if (!vcsMenuAddress(page, 0x40u) || !named(vcsRead32(rdram, page + 0x3Cu), "screen_pos_MA"))
+            return;
+        const uint32_t begin = vcsRead32(rdram, page + 0x2Cu), end = vcsRead32(rdram, page + 0x30u);
+        if (end <= begin || end - begin > 256u || !vcsMenuAddress(begin, end - begin))
+            return;
+        for (uint32_t entry = begin; entry < end; entry += 4u)
+            if (const uint32_t item = vcsRead32(rdram, entry); named(item, "screen_pos_MI"))
+            {
+                if (vcsMenuHighlight(rdram, ctx, runtime, sp, page, item))
+                    pcOptionsOpen();
+                return;
+            }
+    }
+
     void vcsMenuUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         g_vcsMenuUpdateAtMs.store(lcsNowMs());
@@ -6897,6 +7008,8 @@ namespace
         const uint32_t manager = getRegU32(ctx, 4);
         const uint32_t sp = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
         g_vcsOrigMenuUpdate(rdram, ctx, runtime);
+        if (manager == kVcsFrontendManager)
+            vcsPcOptionsFrame(rdram, ctx, runtime, sp);
         // PS2X_VCS_MENU_TRACE=1: each mouse action against the native menu.
         static const bool s_trace = std::getenv("PS2X_VCS_MENU_TRACE") != nullptr;
         if (s_trace && pointer.moved && (pointer.click || pointer.wheel != 0))
@@ -6925,6 +7038,12 @@ namespace
                 if (!vcsMenuHighlight(rdram, ctx, runtime, sp, page, item))
                     return;
                 const uint32_t activePage = vcsMenuPage(rdram, false);
+                if (pointer.click && vcsRead32(rdram, manager + 0x28u) != 0u)
+                {
+                    // Into the page, where moving up leaves the tabs alone.
+                    vcsMenuTrigger(rdram, ctx, runtime, sp, item, VcsMenuTrigger::Select);
+                    return;
+                }
                 if (!pointer.click || vcsRead32(rdram, manager + 0x28u) != 0u || activePage == page)
                     return;
                 uint32_t pageItem = vcsMenuItemAt(rdram, activePage, false, pointer.x, pointer.y);
@@ -10645,6 +10764,14 @@ namespace
                 runtime.replaceFunction(0x0026BE00u, &vcsMapUpdate) &&
                 runtime.replaceFunction(0x003B5138u, &vcsMenuUpdate))
                 ps2SetMapMouseHook(&vcsMenuMouseHook, &vcsMenuWantsCapture);
+        }
+        else
+        {
+            const auto process = runtime.lookupFunction(0x00339200u);
+            if (process != &lcsMenuProcess)
+                g_lcsOrigMenuProcess = process;
+            if (g_lcsOrigMenuProcess == nullptr || !runtime.replaceFunction(0x00339200u, &lcsMenuProcess))
+                std::cerr << "[menu] pause menu hook NOT installed" << std::endl;
         }
         const uint32_t radarDraw = vcs ? 0x00113418u : 0x00117C08u, hudDraw = vcs ? 0x00321500u : 0x0023F438u;
         const auto draw = runtime.lookupFunction(radarDraw);

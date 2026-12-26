@@ -110,6 +110,10 @@ Your own pictures go in `config/menu/lcs/` or `config/menu/vcs/`, as `.png` or
 - `logo`: top left, in place of the game's name. Transparent background, about
   square, 600 pixels wide or more. None is included.
 
+F2 or Select + Start opens it, and so does *PC Options* on the *Display and PC* page of
+the game's own pause menu (it takes the place of Screen Position, which moved the
+picture on a television).
+
 The menu plays the game's own menu sounds, read from your copy of the game (none
 are included); *Menu sounds* on the same page turns them off.
 

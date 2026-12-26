@@ -651,10 +651,12 @@ namespace ps2menu
         g_wantRows = true, g_wantList = false;
         g_byKeys = ImGui::GetCurrentContext()->NavCursorVisible;
     }
-    void focusList()
+    void focusList(bool opening)
     {
         g_wantList = true, g_wantRows = false;
-        g_byKeys = ImGui::GetCurrentContext()->NavCursorVisible;
+        if (opening)
+            g_listFocus = 0; // and its cursor shows, so that the first press counts
+        g_byKeys = opening || ImGui::GetCurrentContext()->NavCursorVisible;
     }
     bool rowsHaveFocus() { return g_rowsFocused; }
 
