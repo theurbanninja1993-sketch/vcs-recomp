@@ -278,6 +278,17 @@ struct JumpTable
 
 class Vif1Parallel;
 struct Vif1PacketBundle;
+struct Vif1ScreenMotion;
+
+// Pictures wanted between two of the game's own (0: none), made by running its
+// VIF1 stream again with the camera and what moves part of the way
+// (ps2_vif1_inbetween.h). Set by the host, read for every batch.
+extern std::atomic<uint32_t> g_ps2InBetweenPictures;
+// When the display will show something: at `show` and every `step` from there,
+// in VBlanks of the game's clock, less what a picture is late. A picture in
+// between is made for each of those times. A step of 0: not known, they are
+// evenly apart.
+extern std::atomic<double> g_ps2InBetweenShow, g_ps2InBetweenStep;
 
 // Stored I/O register values by address; 0 until written. Registers of the
 // 64 KB block at PS2_IO_BASE sit in an array (one DMA start touches about ten
@@ -428,6 +439,20 @@ public:
     };
     explicit PS2Memory(Vif1LaneTag);
     void setVif1ParallelFactory(std::function<std::unique_ptr<Vif1Parallel>()> factory);
+    // Where the pictures in between go; on the GS frontend's thread.
+    struct InBetweenSink
+    {
+        // The packets to come belong to this many pictures in between, too
+        // (0: not any more); `motion`: how the camera moved, for each.
+        std::function<void(unsigned count, const Vif1ScreenMotion *motion)> begin;
+        // The real packets to come are VU1's own (each picture gets its own
+        // version), or not (drawn as they are, moved by `motion`).
+        std::function<void(bool fromVu1)> source;
+        std::function<void(unsigned picture, const uint8_t *data, uint32_t size)> packet;
+        // The batch, one picture of the game's, is over. Not usable: a cut.
+        std::function<void(unsigned count, bool usable)> end;
+    };
+    void setInBetweenSink(InBetweenSink sink) { m_inBetweenSink = std::move(sink); }
     void setVif1Front(Vif1Parallel *front) { m_vif1Front = front; }
     [[nodiscard]] bool vif1CommandPending() const { return !m_vif1Carry.empty(); }
     void saveVif1LaneState(VIFRegisters &vif, uint32_t &pendingImage, bool &pendingHl, bool &path3Masked) const;
@@ -529,6 +554,7 @@ public:
         bool fromScratchpad = false;
         uint32_t srcAddr = 0;
         uint32_t qwc = 0;
+        uint64_t vsyncTick = 0; // VIF1's worker: when the game sent it
         Ps2ChainBytes chainData;
         // A chain that sends a block more than once (writeIORegister) holds it
         // once: the stream is these stretches of chainData in order, or all of
@@ -559,6 +585,7 @@ public:
     Vif1Parallel *m_vif1Front = nullptr;           // set during its walk of the stream
     std::unique_ptr<Vif1Parallel> m_vif1Parallel; // made by the worker
     std::function<std::unique_ptr<Vif1Parallel>()> m_vif1ParallelFactory;
+    InBetweenSink m_inBetweenSink;
     bool m_vif1Lane = false;
     uint64_t m_vif1BatchPos = 0; // t_streamPos of the batch the worker is on
     Vif1PacketBundle *m_vif1LanePackets = nullptr;
@@ -592,6 +619,8 @@ public:
         const uint8_t *image = nullptr; // Kind::Image: in the batch's chain buffers
         uint32_t imageBytes = 0;
         std::unique_ptr<Vif1PacketBundle> bundle; // Kind::Bundle
+        unsigned inBetween = 0;            // Kind::BatchEnd: pictures in between it had
+        bool inBetweenUsable = false;
         std::vector<Ps2ChainBytes> chains; // Kind::BatchEnd: the batch's, not needed any more
         uint64_t streamPos = ~0ull; // see t_streamPos (ps2_memory.cpp)
     };

@@ -110,7 +110,10 @@ struct PS2HostSettings
         Hz180 = 180,
         Hz240 = 240,
     };
-    FrameRate frameRate = FrameRate::Native;
+    FrameRate frameRate = FrameRate::Native; // no longer in the menu; smoothMotion took its place
+    // Pictures in between, as many as the display refreshes: drawn from the
+    // game's own geometry with everything part of the way (ps2_vif1_inbetween.h).
+    bool smoothMotion = false;
     int internalScale = 1;       // GPU renderer resolution multiplier (1 = native 640x448; 0 = Auto, from the window height)
     bool fixTreeTransparency = false;
     // Which renderer draws the game (takes effect at the next start): OpenGL,

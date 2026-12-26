@@ -13,6 +13,8 @@
 
 #include "runtime/gs/gs_backend.h"
 
+struct Vif1ScreenMotion;
+
 struct GSDebugSnapshot
 {
     GSContext ctx[2]{};
@@ -110,7 +112,7 @@ class GS
 {
 public:
     GS();
-    ~GS() = default;
+    ~GS();
 
     void init(uint8_t *vram, uint32_t vramSize, struct GSRegisters *privRegs = nullptr);
     void reset();
@@ -208,6 +210,15 @@ public:
     // After endPacketRun, with no lock held: until the backend has room for more.
     void waitForBackendSpace();
 
+    // The pictures between two of the game's own (ps2_vif1_inbetween.h), drawn
+    // beside its own one, each to a layer of the backend's, with the same
+    // registers. PS2Memory's InBetweenSink, one to one; from the thread that
+    // sends the packets, inside a packet run.
+    void beginInBetween(unsigned count, const Vif1ScreenMotion *motion);
+    void setInBetweenSource(bool fromVu1);
+    void processInBetweenPacket(unsigned picture, const uint8_t *data, uint32_t sizeBytes);
+    void endInBetween(unsigned count, bool usable);
+
 private:
     void snapshotVRAM();
     void writeRegisterUnlocked(uint8_t regAddr, uint64_t value);
@@ -247,6 +258,12 @@ private:
     // (by endPacketRun, inside a run), so the stage is empty whenever the lock
     // is free.
     void flushStagedDraws();
+    struct Stage;
+    void submitStage(Stage &stage, const GSVertex *vertices);
+    void stageFor();
+    void flushStagedLayers();
+    const GSVertex *movedVertices(unsigned picture);
+    void leaveInBetweenPacket(); // back to the game's own packets
     struct StagedDrawFlush
     {
         GS &gs;
@@ -312,18 +329,26 @@ private:
     bool m_drawHalfField = false;  // built with the half-height field offset dropped
 
     // Primitives kicked but not yet handed to the backend: all drawn with
-    // m_drawBatch.state, m_stagedVertexCount vertices each.
+    // m_drawBatch.state, vertexCount vertices each.
     static constexpr uint32_t kStagedVertices = 384u;
-    // Triangles (m_stagedVertexCount 3) go as indices: each corner is in
-    // m_stagedVertices once, however many triangles of a strip use it.
-    GSVertex m_stagedVertices[kStagedVertices];
-    uint16_t m_stagedIndices[kStagedVertices * 3u];
-    uint32_t m_stagedCorners = 0u; // of m_stagedVertices in use, for triangles
-    // Where m_vtxQueue's vertices are in m_stagedVertices (-1: not staged).
+    struct Stage
+    {
+        // Triangles (vertexCount 3) go as indices: each corner is in `vertices`
+        // once, however many triangles of a strip use it.
+        GSVertex vertices[kStagedVertices];
+        uint16_t indices[kStagedVertices * 3u];
+        uint32_t corners = 0u; // of `vertices` in use, for triangles
+        uint32_t primitives = 0u;
+        uint8_t vertexCount = 0u;
+    };
+    Stage m_ownStage;
+    Stage *m_stage = &m_ownStage; // or a picture in between's, during its packets
+    // Where m_vtxQueue's vertices are in the stage (-1: not staged).
     int16_t m_vtxStagedAt[kMaxVerts] = {-1, -1, -1, -1, -1, -1};
-    uint32_t m_stagedPrimitives = 0u;
-    uint8_t m_stagedVertexCount = 0u;
-    bool m_stagedStateChanged = false;
+    bool m_stagedStateChanged = false; // since the last SubmitDrawRun or such
+    struct InBetween;
+    std::unique_ptr<InBetween> m_inBetween; // null until there are such pictures
+    bool m_layersOn = false;                // there are now: the backend's layers are in use
 
     std::vector<uint8_t> m_displaySnapshot;
     std::mutex m_snapshotMutex;
@@ -345,6 +370,9 @@ private:
     bool m_hasHostPresentationFrame = false;
     uint32_t m_hostPresentationGlTexture = 0; // non-zero: a GPU frame (no pixels)
     void *m_hostPresentationGlFence = nullptr;
+    uint32_t m_hostPresentationBetween = 0, m_hostPresentationGlBetween[3] = {};
+    bool m_hostPresentationFresh = true;
+    GSLayerTimes m_hostPresentationBetweenTimes;
     uint32_t m_hostPresentationGlDepth = 0;
     uint32_t m_hostPresentationGlMask = 0;
     uint32_t m_hostPresentationGlScene = 0, m_hostPresentationGlFull = 0;

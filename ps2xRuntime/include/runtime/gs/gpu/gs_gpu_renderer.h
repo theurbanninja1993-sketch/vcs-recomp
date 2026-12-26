@@ -126,10 +126,15 @@ namespace gsgpu
         // `count` primitives of `perPrimitive` vertices each, all with `state`:
         // the same as that many submitPrimitive calls (stateChanged on the first).
         void submitPrimitives(const GSDrawState &state, const GSVertex *vertices, uint8_t perPrimitive, size_t count,
-                              bool stateChanged);
+                              bool stateChanged, unsigned layer = 0u);
         // Triangles as indices into vertices given once each (Gouraud only).
         void submitIndexed(const GSDrawState &state, const GSVertex *vertices, uint32_t vertexCount, const uint16_t *indices,
-                           uint32_t indexCount, bool stateChanged);
+                           uint32_t indexCount, bool stateChanged, unsigned layer = 0u);
+        // Pictures drawn beside the game's own, each to its own copy of every
+        // target: so many from here on (0: the game's own only). What is drawn
+        // while there are any is in all of them, as submitted for each.
+        static constexpr unsigned kMaxLayers = 3u;
+        void setLayers(unsigned count, const GSLayerTimes &times);
         void appendPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount);
         void loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
         void beginTransfer(const GSTransferCommand &command);
@@ -217,6 +222,14 @@ namespace gsgpu
             // Interpolation by geometry, lockstep: the same target as the
             // in-between frame draws it (same format and size).
             GLuint shadowTexture = 0;
+            // With layers: all of them, the game's own first. `texture` is then a
+            // view of that one, and these are of the others.
+            GLuint array = 0;
+            GLuint layerTexture[kMaxLayers] = {};
+            GLuint loadAllFramebuffer = 0; // `array`
+            // The others lack what was drawn while there were no layers.
+            bool layersStale = true;
+            unsigned layersDrawn = 0; // by the last draw
 
             [[nodiscard]] bool gpuDirty() const { return dirtyY0 <= dirtyY1; }
             [[nodiscard]] bool stale() const { return staleY0 <= staleY1; }
@@ -323,7 +336,48 @@ namespace gsgpu
         void drawRun();
         void markDrawn(bool depthWritten);
         bool runDraws(uint32_t beginByte, uint32_t endByte) const;
+        int32_t lastRow(float y) const;
         void bindRings();
+
+        // ---- Layers (setLayers)
+        // Pending vertices of the pictures beside the game's own, with m_key's
+        // state as m_vertices and m_indices are. The top bits of their fog say
+        // which layer.
+        struct LayerPart
+        {
+            VertexList vertices;
+            std::vector<uint16_t> indices;
+        };
+        LayerPart m_layerPart[kMaxLayers];
+        size_t m_layerVertices = 0; // in all of them
+        unsigned m_layers = 0;      // drawn now
+        GSLayerTimes m_layerTimes;  // of the last ones
+        unsigned m_layerRoom = 0;   // what the targets are made for
+        unsigned m_layersIdle = 0;  // presents since they were wanted
+        bool m_layeredDraws = false; // the vertex shader can choose the layer
+        bool m_drawsAllLayers = false; // applyDrawState has bound all of them
+        size_t pendingVertices() const { return m_vertices.size() + m_layerVertices; }
+        // While it lives, m_vertices and m_indices are the layer's.
+        class LayerScope
+        {
+        public:
+            LayerScope(Renderer &renderer, unsigned layer);
+            ~LayerScope();
+
+        private:
+            Renderer &m_renderer;
+            unsigned m_layer;
+            size_t m_first = 0;
+        };
+        void remakeTargets(unsigned layers);
+        void destroyPresentLayers();
+        void checkLayers(uint32_t width, uint32_t height, uint32_t between);
+        void freshenLayers(Target &target);
+        GLuint framebufferOf(GLuint color, GLuint depth);
+        void drawLayers(bool readsTarget);
+        void uploadPart();
+        unsigned m_submitLayer = 0;       // submitPrimitive's
+        uint64_t m_statLayerCopies = 0;
         // Creates the target's overlay mask if needed and clears it once per
         // frame; returns its framebuffer (0 if the target cannot have one).
         GLuint ensureTargetMask(GL &gl, Target &target);
@@ -495,7 +549,7 @@ namespace gsgpu
         Target *textureSourceTarget(uint32_t tbp0, uint32_t tbw, uint32_t tpsm, uint32_t rows, uint32_t needY0,
                                     uint32_t needY1);
         // Scaled copy of `target` for draws sampling the target they render to.
-        GLuint feedbackCopy(const Target &target);
+        GLuint feedbackCopy(const Target &target, GLuint layer = 0u);
         // High-resolution version of the CPU-composed presentation frame.
         void upscalePresentation(const GSPresentationRequest &request, PresentationFrame &frame);
         void applyPendingScale();
@@ -738,6 +792,7 @@ namespace gsgpu
         GLuint m_composeTexture = 0, m_composeFramebuffer = 0;
         uint32_t m_composeWidth = 0, m_composeHeight = 0;
         Ps2CameraState m_blurPrevCamera; // the camera of the last composed frame
+        Ps2CameraHomography m_blurWarp{};
         // Frame interpolation: the camera of the last two composed frames, the
         // texture the last compose produced, and the texture a synthesized frame
         // is written into. The camera is tracked every compose, not just when the
@@ -805,7 +860,8 @@ namespace gsgpu
         // Smears the frame the compose just drew along the camera's motion,
         // scaling the smear per pixel by the overlay mask in its alpha, and
         // writes the result into destinationFramebuffer.
-        void blurCompose(GL &gl, uint32_t width, uint32_t height, GLuint destinationFramebuffer);
+        void blurCompose(GL &gl, uint32_t width, uint32_t height, GLuint destinationFramebuffer, bool layer = false);
+        void blurPass(GL &gl, uint32_t width, uint32_t height, GLuint destinationFramebuffer);
         void destroyBlurTargets();
         // PS2X_GS_TRACE_DRAWS=<presentIndex>: the presented-frame counter and a
         // per-frame draw counter, for logging one frame's draws in order.
@@ -880,6 +936,9 @@ namespace gsgpu
         static constexpr int kPresentShared = 8;
         GLuint m_presentShared[kPresentShared] = {};
         GLuint m_presentSharedFramebuffer[kPresentShared] = {};
+        GLuint m_presentLayer[kPresentShared][kMaxLayers] = {}; // the pictures in between that go before it
+        GLuint m_presentLayerFramebuffer[kPresentShared][kMaxLayers] = {};
+        uint32_t m_presentLayerWidth = 0, m_presentLayerHeight = 0;
         GLsync m_presentSharedFence[kPresentShared] = {};
         // Frame interpolation: the scene's depth, copied beside each shared
         // picture (GL_DEPTH_COMPONENT32F, raw GS Z / 2^32), and the depth target

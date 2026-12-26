@@ -1,3 +1,4 @@
+#include "ps2_smooth_motion_guard.h"
 #include "ps2_vif1_parallel.h"
 #include "runtime/gs/vk/vk_context.h"
 #include "ps2_runtime.h"
@@ -618,6 +619,9 @@ namespace
         int64_t since = 0;
     } g_showOnce;
 
+    // The host picks what to show among the pictures in between (ps2HostBetweenDraw).
+    bool g_hostBetween = false;
+
     // The game's VBlank, or nothing for longer than two of them (a stalled game
     // still gets its window redrawn).
     void waitForNextPicture(PS2Runtime &runtime)
@@ -706,8 +710,10 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                 if (rt->gs().latchedHostPicture(pic) && pic.glTexture == glTexture && pic.frameId != s_fencedId)
                 {
                     s_fencedId = pic.frameId;
+                    // With pictures in between, only what is drawn is waited for.
                     void ps2HostWaitPictureFence(void *fence);
-                    ps2HostWaitPictureFence(pic.glFence);
+                    if (!g_hostBetween)
+                        ps2HostWaitPictureFence(pic.glFence);
                 }
             }
             // Even picture holds. The game draws a picture every other VBlank,
@@ -1255,6 +1261,11 @@ bool PS2Runtime::syncCoreSubsystems()
                                      [this]() { m_gs.endStableImages(); });
     m_memory.setPacketRunCallbacks([this]() { m_gs.beginPacketRun(); }, [this]() { m_gs.endPacketRun(); },
                                    [this]() { m_gs.waitForBackendSpace(); });
+    m_memory.setInBetweenSink({[this](unsigned count, const Vif1ScreenMotion *motion) { m_gs.beginInBetween(count, motion); },
+                               [this](bool fromVu1) { m_gs.setInBetweenSource(fromVu1); },
+                               [this](unsigned picture, const uint8_t *data, uint32_t size)
+                               { m_gs.processInBetweenPacket(picture, data, size); },
+                               [this](unsigned count, bool usable) { m_gs.endInBetween(count, usable); }});
     auto asyncVif1EeContext = [this]() -> R5900Context *
     {
         if (PS2Memory::onAsyncVif1Worker())
@@ -4688,6 +4699,12 @@ void PS2Runtime::run()
         // The display rate drives the host cap. Above 60 the host presents faster
         // than the game produces pictures, and the frames in between are the ones
         // the interpolation fills in.
+        static const bool s_rateFromEnv = std::getenv("PS2X_FRAME_RATE") != nullptr;
+        if (!s_rateFromEnv)
+            g_gsFrameRate.store(ps2HostSettings().smoothMotion && ps2HostSettingsGpuRenderer()
+                                    ? static_cast<uint32_t>(std::max(60, GetMonitorRefreshRate(GetCurrentMonitor())))
+                                    : 60u,
+                                std::memory_order_relaxed);
         {
             static int s_appliedRate = -1;
             const uint32_t rate = std::max<uint32_t>(60u, g_gsFrameRate.load(std::memory_order_relaxed));
@@ -4753,9 +4770,51 @@ void PS2Runtime::run()
         const bool inCutscene = ps2_game_overrides::isInCutscene(m_memory.getRDRAM()) && !s_interpInCutscene;
         const bool interp = !s_interpOff && !inCutscene &&
                             (s_forceInterp || g_gsFrameRate.load(std::memory_order_relaxed) > 60u);
+        // The pictures in between are drawn by the renderer itself, from the
+        // game's own geometry (ps2_vif1_inbetween.h). The older ways, which move
+        // finished pictures: PS2X_INTERP_WARP=1, PS2X_INTERP_OLD=1 and
+        // PS2X_INTERP_GEOM=1.
+        static const bool s_drawnBetween = []()
+        {
+            const char *geom = std::getenv("PS2X_INTERP_GEOM");
+            return std::getenv("PS2X_INTERP_WARP") == nullptr && std::getenv("PS2X_INTERP_OLD") == nullptr &&
+                   (geom == nullptr || std::atoi(geom) == 0);
+        }();
+        const bool drawnBetween = interp && s_drawnBetween;
+        g_hostBetween = drawnBetween;
+        {
+            // As many as the display shows between two of the game's: one less
+            // than that while it is in step with the game (then every n-th
+            // refresh is the game's own), or all. PS2X_INTERP_PICTURES=<n> sets it.
+            static const char *s_pictures = std::getenv("PS2X_INTERP_PICTURES");
+            const int refresh = ps2HostSettings().vsync ? GetMonitorRefreshRate(GetCurrentMonitor()) : 0;
+            const uint32_t pictures = s_pictures != nullptr ? static_cast<uint32_t>(std::atoi(s_pictures))
+                                      : !ps2HostSettings().fps60 ? 3u // twice as long between two of the game's
+                                      : refresh > 0         ? static_cast<uint32_t>(refresh + 55) / 60u
+                                                            : (g_gsFrameRate.load(std::memory_order_relaxed) + 30u) / 60u - 1u;
+            uint32_t between = drawnBetween ? std::min<uint32_t>(pictures, 3u) : 0u;
+            // PS2X_INTERP_GUARD=0: all of them, however slow it gets.
+            static const char *s_guardEnv = std::getenv("PS2X_INTERP_GUARD");
+            if (between != 0u && s_pictures == nullptr && (s_guardEnv == nullptr || std::atoi(s_guardEnv) != 0))
+            {
+                extern std::atomic<uint64_t> g_ps2VBlankHostTick; // EeScheduler.cpp
+                extern uint64_t g_ps2HostOwnPictures;             // ps2_host_interp.cpp
+                static SmoothMotionGuard s_guard;
+                static uint32_t s_told = 0u;
+                const uint32_t wanted = between;
+                between = s_guard.update(GetTime(), g_ps2VBlankHostTick.load(std::memory_order_relaxed), g_ps2HostOwnPictures,
+                                         ps2HostSettings().fps60 ? 1.0 : 0.5, wanted);
+                if (wanted - between != s_told)
+                {
+                    s_told = wanted - between;
+                    std::cerr << "[interp] pictures in between: " << between << " of " << wanted << std::endl;
+                }
+            }
+            g_ps2InBetweenPictures.store(between, std::memory_order_relaxed);
+        }
         // Tell the renderer, so it builds the overlay mask: a synthesized frame
         // must leave the HUD where it is.
-        g_gsFrameInterp.store(interp, std::memory_order_relaxed);
+        g_gsFrameInterp.store(interp && !drawnBetween, std::memory_order_relaxed);
         bool drewSynth = false;
         static double s_synthMs = 0.0; // the previous host frame's synthesis round trip
         // PS2X_HOST_TIMING=1: every 180 host frames, the spread of host frame
@@ -5024,8 +5083,16 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         if (interp && !s_oldInterp && !drewSynth)
         {
             bool ps2HostInterpDraw(const GS &gs, Rectangle srcRect, Rectangle dstRect);
-            drewHostInterp = ps2HostInterpDraw(m_gs, srcRect, dstRect);
+            bool ps2HostBetweenDraw(const GS &gs, Rectangle srcRect, Rectangle dstRect);
+            drewHostInterp = drawnBetween ? ps2HostBetweenDraw(m_gs, srcRect, dstRect) : ps2HostInterpDraw(m_gs, srcRect, dstRect);
             drewSynth = drewHostInterp;
+        }
+        if (drawnBetween && !drewHostInterp)
+        {
+            void ps2HostWaitPictureFence(void *fence);
+            HostPicture pic;
+            if (m_gs.latchedHostPicture(pic))
+                ps2HostWaitPictureFence(pic.glFence);
         }
         if (!drewHostInterp)
             DrawTexturePro(presentDraw, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);

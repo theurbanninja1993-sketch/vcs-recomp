@@ -74,6 +74,9 @@ public:
                        uint32_t primitiveCount, bool stateChanged) override;
     void SubmitIndexedTriangles(const GSDrawState &state, const GSVertex *vertices, uint32_t vertexCount,
                                 const uint16_t *indices, uint32_t triangleCount, bool stateChanged) override;
+    unsigned MaxLayers() const override;
+    void SetLayers(unsigned count, const GSLayerTimes &times) override;
+    void SetLayer(unsigned layer) override { m_submitLayer = static_cast<uint8_t>(layer); }
     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
@@ -120,6 +123,7 @@ private:
         BeginTransfer,
         UploadImage,
         TransferImage, // a BeginTransfer and the UploadImage right after it
+        SetLayers,     // `layer` of them from here on
         ReleaseChunks, // nothing before this needs the payload's chunks any more
         TextureFlush,
         Call,
@@ -157,12 +161,14 @@ private:
         CommandType type = CommandType::Call;
         uint8_t vertexCount = 0;
         bool hasBlend = false;
+        uint8_t layer = 0; // SubmitRun, SubmitIndexed: 0 the game's own picture
         uint32_t uploadBytes = 0; // UploadImage, TransferImage
         union
         {
             Run run;
             GSTransferCommand transfer; // BeginTransfer, TransferImage
             ClutLoad clut;              // LoadClut
+            GSLayerTimes layers;        // SetLayers
         };
         const uint8_t *uploadData = nullptr; // in a chunk; null: payload->data
         uint64_t uploadHash = 0;             // see finishUploadLocked
@@ -183,6 +189,7 @@ private:
     // Producer side (under m_pendingMutex): state sent with the last State.
     GSDrawState m_lastState{};
     bool m_haveLastState = false;
+    uint8_t m_submitLayer = 0; // of the submissions to come (only the frontend's thread)
     // Render thread: state of the next Submit.
     GSDrawState m_currentState{};
     bool m_stateChanged = true; // a State command since the last Submit

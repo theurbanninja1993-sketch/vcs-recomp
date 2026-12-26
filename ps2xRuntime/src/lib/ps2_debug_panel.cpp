@@ -2875,6 +2875,12 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                     ImGui::TextDisabled("The game draws 60 pictures a second instead of 30. Needs a fast PC:");
                     ImGui::TextDisabled("if the game fps drops below 60, the whole game slows down.");
                 }
+                if (ps2HostSettingsGpuRenderer())
+                {
+                    changed |= ImGui::Checkbox("Smooth motion (experimental)", &settings.smoothMotion);
+                    ImGui::TextDisabled("Draws extra pictures between the game's own, as many as the display shows");
+                    ImGui::TextDisabled("(120, 144, 180, 240 Hz). Needs a fast PC and adds a very small delay.");
+                }
                 changed |= ImGui::Checkbox("Lock to display refresh", &settings.displaySync);
                 ImGui::TextDisabled("With VSync on and a 60/120/180/240 Hz display: the game runs in step with the");
                 ImGui::TextDisabled("screen, so every picture is shown equally long (no once-a-second judder).");

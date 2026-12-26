@@ -31,6 +31,7 @@ extern int g_gifCurrentPath;
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <sstream>
 #include <string>
 
 #if defined(_MSC_VER)
@@ -1096,6 +1097,10 @@ void main()
 }
 )";
 
+        // gl_Layer in the vertex shader, by either name.
+        const char *kLayerExtensions = "#extension GL_ARB_shader_viewport_layer_array : enable\n"
+                                       "#extension GL_AMD_vertex_shader_layer : enable\n";
+
         // Full-target triangle for load passes (rows limited by the scissor).
         const char *kFullscreenVertexShader = R"(#version 450 core
 void main()
@@ -1489,6 +1494,18 @@ void main()
         if (m_texelBuffer != 0)
             vertex.replace(vertex.find(body), body.size(),
                            "layout(location = 5) in uint a_texel;\nflat out uint v_texel;\n" + body + "    v_texel = a_texel;\n");
+        if (m_layerRoom != 0u)
+        {
+            // A fog of 0 to 1 leaves the top two bits of its float free.
+            const std::string version = "#version 450 core\n", fog = "    v_fog = a_fog;\n",
+                              input = "layout(location = 4) in float a_fog;\n";
+            vertex.replace(vertex.find(fog), fog.size(),
+                           std::string("    v_fog = uintBitsToFloat(a_fogLayer & 0x3FFFFFFFu);\n") +
+                               (m_layeredDraws ? "    gl_Layer = int(a_fogLayer >> 30);\n" : ""));
+            vertex.replace(vertex.find(input), input.size(), "layout(location = 6) in uint a_fogLayer;\n");
+            if (m_layeredDraws)
+                vertex.replace(vertex.find(version), version.size(), version + kLayerExtensions);
+        }
         std::string cases;
         for (uint32_t i = 0; i < packUnits; ++i)
             cases += "    case " + std::to_string(i) + ": return texture(u_packs[" + std::to_string(i) + "], at);\n";
@@ -1539,9 +1556,32 @@ void main()
             gl.glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &layers);
             m_packMaxLayers = static_cast<uint32_t>(std::clamp<GLint>(layers, 256, 1 << kPackLayerBits));
         }
-        m_loadColor.id = linkProgram(gl, {compileShader(gl, GL_VERTEX_SHADER, kFullscreenVertexShader),
+        {
+            GLint count = 0;
+            gl.glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+            m_layeredDraws = false;
+            for (GLint i = 0; i < count; ++i)
+            {
+                const auto *name = reinterpret_cast<const char *>(gl.glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+                if (name != nullptr && (std::strcmp(name, "GL_ARB_shader_viewport_layer_array") == 0 ||
+                                        std::strcmp(name, "GL_AMD_vertex_shader_layer") == 0))
+                    m_layeredDraws = true;
+            }
+            // PS2X_GS_LAYERED_DRAWS=0: as on a card without (one draw per layer).
+            if (const char *env = std::getenv("PS2X_GS_LAYERED_DRAWS"); env != nullptr && std::atoi(env) == 0)
+                m_layeredDraws = false;
+        }
+        // Instance n of a load goes to layer n, when a framebuffer with layers is bound.
+        std::string loadVertex = kFullscreenVertexShader;
+        if (m_layeredDraws)
+        {
+            const std::string version = "#version 450 core\n", body = "void main()\n{\n";
+            loadVertex.replace(loadVertex.find(body), body.size(), body + "    gl_Layer = gl_InstanceID;\n");
+            loadVertex.replace(loadVertex.find(version), version.size(), version + kLayerExtensions);
+        }
+        m_loadColor.id = linkProgram(gl, {compileShader(gl, GL_VERTEX_SHADER, loadVertex),
                                           compileShader(gl, GL_FRAGMENT_SHADER, header + kLoadColorShader)});
-        m_loadDepth.id = linkProgram(gl, {compileShader(gl, GL_VERTEX_SHADER, kFullscreenVertexShader),
+        m_loadDepth.id = linkProgram(gl, {compileShader(gl, GL_VERTEX_SHADER, loadVertex),
                                           compileShader(gl, GL_FRAGMENT_SHADER, header + kLoadDepthShader)});
         m_resolve.id = linkProgram(gl, {compileShader(gl, GL_COMPUTE_SHADER, header + kResolveShader)});
         m_hostToLocal.id = linkProgram(gl, {compileShader(gl, GL_COMPUTE_SHADER, header + kHostToLocalShader)});
@@ -1639,6 +1679,12 @@ void main()
         gl.glVertexArrayAttribFormat(m_runVao, 3, 3, GL_FLOAT, GL_FALSE, offsetof(Vertex, s));
         gl.glVertexArrayAttribFormat(m_runVao, 4, 1, GL_FLOAT, GL_FALSE, offsetof(Vertex, fog));
         gl.glVertexArrayAttribIFormat(m_runVao, 5, 1, GL_UNSIGNED_INT, 0);
+        for (GLuint vao : {m_vao, m_runVao}) // the fog and the layer (see buildDrawProgram)
+        {
+            gl.glEnableVertexArrayAttrib(vao, 6);
+            gl.glVertexArrayAttribIFormat(vao, 6, 1, GL_UNSIGNED_INT, offsetof(Vertex, fog));
+            gl.glVertexArrayAttribBinding(vao, 6, 0);
+        }
     }
 
     // After a ring's buffer was made anew.
@@ -1693,9 +1739,34 @@ void main()
         target->height = std::clamp<uint32_t>(available / (target->width * bytesPerPixel), 1u, kMaxTargetHeight);
 
         GL &gl = m_context.gl;
-        gl.glCreateTextures(GL_TEXTURE_2D, 1, &target->texture);
-        gl.glTextureStorage2D(target->texture, 1, depth ? GL_DEPTH_COMPONENT32F : GL_RGBA8,
-                              static_cast<GLsizei>(target->width * m_scale), static_cast<GLsizei>(target->height * m_scale));
+        const GLenum format = depth ? GL_DEPTH_COMPONENT32F : GL_RGBA8;
+        if (m_layerRoom == 0u)
+        {
+            gl.glCreateTextures(GL_TEXTURE_2D, 1, &target->texture);
+            gl.glTextureStorage2D(target->texture, 1, format, static_cast<GLsizei>(target->width * m_scale),
+                                  static_cast<GLsizei>(target->height * m_scale));
+        }
+        else
+        {
+            gl.glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &target->array);
+            gl.glTextureStorage3D(target->array, 1, format, static_cast<GLsizei>(target->width * m_scale),
+                                  static_cast<GLsizei>(target->height * m_scale), static_cast<GLsizei>(1u + m_layerRoom));
+            for (unsigned layer = 0; layer <= m_layerRoom; ++layer)
+            {
+                GLuint &view = layer == 0u ? target->texture : target->layerTexture[layer - 1u];
+                gl.glGenTextures(1, &view); // a view's name must be new
+                gl.glTextureView(view, GL_TEXTURE_2D, target->array, format, 0, 1, layer, 1);
+                gl.glTextureParameteri(view, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                gl.glTextureParameteri(view, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            }
+            if (m_layeredDraws)
+            {
+                gl.glCreateFramebuffers(1, &target->loadAllFramebuffer);
+                gl.glNamedFramebufferTexture(target->loadAllFramebuffer, depth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0,
+                                             target->array, 0);
+                gl.glNamedFramebufferDrawBuffer(target->loadAllFramebuffer, depth ? GL_NONE : GL_COLOR_ATTACHMENT0);
+            }
+        }
         gl.glTextureParameteri(target->texture, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         gl.glTextureParameteri(target->texture, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         gl.glCreateFramebuffers(1, &target->loadFramebuffer);
@@ -1787,22 +1858,233 @@ void main()
 
     GLuint Renderer::framebufferFor(const Target &color, const Target *depth)
     {
-        const uint64_t key = (static_cast<uint64_t>(color.texture) << 32) | (depth ? depth->texture : 0u);
+        return framebufferOf(color.texture, depth ? depth->texture : 0u);
+    }
+
+    // Two textures of the same kind: one layer of each target, or all of them.
+    GLuint Renderer::framebufferOf(GLuint color, GLuint depth)
+    {
+        const uint64_t key = (static_cast<uint64_t>(color) << 32) | depth;
         auto it = m_framebuffers.find(key);
         if (it != m_framebuffers.end())
             return it->second;
         GL &gl = m_context.gl;
         GLuint fbo = 0;
         gl.glCreateFramebuffers(1, &fbo);
-        gl.glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT0, color.texture, 0);
-        if (depth)
-            gl.glNamedFramebufferTexture(fbo, GL_DEPTH_ATTACHMENT, depth->texture, 0);
+        gl.glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT0, color, 0);
+        if (depth != 0u)
+            gl.glNamedFramebufferTexture(fbo, GL_DEPTH_ATTACHMENT, depth, 0);
         gl.glNamedFramebufferDrawBuffer(fbo, GL_COLOR_ATTACHMENT0);
         if (gl.glCheckNamedFramebufferStatus(fbo, GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
-            std::cerr << "[gs:gpu] incomplete framebuffer (color " << color.width << "x" << color.height << ", depth "
-                      << (depth ? depth->width : 0u) << "x" << (depth ? depth->height : 0u) << ")" << std::endl;
+            std::cerr << "[gs:gpu] incomplete framebuffer (textures " << color << ", " << depth << ")" << std::endl;
         m_framebuffers.emplace(key, fbo);
         return fbo;
+    }
+
+    // ------------------------------------------------------------------ layers
+
+    void Renderer::setLayers(unsigned count, const GSLayerTimes &times)
+    {
+        if (!m_gpu || m_isGeomWorker)
+            return;
+        count = std::min(count, kMaxLayers);
+        flushBatch();
+        if (count > m_layerRoom)
+            remakeTargets(count);
+        if (count != 0u)
+        {
+            m_layersIdle = 0u;
+            m_layerTimes = times;
+        }
+        m_layers = count;
+    }
+
+    // PS2X_INTERP_CHECK=<n>[,<prefix>[,<present>[,<times>]]]: of every n-th picture,
+    // how many pixels of those in between differ from the game's own (with
+    // PS2X_INTERP_T=1: none may); with a prefix they go to files, with the
+    // game's own before and after them, 12 times from that present on.
+    void Renderer::checkLayers(uint32_t width, uint32_t height, uint32_t between)
+    {
+        static const char *s_env = std::getenv("PS2X_INTERP_CHECK");
+        static const uint64_t s_every = s_env != nullptr ? std::strtoull(s_env, nullptr, 10) : 0u;
+        static uint64_t s_pictures = 0, s_checked = 0, s_same = 0;
+        static uint32_t s_written = 0;
+        static const std::vector<std::string> s_parts = []()
+        {
+            std::vector<std::string> parts;
+            std::istringstream in(s_env != nullptr ? s_env : "");
+            for (std::string part; std::getline(in, part, ',');)
+                parts.push_back(part);
+            return parts;
+        }();
+        static const uint64_t s_from = s_parts.size() > 2u ? std::strtoull(s_parts[2].c_str(), nullptr, 10) : 0u;
+        static const uint64_t s_times = s_parts.size() > 3u ? std::strtoull(s_parts[3].c_str(), nullptr, 10) : 12u;
+        if (s_every == 0u || ++s_pictures % s_every != 0u)
+            return;
+        GL &gl = m_context.gl;
+        const auto read = [&](GLuint texture)
+        {
+            std::vector<uint8_t> out(static_cast<size_t>(width) * height * 4u);
+            gl.glPixelStorei(GL_PACK_ALIGNMENT, 4);
+            gl.glGetTextureSubImage(texture, 0, 0, 0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height), 1, GL_RGBA,
+                                    GL_UNSIGNED_BYTE, static_cast<GLsizei>(out.size()), out.data());
+            return out;
+        };
+        const auto write = [&](const std::vector<uint8_t> &pixels, const std::string &name)
+        {
+            if (FILE *f = std::fopen((s_parts[1] + "_" + std::to_string(m_presentIndex) + "_" + name + ".ppm").c_str(), "wb"))
+            {
+                std::fprintf(f, "P6\n%u %u\n255\n", width, height);
+                std::vector<uint8_t> rgb;
+                rgb.reserve(pixels.size() / 4u * 3u);
+                for (size_t i = 0; i < pixels.size(); i += 4u)
+                    rgb.insert(rgb.end(), &pixels[i], &pixels[i] + 3);
+                std::fwrite(rgb.data(), 1, rgb.size(), f);
+                std::fclose(f);
+            }
+        };
+        const std::vector<uint8_t> own = read(m_presentShared[m_presentSharedIndex]);
+        const bool files = s_parts.size() > 1u && s_written < s_times && m_presentIndex >= s_from;
+        if (files)
+        {
+            write(read(m_presentShared[(m_presentSharedIndex + kPresentShared - 1) % kPresentShared]), "before");
+            write(own, "own");
+        }
+        for (uint32_t k = 0; k < between; ++k)
+        {
+            const std::vector<uint8_t> other = read(m_presentLayer[m_presentSharedIndex][k]);
+            uint64_t differ = 0;
+            int most = 0;
+            uint32_t x0 = width, y0 = height, x1 = 0, y1 = 0;
+            for (size_t i = 0; i < own.size(); i += 4u)
+            {
+                int d = 0;
+                for (size_t c = 0; c < 3u; ++c)
+                    d = std::max(d, std::abs(static_cast<int>(own[i + c]) - other[i + c]));
+                if (d == 0)
+                    continue;
+                ++differ;
+                most = std::max(most, d);
+                const uint32_t x = static_cast<uint32_t>(i / 4u % width), y = static_cast<uint32_t>(i / 4u / width);
+                x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+            }
+            ++s_checked;
+            s_same += differ == 0u ? 1u : 0u;
+            if (differ != 0u)
+                std::fprintf(stderr, "[interp:check] present %llu, in between %u: %llu pixels differ, by %d at most, in %u-%u, %u-%u\n",
+                             static_cast<unsigned long long>(m_presentIndex), k, static_cast<unsigned long long>(differ), most, x0, x1, y0, y1);
+            if (files)
+                write(other, "between" + std::to_string(k));
+        }
+        s_written += files ? 1u : 0u;
+        if (s_checked % 50u < between)
+            std::fprintf(stderr, "[interp:check] %llu of %llu the same as the game's own; %llu layer copies\n",
+                         static_cast<unsigned long long>(s_same), static_cast<unsigned long long>(s_checked),
+                         static_cast<unsigned long long>(m_statLayerCopies));
+    }
+
+    void Renderer::destroyPresentLayers()
+    {
+        GL &gl = m_context.gl;
+        for (int i = 0; i < kPresentShared; ++i)
+            for (unsigned k = 0; k < kMaxLayers; ++k)
+                if (m_presentLayer[i][k] != 0u)
+                {
+                    gl.glDeleteFramebuffers(1, &m_presentLayerFramebuffer[i][k]);
+                    gl.glDeleteTextures(1, &m_presentLayer[i][k]);
+                    m_presentLayer[i][k] = m_presentLayerFramebuffer[i][k] = 0u;
+                }
+    }
+
+    // Targets with room for so many layers besides the game's own picture.
+    void Renderer::remakeTargets(unsigned layers)
+    {
+        flushBatch();
+        m_syncReason = "layers";
+        resolveRange(0u, kLocalMemoryBytes);
+        destroyTargets();
+        const bool shader = (layers != 0u) != (m_layerRoom != 0u);
+        m_layerRoom = layers;
+        if (shader)
+            buildDrawProgram(m_packUnitCount);
+        std::cerr << "[gs:gpu] pictures in between: room for " << layers
+                  << (layers == 0u ? "" : m_layeredDraws ? ", drawn together" : ", drawn one after another") << std::endl;
+    }
+
+    // What was drawn without layers is the same in all of them.
+    void Renderer::freshenLayers(Target &target)
+    {
+        // (One more than the last time: that one lacks what the others have.)
+        if ((!target.layersStale && target.layersDrawn >= m_layers) || target.array == 0u)
+            return;
+        target.layersStale = false;
+        target.layersDrawn = m_layers;
+        if (target.usedRows == 0u)
+            return;
+        GL &gl = m_context.gl;
+        for (unsigned layer = 1; layer <= m_layerRoom; ++layer)
+            gl.glCopyImageSubData(target.array, GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, target.array, GL_TEXTURE_2D_ARRAY, 0, 0, 0,
+                                  static_cast<GLint>(layer), static_cast<GLsizei>(target.width * m_scale),
+                                  static_cast<GLsizei>(target.usedRows * m_scale), 1);
+        ++m_statLayerCopies;
+    }
+
+    Renderer::LayerScope::LayerScope(Renderer &renderer, unsigned layer) : m_renderer(renderer), m_layer(layer)
+    {
+        if (layer == 0u)
+            return;
+        renderer.m_vertices.swap(renderer.m_layerPart[layer - 1u].vertices);
+        renderer.m_indices.swap(renderer.m_layerPart[layer - 1u].indices);
+        m_first = renderer.m_vertices.size();
+    }
+
+    Renderer::LayerScope::~LayerScope()
+    {
+        if (m_layer == 0u)
+            return;
+        VertexList &vertices = m_renderer.m_vertices;
+        const uint32_t mark = m_layer << 30; // the vertex shader's a_fogLayer
+        for (size_t i = m_first; i < vertices.size(); ++i)
+        {
+            uint32_t bits;
+            std::memcpy(&bits, &vertices[i].fog, 4u);
+            bits |= mark;
+            std::memcpy(&vertices[i].fog, &bits, 4u);
+        }
+        m_renderer.m_layerVertices += vertices.size() - m_first;
+        vertices.swap(m_renderer.m_layerPart[m_layer - 1u].vertices);
+        m_renderer.m_indices.swap(m_renderer.m_layerPart[m_layer - 1u].indices);
+    }
+
+    // The pending part of the pictures beside the game's own, after its own: with
+    // the state applyDrawState has set, or, if that cannot be the same for all of
+    // them (it reads a target, or the card cannot choose the layer), each with
+    // its own copies of the targets.
+    void Renderer::drawLayers(bool readsTarget)
+    {
+        GL &gl = m_context.gl;
+        for (unsigned k = 0; k < m_layers; ++k)
+        {
+            if (m_layerPart[k].vertices.empty())
+                continue;
+            if (!m_drawsAllLayers)
+            {
+                if (m_textureSourceTarget != nullptr)
+                    gl.glBindTextureUnit(3, m_textureSourceTarget == m_drawColor
+                                                ? feedbackCopy(*m_drawColor, m_drawColor->layerTexture[k])
+                                                : m_textureSourceTarget->layerTexture[k]);
+                if (readsTarget)
+                    gl.glBindTextureUnit(1, m_drawColor->layerTexture[k]);
+                bindFramebuffer(framebufferOf(m_drawColor->layerTexture[k], m_drawDepth ? m_drawDepth->layerTexture[k] : 0u));
+            }
+            m_vertices.swap(m_layerPart[k].vertices);
+            m_indices.swap(m_layerPart[k].indices);
+            uploadPart();
+            gpuMark(GpuWork::Draw);
+            drawAlphaBatch(m_firstVertex, m_vertices, m_indices);
+            m_vertices.swap(m_layerPart[k].vertices);
+            m_indices.swap(m_layerPart[k].indices);
+        }
     }
 
     void Renderer::loadRows(Target &target, uint32_t y0, uint32_t rows)
@@ -1824,7 +2106,10 @@ void main()
         useProgram(program.id);
         setUniform3ui(program, uniform(program, "u_buffer"), target.block, target.bw, target.psm);
         setUniform1ui(program, uniform(program, "u_scale"), m_scale);
-        bindFramebuffer(target.loadFramebuffer);
+        // Layers that are up to date get the same rows; the others will be copied.
+        const bool allLayers = target.array != 0u && !target.layersStale;
+        const bool together = allLayers && target.loadAllFramebuffer != 0u;
+        bindFramebuffer(together ? target.loadAllFramebuffer : target.loadFramebuffer);
         setViewport(0, 0, static_cast<GLsizei>(target.width * m_scale), static_cast<GLsizei>(target.height * m_scale));
         setScissorTest(true);
         setScissor(0, static_cast<GLint>(y0 * m_scale), static_cast<GLsizei>(target.width * m_scale),
@@ -1843,9 +2128,18 @@ void main()
         }
         bindVao(m_emptyVao);
         gpuMark(GpuWork::Load);
-        gl.glDrawArrays(GL_TRIANGLES, 0, 3);
+        if (together)
+            gl.glDrawArraysInstanced(GL_TRIANGLES, 0, 3, static_cast<GLsizei>(1u + m_layerRoom));
+        else
+            gl.glDrawArrays(GL_TRIANGLES, 0, 3);
         gpuEnd();
         m_framebufferWriteSinceBarrier = true;
+        if (allLayers && !together)
+            for (unsigned layer = 1; layer <= m_layerRoom; ++layer)
+                gl.glCopyImageSubData(target.array, GL_TEXTURE_2D_ARRAY, 0, 0, static_cast<GLint>(y0 * m_scale), 0,
+                                      target.array, GL_TEXTURE_2D_ARRAY, 0, 0, static_cast<GLint>(y0 * m_scale),
+                                      static_cast<GLint>(layer), static_cast<GLsizei>(target.width * m_scale),
+                                      static_cast<GLsizei>(rows * m_scale), 1);
         // The in-between frame's copy of the target loads the same rows.
         static const bool s_noMirror = std::getenv("PS2X_INTERP_GEOM_NOMIRROR") != nullptr; // test aid
         if (target.shadowTexture != 0 && !s_noMirror)
@@ -2137,7 +2431,7 @@ void main()
         return nullptr;
     }
 
-    GLuint Renderer::feedbackCopy(const Target &target)
+    GLuint Renderer::feedbackCopy(const Target &target, GLuint layer)
     {
         GL &gl = m_context.gl;
         const uint32_t width = target.width * m_scale, height = target.height * m_scale;
@@ -2152,7 +2446,7 @@ void main()
                                   static_cast<GLsizei>(m_feedbackHeight));
         }
         gpuMark(GpuWork::Feedback);
-        gl.glCopyImageSubData(target.texture, GL_TEXTURE_2D, 0, 0, 0, 0, m_feedbackTexture, GL_TEXTURE_2D, 0, 0, 0, 0,
+        gl.glCopyImageSubData(layer != 0u ? layer : target.texture, GL_TEXTURE_2D, 0, 0, 0, 0, m_feedbackTexture, GL_TEXTURE_2D, 0, 0, 0, 0,
                               static_cast<GLsizei>(width), static_cast<GLsizei>(target.usedRows * m_scale), 1);
         gpuEnd();
         return m_feedbackTexture;
@@ -2290,6 +2584,12 @@ void main()
             prepareTargetForDraw(*depth, drawY0, drawY1);
         m_drawColor = &color;
         m_drawDepth = depth;
+        if (m_layers != 0u)
+        {
+            freshenLayers(color);
+            if (depth)
+                freshenLayers(*depth);
+        }
 
         // Texture: a colour target holding it is sampled directly (keeps an
         // upscaled image's detail through render-to-texture passes);
@@ -2317,18 +2617,24 @@ void main()
                 const uint32_t wmt = static_cast<uint32_t>((ctx.clamp >> 2) & 3u);
                 const float texH = static_cast<float>(state.textureHeight);
                 float vMin = 1e30f, vMax = -1e30f;
-                bool known = wmt <= 1u && !m_vertices.empty();
-                for (const Vertex &v : m_vertices)
+                bool known = wmt <= 1u && pendingVertices() != 0u;
+                const auto rowsOf = [&](const VertexList &vertices)
                 {
-                    if (!(v.q > 0.0f))
+                    for (const Vertex &v : vertices)
                     {
-                        known = false;
-                        break;
+                        if (!(v.q > 0.0f))
+                        {
+                            known = false;
+                            break;
+                        }
+                        const float tv = v.t / v.q * texH;
+                        vMin = std::min(vMin, tv);
+                        vMax = std::max(vMax, tv);
                     }
-                    const float tv = v.t / v.q * texH;
-                    vMin = std::min(vMin, tv);
-                    vMax = std::max(vMax, tv);
-                }
+                };
+                rowsOf(m_vertices);
+                for (unsigned k = 0; k < m_layers; ++k)
+                    rowsOf(m_layerPart[k].vertices);
                 // REPEAT only stays inside when the range does; CLAMP clamps.
                 if (known && wmt == 0u && (vMin < 0.0f || vMax > texH))
                     known = false;
@@ -2350,6 +2656,8 @@ void main()
                 m_textureSourceWidth = state.textureWidth;
                 m_textureSourceHeight = state.textureHeight;
                 textureSource = source == &color ? feedbackCopy(color) : source->texture;
+                if (m_layers != 0u)
+                    freshenLayers(*source);
             }
             else if (replacementsActive() &&
                      (replacement = m_partReplacementKnown ? m_partReplacement : replacementTexture(state)))
@@ -2371,7 +2679,10 @@ void main()
 
         Program &p = m_draw;
         useProgram(p.id);
-        bindFramebuffer(framebufferFor(color, depth));
+        // Every layer at once, unless what the draw reads differs between them.
+        const bool readsDrawn = ((ctx.test >> 14) & 1u) != 0u || (state.prim.abe && ((ctx.alpha >> 4) & 3u) == 1u);
+        m_drawsAllLayers = m_layers != 0u && m_layeredDraws && m_textureSourceTarget == nullptr && !readsDrawn;
+        bindFramebuffer(m_drawsAllLayers ? framebufferOf(color.array, depth ? depth->array : 0u) : framebufferFor(color, depth));
         const int scale = static_cast<int>(m_scale);
         setViewport(0, 0, static_cast<GLsizei>(color.width * m_scale), static_cast<GLsizei>(color.height * m_scale));
         setScissorTest(true);
@@ -2742,7 +3053,7 @@ void main()
     void Renderer::closePart()
     {
         const Ps2SamplerPhase samplerPhase{"flushBatch"};
-        if (!m_gpu || m_vertices.empty())
+        if (!m_gpu || pendingVertices() == 0u)
         {
             clearBatch();
             m_haveKey = false;
@@ -2799,6 +3110,16 @@ void main()
         }
     }
 
+    // The last row that geometry with a lower edge at y touches: its first sample
+    // is half a target pixel down (see appendPrimitiveTo), and an edge on a sample
+    // leaves it out. One row too many is no harmless guess: at the end of a 256-row
+    // buffer it is in the next one's memory, and both were then written to local
+    // memory and read back again and again (VCS's glow, five times a picture).
+    int32_t Renderer::lastRow(float y) const
+    {
+        return static_cast<int32_t>(std::ceil(y - 0.5f / static_cast<float>(m_scale) - 1.0f / 1024.0f)) - 1;
+    }
+
     // Whether the run under way may draw to that memory.
     bool Renderer::runDraws(uint32_t beginByte, uint32_t endByte) const
     {
@@ -2827,7 +3148,7 @@ void main()
         }();
         // The overlay mask and frame interpolation want to see every draw.
         if (s_mode == 0 || m_texelBuffer == 0 || !m_streamRing || m_isGeomWorker || m_maskEnabled || geomMode() != 0 ||
-            g_gsFrameInterp.load(std::memory_order_relaxed) || m_vertices.size() > 65536u)
+            g_gsFrameInterp.load(std::memory_order_relaxed) || pendingVertices() > 65536u || (m_layerVertices != 0u && !m_layeredDraws))
             return false;
         const GSDrawState &state = m_keyState;
         const GSContext &ctx = state.context;
@@ -2835,17 +3156,32 @@ void main()
         if (readsTarget || (state.prim.tme && ((ctx.clamp & 3u) > 1u || ((ctx.clamp >> 2) & 3u) > 1u)))
             return false;
 
-        // Bounds, and the range of the colours' alpha (the top byte of lane 3).
-        __m128 low = _mm_loadu_ps(&m_vertices[0].x), high = low;
-        __m128i lowBytes = _mm_castps_si128(low), highBytes = lowBytes;
-        for (const Vertex &v : m_vertices)
+        // The pending vertices: the game's own picture's, then each layer's. (The
+        // vertices say which layer they are for, so one draw does for all.)
+        struct Piece
         {
-            const __m128 xyzc = _mm_loadu_ps(&v.x);
-            low = _mm_min_ps(xyzc, low);
-            high = _mm_max_ps(xyzc, high);
-            lowBytes = _mm_min_epu8(lowBytes, _mm_castps_si128(xyzc));
-            highBytes = _mm_max_epu8(highBytes, _mm_castps_si128(xyzc));
-        }
+            const VertexList *vertices;
+            const std::vector<uint16_t> *indices;
+        } pieces[1u + kMaxLayers];
+        size_t pieceCount = 0;
+        if (!m_vertices.empty())
+            pieces[pieceCount++] = {&m_vertices, &m_indices};
+        for (unsigned k = 0; k < m_layers && m_layerVertices != 0u; ++k)
+            if (!m_layerPart[k].vertices.empty())
+                pieces[pieceCount++] = {&m_layerPart[k].vertices, &m_layerPart[k].indices};
+
+        // Bounds, and the range of the colours' alpha (the top byte of lane 3).
+        __m128 low = _mm_loadu_ps(&(*pieces[0].vertices)[0].x), high = low;
+        __m128i lowBytes = _mm_castps_si128(low), highBytes = lowBytes;
+        for (size_t p = 0; p < pieceCount; ++p)
+            for (const Vertex &v : *pieces[p].vertices)
+            {
+                const __m128 xyzc = _mm_loadu_ps(&v.x);
+                low = _mm_min_ps(xyzc, low);
+                high = _mm_max_ps(xyzc, high);
+                lowBytes = _mm_min_epu8(lowBytes, _mm_castps_si128(xyzc));
+                highBytes = _mm_max_epu8(highBytes, _mm_castps_si128(xyzc));
+            }
         uint32_t alphaLow = static_cast<uint32_t>(_mm_extract_epi16(lowBytes, 7)) >> 8;
         uint32_t alphaHigh = static_cast<uint32_t>(_mm_extract_epi16(highBytes, 7)) >> 8;
 
@@ -2967,14 +3303,16 @@ void main()
         else
             key.pabe = 0u;
 
-        const size_t vertexBytes = m_vertices.size() * sizeof(Vertex);
-        const size_t indexCount = m_indices.empty() ? m_vertices.size() : m_indices.size();
+        const size_t vertexCount = pendingVertices(), vertexBytes = vertexCount * sizeof(Vertex);
+        size_t indexCount = 0;
+        for (size_t p = 0; p < pieceCount; ++p)
+            indexCount += pieces[p].indices->empty() ? pieces[p].vertices->size() : pieces[p].indices->size();
         const size_t indexBytes = indexCount * sizeof(uint16_t);
         bool fresh = false;
         // Solid and see-through textures alternate all the time, so a run whose
         // draws had the same original state goes back to that state rather than
         // end: it is right for all of them.
-        bool joins = m_run.open && m_run.vertices + m_vertices.size() <= 65536u &&
+        bool joins = m_run.open && m_run.vertices + vertexCount <= 65536u &&
                      ringFollows(m_vertexRing, m_run.vertexEnd, vertexBytes) && ringFollows(m_indexRing, m_run.indexEnd, indexBytes);
         int unit = 0; // of the pack picture's array
         if (joins && picture)
@@ -3043,29 +3381,40 @@ void main()
         }
         if (picture)
             texel |= static_cast<uint32_t>(unit) << kPackLayerBits;
-        std::memcpy(m_vertexRing.base + vertexAt, m_vertices.data(), vertexBytes);
-        std::fill_n(reinterpret_cast<uint32_t *>(m_vertexRing.base + m_vertexRing.size) + vertexAt / sizeof(Vertex), m_vertices.size(), texel);
+        std::fill_n(reinterpret_cast<uint32_t *>(m_vertexRing.base + m_vertexRing.size) + vertexAt / sizeof(Vertex), vertexCount, texel);
+        uint8_t *vertexTo = m_vertexRing.base + vertexAt;
         uint16_t *to = reinterpret_cast<uint16_t *>(m_indexRing.base + indexAt);
-        const uint16_t base = static_cast<uint16_t>(m_run.vertices);
-        if (m_indices.empty())
-            for (size_t i = 0; i < indexCount; ++i)
-                to[i] = static_cast<uint16_t>(base + i);
-        else
-            for (size_t i = 0; i < indexCount; ++i)
-                to[i] = static_cast<uint16_t>(base + m_indices[i]);
-        if (second) // not copied from `to`: reading mapped memory can be very slow
-            for (size_t i = 0; i < indexCount; ++i)
-                m_run.second.push_back(static_cast<uint16_t>(base + (m_indices.empty() ? i : m_indices[i])));
+        size_t pieceBase = m_run.vertices;
+        for (size_t p = 0; p < pieceCount; ++p)
+        {
+            const VertexList &vertices = *pieces[p].vertices;
+            const std::vector<uint16_t> &indices = *pieces[p].indices;
+            std::memcpy(vertexTo, vertices.data(), vertices.size() * sizeof(Vertex));
+            vertexTo += vertices.size() * sizeof(Vertex);
+            const uint16_t base = static_cast<uint16_t>(pieceBase);
+            const size_t count = indices.empty() ? vertices.size() : indices.size();
+            if (indices.empty())
+                for (size_t i = 0; i < count; ++i)
+                    to[i] = static_cast<uint16_t>(base + i);
+            else
+                for (size_t i = 0; i < count; ++i)
+                    to[i] = static_cast<uint16_t>(base + indices[i]);
+            if (second) // not copied from `to`: reading mapped memory can be very slow
+                for (size_t i = 0; i < count; ++i)
+                    m_run.second.push_back(static_cast<uint16_t>(base + (indices.empty() ? i : indices[i])));
+            to += count;
+            pieceBase += vertices.size();
+        }
         m_run.vertexEnd = vertexAt + vertexBytes;
         m_run.indexEnd = indexAt + indexBytes;
-        m_run.vertices += static_cast<uint32_t>(m_vertices.size());
+        m_run.vertices += static_cast<uint32_t>(vertexCount);
         float lowXy[4], highXy[4];
         _mm_storeu_ps(lowXy, low);
         _mm_storeu_ps(highXy, high);
         m_run.x0 = std::min(m_run.x0, static_cast<int32_t>(std::floor(lowXy[0])));
         m_run.y0 = std::min(m_run.y0, static_cast<int32_t>(std::floor(lowXy[1])));
         m_run.x1 = std::max(m_run.x1, static_cast<int32_t>(std::ceil(highXy[0])) - 1);
-        m_run.y1 = std::max(m_run.y1, static_cast<int32_t>(std::ceil(highXy[1])) - 1); // an edge at y covers rows < y
+        m_run.y1 = std::max(m_run.y1, lastRow(highXy[1]));
         ++m_statParts;
         return true;
     }
@@ -3190,8 +3539,7 @@ void main()
     // The pending vertices as a draw of their own.
     void Renderer::drawPart()
     {
-        float minY = m_vertices[0].y, maxY = m_vertices[0].y;
-        float minX = m_vertices[0].x, maxX = m_vertices[0].x;
+        float minY = 0.0f, maxY = 0.0f, minX = 0.0f, maxX = 0.0f;
         // A screen-space overlay has no perspective, so its STQ q stays exactly 1:
         // measured on a gameplay capture, every HUD draw is q == 1.0 and every
         // world draw is 0.006..0.11. But a full-frame pass - the game's own blur
@@ -3201,13 +3549,19 @@ void main()
         bool overlay = true;
         {
             // x, y in the low two lanes (the z and colour bits above are ignored).
-            __m128 low = _mm_loadu_ps(&m_vertices[0].x), high = low;
-            for (const Vertex &v : m_vertices)
+            __m128 low = _mm_set1_ps(1e30f), high = _mm_set1_ps(-1e30f);
+            const auto bounds = [&](const VertexList &vertices)
             {
-                const __m128 xy = _mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(&v.x)));
-                low = _mm_min_ps(xy, low);
-                high = _mm_max_ps(xy, high);
-            }
+                for (const Vertex &v : vertices)
+                {
+                    const __m128 xy = _mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(&v.x)));
+                    low = _mm_min_ps(xy, low);
+                    high = _mm_max_ps(xy, high);
+                }
+            };
+            bounds(m_vertices);
+            for (unsigned k = 0; k < m_layers; ++k)
+                bounds(m_layerPart[k].vertices);
             float lowXy[4], highXy[4];
             _mm_storeu_ps(lowXy, low);
             _mm_storeu_ps(highXy, high);
@@ -3314,7 +3668,7 @@ void main()
         }
         {
             static const char *s_traceDraws = std::getenv("PS2X_GS_TRACE_DRAWS");
-            if (s_traceDraws != nullptr &&
+            if (s_traceDraws != nullptr && !m_vertices.empty() &&
                 static_cast<uint64_t>(std::strtoull(s_traceDraws, nullptr, 10)) == m_presentIndex)
             {
                 const Target *col = m_drawColor;
@@ -3351,13 +3705,59 @@ void main()
             }
         }
         m_batchY0 = static_cast<int32_t>(std::floor(minY));
-        m_batchY1 = static_cast<int32_t>(std::ceil(maxY)) - 1; // an edge at y covers rows < y
+        m_batchY1 = lastRow(maxY);
         GL &gl = m_context.gl;
         m_inFlush = true;
         applyDrawState(m_key, m_keyState);
         m_inFlush = false;
 
         ScopeTimer timer{m_timeDraw};
+        if (!m_vertices.empty())
+        {
+            uploadPart();
+            gpuMark(GpuWork::Draw);
+            drawAlphaBatch(m_firstVertex, m_vertices, m_indices);
+        }
+        if (m_layerVertices != 0u)
+        {
+            const GLint firstVertex = m_firstVertex;
+            const size_t indexOffset = m_indexOffset;
+            drawLayers(((m_keyState.context.test >> 14) & 1u) != 0u ||
+                       (m_keyState.prim.abe && ((m_keyState.context.alpha >> 4) & 3u) == 1u));
+            m_firstVertex = firstVertex; // the mask's draws below want the picture's own
+            m_indexOffset = indexOffset;
+        }
+        // The in-between frame's copy of this batch, while the GL state is
+        // still the draw's (the overlay mask passes below change the program,
+        // colour mask and blending).
+        static const bool s_noShadowDraw = std::getenv("PS2X_INTERP_GEOM_NOSHADOW") != nullptr; // test aid
+        if (!m_shadowVertices.empty() && !s_noShadowDraw)
+            drawShadowBatch();
+        // The draw span stays open: the next draw adds to it, and any other
+        // category (or the frame end) closes it.
+        if (m_maskEnabled && m_drawColor != nullptr && !m_isGeomWorker && !m_vertices.empty())
+        {
+            // An overlay marks itself; a copy of another target carries that
+            // target's overlays with it, which is how the mask reaches the
+            // display the compose reads.
+            if (overlay)
+                drawOverlayMask(gl, *m_drawColor);
+            else if (m_textureSourceTarget != nullptr)
+                drawMaskCopy(gl, *m_drawColor, *m_textureSourceTarget);
+        }
+        m_framebufferWriteSinceBarrier = true;
+        ++m_statDraws;
+        gpuStat(g_gsGpuDraws, 1u);
+        gpuStat(g_gsGpuDrawRows, static_cast<uint64_t>(std::max(0, m_batchY1 - m_batchY0 + 1)));
+        g_gsGpuTargets.store(static_cast<uint64_t>(m_targets.size()), std::memory_order_relaxed);
+
+        markDrawn(!m_keyState.context.zbuf.zmask);
+    }
+
+    // m_vertices and m_indices to where drawBatch takes them from.
+    void Renderer::uploadPart()
+    {
+        GL &gl = m_context.gl;
         size_t bytes = m_vertices.size() * sizeof(Vertex);
         const size_t indexBytes = m_indices.size() * sizeof(uint16_t);
         size_t ringOffset = SIZE_MAX;
@@ -3402,33 +3802,6 @@ void main()
             gl.glVertexArrayVertexBuffer(m_vao, 0, m_vbo, 0, sizeof(Vertex));
             m_firstVertex = 0;
         }
-        gpuMark(GpuWork::Draw);
-        drawAlphaBatch(m_firstVertex, m_vertices, m_indices);
-        // The in-between frame's copy of this batch, while the GL state is
-        // still the draw's (the overlay mask passes below change the program,
-        // colour mask and blending).
-        static const bool s_noShadowDraw = std::getenv("PS2X_INTERP_GEOM_NOSHADOW") != nullptr; // test aid
-        if (!m_shadowVertices.empty() && !s_noShadowDraw)
-            drawShadowBatch();
-        // The draw span stays open: the next draw adds to it, and any other
-        // category (or the frame end) closes it.
-        if (m_maskEnabled && m_drawColor != nullptr && !m_isGeomWorker)
-        {
-            // An overlay marks itself; a copy of another target carries that
-            // target's overlays with it, which is how the mask reaches the
-            // display the compose reads.
-            if (overlay)
-                drawOverlayMask(gl, *m_drawColor);
-            else if (m_textureSourceTarget != nullptr)
-                drawMaskCopy(gl, *m_drawColor, *m_textureSourceTarget);
-        }
-        m_framebufferWriteSinceBarrier = true;
-        ++m_statDraws;
-        gpuStat(g_gsGpuDraws, 1u);
-        gpuStat(g_gsGpuDrawRows, static_cast<uint64_t>(std::max(0, m_batchY1 - m_batchY0 + 1)));
-        g_gsGpuTargets.store(static_cast<uint64_t>(m_targets.size()), std::memory_order_relaxed);
-
-        markDrawn(!m_keyState.context.zbuf.zmask);
     }
 
     // The targets now hold data VRAM lacks in the drawn rows.
@@ -3439,6 +3812,8 @@ void main()
             if (!target)
                 return;
             target->drawSeq = ++m_drawSeq;
+            target->layersStale = target->layersStale || m_layers == 0u;
+            target->layersDrawn = m_layers;
             const uint32_t y0 = static_cast<uint32_t>(std::max(0, m_drawY0)), y1 = static_cast<uint32_t>(std::max(0, m_drawY1));
             if (y0 < target->dirtyY0 || y1 > target->dirtyY1)
             {
@@ -3459,6 +3834,15 @@ void main()
         m_vertices.clear();
         m_indices.clear();
         m_shadowVertices.clear();
+        if (m_layerVertices != 0u)
+        {
+            for (LayerPart &part : m_layerPart)
+            {
+                part.vertices.clear();
+                part.indices.clear();
+            }
+            m_layerVertices = 0u;
+        }
     }
 
     void Renderer::drawBatch(GLsizei begin, GLsizei count)
@@ -3474,7 +3858,7 @@ void main()
 
     void Renderer::indexedRoom(const GSDrawState &state, size_t count)
     {
-        if (m_vertices.size() + count <= 65536u)
+        if (pendingVertices() + count <= 65536u)
             return;
         closePart();
         prepareSubmitKey(state, false);
@@ -3584,8 +3968,9 @@ void main()
             geomRecordPrim(state, vertices, vertexCount, stateChanged);
 
         prepareSubmitKey(state, stateChanged);
-        if (!m_indices.empty())
+        if (!m_indices.empty() || m_layers != 0u)
             indexedRoom(state, 6u);
+        const LayerScope layer{*this, m_submitLayer};
         const size_t first = m_vertices.size();
         appendPrimitive(state, vertices, vertexCount);
         indexInOrder(first);
@@ -3615,10 +4000,11 @@ void main()
     }
 
     void Renderer::submitPrimitives(const GSDrawState &state, const GSVertex *vertices, uint8_t perPrimitive, size_t count,
-                                    bool stateChanged)
+                                    bool stateChanged, unsigned layer)
     {
-        if (count == 0u)
+        if (count == 0u || layer > m_layers)
             return;
+        m_submitLayer = layer;
         const GSPrimType type = state.prim.type;
         const bool triangles = type == GS_PRIM_TRIANGLE || type == GS_PRIM_TRISTRIP || type == GS_PRIM_TRIFAN;
         // Points and lines (converted per primitive), the CPU path and the
@@ -3627,15 +4013,18 @@ void main()
         {
             for (size_t i = 0; i < count; ++i)
                 submitPrimitive(state, vertices + i * perPrimitive, perPrimitive, stateChanged && i == 0u);
+            m_submitLayer = 0u;
             return;
         }
+        m_submitLayer = 0u;
         const Ps2SamplerPhase samplerPhase{"submit"};
         // Nothing between these primitives can change the key: the batch is
         // flushed only on a key change, and the CLUT and scale only change
         // through other commands.
         prepareSubmitKey(state, stateChanged);
-        if (!m_indices.empty())
+        if (!m_indices.empty() || m_layers != 0u)
             indexedRoom(state, count * 6u); // a run is far below 65536 / 6 primitives (kRunVertices)
+        const LayerScope scope{*this, layer};
         const size_t first = m_vertices.size();
         if (triangles && perPrimitive >= 3u)
         {
@@ -3653,8 +4042,11 @@ void main()
     }
 
     void Renderer::submitIndexed(const GSDrawState &state, const GSVertex *vertices, uint32_t vertexCount,
-                                 const uint16_t *indices, uint32_t indexCount, bool stateChanged)
+                                 const uint16_t *indices, uint32_t indexCount, bool stateChanged, unsigned layer)
     {
+        if (layer > m_layers)
+            return;
+        m_submitLayer = layer;
         if (!m_gpu || m_isGeomWorker || geomMode() != 0)
         {
             GSVertex corners[3];
@@ -3664,15 +4056,18 @@ void main()
                     gsCopyVertex(corners[corner], vertices[indices[i + corner]]);
                 submitPrimitive(state, corners, 3u, stateChanged && i == 0u);
             }
+            m_submitLayer = 0u;
             return;
         }
+        m_submitLayer = 0u;
         const Ps2SamplerPhase samplerPhase{"submit"};
         prepareSubmitKey(state, stateChanged);
-        if (m_vertices.size() + vertexCount > 65536u)
+        if (pendingVertices() + vertexCount > 65536u)
         {
             closePart();
             prepareSubmitKey(state, false);
         }
+        const LayerScope scope{*this, layer};
         const size_t base = m_vertices.size();
         if (m_indices.empty())
             for (size_t i = 0; i < base; ++i) // sprites and such before it
@@ -6464,6 +6859,8 @@ void main()
         if (const uint32_t requested = g_gsGpuScaleRequest.load(std::memory_order_relaxed); requested != 0u)
             setScale(requested);
         applyPendingScale(); // between frames
+        if (m_layerRoom != 0u && ++m_layersIdle > 600u) // not wanted any more: their memory back
+            remakeTargets(0u);
         gpuTimersFrameEnd();
         return frame;
     }
@@ -6506,8 +6903,13 @@ void main()
         }
     }
 
-    void Renderer::blurCompose(GL &gl, uint32_t width, uint32_t height, GLuint destinationFramebuffer)
+    void Renderer::blurCompose(GL &gl, uint32_t width, uint32_t height, GLuint destinationFramebuffer, bool layer)
     {
+        if (layer) // the same smear as the picture it goes with
+        {
+            blurPass(gl, width, height, destinationFramebuffer);
+            return;
+        }
         // The present path publishes the camera after the compose, so the value
         // here is the one this frame was built with. Read it twice around the
         // generation counter: the game thread writes it, and a torn read would
@@ -6556,8 +6958,14 @@ void main()
             return env ? static_cast<float>(std::atof(env)) : 200.0f;
         }();
 
-        const Ps2CameraHomography warp = ps2CameraHomography(m_blurPrevCamera, cur, s_depth);
+        m_blurWarp = ps2CameraHomography(m_blurPrevCamera, cur, s_depth);
         m_blurPrevCamera = cur;
+        blurPass(gl, width, height, destinationFramebuffer);
+    }
+
+    void Renderer::blurPass(GL &gl, uint32_t width, uint32_t height, GLuint destinationFramebuffer)
+    {
+        const Ps2CameraHomography &warp = m_blurWarp;
 
         // No usable camera (the intro is a cutscene with none) means no motion to
         // smear along: shutter 0 passes the frame through.
@@ -6570,7 +6978,7 @@ void main()
             {
                 s_reported = true;
                 std::cerr << "[gs] motion blur: " << (warp.usable ? "warp" : "no camera") << ", shutter " << shutter
-                          << ", depth " << s_depth << ", " << width << "x" << height << std::endl;
+                          << ", " << width << "x" << height << std::endl;
             }
         }
         if (m_blur.id == 0)
@@ -9019,6 +9427,48 @@ namespace gsgpu
         gl.glDrawArrays(GL_TRIANGLES, 0, 3);
         if (reproject)
             blurCompose(gl, width, height, displayFramebuffer);
+        // The pictures between the last one and this: the same display, from the
+        // targets' other layers.
+        uint32_t between = 0;
+        const bool freshPicture = m_interpShifted;
+        if (sharePresent && freshPicture && m_layerRoom != 0u && !top.target->layersStale && (!both || !c2.target->layersStale))
+        {
+            between = std::min<uint32_t>(top.target->layersDrawn, m_layerRoom);
+            if (m_presentLayerWidth != m_presentSharedWidth || m_presentLayerHeight != m_presentSharedHeight)
+            {
+                destroyPresentLayers();
+                m_presentLayerWidth = m_presentSharedWidth;
+                m_presentLayerHeight = m_presentSharedHeight;
+            }
+            for (uint32_t k = 0; k < between; ++k)
+            {
+                GLuint &texture = m_presentLayer[m_presentSharedIndex][k];
+                GLuint &framebuffer = m_presentLayerFramebuffer[m_presentSharedIndex][k];
+                if (texture == 0u)
+                {
+                    gl.glCreateTextures(GL_TEXTURE_2D, 1, &texture);
+                    gl.glTextureStorage2D(texture, 1, GL_RGBA8, static_cast<GLsizei>(m_presentLayerWidth),
+                                          static_cast<GLsizei>(m_presentLayerHeight));
+                    gl.glTextureParameteri(texture, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    gl.glTextureParameteri(texture, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                    gl.glCreateFramebuffers(1, &framebuffer);
+                    gl.glNamedFramebufferTexture(framebuffer, GL_COLOR_ATTACHMENT0, texture, 0);
+                    gl.glNamedFramebufferDrawBuffer(framebuffer, GL_COLOR_ATTACHMENT0);
+                }
+                gl.glTextureParameteri(texture, GL_TEXTURE_MIN_FILTER, m_presentSharedFilter);
+                gl.glTextureParameteri(texture, GL_TEXTURE_MAG_FILTER, m_presentSharedFilter);
+                useProgram(p.id);
+                gl.glBindTextureUnit(0, top.target->layerTexture[k]);
+                gl.glBindTextureUnit(1, both ? c2.target->layerTexture[k] : top.target->layerTexture[k]);
+                bindFramebuffer(reproject ? m_composeFramebuffer : framebuffer);
+                setViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+                gl.glDrawArrays(GL_TRIANGLES, 0, 3);
+                if (reproject)
+                    blurCompose(gl, width, height, framebuffer, true);
+            }
+            if (between != 0u)
+                checkLayers(width, height, between);
+        }
         m_lastComposedTexture = sharePresent ? m_presentShared[m_presentSharedIndex] : m_presentTexture;
         // Interpolation by geometry: the new picture goes to the host through
         // the synthesis too, right after its midpoint - the presentation
@@ -9254,6 +9704,10 @@ namespace gsgpu
             frame.hasCamera = request.hasCamera;
             frame.camera = request.camera;
             frame.glTexture = m_presentShared[m_presentSharedIndex];
+            frame.fresh = freshPicture;
+            frame.between = between;
+            frame.betweenTimes = m_layerTimes;
+            std::copy(std::begin(m_presentLayer[m_presentSharedIndex]), std::end(m_presentLayer[m_presentSharedIndex]), frame.glBetween);
             frame.glDepth = presentDepth;
             frame.glMask = presentMask;
             frame.glScene = presentScene;
@@ -9781,6 +10235,13 @@ namespace gsgpu
             gl.glDeleteTextures(1, &target->texture);
             if (target->shadowTexture != 0)
                 gl.glDeleteTextures(1, &target->shadowTexture);
+            for (GLuint view : target->layerTexture)
+                if (view != 0u)
+                    gl.glDeleteTextures(1, &view);
+            if (target->array != 0u)
+                gl.glDeleteTextures(1, &target->array);
+            if (target->loadAllFramebuffer != 0u)
+                gl.glDeleteFramebuffers(1, &target->loadAllFramebuffer);
             if (target->maskTexture != 0)
             {
                 gl.glDeleteFramebuffers(1, &target->maskFramebuffer);

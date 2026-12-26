@@ -367,6 +367,8 @@ void ps2HostSettingsLoad()
             s.flickerFilter = std::atoi(v) != 0;
         else if (key == "vsync")
             s.vsync = std::atoi(v) != 0;
+        else if (key == "smooth_motion")
+            s.smoothMotion = std::atoi(v) != 0;
         else if (key == "frame_rate")
         {
             const int hz = std::atoi(v);
@@ -694,13 +696,12 @@ void ps2HostSettingsApplyRenderer()
     s_first = false;
     g_gsFixTreeTransparency.store(g_settings.fixTreeTransparency, std::memory_order_relaxed);
     g_gsFlickerFilter.store(g_settings.flickerFilter, std::memory_order_relaxed);
-    // PS2X_FRAME_RATE overrides it from the environment, like the other settings
-    // that are worth A/B-ing from a launcher.
+    // PS2X_FRAME_RATE sets how many pictures a second to show. Without it the host
+    // loop does, from smoothMotion and the display; the saved frame_rate is from
+    // an older kind of interpolation and is ignored.
     static const char *s_envRate = std::getenv("PS2X_FRAME_RATE");
-    // Interpolation is parked: a saved frame_rate above 60 is ignored; only
-    // PS2X_FRAME_RATE (testing) can turn it on.
-    const uint32_t rate = s_envRate != nullptr ? static_cast<uint32_t>(std::max(60, std::atoi(s_envRate))) : 60u;
-    g_gsFrameRate.store(rate, std::memory_order_relaxed);
+    if (s_envRate != nullptr)
+        g_gsFrameRate.store(static_cast<uint32_t>(std::max(60, std::atoi(s_envRate))), std::memory_order_relaxed);
     // Both Off and Modern drop the game's own blur accumulation: Off leaves the
     // picture sharp, Modern replaces the smear with its own. Keeping the game's
     // blur as well would blend two different ghosts.
@@ -818,6 +819,7 @@ void ps2HostSettingsSave()
         << "flicker_filter=" << (s.flickerFilter ? 1 : 0) << "\n"
         << "vsync=" << (s.vsync ? 1 : 0) << "\n"
         << "frame_rate=" << static_cast<int>(s.frameRate) << "\n"
+        << "smooth_motion=" << (s.smoothMotion ? 1 : 0) << "\n"
         << "motion_blur=" << static_cast<int>(s.motionBlur) << "\n"
         << "motion_blur_strength=" << s.motionBlurStrength << "\n"
         << "colour_grading=" << (s.colourGrading ? 1 : 0) << "\n"

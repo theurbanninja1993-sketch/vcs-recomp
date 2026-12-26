@@ -14,6 +14,7 @@
 #include <thread>
 
 #include "../ps2_narrow.h"
+#include "../ps2_vif1_inbetween.h"
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -1134,6 +1135,10 @@ void GS::latchHostPresentationFrame()
         m_hostPresentationFrame = std::move(frame.pixels);
         m_hostPresentationGlTexture = frame.glTexture;
         m_hostPresentationGlFence = frame.glFence;
+        m_hostPresentationBetween = frame.between;
+        std::copy(std::begin(frame.glBetween), std::end(frame.glBetween), m_hostPresentationGlBetween);
+        m_hostPresentationFresh = frame.fresh;
+        m_hostPresentationBetweenTimes = frame.betweenTimes;
         m_hostPresentationGlDepth = frame.glDepth;
         m_hostPresentationGlMask = frame.glMask;
         m_hostPresentationGlScene = frame.glScene;
@@ -1178,6 +1183,10 @@ bool GS::latchedHostPicture(HostPicture &out) const
     out.frameId = m_hostPresentationFrameId.load(std::memory_order_relaxed);
     out.hasCamera = m_hostPresentationHasCamera;
     out.camera = m_hostPresentationCamera;
+    out.between = m_hostPresentationBetween;
+    std::copy(std::begin(m_hostPresentationGlBetween), std::end(m_hostPresentationGlBetween), out.glBetween);
+    out.fresh = m_hostPresentationFresh;
+    out.betweenTimes = m_hostPresentationBetweenTimes;
     return true;
 }
 
@@ -1315,7 +1324,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     ++m_gsInputSeq;
     if (!data || sizeBytes < 16 || !m_backend)
         return;
-    if (gsCaptureActive(m_backend.get(), m_localMemoryStorage != nullptr))
+    if (gsCaptureActive(m_backend.get(), m_localMemoryStorage != nullptr) && m_stage == &m_ownStage)
         gsCaptureRecord(1u, data, sizeBytes);
 
     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
@@ -1640,7 +1649,7 @@ uint32_t GS::processPackedStRgbaqXyzf2(const uint8_t *data, uint32_t offset, uin
     {
         // Once a strip has drawn a triangle (which has seen to the draw state),
         // the rest of the packet's vertices only add to it.
-        if (m_vtxCount == 2 && m_stagedPrimitives != 0u && m_prim.type == GS_PRIM_TRISTRIP && m_stagedVertexCount == 3u &&
+        if (m_vtxCount == 2 && m_stage->primitives != 0u && m_prim.type == GS_PRIM_TRISTRIP && m_stage->vertexCount == 3u &&
             m_vtxStagedAt[0] >= 0 && m_vtxStagedAt[1] >= 0 && !m_drawStateDirty && m_debugHistoryPaused &&
             halfFieldOffsetActive() == m_drawHalfField)
         {
@@ -1690,20 +1699,19 @@ void GS::stageStripVertices(const uint8_t *qw, uint32_t count)
     const __m128i colorBytes = _mm_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
     const uint64_t uv = static_cast<uint64_t>(m_curU) | (static_cast<uint64_t>(m_curV) << 16);
     uint32_t a = static_cast<uint32_t>(m_vtxStagedAt[0]), b = static_cast<uint32_t>(m_vtxStagedAt[1]);
-    uint32_t corners = m_stagedCorners, primitives = m_stagedPrimitives;
+    uint32_t corners = m_stage->corners, primitives = m_stage->primitives;
     for (uint32_t i = 0; i < count; ++i, qw += 48u)
     {
         if (corners == kStagedVertices || primitives == kStagedVertices)
         {
             GSVertex last[2];
-            gsCopyVertex(last[0], m_stagedVertices[a]);
-            gsCopyVertex(last[1], m_stagedVertices[b]);
-            m_stagedCorners = corners;
-            m_stagedPrimitives = primitives;
+            gsCopyVertex(last[0], m_stage->vertices[a]);
+            gsCopyVertex(last[1], m_stage->vertices[b]);
+            m_stage->corners = corners;
+            m_stage->primitives = primitives;
             flushStagedDraws();
-            m_stagedStateChanged = false;
-            gsCopyVertex(m_stagedVertices[0], last[0]);
-            gsCopyVertex(m_stagedVertices[1], last[1]);
+            gsCopyVertex(m_stage->vertices[0], last[0]);
+            gsCopyVertex(m_stage->vertices[1], last[1]);
             a = 0u;
             b = 1u;
             corners = 2u;
@@ -1720,7 +1728,7 @@ void GS::stageStripVertices(const uint8_t *qw, uint32_t count)
         middle = _mm_blendv_ps(middle, one, _mm_and_ps(_mm_cmpeq_ps(middle, none), onlyQ));
         const uint64_t tail = uv | (static_cast<uint64_t>((high >> 4) & 0xFFu) << 32);
 
-        auto *to = reinterpret_cast<unsigned char *>(&m_stagedVertices[corners]); // as storeQueuedVertex
+        auto *to = reinterpret_cast<unsigned char *>(&m_stage->vertices[corners]); // as storeQueuedVertex
         _mm_storeu_si128(reinterpret_cast<__m128i *>(to),
                          _mm_unpacklo_epi64(_mm_castps_si128(xy), _mm_castpd_si128(_mm_cvtepi32_pd(z))));
         _mm_storeu_si128(reinterpret_cast<__m128i *>(to + 16),
@@ -1728,7 +1736,7 @@ void GS::stageStripVertices(const uint8_t *qw, uint32_t count)
         std::memcpy(to + 32, &tail, 8);
 
         // Written either way; kept unless XYZF2's ADC bit says not to draw.
-        uint16_t *indices = &m_stagedIndices[primitives * 3u];
+        uint16_t *indices = &m_stage->indices[primitives * 3u];
         indices[0] = static_cast<uint16_t>(a);
         indices[1] = static_cast<uint16_t>(b);
         indices[2] = static_cast<uint16_t>(corners);
@@ -1736,17 +1744,17 @@ void GS::stageStripVertices(const uint8_t *qw, uint32_t count)
         a = b;
         b = corners++;
     }
-    const GSVertex &last = m_stagedVertices[b];
+    const GSVertex &last = m_stage->vertices[b];
     m_curS = last.s;
     m_curT = last.t;
     m_curQ = last.q;
     std::memcpy(&m_curR, &last.r, 4); // setCurrentColor
     m_vtxIndex += static_cast<int>(count);
-    gsCopyVertex(m_vtxQueue[0], m_stagedVertices[a]);
+    gsCopyVertex(m_vtxQueue[0], m_stage->vertices[a]);
     gsCopyVertex(m_vtxQueue[1], last);
     // Nothing drawn since a flush above: nothing staged, the queue has the two.
-    m_stagedPrimitives = primitives;
-    m_stagedCorners = primitives != 0u ? corners : 0u;
+    m_stage->primitives = primitives;
+    m_stage->corners = primitives != 0u ? corners : 0u;
     m_vtxStagedAt[0] = primitives != 0u ? static_cast<int16_t>(a) : int16_t{-1};
     m_vtxStagedAt[1] = primitives != 0u ? static_cast<int16_t>(b) : int16_t{-1};
 }
@@ -2483,7 +2491,10 @@ void GS::vertexKick(bool drawing)
         // Staged, handed over a run at a time (flushStagedDraws). A state
         // change hands the staged ones over inside refreshDrawState, with the
         // state they were drawn with.
+        if (m_layersOn) [[unlikely]]
+            stageFor();
         const bool stateChanged = refreshDrawState();
+        m_stagedStateChanged = m_stagedStateChanged || stateChanged;
         if (stateChanged || m_displayRangesChanged)
             refreshDrawHitsDisplay();
         if (m_drawHitsDisplay && !m_displayWritten)
@@ -2499,36 +2510,33 @@ void GS::vertexKick(bool drawing)
         const uint8_t count = static_cast<uint8_t>(std::min(needed, 3));
         // (Never more triangles than vertices there is room for: what the
         // index list holds.)
-        if (m_stagedPrimitives != 0u &&
-            (count != m_stagedVertexCount ||
-             (count == 3u ? m_stagedCorners + 3u > kStagedVertices || m_stagedPrimitives == kStagedVertices
-                          : (m_stagedPrimitives + 1u) * count > kStagedVertices)))
+        if (m_stage->primitives != 0u &&
+            (count != m_stage->vertexCount ||
+             (count == 3u ? m_stage->corners + 3u > kStagedVertices || m_stage->primitives == kStagedVertices
+                          : (m_stage->primitives + 1u) * count > kStagedVertices)))
             flushStagedDraws();
-        if (m_stagedPrimitives == 0u)
-        {
-            m_stagedVertexCount = count;
-            m_stagedStateChanged = stateChanged;
-        }
+        if (m_stage->primitives == 0u)
+            m_stage->vertexCount = count;
         if (count == 3u)
         {
-            uint16_t *indices = &m_stagedIndices[m_stagedPrimitives * 3u];
+            uint16_t *indices = &m_stage->indices[m_stage->primitives * 3u];
             for (int i = 0; i < 3; ++i)
             {
                 if (m_vtxStagedAt[i] < 0)
                 {
-                    gsCopyVertex(m_stagedVertices[m_stagedCorners], m_vtxQueue[i]);
-                    m_vtxStagedAt[i] = static_cast<int16_t>(m_stagedCorners++);
+                    gsCopyVertex(m_stage->vertices[m_stage->corners], m_vtxQueue[i]);
+                    m_vtxStagedAt[i] = static_cast<int16_t>(m_stage->corners++);
                 }
                 indices[i] = static_cast<uint16_t>(m_vtxStagedAt[i]);
             }
         }
         else
         {
-            GSVertex *staged = &m_stagedVertices[m_stagedPrimitives * count];
+            GSVertex *staged = &m_stage->vertices[m_stage->primitives * count];
             for (uint8_t i = 0; i < count; ++i)
                 gsCopyVertex(staged[i], m_vtxQueue[i]);
         }
-        ++m_stagedPrimitives;
+        ++m_stage->primitives;
         updatePreferredDisplaySourceForDraw(m_drawBatch.state, count, m_vtxQueue);
         recordDrawDebugEventUnlocked(needed);
     }
@@ -2607,6 +2615,8 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
         std::this_thread::yield(); // waitForBackendSpace still uses it
     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
     flushStagedDraws(); // to the backend they were drawn for
+    leaveInBetweenPacket();
+    m_layersOn = false;
     if (m_backend)
     {
         m_backend->Flush();
@@ -2700,20 +2710,270 @@ bool GS::refreshDrawState()
     return changed;
 }
 
-void GS::flushStagedDraws()
+void GS::submitStage(Stage &stage, const GSVertex *vertices)
 {
-    if (m_stagedPrimitives == 0u)
-        return;
-    const uint32_t primitives = m_stagedPrimitives, corners = m_stagedCorners;
-    m_stagedPrimitives = 0u;
-    m_stagedCorners = 0u;
-    std::fill(std::begin(m_vtxStagedAt), std::end(m_vtxStagedAt), int16_t{-1});
-    if (m_backend && m_stagedVertexCount == 3u)
-        m_backend->SubmitIndexedTriangles(m_drawBatch.state, m_stagedVertices, corners, m_stagedIndices, primitives,
+    if (m_backend && stage.vertexCount == 3u)
+        m_backend->SubmitIndexedTriangles(m_drawBatch.state, vertices, stage.corners, stage.indices, stage.primitives,
                                           m_stagedStateChanged);
     else if (m_backend)
-        m_backend->SubmitDrawRun(m_drawBatch.state, m_stagedVertexCount, m_stagedVertices, primitives,
-                                 m_stagedStateChanged);
+        m_backend->SubmitDrawRun(m_drawBatch.state, stage.vertexCount, vertices, stage.primitives, m_stagedStateChanged);
+    m_stagedStateChanged = false;
+}
+
+void GS::flushStagedDraws()
+{
+    if (m_layersOn) [[unlikely]]
+    {
+        flushStagedLayers();
+        return;
+    }
+    if (m_stage->primitives == 0u)
+        return;
+    std::fill(std::begin(m_vtxStagedAt), std::end(m_vtxStagedAt), int16_t{-1});
+    submitStage(*m_stage, m_stage->vertices);
+    m_stage->primitives = 0u;
+    m_stage->corners = 0u;
+}
+
+// ------------------------------------------------------- pictures in between
+
+// What is staged comes from VU1's packets (each picture has its own version of
+// them) or from the game's processor: that is drawn in every picture, moved with
+// the camera. The two are never staged together.
+struct GS::InBetween
+{
+    unsigned count = 0;
+    bool fromVu1 = false;       // the packets that come now
+    bool stagedFromVu1 = false; // what is staged
+    int picture = -1;           // the one whose packets come now; -1: the game's own
+    std::array<Vif1ScreenMotion, Vif1InBetween::kMaxPictures> motion{};
+    std::array<Stage, Vif1InBetween::kMaxPictures> stages;
+    GSVertex moved[kStagedVertices];
+
+    // The registers a packet of vertices leaves behind, as the game's own did.
+    struct Input
+    {
+        GSVertex queue[kMaxVerts];
+        int count = 0, index = 0;
+        int16_t stagedAt[kMaxVerts];
+        GSPrimReg prim, primRegister, prmodeRegister;
+        uint8_t r = 0, g = 0, b = 0, a = 0, fog = 0;
+        float s = 0.0f, t = 0.0f, q = 0.0f;
+        uint16_t u = 0, v = 0;
+    } own;
+};
+
+GS::~GS() = default;
+
+// Before a primitive is staged.
+void GS::stageFor()
+{
+    InBetween &between = *m_inBetween;
+    if (between.stagedFromVu1 == between.fromVu1)
+        return;
+    flushStagedDraws();
+    between.stagedFromVu1 = between.fromVu1;
+}
+
+void GS::flushStagedLayers()
+{
+    InBetween &between = *m_inBetween;
+    std::fill(std::begin(m_vtxStagedAt), std::end(m_vtxStagedAt), int16_t{-1});
+    std::fill(std::begin(between.own.stagedAt), std::end(between.own.stagedAt), int16_t{-1});
+    if (m_ownStage.primitives != 0u)
+        submitStage(m_ownStage, m_ownStage.vertices);
+    for (unsigned k = 0; k < between.count; ++k)
+    {
+        Stage &stage = between.stages[k];
+        const bool shared = !between.stagedFromVu1 && m_ownStage.primitives != 0u;
+        if (stage.primitives == 0u && !shared)
+            continue;
+        if (m_backend)
+            m_backend->SetLayer(k + 1u);
+        if (stage.primitives != 0u)
+            submitStage(stage, stage.vertices);
+        if (shared)
+            submitStage(m_ownStage, movedVertices(k));
+        stage.primitives = stage.corners = 0u;
+        if (m_backend)
+            m_backend->SetLayer(0u);
+    }
+    m_ownStage.primitives = m_ownStage.corners = 0u;
+}
+
+// The game's own processor puts clouds, lights and shadows on the screen itself.
+// They have the depth of their place in the world, which says how the camera's
+// motion moves them. What has none (the HUD, the sky, copies of the whole
+// picture) stays where it is.
+const GSVertex *GS::movedVertices(unsigned picture)
+{
+    InBetween &between = *m_inBetween;
+    const Vif1ScreenMotion &motion = between.motion[picture];
+    if (!motion.moves)
+        return m_ownStage.vertices;
+    const uint32_t count = m_ownStage.vertexCount == 3u ? m_ownStage.corners : m_ownStage.primitives * m_ownStage.vertexCount;
+    const double *m = motion.m;
+    // What the game has cut off at the edge of the screen goes on beyond it: a
+    // corner there does not come in.
+    const GSContext &context = m_drawBatch.state.context;
+    const float left = static_cast<float>(context.xyoffset.ofx) / 16.0f + static_cast<float>(context.scissor.x0);
+    const float right = static_cast<float>(context.xyoffset.ofx) / 16.0f + static_cast<float>(context.scissor.x1) + 1.0f;
+    const float top = static_cast<float>(context.xyoffset.ofy) / 16.0f + static_cast<float>(context.scissor.y0);
+    const float bottom = static_cast<float>(context.xyoffset.ofy) / 16.0f + static_cast<float>(context.scissor.y1) + 1.0f;
+    const auto held = [](float from, float to, float low, float high)
+    {
+        if (std::fabs(from - low) <= 1.0f)
+            return std::min(from, to);
+        return std::fabs(from - high) <= 1.0f ? std::max(from, to) : to;
+    };
+    // A shape at a time (the triangles that share corners): all of it, or, if a
+    // corner is no place in the world, or is so near that a small step of the
+    // camera takes it far, none of it.
+    constexpr double kFarthest = 128.0; // pixels: more is no turn of the camera
+    const auto move = [&](uint32_t first, uint32_t end)
+    {
+        for (uint32_t i = first; i < end; ++i)
+        {
+            const GSVertex &from = m_ownStage.vertices[i];
+            GSVertex &to = between.moved[i];
+            gsCopyVertex(to, from);
+            const double x = from.x, y = from.y, z = std::max(static_cast<double>(from.z), motion.farZ);
+            const double w = x * m[3] + y * m[7] + z * m[11] + m[15];
+            bool good = from.z > 1.0 && from.z < motion.nearZ && w > 0.2 && w < 5.0;
+            if (good)
+            {
+                to.x = held(from.x, static_cast<float>((x * m[0] + y * m[4] + z * m[8] + m[12]) / w), left, right);
+                to.y = held(from.y, static_cast<float>((x * m[1] + y * m[5] + z * m[9] + m[13]) / w), top, bottom);
+                if (from.z >= motion.farZ)
+                    to.z = std::clamp((x * m[2] + y * m[6] + z * m[10] + m[14]) / w, 0.0, 16777215.0);
+                good = std::fabs(to.x - from.x) < kFarthest && std::fabs(to.y - from.y) < kFarthest;
+            }
+            if (!good)
+            {
+                for (uint32_t k = first; k < end; ++k)
+                    gsCopyVertex(between.moved[k], m_ownStage.vertices[k]);
+                return;
+            }
+        }
+    };
+    const uint32_t perPrimitive = m_ownStage.vertexCount;
+    if (perPrimitive != 3u)
+    {
+        for (uint32_t i = 0; i < count; i += perPrimitive)
+            move(i, i + perPrimitive);
+        return between.moved;
+    }
+    // Corners are in the order in which triangles use them for the first time:
+    // a shape ends where a triangle uses none from before.
+    uint32_t first = 0, end = 0;
+    for (uint32_t i = 0; i < m_ownStage.primitives; ++i)
+    {
+        const uint16_t *corner = &m_ownStage.indices[i * 3u];
+        if (std::min({corner[0], corner[1], corner[2]}) >= end && end != first)
+        {
+            move(first, end);
+            first = end;
+        }
+        end = std::max<uint32_t>(end, std::max({corner[0], corner[1], corner[2]}) + 1u);
+    }
+    move(first, count);
+    return between.moved;
+}
+
+void GS::beginInBetween(unsigned count, const Vif1ScreenMotion *motion)
+{
+    std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+    leaveInBetweenPacket();
+    count = m_backend ? std::min({count, m_backend->MaxLayers(), Vif1InBetween::kMaxPictures}) : 0u;
+    if (count == 0u)
+    {
+        if (m_inBetween)
+            m_inBetween->fromVu1 = false; // until endInBetween: still drawn in every picture
+        return;
+    }
+    if (!m_inBetween)
+        m_inBetween = std::make_unique<InBetween>();
+    InBetween &between = *m_inBetween;
+    flushStagedDraws(); // with the motion it was drawn with
+    std::copy(motion, motion + count, between.motion.begin());
+    between.fromVu1 = false;
+    if (m_layersOn && between.count == count)
+        return;
+    between.count = count;
+    between.stagedFromVu1 = false;
+    m_layersOn = true;
+    GSLayerTimes times;
+    for (unsigned k = 0; k < count; ++k)
+        times.at[k] = static_cast<float>(motion[k].at);
+    times.tick = motion[0].tick;
+    m_backend->SetLayers(count, times);
+}
+
+void GS::setInBetweenSource(bool fromVu1)
+{
+    std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+    if (!m_layersOn)
+        return;
+    leaveInBetweenPacket();
+    m_inBetween->fromVu1 = fromVu1;
+}
+
+void GS::processInBetweenPacket(unsigned picture, const uint8_t *data, uint32_t sizeBytes)
+{
+    std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+    if (!m_layersOn || picture >= m_inBetween->count)
+        return;
+    InBetween &between = *m_inBetween;
+    if (between.picture != static_cast<int>(picture))
+    {
+        if (between.picture < 0)
+        {
+            InBetween::Input &own = between.own;
+            std::copy(std::begin(m_vtxQueue), std::end(m_vtxQueue), own.queue);
+            std::copy(std::begin(m_vtxStagedAt), std::end(m_vtxStagedAt), own.stagedAt);
+            own.count = m_vtxCount, own.index = m_vtxIndex;
+            own.prim = m_prim, own.primRegister = m_primRegister, own.prmodeRegister = m_prmodeRegister;
+            own.r = m_curR, own.g = m_curG, own.b = m_curB, own.a = m_curA, own.fog = m_curFog;
+            own.s = m_curS, own.t = m_curT, own.q = m_curQ, own.u = m_curU, own.v = m_curV;
+        }
+        between.picture = static_cast<int>(picture);
+        between.fromVu1 = true;
+        m_stage = &between.stages[picture];
+        m_vtxCount = 0; // a strip never goes on in another packet
+        std::fill(std::begin(m_vtxStagedAt), std::end(m_vtxStagedAt), int16_t{-1});
+    }
+    processGIFPacket(data, sizeBytes);
+}
+
+void GS::leaveInBetweenPacket()
+{
+    if (!m_inBetween || m_inBetween->picture < 0)
+        return;
+    const InBetween::Input &own = m_inBetween->own;
+    std::copy(std::begin(own.queue), std::end(own.queue), m_vtxQueue);
+    std::copy(std::begin(own.stagedAt), std::end(own.stagedAt), m_vtxStagedAt);
+    m_vtxCount = own.count, m_vtxIndex = own.index;
+    if (std::memcmp(&m_prim, &own.prim, sizeof(m_prim)) != 0)
+        m_drawStateDirty = true;
+    m_prim = own.prim, m_primRegister = own.primRegister, m_prmodeRegister = own.prmodeRegister;
+    m_curR = own.r, m_curG = own.g, m_curB = own.b, m_curA = own.a, m_curFog = own.fog;
+    m_curS = own.s, m_curT = own.t, m_curQ = own.q, m_curU = own.u, m_curV = own.v;
+    m_stage = &m_ownStage;
+    m_inBetween->picture = -1;
+}
+
+void GS::endInBetween(unsigned count, bool usable)
+{
+    std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+    (void)count;
+    (void)usable; // a cut: the pictures in between are then the new one
+    if (!m_layersOn)
+        return;
+    leaveInBetweenPacket();
+    flushStagedDraws();
+    m_layersOn = false;
+    if (m_backend)
+        m_backend->SetLayers(0u, {});
 }
 
 void GS::updatePreferredDisplaySourceForDraw(const GSDrawState &state, uint8_t vertexCount, const GSVertex *vertices)

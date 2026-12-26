@@ -926,6 +926,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 bytes <= sizeBytes - pos && m_vu1Data) [[likely]]
             {
                 const uint32_t base = (imm & 0x8000u) != 0u ? vif1_regs.tops : 0u;
+                if (m_vif1Front != nullptr)
+                    m_vif1Front->wrote((imm + base) & 0x3FFu, vectors, cl, wl);
                 kind.run(m_vu1Data, (imm + base) & 0x3FFu, data + pos, vectors, imm & 0x4000u, maskEnable,
                          vif1_regs.mask, vif1_regs.row, vif1_regs.col);
                 pos += bytes;
@@ -1225,6 +1227,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
+                if (m_vif1Front != nullptr)
+                    m_vif1Front->wrote(vuAddr, writeVectorCount, cl, wl);
                 // V4-32 with no masking and no row/col mode is a pure copy and is
                 // the vertex-data workhorse. The per-vector loop below reads each
                 // destination lane (only to preserve masked fields, which are off

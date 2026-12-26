@@ -1,0 +1,88 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+// Smooth motion on a PC that cannot keep up: the game's own pictures come
+// first. When they fall behind for some seconds, fewer are drawn in between;
+// when that does not help (a scene the game itself draws slowly), all are drawn
+// again. Looks at whole seconds only.
+class SmoothMotionGuard
+{
+public:
+    // now: seconds. vblanks, pictures: counts of the game's, always rising.
+    // expected: pictures a VBlank. Returns how many of `wanted` to draw.
+    unsigned update(double now, uint64_t vblanks, uint64_t pictures, double expected, unsigned wanted)
+    {
+        if (wanted != m_wanted || now - m_last > 0.5 || now < m_last || vblanks < m_vblanks || pictures < m_pictures)
+        {
+            if (wanted != m_wanted)
+                *this = {};
+            m_wanted = wanted;
+            m_slow = 0u;
+            start(now, vblanks, pictures);
+        }
+        m_last = now;
+        if (now - m_start >= 1.0 && vblanks - m_vblanks >= 30u)
+        {
+            second(now, static_cast<double>(pictures - m_pictures) / (static_cast<double>(vblanks - m_vblanks) * expected));
+            start(now, vblanks, pictures);
+        }
+        return wanted - std::min(m_fewer, wanted);
+    }
+
+private:
+    void start(double now, uint64_t vblanks, uint64_t pictures)
+    {
+        m_start = now, m_vblanks = vblanks, m_pictures = pictures;
+    }
+
+    void second(double now, double pace)
+    {
+        // A load, a menu that stands still; or a scene at half the pace (a
+        // cutscene), which is the game's own doing.
+        if (pace < 0.2 || (m_trial == 0u && std::fabs(pace - 0.5) < 0.03))
+        {
+            m_slow = 0u;
+            return;
+        }
+        const bool slow = pace < 0.95;
+        if (m_trial != 0u)
+        {
+            if (--m_trial != 0u)
+                return; // the second in which it changed
+            if (!slow || pace > m_before + 0.03)
+                m_holdUntil = now + m_hold;
+            else if (m_fewer < m_wanted)
+                ++m_fewer, m_trial = 2u;
+            else // not even without any
+                m_fewer = m_fewerBefore, m_quietUntil = now + 60.0;
+            m_slow = 0u;
+            return;
+        }
+        m_slow = slow ? m_slow + 1u : 0u;
+        // Four seconds: loading a save alone is slow for two.
+        if (m_slow >= 4u && m_fewer < m_wanted && now >= m_quietUntil)
+        {
+            if (m_restored >= 0.0)
+                m_hold = now - m_restored < 30.0 ? std::min(m_hold * 2.0, 320.0) : 20.0;
+            m_restored = -1.0;
+            m_fewerBefore = m_fewer++;
+            m_before = pace;
+            m_trial = 2u;
+            m_slow = 0u;
+        }
+        else if (!slow && m_fewer != 0u && now >= m_holdUntil)
+        {
+            --m_fewer;
+            m_restored = now;
+            m_holdUntil = now + m_hold;
+        }
+    }
+
+    unsigned m_wanted = 0, m_fewer = 0, m_fewerBefore = 0, m_slow = 0, m_trial = 0;
+    double m_start = 0.0, m_last = -1.0, m_before = 0.0;
+    double m_hold = 20.0, m_holdUntil = 0.0, m_quietUntil = 0.0, m_restored = -1.0;
+    uint64_t m_vblanks = 0, m_pictures = 0;
+};

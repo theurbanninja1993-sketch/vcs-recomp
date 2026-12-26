@@ -20,6 +20,12 @@
 // recorded streams that nothing sent to the GS depends on either: every object
 // start was exact, up to bits 96-127 of a PACKED ST word (the GS ignores them;
 // the games leave stale memory there).
+//
+// Pictures in between (ps2_vif1_inbetween.h) are the same stream again with
+// other matrices: a VU1 memory and registers of their own ("layers") that get
+// every write of the stream too, and the set-up programs run on them as well,
+// with the matrices put in before. At a cut each layer is a task of its own
+// beside the real one, over the same stretch of the stream.
 #include "ps2_vif1_parallel.h"
 
 #include "ThreadNaming.h"
@@ -28,12 +34,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 namespace
 {
@@ -68,6 +76,16 @@ struct Vif1Parallel::Impl
         std::vector<Segment> segments;
         std::unique_ptr<Vif1PacketBundle> packets;
         bool done = false;
+        unsigned group = 1; // the real picture's: tasks from here on that go to the GS together
+        std::vector<Vif1InBetween::Patch> patches; // in between: what to put in, before which program
+        std::vector<float> values;
+    };
+
+    struct Layer
+    {
+        std::vector<uint8_t> data = std::vector<uint8_t>(PS2_VU1_DATA_SIZE);
+        std::unique_ptr<VU1Interpreter> vu1 = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
+        std::unique_ptr<Task> open;
     };
 
     struct Lane
@@ -75,7 +93,25 @@ struct Vif1Parallel::Impl
         std::unique_ptr<PS2Memory> memory;
         std::unique_ptr<VU1Interpreter> vu1;
         std::thread thread;
+        Task *task = nullptr;
+        size_t patch = 0; // the next of the task's
+
+        void beginProgram()
+        {
+            const uint32_t program = ++task->packets->program;
+            for (; patch < task->patches.size() && task->patches[patch].program == program; ++patch)
+            {
+                const Vif1InBetween::Patch &p = task->patches[patch];
+                putIn(memory->getVU1Data(), p, task->values.data());
+            }
+        }
     };
+
+    static void putIn(uint8_t *data, const Vif1InBetween::Patch &patch, const float *values)
+    {
+        for (uint32_t q = 0; q < patch.qwords; ++q)
+            std::memcpy(data + ((patch.address + q) & 0x3FFu) * 16u, values + patch.first + q * 4u, 16u);
+    }
 
     PS2Memory &memory;
     VU1Interpreter &vu1;
@@ -102,6 +138,21 @@ struct Vif1Parallel::Impl
     std::atomic<bool> toRecord{false};
     uint32_t recordings = kRecordings;
     const uint8_t *transferBegin = nullptr, *transferEnd = nullptr;
+    const Segment *transfer = nullptr, *streamEnd = nullptr; // in run()'s stream
+
+    // Pictures in between.
+    Vif1InBetween inBetween;
+    std::array<Layer, Vif1InBetween::kMaxPictures> layers;
+    unsigned layersWanted = 0, layersOn = 0;
+    double vblanks = 1.0; // since the last picture
+    uint64_t tick = 0;
+    std::array<float, Vif1InBetween::kMaxPictures> fractions{};
+    bool usable = false;
+    std::array<uint64_t, 16> written{}; // quadwords of VU1 memory the layers do not have yet
+    uint32_t openPrograms = 0;
+    const uint8_t *command = nullptr;
+    std::vector<Vif1InBetween::Patch> patches; // of the open task
+    std::array<std::vector<float>, Vif1InBetween::kMaxPictures> values;
 
     Impl(PS2Memory &memoryRef, VU1Interpreter &vu1Ref, GS &gsRef) : memory(memoryRef), vu1(vu1Ref), gs(gsRef) {}
 
@@ -118,6 +169,7 @@ struct Vif1Parallel::Impl
         };
         lane->memory->setVu1MscalCallback([this, l, finished](uint32_t pc, uint32_t top, uint32_t itop)
                                           {
+                                              l->beginProgram();
                                               l->vu1->execute(l->memory->getVU1Code(), PS2_VU1_CODE_SIZE, l->memory->getVU1Data(),
                                                               PS2_VU1_DATA_SIZE, gs, l->memory.get(), pc, top, itop, 65536);
                                               finished(); });
@@ -127,26 +179,40 @@ struct Vif1Parallel::Impl
         return lane;
     }
 
-    // Starts a task at the front's present state.
-    void openTask()
+    // A task that starts with these registers and this memory.
+    std::unique_ptr<Task> newTask(const VU1State &state, const uint8_t *data)
     {
+        std::unique_ptr<Task> task;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (!freeTasks.empty())
             {
-                open = std::move(freeTasks.back());
+                task = std::move(freeTasks.back());
                 freeTasks.pop_back();
             }
         }
-        if (!open)
-            open = std::make_unique<Task>();
-        if (!open->packets)
-            open->packets = memory.takeVif1Bundle();
-        open->done = false;
-        open->segments.clear();
-        memory.saveVif1LaneState(open->vif, open->pendingImage, open->pendingHl, open->path3Masked);
-        open->vu = vu1.state();
-        std::memcpy(open->data.data(), memory.getVU1Data(), PS2_VU1_DATA_SIZE);
+        if (!task)
+            task = std::make_unique<Task>();
+        if (!task->packets)
+            task->packets = memory.takeVif1Bundle();
+        task->packets->program = 0u;
+        task->packets->inBetween = false;
+        task->packets->layers = 0u;
+        task->done = false;
+        task->group = 1u;
+        task->segments.clear();
+        task->patches.clear();
+        task->values.clear();
+        memory.saveVif1LaneState(task->vif, task->pendingImage, task->pendingHl, task->path3Masked);
+        task->vu = state;
+        std::memcpy(task->data.data(), data, PS2_VU1_DATA_SIZE);
+        return task;
+    }
+
+    // Starts a task at the front's present state.
+    void openTask()
+    {
+        open = newTask(vu1.state(), memory.getVU1Data());
         const uint64_t generation = memory.getVU1CodeGeneration();
         if (generation != codeGeneration || !code)
         {
@@ -157,6 +223,37 @@ struct Vif1Parallel::Impl
         }
         open->code = code;
         openRuns = 0;
+        openPrograms = 0u;
+        patches.clear();
+        if (layersOn != 0u)
+            bringLayersUp();
+        for (unsigned k = 0; k < layersOn; ++k)
+        {
+            values[k].clear();
+            layers[k].open = newTask(layers[k].vu1->state(), layers[k].data.data());
+            layers[k].open->packets->inBetween = true;
+            layers[k].open->code = code;
+        }
+    }
+
+    // Gives the layers what the stream has written since the last time.
+    void bringLayersUp()
+    {
+        const uint8_t *const from = memory.getVU1Data();
+        for (uint32_t word = 0; word < written.size(); ++word)
+        {
+            uint64_t bits = written[word];
+            written[word] = 0u;
+            while (bits != 0u)
+            {
+                const uint32_t first = static_cast<uint32_t>(std::countr_zero(bits));
+                const uint32_t count = static_cast<uint32_t>(std::countr_one(bits >> first));
+                const size_t at = (word * 64u + first) * 16u;
+                for (unsigned k = 0; k < layersOn; ++k)
+                    std::memcpy(layers[k].data.data() + at, from + at, count * 16u);
+                bits &= count == 64u ? 0u : ~(((1ull << count) - 1u) << first);
+            }
+        }
     }
 
     void closeTask()
@@ -167,16 +264,33 @@ struct Vif1Parallel::Impl
         {
             std::lock_guard<std::mutex> lock(mutex);
             freeTasks.push_back(std::move(open));
+            for (unsigned k = 0; k < layersOn; ++k)
+                freeTasks.push_back(std::move(layers[k].open));
             return;
         }
         ++stats.tasks;
-        bool wake;
+        open->group = 1u + layersOn;
+        open->packets->layers = layersOn;
+        for (unsigned k = 0; k < layersOn; ++k)
+        {
+            Task &layer = *layers[k].open;
+            layer.segments = open->segments;
+            layer.patches = patches;
+            std::swap(layer.values, values[k]);
+            Vif1ScreenMotion &motion = open->packets->motion[k];
+            motion = inBetween.screenMotion(k);
+            motion.at = fractions[k];
+            motion.tick = tick;
+        }
+        unsigned wake;
         {
             std::lock_guard<std::mutex> lock(mutex);
             tasks.push_back(std::move(open));
-            wake = sleeping != 0u;
+            for (unsigned k = 0; k < layersOn; ++k)
+                tasks.push_back(std::move(layers[k].open));
+            wake = std::min(sleeping, 1u + layersOn);
         }
-        if (wake)
+        for (; wake != 0u; --wake)
             workCv.notify_one();
     }
 
@@ -185,12 +299,18 @@ struct Vif1Parallel::Impl
         lane.memory->loadVif1LaneState(task.vif, task.pendingImage, task.pendingHl, task.path3Masked, task.code->bytes.data(),
                                        task.data.data(), task.packets.get());
         lane.vu1->state() = task.vu;
+        lane.task = &task;
+        lane.patch = 0u;
         for (const Segment &segment : task.segments)
         {
             lane.memory->setVif1Stable(segment.data, segment.size);
             lane.memory->processVIF1Data(segment.data, segment.size);
         }
         lane.memory->endVif1LaneTask();
+        if (task.packets->inBetween)
+            for (const Vif1PacketBundle::Entry &entry : task.packets->entries)
+                if (entry.image == nullptr && entry.size != 0u)
+                    Vif1InBetween::dropBroken(task.packets->data.data() + entry.offset, entry.size);
     }
 
     // Takes the next task and runs it. False: none left to take.
@@ -204,14 +324,29 @@ struct Vif1Parallel::Impl
         lock.lock();
         task->done = true;
         bool published = false;
-        while (!tasks.empty() && tasks.front()->done)
+        const auto groupDone = [this]()
         {
-            std::unique_ptr<Task> ready = std::move(tasks.front());
-            tasks.pop_front();
-            --nextTask;
-            memory.publishVif1Bundle(std::move(ready->packets)); // under the lock: in stream order
-            ready->code.reset();
-            freeTasks.push_back(std::move(ready));
+            if (tasks.empty())
+                return false;
+            for (unsigned i = 0; i < tasks.front()->group; ++i)
+                if (!tasks[i]->done)
+                    return false;
+            return true;
+        };
+        while (groupDone())
+        {
+            const unsigned group = tasks.front()->group;
+            for (unsigned i = 1; i < group; ++i)
+                tasks.front()->packets->layer[i - 1u] = std::move(tasks[i]->packets);
+            memory.publishVif1Bundle(std::move(tasks.front()->packets)); // under the lock: in stream order
+            for (unsigned i = 0; i < group; ++i)
+            {
+                std::unique_ptr<Task> ready = std::move(tasks.front());
+                tasks.pop_front();
+                --nextTask;
+                ready->code.reset();
+                freeTasks.push_back(std::move(ready));
+            }
             published = true;
         }
         if (published && tasks.empty())
@@ -277,6 +412,8 @@ Vif1Parallel::~Vif1Parallel()
 
 void Vif1Parallel::beforeProgram(uint32_t startPC, const uint8_t *command)
 {
+    // Outside the transfer: see below; what follows it is not known.
+    m->command = command >= m->transferBegin && command < m->transferEnd ? command : nullptr;
     if (startPC == kTransformProgram)
         ++m->openRuns;
     if (startPC != kObjectProgram || m->openRuns < kRunsPerTask)
@@ -294,13 +431,70 @@ void Vif1Parallel::beforeProgram(uint32_t startPC, const uint8_t *command)
 
 void Vif1Parallel::program(uint32_t startPC, uint32_t top, uint32_t itop)
 {
-    if (startPC != kTransformProgram)
-        m->vu1.execute(m->memory.getVU1Code(), PS2_VU1_CODE_SIZE, m->memory.getVU1Data(), PS2_VU1_DATA_SIZE, m->gs, &m->memory,
-                       startPC, top, itop, 65536);
+    ++m->openPrograms;
+    if (startPC == kTransformProgram)
+        return;
+    if (m->layersOn != 0u)
+    {
+        m->bringLayersUp();
+        const size_t first = m->patches.size();
+        m->inBetween.beforeProgram(startPC, top, m->memory.getVU1Data(), {m->command, m->transfer, m->streamEnd}, m->patches, m->values);
+        for (size_t i = first; i < m->patches.size(); ++i)
+        {
+            m->patches[i].program = m->openPrograms;
+            for (unsigned k = 0; k < m->layersOn; ++k)
+                Impl::putIn(m->layers[k].data.data(), m->patches[i], m->values[k].data());
+        }
+    }
+    m->vu1.execute(m->memory.getVU1Code(), PS2_VU1_CODE_SIZE, m->memory.getVU1Data(), PS2_VU1_DATA_SIZE, m->gs, &m->memory,
+                   startPC, top, itop, 65536);
+    for (unsigned k = 0; k < m->layersOn; ++k)
+        m->layers[k].vu1->execute(m->memory.getVU1Code(), PS2_VU1_CODE_SIZE, m->layers[k].data.data(), PS2_VU1_DATA_SIZE, m->gs,
+                                  &m->memory, startPC, top, itop, 65536);
+}
+
+void Vif1Parallel::wrote(uint32_t address, uint32_t count, uint32_t cl, uint32_t wl)
+{
+    if (m->layersOn == 0u)
+        return;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const uint32_t at = (address + (cl > wl ? i / wl * cl + i % wl : i)) & 0x3FFu;
+        m->written[at / 64u] |= 1ull << (at % 64u);
+    }
+}
+
+void Vif1Parallel::setInBetween(unsigned count, const float *fractions, double vblanks, uint64_t tick)
+{
+    m->vblanks = vblanks;
+    m->tick = tick;
+    m->layersWanted = std::min(count, Vif1InBetween::kMaxPictures);
+    for (unsigned k = 0; k < m->layersWanted; ++k)
+        m->fractions[k] = fractions[k];
+}
+
+unsigned Vif1Parallel::inBetweenPictures() const
+{
+    return m->layersOn;
+}
+
+bool Vif1Parallel::inBetweenUsable() const
+{
+    return m->usable;
+}
+
+const Vif1InBetween::Stats &Vif1Parallel::inBetweenStats() const
+{
+    return m->inBetween.stats();
 }
 
 bool Vif1Parallel::run(const std::vector<Segment> &stream)
 {
+    // Not tracked unless it runs below: the picture after has no last one then.
+    const unsigned layersBefore = std::exchange(m->layersOn, 0u);
+    m->usable = false;
+    if (layersBefore != 0u && (m->serialBatches != 0u || m->layersWanted == 0u || m->memory.vif1CommandPending()))
+        m->inBetween.forget();
     if (m->serialBatches != 0u)
     {
         --m->serialBatches;
@@ -312,9 +506,22 @@ bool Vif1Parallel::run(const std::vector<Segment> &stream)
     m->memory.publishGsWork(false); // what the worker gathered so far comes first
     m->memory.waitForVif1BundleSpace();
     m->memory.setVif1Front(this);
+    m->layersOn = m->layersWanted;
+    if (m->layersOn != 0u)
+    {
+        m->inBetween.begin(m->layersOn, m->fractions.data(), m->vblanks);
+        m->written.fill(0u);
+        for (unsigned k = 0; k < m->layersOn; ++k)
+        {
+            std::memcpy(m->layers[k].data.data(), m->memory.getVU1Data(), PS2_VU1_DATA_SIZE);
+            m->layers[k].vu1->state() = m->vu1.state();
+        }
+    }
     m->openTask();
     for (size_t i = 0; i < stream.size(); ++i)
     {
+        m->transfer = &stream[i];
+        m->streamEnd = stream.data() + stream.size();
         m->segmentStart = m->transferBegin = stream[i].data;
         m->transferEnd = stream[i].data + stream[i].size;
         m->memory.processVIF1Data(stream[i].data, stream[i].size);
@@ -323,6 +530,8 @@ bool Vif1Parallel::run(const std::vector<Segment> &stream)
             m->open->segments.push_back({m->segmentStart, left});
     }
     m->closeTask();
+    if (m->layersOn != 0u)
+        m->usable = m->inBetween.finish();
     m->memory.setVif1Front(nullptr);
     std::unique_lock<std::mutex> lock(m->mutex);
     while (m->runNext(*m->lanes.back(), lock))

@@ -25,10 +25,12 @@
 // PS2X_HOST_INTERP_ONEWAY=1.
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_camera.h"
+#include "runtime/ps2_memory.h"
 
 #include "raylib.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -38,6 +40,7 @@
 #include <cstdio>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -47,6 +50,7 @@
 #endif
 
 extern "C" void *glfwGetProcAddress(const char *name);
+extern std::atomic<int64_t> g_ps2GenlockPeriodNs; // ps2_runtime.cpp: above 0 while the game follows the display
 extern std::atomic<int64_t> g_ps2VBlankHostNs;    // EeScheduler.cpp
 extern std::atomic<uint64_t> g_ps2VBlankHostTick; // EeScheduler.cpp
 
@@ -870,4 +874,234 @@ bool ps2HostInterpDraw(const GS &gs, Rectangle srcRect, Rectangle dstRect)
     DrawTexturePro(ta, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
     EndShaderMode();
     return true;
+}
+
+// ------------------------------------------------------------------------
+// The pictures in between as the renderer drew them (HostPicture::glBetween):
+// nothing to make here, only the one whose time has come to be shown.
+
+namespace
+{
+    struct Shown
+    {
+        uint32_t texture = 0;
+        double tick = 0.0;  // its game time, in VBlanks
+        bool between = false;
+        void *fence = nullptr;  // until it has been waited for
+    };
+
+    // The display's refreshes, from the times at which this thread gets to
+    // draw: each is late by a little that varies, their distance is not.
+    class Refreshes
+    {
+    public:
+        // Now; returns how many refreshes have passed since the last time.
+        double tick(int64_t nowNs)
+        {
+            const double passed = m_last != 0 ? static_cast<double>(nowNs - m_last) * 1e-9 : 0.0;
+            m_last = nowNs;
+            if (passed <= 0.0 || passed > 0.1)
+                return 0.0;
+            m_intervals[m_next++ % kCount] = passed;
+            if (m_next % 32u == 0u && m_next >= kCount)
+            {
+                std::array<double, kCount> sorted = m_intervals;
+                std::nth_element(sorted.begin(), sorted.begin() + kCount / 2, sorted.end());
+                const double middle = sorted[kCount / 2];
+                double sum = 0.0, count = 0.0;
+                for (double interval : m_intervals)
+                    if (interval > 0.7 * middle && interval < 1.3 * middle)
+                        sum += interval, count += 1.0;
+                const double now = sum / count;
+                m_period = m_period > 0.0 && std::fabs(now - m_period) < 0.02 * m_period ? m_period + 0.1 * (now - m_period) : now;
+                m_steady = count > 0.8 * kCount;
+            }
+            return m_period > 0.0 ? std::max(1.0, std::round(passed / m_period)) : 0.0;
+        }
+        double period() const { return m_steady ? m_period : 0.0; } // seconds; 0: there is no beat
+
+    private:
+        static constexpr size_t kCount = 128;
+        std::array<double, kCount> m_intervals{};
+        size_t m_next = 0;
+        int64_t m_last = 0;
+        double m_period = 0.0;
+        bool m_steady = false;
+    };
+
+    struct BetweenState
+    {
+        uint64_t lastFrameId = ~0ull;
+        std::vector<Shown> pictures; // oldest first
+        uint32_t glWidth = 0, glHeight = 0, width = 0, height = 0;
+        double lastFresh = 0.0;  // the game's last own picture
+        double longest = 1.0;    // recent gaps between its own
+        double latency = 0.0;
+        double show = -1.0;      // the time being shown
+        double shownTick = -1.0; // of the picture shown last
+        int64_t lastNs = 0;
+        Refreshes refreshes;
+        double target = -1.0;    // the time a picture is wanted for: `show`, held while there are fewer pictures than refreshes
+        double wait = 0.0;       // of the latency
+        int64_t sentBefore = 0;  // VBlanks from a picture's sending to its own time
+        int64_t sentOther = 0;
+        unsigned sentOthers = 0; // in a row
+        uint64_t frames = 0, repeats = 0, early = 0, late = 0, back = 0, skips = 0;
+        double apart = 0.0, apartSum = 0.0;
+    };
+}
+
+// The game's own pictures seen so far (host thread), for SmoothMotionGuard.
+uint64_t g_ps2HostOwnPictures = 0;
+
+bool ps2HostBetweenDraw(const GS &gs, Rectangle srcRect, Rectangle dstRect)
+{
+    static BetweenState s;
+    // Only while the pictures follow one another: a different size or a break
+    // of some VBlanks (a load, a cutscene) starts over.
+    HostPicture pic;
+    if (gs.latchedHostPicture(pic) && pic.frameId != s.lastFrameId)
+    {
+        s.lastFrameId = pic.frameId;
+        if (pic.width != s.width || pic.height != s.height || pic.glWidth != s.glWidth || pic.glHeight != s.glHeight)
+        {
+            s.pictures.clear();
+            s.width = pic.width, s.height = pic.height, s.glWidth = pic.glWidth, s.glHeight = pic.glHeight;
+        }
+        const double tick = static_cast<double>(pic.vsyncTick);
+        if (!pic.fresh && !s.pictures.empty())
+            s.pictures.back().texture = pic.glTexture, s.pictures.back().fence = pic.glFence; // the same again, in a newer place
+        else
+        {
+            const double gap = s.pictures.empty() ? 1.0 : tick - s.lastFresh;
+            if (gap <= 0.0 || gap > 8.0)
+                s.pictures.clear();
+            const double span = std::clamp(gap, 1.0, 4.0);
+            for (uint32_t k = 0; k < pic.between && k < 3u; ++k)
+                s.pictures.push_back({pic.glBetween[k], tick - span * (1.0 - pic.betweenTimes.at[k]), true, pic.glFence});
+            if (pic.between != 0u)
+            {
+                const int64_t sent = static_cast<int64_t>(pic.vsyncTick - pic.betweenTimes.tick);
+                s.sentOthers = sent != s.sentBefore && sent == s.sentOther ? s.sentOthers + 1u : 0u;
+                s.sentOther = sent;
+                if (s.sentOthers >= 4u)
+                    s.sentBefore = sent;
+            }
+            s.pictures.push_back({pic.glTexture, tick, false, pic.glFence});
+            ++g_ps2HostOwnPictures;
+            s.lastFresh = tick;
+            s.longest = std::max(span, s.longest - 0.02); // down again within a second or so
+        }
+        // The renderer's ring holds eight presents.
+        while (s.pictures.size() > 1u && s.pictures.front().tick < tick - 5.0)
+            s.pictures.erase(s.pictures.begin());
+    }
+    const int64_t vblankNs = g_ps2VBlankHostNs.load(std::memory_order_acquire);
+    if (s.pictures.empty() || vblankNs == 0)
+        return false;
+
+    // Now on the game's VBlank clock, less a latency: a picture is handed over a
+    // VBlank after its own time, and the ones before it are to be shown first.
+    const double vblankTick = static_cast<double>(g_ps2VBlankHostTick.load(std::memory_order_relaxed));
+    const int64_t nowNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    // The game's VBlank, or as many refreshes of the display while it follows it.
+    const int64_t genlock = g_ps2GenlockPeriodNs.load(std::memory_order_relaxed);
+    const double vblankSeconds = genlock > 0 ? static_cast<double>(genlock) * 1e-9 : kVBlankSeconds;
+    const double since = std::clamp(static_cast<double>(nowNs - vblankNs) * 1e-9 / vblankSeconds, 0.0, 2.0);
+    const double passed = s.lastNs != 0 ? std::clamp(static_cast<double>(nowNs - s.lastNs) * 1e-9, 0.0, 0.1) / vblankSeconds : 0.0;
+    s.lastNs = nowNs;
+    const double refreshes = s.refreshes.tick(nowNs);
+    const double step = IsWindowState(FLAG_VSYNC_HINT) ? s.refreshes.period() / vblankSeconds : 0.0; // in VBlanks
+    static const double s_extra = envFloat("PS2X_INTERP_LATENCY", 1.0f);
+    const double latency = s.longest + s_extra + s.wait;
+    if (s.latency <= 0.0)
+        s.latency = latency;
+    s.latency += std::clamp(latency - s.latency, -0.1 * passed, 0.1 * passed);
+    const double measured = vblankTick + since - s.latency;
+    // The display's refreshes are even and this thread's clock readings are
+    // not: go on by whole refreshes, and only lean towards the readings.
+    if (step <= 0.0 || refreshes <= 0.0 || s.show < 0.0 || std::fabs(measured - s.show) > 1.0)
+        s.show = measured;
+    else
+    {
+        s.show += step * refreshes;
+        s.show += 0.05 * (measured - s.show);
+    }
+    // Tell the maker of the pictures when they will be shown (g_ps2InBetweenShow).
+    // With more refreshes than it can make pictures: every second, every third.
+    const uint32_t most = g_ps2InBetweenPictures.load(std::memory_order_relaxed);
+    const double every = step > 0.0 ? std::max(1.0, std::ceil(s.longest / (step * (most + 1.0)) - 0.05)) : 1.0;
+    const double stride = step * every;
+    if (s.show >= s.target + stride - 0.5 * step || s.show < s.target - step)
+    {
+        s.target = s.show;
+        g_ps2InBetweenShow.store(s.show - static_cast<double>(s.sentBefore), std::memory_order_relaxed);
+        g_ps2InBetweenStep.store(stride, std::memory_order_relaxed);
+        // The display in step with the game (genlock): wait a little longer, so
+        // that every n-th time is that of the game's own picture. One less to
+        // make, and those are drawn in any case.
+        const double perVBlank = stride > 0.0 ? std::round(1.0 / stride) : 0.0;
+        if (genlock > 0 && perVBlank > 1.0 && std::fabs(perVBlank * stride - 1.0) < 0.02)
+        {
+            const double off = s.show * perVBlank - std::round(s.show * perVBlank);
+            s.wait += std::clamp(off * stride, -0.005, 0.005);
+            if (s.wait > 0.85 * stride)
+                s.wait -= stride;
+            else if (s.wait < -0.15 * stride)
+                s.wait += stride;
+        }
+    }
+
+    // The picture nearest to that time; when two are about as near, the one
+    // that keeps the steps even.
+    size_t best = 0;
+    double bestApart = 1e30;
+    for (size_t i = 0; i < s.pictures.size(); ++i)
+    {
+        double apart = std::fabs(s.pictures[i].tick - s.target);
+        if (s.shownTick >= 0.0 && std::fabs(s.pictures[i].tick - s.shownTick - stride) < 0.02)
+            apart -= 0.15 * step;
+        if (apart < bestApart)
+            bestApart = apart, best = i;
+    }
+    Shown &shown = s.pictures[best];
+    ps2HostWaitPictureFence(std::exchange(shown.fence, nullptr));
+
+    ++s.frames;
+    s.apart = std::max(s.apart, std::fabs(shown.tick - s.target));
+    s.apartSum += std::fabs(shown.tick - s.target);
+    if (shown.tick == s.shownTick)
+        ++s.repeats;
+    else if (shown.tick < s.shownTick)
+        ++s.back;
+    else if (s.shownTick >= 0.0 && shown.tick - s.shownTick > 1.5 * std::max(step, 0.01))
+        ++s.skips;
+    if (s.show > s.pictures.back().tick + 0.5 * step)
+        ++s.late; // nothing newer yet
+    if (s.show < s.pictures.front().tick - 0.5 * step)
+        ++s.early;
+    s.shownTick = shown.tick;
+    static const char *s_log = std::getenv("PS2X_HOST_INTERP_LOG");
+    static const int s_level = s_log != nullptr ? std::atoi(s_log) : 0;
+    if (s_level >= 2)
+        std::fprintf(stderr, "[interp:host] vb %.0f+%.3f show %.3f picture %.3f%s of %zu, newest %.3f\n", vblankTick, since, s.show,
+                     shown.tick, shown.between ? " between" : "", s.pictures.size(), s.pictures.back().tick);
+    if (s_level >= 1 && s.frames % 600u == 0u)
+    {
+        std::fprintf(stderr,
+                     "[interp:host] 600 refreshes of %.3f VBlanks: repeats %llu, skips %llu, back %llu, nothing newer %llu, too old %llu; "
+                     "latency %.2f; from the wanted time %.3f on average, %.3f at most\n",
+                     step, static_cast<unsigned long long>(s.repeats), static_cast<unsigned long long>(s.skips),
+                     static_cast<unsigned long long>(s.back), static_cast<unsigned long long>(s.late),
+                     static_cast<unsigned long long>(s.early), s.latency, s.apartSum / 600.0, s.apart);
+        s.apart = s.apartSum = 0.0;
+        s.repeats = s.skips = s.back = s.late = s.early = 0;
+    }
+
+    Picture p;
+    p.texture = shown.texture;
+    p.glWidth = s.glWidth;
+    p.glHeight = s.glHeight;
+    return drawPlain(p, srcRect, dstRect);
 }

@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <string>
+#include <utility>
 #include <vector>
 
 extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
@@ -28,6 +29,9 @@ uint64_t ps2Vif1StreamPosition();
 // Times the VU1 worker had to block because the bounded GS queue was full.
 // Distinguishes a VU1-compute-bound stall from a GS/GPU-bound stall.
 std::atomic<uint64_t> g_ps2GsSpaceBlocks{0};
+std::atomic<uint32_t> g_ps2InBetweenPictures{0};
+std::atomic<double> g_ps2InBetweenShow{0.0}, g_ps2InBetweenStep{0.0};
+
 
 namespace
 {
@@ -2221,6 +2225,15 @@ void PS2Memory::asyncVif1WorkerLoop()
     };
     std::vector<PendingTransfer> batch;
     std::vector<Vif1Parallel::Segment> segments;
+    uint64_t betweenTick = 0, betweenBatches = 0;
+    Vif1InBetween::Stats betweenStats;
+    // PS2X_INTERP_T=<0..1>: all pictures in between there (a test: at 1 they are
+    // the game's own, bit for bit, at 0 the ones before).
+    static const float s_betweenFraction = []()
+    {
+        const char *env = std::getenv("PS2X_INTERP_T");
+        return env != nullptr ? static_cast<float>(std::atof(env)) : -1.0f;
+    }();
     for (;;)
     {
         const auto waitStart = s_timers ? Clock::now() : Clock::time_point();
@@ -2260,7 +2273,32 @@ void PS2Memory::asyncVif1WorkerLoop()
             for (const PendingTransfer &transfer : batch)
                 if (!transfer.chainData.empty())
                     transfer.forEachPiece([&](const uint8_t *data, uint32_t size) { segments.push_back({data, size}); });
+            uint32_t between = m_inBetweenSink.begin ? g_ps2InBetweenPictures.load(std::memory_order_relaxed) : 0u;
+            float fractions[Vif1InBetween::kMaxPictures] = {};
+            // When it was sent, not when this thread came to it: a late thread takes
+            // two pictures within a VBlank, and there is nothing between those.
+            const uint64_t tick = batch.empty() ? betweenTick : batch.front().vsyncTick, last = std::exchange(betweenTick, tick);
+            if (between != 0u && s_betweenFraction >= 0.0f)
+                std::fill(std::begin(fractions), std::end(fractions), s_betweenFraction);
+            else if (between != 0u)
+                between = Vif1InBetween::times(static_cast<double>(tick - last), g_ps2InBetweenShow.load(std::memory_order_relaxed) - static_cast<double>(last),
+                                               g_ps2InBetweenStep.load(std::memory_order_relaxed), between, fractions);
+            m_vif1Parallel->setInBetween(between, fractions, static_cast<double>(tick - last), tick);
             ranParallel = m_vif1Parallel->run(segments);
+            // PS2X_INTERP_STATS=1: what was found to put in between, every 10 s.
+            static const bool s_betweenStats = std::getenv("PS2X_INTERP_STATS") != nullptr;
+            if (s_betweenStats && between != 0u && ++betweenBatches % 600u == 0u)
+            {
+                const Vif1InBetween::Stats &now = m_vif1Parallel->inBetweenStats();
+                const double n = std::max<double>(1.0, static_cast<double>(now.pictures - betweenStats.pictures));
+                std::fprintf(stderr,
+                             "[interp] per picture: %.1f objects still, %.1f moved, %.1f people; new %.2f, of them %.2f people, %.2f of "
+                             "unknown shape; %llu cuts in %.0f\n",
+                             (now.still - betweenStats.still) / n, (now.moved - betweenStats.moved) / n, (now.bones - betweenStats.bones) / n,
+                             (now.unmatched - betweenStats.unmatched) / n, (now.unmatchedBones - betweenStats.unmatchedBones) / n,
+                             (now.unknown - betweenStats.unknown) / n, static_cast<unsigned long long>(now.cuts - betweenStats.cuts), n);
+                betweenStats = now;
+            }
         }
         for (PendingTransfer &transfer : batch)
         {
@@ -2293,6 +2331,11 @@ void PS2Memory::asyncVif1WorkerLoop()
             }
             GsWorkItem end;
             end.kind = GsWorkItem::Kind::BatchEnd;
+            if (ranParallel)
+            {
+                end.inBetween = m_vif1Parallel->inBetweenPictures();
+                end.inBetweenUsable = m_vif1Parallel->inBetweenUsable();
+            }
             for (PendingTransfer &transfer : batch)
                 if (transfer.chainData.capacity() != 0u)
                     end.chains.push_back(std::move(transfer.chainData));
@@ -2401,7 +2444,7 @@ void PS2Memory::gsFrontendLoop()
     // cost the VU1 worker and this thread a good part of their time on a laptop.
     std::vector<GsWorkItem> batch; // swapped with m_gsQueue: the two keep their capacity
     std::vector<std::vector<uint8_t>> spent;
-    std::vector<std::unique_ptr<Vif1PacketBundle>> spentBundles;
+    std::vector<std::unique_ptr<Vif1PacketBundle>> spentBundles, spentLayers;
     // The arbiter's lock and the GS's are taken for a few packets at a time: per
     // packet, taking and releasing them was a tenth of this thread's work.
     constexpr unsigned kRunPackets = 16u;
@@ -2447,6 +2490,9 @@ void PS2Memory::gsFrontendLoop()
             if (!spentBundles.empty() && m_gsProducersWaiting != 0u)
                 m_gsSpaceCv.notify_all();
             spentBundles.clear();
+            for (auto &bundle : spentLayers)
+                m_gsFreeBundles.push_back(std::move(bundle));
+            spentLayers.clear();
             while (m_gsQueue.empty() && !m_gsStop)
             {
                 // Timed: packets below the wake batch (enqueueGsWork) are picked up
@@ -2482,10 +2528,46 @@ void PS2Memory::gsFrontendLoop()
                 submitGifImageNow(item.image, item.imageBytes, item.last, item.path2DirectHl);
                 break;
             case GsWorkItem::Kind::Bundle:
+            {
                 t_streamPos = item.streamPos;
-                for (const Vif1PacketBundle::Entry &entry : item.bundle->entries)
+                const unsigned layers = m_inBetweenSink.begin ? item.bundle->layers : 0u;
+                std::array<size_t, Vif1InBetween::kMaxPictures> at{};
+                // The pictures in between, as far as the real one is.
+                const auto layersUpTo = [&](uint32_t program, size_t most)
+                {
+                    bool first = true;
+                    for (unsigned k = 0; k < layers; ++k)
+                    {
+                        const Vif1PacketBundle &layer = *item.bundle->layer[k];
+                        if (at[k] < layer.entries.size() && layer.entries[at[k]].program <= program && std::exchange(first, false))
+                        {
+                            run.next();
+                            std::lock_guard<Ps2SpinLock> gifLock(m_gifArbiterMutex);
+                            if (m_gifArbiter && !m_gifArbiter->empty())
+                                m_gifArbiter->drain(); // the registers they are drawn with
+                        }
+                        for (size_t n = 0; n < most && at[k] < layer.entries.size() && layer.entries[at[k]].program <= program; ++at[k], ++n)
+                        {
+                            run.next();
+                            m_inBetweenSink.packet(k, layer.data.data() + layer.entries[at[k]].offset, layer.entries[at[k]].size);
+                        }
+                    }
+                };
+                if (layers != 0u)
                 {
                     run.next();
+                    m_inBetweenSink.begin(layers, item.bundle->motion.data());
+                }
+                const std::vector<Vif1PacketBundle::Entry> &entries = item.bundle->entries;
+                for (size_t e = 0; e < entries.size(); ++e)
+                {
+                    const Vif1PacketBundle::Entry &entry = entries[e];
+                    const bool other = entry.path != GifPathId::Path1 || entry.flushMaskedPath3 || entry.image != nullptr;
+                    if (layers != 0u && other)
+                        layersUpTo(entry.program, SIZE_MAX); // before it changes what they are drawn with
+                    run.next();
+                    if (layers != 0u)
+                        m_inBetweenSink.source(!other);
                     if (entry.flushMaskedPath3)
                         flushMaskedPath3Packets();
                     else if (entry.image != nullptr)
@@ -2493,11 +2575,40 @@ void PS2Memory::gsFrontendLoop()
                     else
                         submitGifPacketNow(entry.path, item.bundle->data.data() + entry.offset, entry.size, entry.drain,
                                            entry.path2DirectHl);
+                    // Packet by packet, so that the same thing in every picture
+                    // comes in a row and is one draw: most objects are drawn in
+                    // two passes by one program. PS2X_INTERP_BY_PACKET=0: a
+                    // whole stretch for one picture after the other.
+                    static const bool s_byPacket = []()
+                    {
+                        const char *env = std::getenv("PS2X_INTERP_BY_PACKET");
+                        return env == nullptr || std::atoi(env) != 0;
+                    }();
+                    if (s_byPacket && layers != 0u && !other)
+                    {
+                        if (e + 1u < entries.size() && entries[e + 1u].program != entry.program)
+                            layersUpTo(entry.program, SIZE_MAX);
+                        else
+                            layersUpTo(entry.program, 1u);
+                    }
+                }
+                if (layers != 0u)
+                {
+                    layersUpTo(~0u, SIZE_MAX);
+                    run.next();
+                    m_inBetweenSink.begin(0u, nullptr);
+                }
+                for (unsigned k = 0; k < std::exchange(item.bundle->layers, 0u); ++k)
+                {
+                    item.bundle->layer[k]->data.clear();
+                    item.bundle->layer[k]->entries.clear();
+                    spentLayers.push_back(std::move(item.bundle->layer[k]));
                 }
                 item.bundle->data.clear();
                 item.bundle->entries.clear();
                 spentBundles.push_back(std::move(item.bundle));
                 break;
+            }
             case GsWorkItem::Kind::FlushMaskedPath3:
                 run.next();
                 flushMaskedPath3Packets();
@@ -2511,6 +2622,8 @@ void PS2Memory::gsFrontendLoop()
                         m_gifArbiter->drain();
                     if (m_stableImagesEndCallback)
                         m_stableImagesEndCallback();
+                    if (m_inBetweenSink.end)
+                        m_inBetweenSink.end(item.inBetween, item.inBetweenUsable);
                 }
                 m_vif1Finished.fetch_add(1u, std::memory_order_release);
                 {
@@ -2564,7 +2677,12 @@ void PS2Memory::requestPath3Unmask()
 {
     if (m_vif1Lane)
     {
-        m_vif1LanePackets->entries.emplace_back().flushMaskedPath3 = true;
+        if (!m_vif1LanePackets->inBetween)
+        {
+            Vif1PacketBundle::Entry &entry = m_vif1LanePackets->entries.emplace_back();
+            entry.flushMaskedPath3 = true;
+            entry.program = m_vif1LanePackets->program;
+        }
         return;
     }
     if (m_vif1Front != nullptr)
@@ -2906,6 +3024,7 @@ void PS2Memory::processPendingTransfers()
                 }
                 p.qwc = 0;
             }
+            p.vsyncTick = gs_regs.vsyncTick.load(std::memory_order_relaxed);
             if (!p.chainData.empty())
                 batch.push_back(std::move(p));
         }
@@ -3176,7 +3295,10 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
     if (m_vif1Lane)
     {
         Vif1PacketBundle &bundle = *m_vif1LanePackets;
+        if (bundle.inBetween && pathId != GifPathId::Path1)
+            return; // sent once, by the real picture's task
         Vif1PacketBundle::Entry &entry = bundle.entries.emplace_back();
+        entry.program = bundle.program;
         entry.offset = static_cast<uint32_t>(bundle.data.size());
         entry.size = sizeBytes;
         entry.path = pathId;
@@ -3218,6 +3340,8 @@ void PS2Memory::submitGifImage(const uint8_t *data, uint32_t sizeBytes, bool las
     // The bytes of a command that was split across transfers are in a buffer of
     // processVIF1Data's own.
     const bool stable = data >= m_vif1StableBegin && data < m_vif1StableEnd;
+    if (m_vif1Lane && m_vif1LanePackets->inBetween)
+        return;
     if (stable && m_vif1Lane)
     {
         Vif1PacketBundle::Entry &entry = m_vif1LanePackets->entries.emplace_back();
@@ -3226,6 +3350,7 @@ void PS2Memory::submitGifImage(const uint8_t *data, uint32_t sizeBytes, bool las
         entry.path2DirectHl = path2DirectHl;
         entry.last = last;
         entry.image = data;
+        entry.program = m_vif1LanePackets->program;
         return;
     }
     if (stable && deferGsWork())

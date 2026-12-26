@@ -59,6 +59,13 @@ public:
             done += count;
         }
     }
+    // Pictures drawn beside the game's own (the ones in between, for rates above
+    // 60), each to its own copy of every target ("layer" 1 and up). SetLayers: so
+    // many from here on, whatever is drawn belongs to all it is sent for; 0: only
+    // the game's own again. SetLayer: what is submitted next is for that one.
+    virtual unsigned MaxLayers() const { return 0u; }
+    virtual void SetLayers(unsigned count, const GSLayerTimes &times) { (void)count, (void)times; }
+    virtual void SetLayer(unsigned layer) { (void)layer; }
     virtual void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) = 0;
 
     virtual void BeginTransfer(const GSTransferCommand &command) = 0;

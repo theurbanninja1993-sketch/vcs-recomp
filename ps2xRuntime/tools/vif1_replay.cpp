@@ -14,6 +14,7 @@
 #include "ps2_runtime.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -190,7 +191,7 @@ int main(int argc, char **argv)
     const int mode = argc > 2 ? std::atoi(argv[2]) : 0;
     const bool keepWhy = std::getenv("VIF1_REPLAY_WHY") != nullptr;
     const bool keepMem = (mode & 2) != 0;
-    const size_t maxBatches = argc > 3 && std::strcmp(argv[2], "threads") != 0 ? std::strtoull(argv[3], nullptr, 10) : 1000000;
+    const size_t maxBatches = argc > 3 && std::isdigit(static_cast<unsigned char>(argv[2][0])) ? std::strtoull(argv[3], nullptr, 10) : 1000000;
     std::vector<Batch> batches;
     FILE *f = std::fopen(argv[1], "rb");
     uint32_t header[4];
@@ -207,6 +208,132 @@ int main(int argc, char **argv)
             std::fread(b.stream.data(), 1, b.stream.size(), f) != b.stream.size())
             break;
         batches.push_back(std::move(b));
+    }
+    // vif1_replay <capture> between <pictures> [helpers]: the pictures in between
+    // (PS2X_INTERP_T sets how far they are). At 1 every packet must be the real
+    // one; at 0 the vertices must be where the last picture had them.
+    if (argc > 2 && std::strcmp(argv[2], "between") == 0)
+    {
+        const unsigned count = argc > 3 ? std::atoi(argv[3]) : 1u, helpers = argc > 4 ? std::atoi(argv[4]) : 3u;
+        Machine m;
+        using Packets = std::vector<std::vector<uint8_t>>;
+        Packets real, last;
+        std::vector<Packets> layers(count);
+        bool fromVu1 = false, usable = false;
+        size_t cpuDraws = 0, batchIndex = 0;
+        double tags[8] = {};
+        m.memory->setGifPacketCallback([&](const uint8_t *data, uint32_t size)
+                                       {
+            if (fromVu1)
+                real.emplace_back(data, data + size);
+            else
+                ++cpuDraws; });
+        PS2Memory::InBetweenSink sink;
+        sink.begin = [](unsigned, const Vif1ScreenMotion *) {};
+        sink.source = [&](bool vu1) { fromVu1 = vu1; };
+        sink.packet = [&](unsigned k, const uint8_t *data, uint32_t size) { layers[k].emplace_back(data, data + size); };
+        sink.end = [&](unsigned, bool ok) { usable = ok; };
+        m.memory->setInBetweenSink(sink);
+        Vif1Parallel *parallel = nullptr;
+        m.memory->setVif1ParallelFactory([&]() { auto p = std::make_unique<Vif1Parallel>(*m.memory, m.vu, m.gs, helpers); p->stopRecording(); parallel = p.get(); return p; });
+        m.load(batches.front());
+        // What a packet draws, its vertices' places apart, and these.
+        const auto split = [](const std::vector<uint8_t> &packet, std::vector<std::array<int32_t, 3>> &places, bool withTexture)
+        {
+            uint64_t key = 1469598103934665603ull;
+            const auto mix = [&](const void *p, size_t n) { for (size_t i = 0; i < n; ++i) key = (key ^ static_cast<const uint8_t *>(p)[i]) * 1099511628211ull; };
+            for (size_t at = 0; at + 16 <= packet.size();)
+            {
+                uint64_t tag, regs;
+                std::memcpy(&tag, &packet[at], 8);
+                std::memcpy(&regs, &packet[at + 8], 8);
+                mix(&packet[at], 16);
+                at += 16;
+                const uint32_t nloop = tag & 0x7FFF, nreg = ((tag >> 60) & 15) ? (tag >> 60) & 15 : 16;
+                if (((tag >> 58) & 3) != 0)
+                    break;
+                for (uint32_t n = 0; n < nloop * nreg && at + 16 <= packet.size(); ++n, at += 16)
+                {
+                    const uint32_t reg = (regs >> ((n % nreg) * 4)) & 15;
+                    int32_t w[4];
+                    std::memcpy(w, &packet[at], 16);
+                    if (reg == 4 || reg == 5)
+                        places.push_back({w[0] & 0xFFFF, w[1] & 0xFFFF, reg == 4 ? (w[2] >> 4) & 0xFFFFFF : w[2]});
+                    else if (reg != 2 || withTexture) // ST holds the perspective
+                        mix(w, 16);
+                }
+            }
+            return key;
+        };
+        g_ps2InBetweenPictures.store(count);
+        double totalMs = 0.0;
+        for (const Batch &b : batches)
+        {
+            real.clear();
+            for (Packets &layer : layers)
+                layer.clear();
+            PS2Memory::PendingTransfer transfer;
+            transfer.chainData.append(b.stream.data(), b.stream.size());
+            const auto begin = std::chrono::steady_clock::now();
+            m.memory->m_pendingVif1Transfers.push_back(std::move(transfer));
+            m.memory->processPendingTransfers();
+            m.memory->waitForAsyncVif1("replay");
+            totalMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+            for (const auto &packet : real)
+                for (size_t at = 0; at + 16 <= packet.size() && at < 16; at += 16)
+                {
+                    uint64_t tag;
+                    std::memcpy(&tag, &packet[at], 8);
+                    ++tags[(tag >> 58) & 3];
+                }
+            const Packets &layer = layers.front();
+            size_t same = 0;
+            for (size_t i = 0; i < std::min(layer.size(), real.size()); ++i)
+                same += layer[i] == real[i];
+            // Against the last picture: per packet the largest step of a vertex.
+            const auto against = [&](const Packets &now, const char *what)
+            {
+                std::map<uint64_t, std::vector<const std::vector<uint8_t> *>> by;
+                std::vector<std::array<int32_t, 3>> a, c;
+                for (const auto &packet : last)
+                    a.clear(), by[split(packet, a, false)].push_back(&packet);
+                std::vector<int> steps;
+                size_t none = 0;
+                for (const auto &packet : now)
+                {
+                    a.clear();
+                    const auto it = by.find(split(packet, a, false));
+                    if (it == by.end()) { ++none; continue; }
+                    int best = 1 << 30;
+                    for (const auto *other : it->second)
+                    {
+                        c.clear();
+                        split(*other, c, false);
+                        int worst = 0;
+                        for (size_t i = 0; i < std::min(a.size(), c.size()); ++i)
+                            worst = std::max({worst, std::abs(a[i][0] - c[i][0]), std::abs(a[i][1] - c[i][1])});
+                        best = std::min(best, worst);
+                    }
+                    steps.push_back(best);
+                }
+                std::sort(steps.begin(), steps.end());
+                const auto q = [&](double f) { return steps.empty() ? 0.0 : steps[static_cast<size_t>(f * (steps.size() - 1))] / 16.0; };
+                std::printf("   %s to the last picture: no such packet %zu of %zu; pixels p50 %.2f p90 %.2f p99 %.2f max %.2f\n", what, none, now.size(), q(0.5), q(0.9), q(0.99), q(1.0));
+            };
+            std::printf("picture %zu: %s, real %zu, between %zu, the same %zu\n", batchIndex++, usable ? "usable" : "cut", real.size(), layer.size(), same);
+            if (!last.empty() && std::getenv("VIF1_REPLAY_LAST") != nullptr)
+            {
+                against(real, "real   ");
+                against(layer, "between");
+            }
+            last = real;
+        }
+        const Vif1InBetween::Stats &st = parallel->inBetweenStats();
+        std::printf("%.2f ms per picture; objects: still %.1f moved %.1f bones %.1f new %.1f per picture, cuts %llu\n", totalMs / batches.size(),
+                    double(st.still) / st.pictures, double(st.moved) / st.pictures, double(st.bones) / st.pictures,
+                    double(st.unmatched) / st.pictures, (unsigned long long)st.cuts);
+        std::printf("tags: packed %.0f reglist %.0f image %.0f\n", tags[0], tags[1], tags[2]);
+        return 0;
     }
     // vif1_replay <capture> threads <helpers> [passes]: the runtime's own path
     // (worker, lanes, GS queue) over consecutive batches, against one thread.

@@ -559,12 +559,12 @@ void GSGpuBackend::execute(Command &command)
     case CommandType::SubmitRun:
         if (command.vertexCount != 0u && command.run.vertices != 0u)
             m_renderer->submitPrimitives(m_currentState, m_execVertices + command.run.begin, command.vertexCount,
-                                         command.run.vertices / command.vertexCount, m_stateChanged);
+                                         command.run.vertices / command.vertexCount, m_stateChanged, command.layer);
         m_stateChanged = false;
         break;
     case CommandType::SubmitIndexed:
         m_renderer->submitIndexed(m_currentState, m_execVertices + command.run.begin, command.run.vertices,
-                                  m_execIndices + command.run.indexBegin, command.run.indices, m_stateChanged);
+                                  m_execIndices + command.run.indexBegin, command.run.indices, m_stateChanged, command.layer);
         m_stateChanged = false;
         break;
     case CommandType::LoadClut:
@@ -578,6 +578,9 @@ void GSGpuBackend::execute(Command &command)
         break;
     case CommandType::UploadImage:
         m_renderer->uploadImage(command.upload(), command.uploadBytes, command.uploadHash);
+        break;
+    case CommandType::SetLayers:
+        m_renderer->setLayers(command.layer, command.layers);
         break;
     case CommandType::ReleaseChunks: // renderLoop hands them back
         break;
@@ -645,7 +648,7 @@ void GSGpuBackend::SubmitDraw(const GSPrimitiveBatch &batch, bool stateChanged)
     if (!m_pending.empty())
     {
         Command &back = m_pending.back();
-        if (back.type == CommandType::SubmitRun && back.vertexCount == batch.vertexCount)
+        if (back.type == CommandType::SubmitRun && back.vertexCount == batch.vertexCount && back.layer == m_submitLayer)
             run = &back;
     }
     if (run == nullptr)
@@ -653,6 +656,7 @@ void GSGpuBackend::SubmitDraw(const GSPrimitiveBatch &batch, bool stateChanged)
         run = &m_pending.emplace_back();
         run->type = CommandType::SubmitRun;
         run->vertexCount = batch.vertexCount;
+        run->layer = m_submitLayer;
         run->run.begin = static_cast<uint32_t>(m_pendingVertices.size());
     }
     // One at a time, not a range insert (a libc memmove call per primitive), and
@@ -691,7 +695,7 @@ void GSGpuBackend::SubmitDrawRun(const GSDrawState &state, uint8_t vertexCount, 
     if (!m_pending.empty())
     {
         Command &back = m_pending.back();
-        if (back.type == CommandType::SubmitRun && back.vertexCount == vertexCount)
+        if (back.type == CommandType::SubmitRun && back.vertexCount == vertexCount && back.layer == m_submitLayer)
             run = &back;
     }
     if (run == nullptr)
@@ -699,6 +703,7 @@ void GSGpuBackend::SubmitDrawRun(const GSDrawState &state, uint8_t vertexCount, 
         run = &m_pending.emplace_back();
         run->type = CommandType::SubmitRun;
         run->vertexCount = vertexCount;
+        run->layer = m_submitLayer;
         run->run.begin = static_cast<uint32_t>(m_pendingVertices.size());
     }
     const uint32_t count = static_cast<uint32_t>(vertexCount) * primitiveCount;
@@ -730,10 +735,11 @@ void GSGpuBackend::SubmitIndexedTriangles(const GSDrawState &state, const GSVert
         m_haveLastState = true;
     }
     Command *run = m_pending.empty() ? nullptr : &m_pending.back();
-    if (run == nullptr || run->type != CommandType::SubmitIndexed)
+    if (run == nullptr || run->type != CommandType::SubmitIndexed || run->layer != m_submitLayer)
     {
         run = &m_pending.emplace_back();
         run->type = CommandType::SubmitIndexed;
+        run->layer = m_submitLayer;
         run->run.begin = static_cast<uint32_t>(m_pendingVertices.size());
         run->run.indexBegin = static_cast<uint32_t>(m_pendingIndices.size());
     }
@@ -748,6 +754,20 @@ void GSGpuBackend::SubmitIndexedTriangles(const GSDrawState &state, const GSVert
     run->run.indices += static_cast<uint32_t>(indexCount);
     if (m_pendingIndices.size() >= kRunVertices || m_pendingVertices.size() >= kRunVertices || m_pending.size() >= kBatchCommands)
         flushPendingLocked();
+}
+
+unsigned GSGpuBackend::MaxLayers() const
+{
+    return m_pairing || !g_gsGpuActive.load(std::memory_order_relaxed) ? 0u : gsgpu::Renderer::kMaxLayers;
+}
+
+void GSGpuBackend::SetLayers(unsigned count, const GSLayerTimes &times)
+{
+    Command command;
+    command.type = CommandType::SetLayers;
+    command.layer = static_cast<uint8_t>(count);
+    command.layers = times;
+    enqueue(std::move(command));
 }
 
 void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)

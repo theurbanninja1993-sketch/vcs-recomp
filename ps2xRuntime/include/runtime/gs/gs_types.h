@@ -350,6 +350,14 @@ std::vector<uint8_t> gsTakeFrameBuffer();
 // Set by the runtime: reads the game's current camera (game thread).
 extern bool (*g_gsCameraSampler)(Ps2CameraState &out);
 
+// Pictures in between: how far each is from the last picture (0) to the one it
+// is drawn with (1), and the VBlank in which the game sent that one.
+struct GSLayerTimes
+{
+    float at[3] = {};
+    uint64_t tick = 0;
+};
+
 // What the host knows about the latched picture, for frame interpolation.
 struct HostPicture
 {
@@ -363,6 +371,11 @@ struct HostPicture
     uint64_t frameId = 0;
     bool hasCamera = false;
     Ps2CameraState camera{};
+    // The pictures between the last one and this one, in the same
+    // place of textures of glTexture's size (glFence is for them too).
+    uint32_t between = 0, glBetween[3] = {};
+    GSLayerTimes betweenTimes;
+    bool fresh = true; // not the picture before again
 };
 
 struct PresentationFrame
@@ -395,6 +408,9 @@ struct PresentationFrame
     uint64_t vsyncTick = 0;
     bool hasCamera = false;
     Ps2CameraState camera{};
+    uint32_t between = 0, glBetween[3] = {}; // see HostPicture
+    GSLayerTimes betweenTimes;
+    bool fresh = true;
 
     explicit operator bool() const
     {
