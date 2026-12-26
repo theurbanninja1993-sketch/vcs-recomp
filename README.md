@@ -110,6 +110,9 @@ Your own pictures go in `config/menu/lcs/` or `config/menu/vcs/`, as `.png` or
 - `logo`: top left, in place of the game's name. Transparent background, about
   square, 600 pixels wide or more. None is included.
 
+The menu plays the game's own menu sounds, read from your copy of the game (none
+are included); *Menu sounds* on the same page turns them off.
+
 F2 > Options > Display > *Open the menu art folder* opens the right folder;
 *Look for new menu pictures* reads it again without a restart. Without a logo
 the game's name is written in the menu's own letters, and without a character

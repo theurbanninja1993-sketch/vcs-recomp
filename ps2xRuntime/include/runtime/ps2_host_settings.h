@@ -222,6 +222,7 @@ struct PS2HostSettings
     };
     ButtonPrompts buttonPrompts = ButtonPrompts::Auto;
     std::vector<std::string> disabledMods; // mod folder names switched off
+    bool menuSounds = true;    // the settings menu plays the game's own menu sounds
     bool showAtLaunch = false; // open the settings before the game starts, every launch (always on the first)
     bool showFps = false;      // the performance display over the picture (Display options)
     uint32_t perfItems = kPerfDefault; // and what is in it

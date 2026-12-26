@@ -2383,7 +2383,10 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
     if (((IsKeyPressed(KEY_F2) || padToggle) && !g_ps2LaunchMenuPending.load(std::memory_order_relaxed) && m_captureAction < 0) ||
         std::exchange(s_openAtStart, false))
     {
-        g_ps2SettingsMenuOpen.store(!g_ps2SettingsMenuOpen.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        const bool wasOpen = g_ps2SettingsMenuOpen.load(std::memory_order_relaxed);
+        if (wasOpen)
+            ps2menu::soundNow(ps2menu::Cue::Back);
+        g_ps2SettingsMenuOpen.store(!wasOpen, std::memory_order_relaxed);
     }
 
     // "F2: Settings" hint for the first seconds of a run.
@@ -2930,6 +2933,8 @@ bool PS2DebugPanel::drawDisplayPage()
 
     menu::section("This menu");
     changed |= menu::toggle("Show this menu every time the game starts", &settings.showAtLaunch);
+    changed |= menu::toggle("Menu sounds", &settings.menuSounds);
+    menu::help("The game's own menu sounds, read from your copy of the game.");
     if (menu::action("Open the menu art folder"))
         ps2OpenFolder(menu::artFolder());
     menu::help("Your own pictures for this menu go in that folder: logo.png (transparent, top left), character.png (transparent, on "
@@ -3565,6 +3570,8 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
             if (std::sscanf(page, "%d.%d", &m_menuPage, &m_menuTab) >= 1)
                 m_menuPage = std::clamp(m_menuPage, -1, kPageCount - 1);
         menu::focusList();
+        if (!launch)
+            menu::sound(menu::Cue::Open);
     }
 
     menu::begin(!capturing);
@@ -3610,6 +3617,7 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
             m_menuTab = (m_menuTab + 1) % page.count;
         if (m_menuTab != before)
         {
+            menu::sound(menu::Cue::Move);
             m_captureAction = -1;
             menu::focusRows();
         }
@@ -3681,6 +3689,8 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
     {
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
         {
+            if (m_menuPage >= 0 || !launch)
+                menu::sound(menu::Cue::Back);
             if (m_menuPage >= 0)
             {
                 m_menuPage = -1;
@@ -3691,8 +3701,13 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
         }
         // Start with Select held is the combination that opens it.
         if (!launch && ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false) && !ImGui::IsKeyDown(ImGuiKey_GamepadBack))
+        {
+            menu::sound(menu::Cue::Back);
             open = false;
+        }
     }
+    if (m_menuBusy && !popup && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
+        menu::sound(menu::Cue::Back);
     m_menuBusy = popup;
     menu::end();
 

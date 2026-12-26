@@ -4,6 +4,8 @@
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
 #include "imgui_internal.h"
 #include "raylib.h"
+#include "ps2_runtime.h"
+#include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_platform.h"
 
 #include <algorithm>
@@ -22,6 +24,11 @@
 
 #include "ps2_menu_fonts.inc"
 
+namespace ps2_vag
+{
+    bool decode(const uint8_t *data, uint32_t sizeBytes, std::vector<int16_t> &outPcm, uint32_t &outSampleRate);
+}
+
 namespace ps2menu
 {
     namespace
@@ -36,6 +43,7 @@ namespace ps2menu
             ImU32 listText = IM_COL32(255, 255, 255, 255), tab = IM_COL32(44, 53, 63, 238);
             ImU32 rowA = IM_COL32(43, 52, 62, 224), rowB = IM_COL32(57, 67, 78, 224), rowHot = IM_COL32(120, 90, 40, 240);
             ImU32 help = IM_COL32(22, 27, 32, 216), popup = IM_COL32(36, 44, 53, 255);
+            std::map<std::string, std::string> sounds; // open, move, select, back: see loadSounds
             ImU32 ribbonColour = IM_COL32(201, 164, 92, 255), ribbonText = IM_COL32(27, 20, 8, 255);
         } g_theme;
 
@@ -45,6 +53,14 @@ namespace ps2menu
             Texture2D background{}, character{}, logo{};
         } g_art;
         bool g_reload = false;
+
+        struct Sounds
+        {
+            bool tried = false;
+            ::Sound loaded[4]{}; // by Cue
+        } g_sounds;
+        int g_cue = -1;       // the sound this frame asks for; one a frame, the last in Cue's order wins
+        ImGuiID g_hovered = 0; // the list's entry under the mouse
 
         ImFont *g_text = nullptr, *g_heading = nullptr;
         float g_unit = 1.0f, g_w = 1280.0f, g_h = 720.0f;
@@ -105,6 +121,8 @@ namespace ps2menu
                         g_theme.title = value;
                     else if (key == "ribbon_name")
                         g_theme.ribbon = value;
+                    else if (key.rfind("sound_", 0) == 0)
+                        g_theme.sounds[key.substr(6)] = value;
                     else if (const auto it = colours.find(key); it != colours.end())
                         *it->second = parseColour(value, *it->second);
                 }
@@ -133,6 +151,116 @@ namespace ps2menu
             g_art.background = load("background");
             g_art.character = load("character");
             g_art.logo = load("logo");
+        }
+
+        // One sample of the game's own sound banks, <bank>.SDT (offset, bytes,
+        // rate; 12 bytes each) and <bank>.RAW (PS2 ADPCM).
+        bool readSample(const std::filesystem::path &bank, unsigned index, std::vector<int16_t> &pcm, uint32_t &rate)
+        {
+            uint32_t entry[3] = {};
+            std::ifstream table(bank.string() + ".SDT", std::ios::binary), data(bank.string() + ".RAW", std::ios::binary);
+            table.seekg(static_cast<std::streamoff>(index) * 12);
+            if (!table.read(reinterpret_cast<char *>(entry), sizeof(entry)) || entry[1] < 16u || entry[1] > 1u << 20 ||
+                entry[2] < 4000u || entry[2] > 48000u)
+                return false;
+            std::vector<uint8_t> vag(entry[1]); // each has a VAG header of its own
+            data.seekg(entry[0]);
+            if (!data.read(reinterpret_cast<char *>(vag.data()), entry[1]))
+                return false;
+            // The sound chip stops after the first block marked as the end; what
+            // follows is never played (in these banks: a loud click).
+            for (size_t block = 48; block + 16u <= vag.size(); block += 16)
+                if ((vag[block + 1] & 1u) != 0u)
+                {
+                    vag.resize(block + 16u);
+                    break;
+                }
+            return ps2_vag::decode(vag.data(), static_cast<uint32_t>(vag.size()), pcm, rate) && !pcm.empty();
+        }
+
+        // The game's own menu sounds, read from the player's copy of the game.
+        // theme.txt: sound_<cue>=<bank below the disc's root>:<sample>[,<right sample>][@<volume>]
+        void loadSounds()
+        {
+            if (g_sounds.tried || !IsAudioDeviceReady())
+                return;
+            g_sounds.tried = true;
+            static const char *const kNames[] = {"move", "select", "back", "open"};
+            for (int i = 0; i < 4; ++i)
+            {
+                const auto it = g_theme.sounds.find(kNames[i]);
+                if (it == g_theme.sounds.end())
+                    continue;
+                char bank[128];
+                unsigned left = 0, right = 0;
+                if (std::sscanf(it->second.c_str(), "%127[^:]:%u,%u", bank, &left, &right) < 2)
+                    continue;
+                const bool stereo = it->second.find(',') != std::string::npos;
+                const std::filesystem::path path = PS2Runtime::getIoPaths().cdRoot / bank;
+                std::vector<int16_t> a, b;
+                uint32_t rate = 0;
+                if (!readSample(path, left, a, rate) || (stereo && !readSample(path, right, b, rate)))
+                {
+                    std::fprintf(stderr, "[menu] no %s sound in %s\n", kNames[i], path.string().c_str());
+                    continue;
+                }
+                if (stereo)
+                {
+                    const size_t frames = std::min(a.size(), b.size());
+                    std::vector<int16_t> both(frames * 2);
+                    for (size_t f = 0; f < frames; ++f)
+                        both[f * 2] = a[f], both[f * 2 + 1] = b[f];
+                    a = std::move(both);
+                }
+                Wave wave{};
+                wave.channels = stereo ? 2u : 1u;
+                wave.frameCount = static_cast<unsigned>(a.size() / wave.channels);
+                wave.sampleRate = rate;
+                wave.sampleSize = 16;
+                wave.data = a.data();
+                g_sounds.loaded[i] = LoadSoundFromWave(wave); // copies the samples
+                if (const size_t at = it->second.find('@'); at != std::string::npos)
+                    SetSoundVolume(g_sounds.loaded[i], std::clamp(std::strtof(it->second.c_str() + at + 1, nullptr), 0.0f, 2.0f));
+                std::fprintf(stderr, "[menu] %s sound: %u frames at %u Hz\n", kNames[i], wave.frameCount, rate);
+            }
+        }
+
+        // What the player did this frame, for whatever was drawn: a widget
+        // chosen, or the cursor moved with the pad or the keyboard.
+        void hearInput()
+        {
+            const ImGuiContext &g = *ImGui::GetCurrentContext();
+            const bool clicked = ImGui::IsMouseReleased(ImGuiMouseButton_Left) && g.ActiveIdPreviousFrame != 0 &&
+                                 g.HoveredId == g.ActiveIdPreviousFrame && !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left);
+            if (clicked || g.NavActivateId != 0)
+                sound(Cue::Select);
+            // Not when the menu itself puts the cursor somewhere.
+            bool direction = false;
+            for (const ImGuiKey key : {ImGuiKey_UpArrow, ImGuiKey_DownArrow, ImGuiKey_LeftArrow, ImGuiKey_RightArrow, ImGuiKey_Tab,
+                                       ImGuiKey_GamepadDpadUp, ImGuiKey_GamepadDpadDown, ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight})
+                direction |= ImGui::IsKeyDown(key);
+            if (g.NavJustMovedToId != 0 && direction)
+                sound(Cue::Move);
+        }
+
+        void playCue()
+        {
+            const int cue = std::exchange(g_cue, -1);
+            // The mouse coming back over an entry as the menu opens is not a move.
+            static double s_openedAt = -1.0;
+            if (cue == static_cast<int>(Cue::Open))
+                s_openedAt = GetTime();
+            else if (cue == static_cast<int>(Cue::Move) && GetTime() - s_openedAt < 0.2)
+                return;
+            if (cue < 0 || !ps2HostSettings().menuSounds)
+                return;
+            static const bool s_trace = std::getenv("PS2X_MENU_SOUND_TRACE") != nullptr;
+            const ::Sound &s = g_sounds.loaded[cue];
+            if (s.frameCount != 0u)
+                PlaySound(s);
+            if (s_trace)
+                std::fprintf(stderr, "[menu] cue %d at %.2f s: %s\n", cue, GetTime(),
+                             s.frameCount != 0u && IsSoundPlaying(s) ? "playing" : "not loaded");
         }
 
         ImTextureID textureId(const Texture2D &t) { return static_cast<ImTextureID>(static_cast<uint64_t>(t.id)); }
@@ -381,6 +509,17 @@ namespace ps2menu
         float helpTop() { return g_h - 92.0f * g_unit; }
     }
 
+    void sound(Cue cue)
+    {
+        g_cue = std::max(g_cue, static_cast<int>(cue));
+    }
+
+    void soundNow(Cue cue)
+    {
+        sound(cue);
+        playCue();
+    }
+
     std::string artFolder()
     {
         const std::filesystem::path dir = ownFolder();
@@ -418,12 +557,21 @@ namespace ps2menu
             g_heading = g_text;
     }
 
-    void shutdown()
+    static void releaseArt()
     {
         for (Texture2D *t : {&g_art.background, &g_art.character, &g_art.logo})
             if (t->id != 0)
                 UnloadTexture(*t);
         g_art = Art{};
+    }
+
+    void shutdown()
+    {
+        releaseArt();
+        for (::Sound &s : g_sounds.loaded)
+            if (s.frameCount != 0u && IsAudioDeviceReady())
+                UnloadSound(s);
+        g_sounds = Sounds{};
     }
 
     float unit() { return g_unit; }
@@ -448,8 +596,9 @@ namespace ps2menu
     void begin(bool keyboardNavigation)
     {
         if (std::exchange(g_reload, false))
-            shutdown(); // here, not when asked: that frame still draws the old ones
+            releaseArt(); // here, not when asked: that frame still draws the old ones
         loadArt();
+        loadSounds();
         g_w = static_cast<float>(GetScreenWidth()), g_h = static_cast<float>(GetScreenHeight());
         g_unit = std::max(0.5f, std::min(g_h / 720.0f, g_w / 1180.0f));
         ImGuiIO &io = ImGui::GetIO();
@@ -485,6 +634,8 @@ namespace ps2menu
 
     void end()
     {
+        hearInput();
+        playCue();
         g_rowsFocused = false;
         if (ImGuiWindow *nav = ImGui::GetCurrentContext()->NavWindow)
             if (ImGuiWindow *rows = childOf("##rows"); rows != nullptr)
@@ -538,6 +689,14 @@ namespace ps2menu
                 ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
                 ImGui::SetNavCursorVisible(g_byKeys);
             }
+            if (ImGui::IsItemHovered() && g_hovered != ImGui::GetItemID())
+            {
+                g_hovered = ImGui::GetItemID();
+                if (g.IO.MouseDelta.x != 0.0f || g.IO.MouseDelta.y != 0.0f)
+                    sound(Cue::Move);
+            }
+            else if (!ImGui::IsItemHovered() && g_hovered == ImGui::GetItemID())
+                g_hovered = 0;
             if ((g.NavId == ImGui::GetItemID() && g.NavCursorVisible && g.NavWindow == ImGui::GetCurrentWindow()) || ImGui::IsItemHovered())
                 lit = i;
         }
@@ -665,6 +824,8 @@ namespace ps2menu
         rowValue(row, *value ? "On" : "Off", true);
         if (!row.chosen && row.step == 0)
             return false;
+        if (row.step != 0)
+            sound(Cue::Move);
         *value = !*value;
         return true;
     }
@@ -676,6 +837,8 @@ namespace ps2menu
         const int click = rowValue(row, *value >= 0 && *value < count ? names[*value] : "-", true);
         const int step = click != 0 ? click : row.step;
         const int before = *value;
+        if (row.step != 0)
+            sound(Cue::Move);
         if (step != 0)
             *value = (*value + step + count) % count;
         else if (row.chosen && count == 2)
@@ -726,6 +889,8 @@ namespace ps2menu
             *value = toValue(std::clamp((io.MousePos.x - left) / (right - left), 0.0f, 1.0f));
         else if (row.step != 0)
             *value = toValue(std::clamp(toPart(*value) + 0.05f * row.step, 0.0f, 1.0f));
+        if (row.step != 0 && *value != before)
+            sound(Cue::Move);
         const float part = toPart(*value), x = left + (right - left) * part, t = 4.0f * g_unit;
         const ImU32 bar = rowText(row);
         draw->AddRectFilled(ImVec2(left, cy - t), ImVec2(right, cy + t), faded((bar & ~IM_COL32_A_MASK) | IM_COL32(0, 0, 0, 70), 1.0f), t);

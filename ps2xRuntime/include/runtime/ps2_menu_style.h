@@ -13,6 +13,12 @@ namespace ps2menu
     void initialize(); // after rlImGuiSetup: the fonts
     void shutdown();   // before the GL context goes
 
+    // The game's own menu sounds. Choosing and moving are heard by themselves;
+    // these are for what only the caller knows. One a frame, the later one wins.
+    enum class Cue { Move, Select, Back, Open };
+    void sound(Cue cue);
+    void soundNow(Cue cue); // outside begin / end
+
     // The player's own pictures (logo, character, background): the folder, made
     // with a note in it, and reading them again.
     std::string artFolder();

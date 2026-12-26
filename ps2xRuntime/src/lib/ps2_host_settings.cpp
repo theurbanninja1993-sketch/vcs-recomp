@@ -419,6 +419,8 @@ void ps2HostSettingsLoad()
             s.weaponWheelSlowMo = std::clamp(static_cast<float>(std::atof(v)), 0.01f, 1.0f);
         else if (key == "radio_wheel_slowmo")
             s.radioWheelSlowMo = std::clamp(static_cast<float>(std::atof(v)), 0.01f, 1.0f);
+        else if (key == "menu_sounds")
+            s.menuSounds = std::atoi(v) != 0;
         else if (key == "typed_cheats")
             s.typedCheats = std::atoi(v) != 0;
         else if (key == "weapon_wheel")
@@ -847,6 +849,7 @@ void ps2HostSettingsSave()
         << "weapon_wheel_slowmo=" << s.weaponWheelSlowMo << "\n"
         << "radio_wheel_tint=" << hexColour(s.radioWheelTint) << "\n"
         << "radio_wheel_accent=" << hexColour(s.radioWheelAccent) << "\n"
+        << "menu_sounds=" << (s.menuSounds ? 1 : 0) << "\n"
         << "typed_cheats=" << (s.typedCheats ? 1 : 0) << "\n"
         << "weapon_wheel=" << (s.weaponWheel ? 1 : 0) << "\n"
         << "weapon_icon_style=" << s.weaponIconStyle << "\n"

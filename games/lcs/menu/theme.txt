@@ -15,3 +15,8 @@ help=161b20d8
 popup=242c35
 ribbon=c9a45c
 ribbon_text=1b1408
+# The game's own menu sounds: <bank>:<sample>[,<right sample>][@<volume>]
+sound_move=AUDIO/SET0/SFX3_PS:3@0.27
+sound_select=AUDIO/SET0/SFX3_PS:7@0.27
+sound_back=AUDIO/SET0/SFX3_PS:0@0.27
+sound_open=AUDIO/SET0/SFX0_PS:205,206@0.27
