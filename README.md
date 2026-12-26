@@ -110,6 +110,18 @@ Your own pictures go in `config/menu/lcs/` or `config/menu/vcs/`, as `.png` or
 - `logo`: top left, in place of the game's name. Transparent background, about
   square, 600 pixels wide or more. None is included.
 
+F2 > Options > Display > *Open the menu art folder* opens the right folder;
+*Look for new menu pictures* reads it again without a restart. Without a logo
+the game's name is written in the menu's own letters, and without a character
+its place stays empty.
+
+The official logos and cover art belong to Rockstar Games, so they are not part
+of this project and we cannot send them to you. Fan sites such as SteamGridDB
+collect game logos and artwork; if you use pictures from there or anywhere
+else, they are your own choice, for your own copy. A cover picture needs its
+background removed first (an image editor does this), or it shows as a
+rectangle.
+
 **Radio station logos.** The game's own logos are copied to
 `config/radio_icons/vcs/` (or `lcs/`) the first time the game starts, as
 `station_0.png`, `station_1.png` ... in the game's station order. Replace any of

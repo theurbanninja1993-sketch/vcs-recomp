@@ -2930,6 +2930,16 @@ bool PS2DebugPanel::drawDisplayPage()
 
     menu::section("This menu");
     changed |= menu::toggle("Show this menu every time the game starts", &settings.showAtLaunch);
+    if (menu::action("Open the menu art folder"))
+        ps2OpenFolder(menu::artFolder());
+    menu::help("Your own pictures for this menu go in that folder: logo.png (transparent, top left), character.png (transparent, on "
+               "the first page) and background.png. All are optional; a note in the folder says more.");
+    if (menu::action("Look for new menu pictures", menu::hasOwnLogo() && menu::hasCharacter() ? "logo, character"
+                                                   : menu::hasOwnLogo()                       ? "logo"
+                                                   : menu::hasCharacter()                     ? "character"
+                                                                                              : "none yet"))
+        menu::reloadArt();
+    menu::help("Reads the folder again, after you put pictures in or took some out. At the right: what is in use now.");
     return changed;
 }
 

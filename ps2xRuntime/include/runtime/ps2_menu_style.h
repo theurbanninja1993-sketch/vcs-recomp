@@ -6,10 +6,19 @@
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
 #include "imgui.h"
 
+#include <string>
+
 namespace ps2menu
 {
     void initialize(); // after rlImGuiSetup: the fonts
     void shutdown();   // before the GL context goes
+
+    // The player's own pictures (logo, character, background): the folder, made
+    // with a note in it, and reading them again.
+    std::string artFolder();
+    void reloadArt();
+    bool hasOwnLogo();
+    bool hasCharacter();
 
     float unit(); // one pixel of a 1280 x 720 design
     ImFont *textFont();

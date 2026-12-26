@@ -44,6 +44,7 @@ namespace ps2menu
             bool tried = false;
             Texture2D background{}, character{}, logo{};
         } g_art;
+        bool g_reload = false;
 
         ImFont *g_text = nullptr, *g_heading = nullptr;
         float g_unit = 1.0f, g_w = 1280.0f, g_h = 720.0f;
@@ -65,6 +66,11 @@ namespace ps2menu
                 return fallback;
             const unsigned long rgba = text.size() == 6 ? (v << 8) | 0xFFu : v;
             return IM_COL32((rgba >> 24) & 0xFF, (rgba >> 16) & 0xFF, (rgba >> 8) & 0xFF, rgba & 0xFF);
+        }
+
+        std::filesystem::path ownFolder() // config/menu/<game>
+        {
+            return ps2ConfigDirectory() / "menu" / (g_theme.name.empty() ? "game" : g_theme.name);
         }
 
         void loadArt()
@@ -103,8 +109,8 @@ namespace ps2menu
                         *it->second = parseColour(value, *it->second);
                 }
             }
-            // The player's own pictures (config/menu/<game>) go before those beside the runner.
-            const fs::path own = ps2ConfigDirectory() / "menu" / (g_theme.name.empty() ? "game" : g_theme.name);
+            // The player's own pictures go before those beside the runner.
+            const fs::path own = ownFolder();
             const auto load = [&](const char *stem)
             {
                 for (const fs::path &dir : {own, shipped})
@@ -375,6 +381,28 @@ namespace ps2menu
         float helpTop() { return g_h - 92.0f * g_unit; }
     }
 
+    std::string artFolder()
+    {
+        const std::filesystem::path dir = ownFolder();
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        if (const std::filesystem::path note = dir / "README.txt"; !std::filesystem::exists(note, ec))
+            std::ofstream(note) << "Your own pictures for the settings menu. All are optional; .png or .jpg:\n\n"
+                                   "logo.png        top left, in place of the game's name.\n"
+                                   "                Transparent background, 600 pixels wide or more.\n"
+                                   "character.png   on the menu's first page, at the right, as tall as the window.\n"
+                                   "                Transparent background, cut off at the bottom edge, 1400 pixels\n"
+                                   "                tall or more looks best.\n"
+                                   "background.png  behind everything. 16:9, 2560 x 1440 looks best.\n\n"
+                                   "Then choose Options > Display > Look for new menu pictures. Take a picture out\n"
+                                   "of this folder to go back to the menu's own.\n";
+        return dir.string();
+    }
+
+    bool hasOwnLogo() { return g_art.logo.id != 0; }
+    bool hasCharacter() { return g_art.character.id != 0; }
+    void reloadArt() { g_reload = true; }
+
     void initialize()
     {
         ImFontConfig config;
@@ -419,6 +447,8 @@ namespace ps2menu
 
     void begin(bool keyboardNavigation)
     {
+        if (std::exchange(g_reload, false))
+            shutdown(); // here, not when asked: that frame still draws the old ones
         loadArt();
         g_w = static_cast<float>(GetScreenWidth()), g_h = static_cast<float>(GetScreenHeight());
         g_unit = std::max(0.5f, std::min(g_h / 720.0f, g_w / 1180.0f));
