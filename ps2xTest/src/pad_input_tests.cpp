@@ -1,3 +1,4 @@
+#include "runtime/ps2_host_settings.h"
 #include "MiniTest.h"
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
@@ -68,6 +69,22 @@ void register_pad_input_tests()
 {
     MiniTest::Case("PadInput", [](TestCase &tc)
                    {
+        tc.Run("Circle / B goes back in the menus and is shown for it, in both layouts", [](TestCase &t)
+        {
+            namespace pc = ps2controls;
+            constexpr int kTriangle = 12, kCircle = 13;
+            for (const pc::GamepadLayout layout : {pc::GamepadLayout::Classic, pc::GamepadLayout::Modern})
+            {
+                int map[pc::kContextCount][pc::kHostButtonCount];
+                pc::presetGamepad(layout, map);
+                t.Equals(map[pc::Menus][pc::PadB], kTriangle, "the games' menus read Triangle as back");
+                t.Equals(map[pc::Menus][pc::PadY], kTriangle, "Triangle still works");
+            }
+            int classic[pc::kContextCount][pc::kHostButtonCount];
+            pc::presetGamepad(pc::GamepadLayout::Classic, classic);
+            t.Equals(classic[pc::OnFoot][pc::PadB], kCircle, "play is unchanged");
+        });
+
         tc.Run("scePadRead uses override state", [](TestCase &t)
                {
             std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0);

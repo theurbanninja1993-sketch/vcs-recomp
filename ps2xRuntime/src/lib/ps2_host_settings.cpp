@@ -94,6 +94,11 @@ namespace ps2controls
         for (int context = 0; context < kContextCount; ++context)
             for (int b = 0; b < kHostButtonCount; ++b)
                 map[context][b] = kClassic[b];
+        // Menus keep this map in every layout: menu navigation must not depend
+        // on the gameplay bindings (and vice versa). One modern convention on
+        // top: Circle / B goes back. The games' menus read Triangle as back, so
+        // it sends Triangle; Triangle itself and Square (the map's target) stay.
+        map[Menus][PadB] = Triangle;
         if (layout != GamepadLayout::Modern)
             return;
         // Modern (GTA V style). On foot: RT fire, LT aim / lock on, bumpers
@@ -110,13 +115,6 @@ namespace ps2controls
         car[PadLT] = Square;
         car[PadRB] = R1;
         car[PadLB] = L1;
-        // Menus keep the classic map in every layout: menu navigation must not
-        // depend on the gameplay bindings (and vice versa). One modern
-        // convention on top: B is the back button. The game's own menus read
-        // Triangle as back, so B sends Triangle; X and Y keep the base game's
-        // Square (target) and Triangle (legend) roles on the map.
-        int *menus = map[Menus];
-        menus[PadB] = Triangle;
     }
 
     const char *actionName(int action)
@@ -800,7 +798,7 @@ void ps2HostSettingsSave()
         std::fprintf(stderr, "[settings] cannot write %s\n", path.c_str());
         return;
     }
-    out << "# PS2Recomp host settings (also editable in game: F2)\n"
+    out << "# PS2Recomp host settings (also editable in game: pause menu > Display and PC > PC Options)\n"
         << "show_at_launch=" << (s.showAtLaunch ? 1 : 0) << "\n"
         << "show_fps=" << (s.showFps ? 1 : 0) << "\n"
         << "performance_items=" << ps2PerfItemsToNames(s.perfItems) << "\n"

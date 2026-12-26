@@ -296,7 +296,7 @@ void ps2RetryScreenDraw()
         choice = clicked == 1 ? 1 : -1;
     else if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE) || pressed(0x4000u))
         choice = g_selected == 1 ? 1 : -1;
-    else if (IsKeyPressed(KEY_BACKSPACE) || pressed(0x2000u))
+    else if (IsKeyPressed(KEY_BACKSPACE) || pressed(0x2000u) || pressed(0x1000u)) // Circle, which sends Triangle in menus
         choice = -1;
     g_lastButtons = buttons;
     if (g_selected != selectedBefore)

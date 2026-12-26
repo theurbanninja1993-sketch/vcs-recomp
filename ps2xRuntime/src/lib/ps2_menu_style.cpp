@@ -60,7 +60,7 @@ namespace ps2menu
             ::Sound loaded[4]{}; // by Cue
         } g_sounds;
         int g_cue = -1;       // the sound this frame asks for; one a frame, the last in Cue's order wins
-        ImGuiID g_hovered = 0; // the list's entry under the mouse
+        ImGuiID g_hovered = 0; // the entry, row or button under the mouse
 
         ImFont *g_text = nullptr, *g_heading = nullptr;
         float g_unit = 1.0f, g_w = 1280.0f, g_h = 720.0f;
@@ -241,6 +241,18 @@ namespace ps2menu
                 direction |= ImGui::IsKeyDown(key);
             if (g.NavJustMovedToId != 0 && direction)
                 sound(Cue::Move);
+            // The mouse coming onto something, by its own movement: rows, tabs,
+            // buttons and the items of open lists alike.
+            if (g.HoveredId != g_hovered && g.ActiveId == 0)
+            {
+                g_hovered = g.HoveredId;
+                static double s_last = -1.0; // a quick sweep over many rows is no rattle
+                if (g_hovered != 0 && (g.IO.MouseDelta.x != 0.0f || g.IO.MouseDelta.y != 0.0f) && GetTime() - s_last > 0.07)
+                {
+                    s_last = GetTime();
+                    sound(Cue::Move);
+                }
+            }
         }
 
         void playCue()
@@ -691,14 +703,6 @@ namespace ps2menu
                 ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
                 ImGui::SetNavCursorVisible(g_byKeys);
             }
-            if (ImGui::IsItemHovered() && g_hovered != ImGui::GetItemID())
-            {
-                g_hovered = ImGui::GetItemID();
-                if (g.IO.MouseDelta.x != 0.0f || g.IO.MouseDelta.y != 0.0f)
-                    sound(Cue::Move);
-            }
-            else if (!ImGui::IsItemHovered() && g_hovered == ImGui::GetItemID())
-                g_hovered = 0;
             if ((g.NavId == ImGui::GetItemID() && g.NavCursorVisible && g.NavWindow == ImGui::GetCurrentWindow()) || ImGui::IsItemHovered())
                 lit = i;
         }
@@ -888,7 +892,12 @@ namespace ps2menu
         const ImGuiIO &io = ImGui::GetIO();
         if (ImGui::IsItemActive() && ImGui::GetCurrentContext()->ActiveIdSource == ImGuiInputSource_Mouse &&
             io.MouseClickedPos[0].x >= left - 12.0f * g_unit)
+        {
             *value = toValue(std::clamp((io.MousePos.x - left) / (right - left), 0.0f, 1.0f));
+            // Dragging sounds like the steps of the keys.
+            if (std::lround(toPart(*value) * 20.0f) != std::lround(toPart(before) * 20.0f))
+                sound(Cue::Move);
+        }
         else if (row.step != 0)
             *value = toValue(std::clamp(toPart(*value) + 0.05f * row.step, 0.0f, 1.0f));
         if (row.step != 0 && *value != before)

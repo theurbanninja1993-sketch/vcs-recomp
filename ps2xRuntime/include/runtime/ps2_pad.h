@@ -11,6 +11,7 @@
 // sensors) or one of several pads (Steam Input adds a virtual one).
 // The settings' chosen controller (by name) wins when it is connected.
 int ps2ActiveGamepad();
+const char *ps2GamepadName(int pad); // the device's own name; "" for none
 void ps2SetPreferredGamepad(const std::string &name);
 
 // True when the raylib slot holds a device GLFW recognises as a gamepad: a

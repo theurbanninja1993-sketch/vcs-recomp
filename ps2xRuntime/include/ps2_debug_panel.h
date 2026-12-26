@@ -36,7 +36,6 @@ private:
     bool m_menuBusy = false;  // ...with a list or a question open
     int m_menuPage = -1;      // -1: the title page
     int m_menuTab = 0;        // L1/R1 switch tabs
-    bool m_padComboLatched = false; // Select+Start toggled the menu; wait for release
     bool m_initialized = false;
     bool m_visible = false; // F1
     bool m_showRegisters = true;

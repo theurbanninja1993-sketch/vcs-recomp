@@ -2370,26 +2370,10 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         toggleVisible();
     }
     static bool s_openAtStart = std::getenv("PS2X_OPEN_SETTINGS") != nullptr; // UI checks
-    // Controller: Select+Start together (not the PS / Guide button, which
-    // belongs to Steam's overlay when the game is added to Steam).
-    bool padToggle = false;
-    if (const int pad = ps2ActiveGamepad(); pad >= 0)
-    {
-        const bool combo = IsGamepadButtonDown(pad, GAMEPAD_BUTTON_MIDDLE_LEFT) && IsGamepadButtonDown(pad, GAMEPAD_BUTTON_MIDDLE_RIGHT);
-        if (combo && !m_padComboLatched)
-            padToggle = true;
-        m_padComboLatched = combo;
-    }
-    if (((IsKeyPressed(KEY_F2) || padToggle) && !g_ps2LaunchMenuPending.load(std::memory_order_relaxed) && m_captureAction < 0) ||
-        std::exchange(s_openAtStart, false))
-    {
-        const bool wasOpen = g_ps2SettingsMenuOpen.load(std::memory_order_relaxed);
-        if (wasOpen)
-            ps2menu::soundNow(ps2menu::Cue::Back);
-        g_ps2SettingsMenuOpen.store(!wasOpen, std::memory_order_relaxed);
-    }
+    if (std::exchange(s_openAtStart, false))
+        g_ps2SettingsMenuOpen.store(true, std::memory_order_relaxed);
 
-    // "F2: Settings" hint for the first seconds of a run.
+    // Where the settings are, for the first seconds of a run.
     const bool showHint = GetTime() < 10.0;
     const bool settingsOpen = g_ps2SettingsMenuOpen.load(std::memory_order_relaxed);
     // Typed cheat words, while the game has the keyboard (before ImGui takes
@@ -2543,8 +2527,7 @@ void PS2DebugPanel::drawSettingsHint()
                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav))
     {
         ImGui::PushFont(ps2menu::textFont(), std::round(14.0f * scale));
-        ImGui::TextUnformatted(ps2ActiveGamepad() >= 0 ? "F2 / Select + Start: Settings (also in the pause menu: Display and PC > PC Options)"
-                                                          : "F2: Settings (also in the pause menu: Display and PC > PC Options)");
+        ImGui::TextUnformatted("Settings: pause menu > Display and PC > PC Options");
         ImGui::PopFont();
     }
     ImGui::End();
@@ -3099,7 +3082,7 @@ bool PS2DebugPanel::drawGamepadPage()
         {
             if (!IsGamepadAvailable(i))
                 continue;
-            const std::string name = GetGamepadName(i);
+            const std::string name = ps2GamepadName(i);
             // A keyboard or mouse posing as a joystick (no mapping): selectable
             // to pin, but it cannot respond, so say so.
             const bool real = ps2IsRealGamepad(i);
@@ -3119,7 +3102,7 @@ bool PS2DebugPanel::drawGamepadPage()
     }
     {
         const std::string about = "Automatic takes the controller used last. " +
-                                  (activePad >= 0 ? "In use now: " + std::string(GetGamepadName(activePad)) + "."
+                                  (activePad >= 0 ? "In use now: " + std::string(ps2GamepadName(activePad)) + "."
                                                   : std::string("None is connected now."));
         menu::help(about.c_str());
     }
@@ -3498,7 +3481,7 @@ bool PS2DebugPanel::drawReportPage()
         for (int pad = 0; pad < 4; ++pad)
             if (IsGamepadAvailable(pad))
             {
-                display += std::string("\n  ") + std::to_string(pad) + ": " + GetGamepadName(pad);
+                display += std::string("\n  ") + std::to_string(pad) + ": " + ps2GamepadName(pad);
                 anyPad = true;
             }
         display += anyPad ? "\n" : " none (keyboard and mouse)\n";
@@ -3586,7 +3569,7 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
     const char *leaveTitle = fromLauncher ? "Return to game select?" : "Quit to desktop?";
     bool leave = false;
     const int chosen = menu::list(entries, IM_ARRAYSIZE(entries), m_menuPage < 0 ? -1 : m_menuPage + 1);
-    if (chosen == 0 || (launch && ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false) && !ImGui::IsKeyDown(ImGuiKey_GamepadBack)))
+    if (chosen == 0 || (launch && ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false)))
     {
         if (launch)
         {
@@ -3650,12 +3633,11 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
         const char *back = backButtonName(activeInputDevice());
         std::string idle;
         if (launch && m_menuPage < 0)
-            idle = ps2ActiveGamepad() >= 0 ? "Later: F2 or Select + Start" : "Later: F2 opens this menu";
+            idle = "Later: pause menu > Display and PC > PC Options";
         else if (m_menuPage >= 0)
             idle = ps2ActiveGamepad() >= 0 && back != nullptr
-                       ? std::string("Left / right: change.   L1 / R1: other tabs.   ") + back + ": back.   " +
-                             (launch ? "" : "F2 or Select + Start: back to the game.")
-                       : std::string("Point at a setting to read what it does.   Q / E: other tabs.   Esc: back.") + (launch ? "" : "   F2: back to the game.");
+                       ? std::string("Left / right: change.   L1 / R1: other tabs.   ") + back + ": back."
+                       : std::string("Point at a setting to read what it does.   Q / E: other tabs.   Esc: back.");
         menu::helpStrip(idle.c_str());
     }
 
@@ -3700,8 +3682,7 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
             else if (!launch)
                 open = false;
         }
-        // Start with Select held is the combination that opens it.
-        if (!launch && ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false) && !ImGui::IsKeyDown(ImGuiKey_GamepadBack))
+        if (!launch && ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false))
         {
             menu::sound(menu::Cue::Back);
             open = false;

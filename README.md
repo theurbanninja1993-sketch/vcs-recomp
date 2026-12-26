@@ -21,7 +21,7 @@ wheel (`games/lcs/custom_logo.png`, `games/vcs/custom_logo.png`) and the
 weapon wheel's Modern icons (`games/vcs/weapon_icons/`, `games/lcs/weapon_icons/`) and the wheels' Modern
 name fonts (`games/*/name_font.png`, redrawn after the games' own fonts) were
 generated with Google Gemini, then cut out and resized. The weapon wheel can show the game's
-own icons instead (F2 > Gameplay Enhancements > Weapons > Icon style), and any
+own icons instead (PC Options > Gameplay Enhancements > Weapons > Icon style), and any
 of this art can be replaced with your own: see *Customising the art* below.
 The settings menu's backgrounds and heading letters (`games/*/menu/`,
 `tools/menu_art/`) were drawn by scripts that Claude wrote.
@@ -110,14 +110,14 @@ Your own pictures go in `config/menu/lcs/` or `config/menu/vcs/`, as `.png` or
 - `logo`: top left, in place of the game's name. Transparent background, about
   square, 600 pixels wide or more. None is included.
 
-F2 or Select + Start opens it, and so does *PC Options* on the *Display and PC* page of
-the game's own pause menu (it takes the place of Screen Position, which moved the
-picture on a television).
+It opens from the game's own pause menu: *PC Options* on the *Display and PC* page (in
+the place of Screen Position, which moved the picture on a television). It also comes
+up before the game at the first start, or at every start if you choose so.
 
 The menu plays the game's own menu sounds, read from your copy of the game (none
 are included); *Menu sounds* on the same page turns them off.
 
-F2 > Options > Display > *Open the menu art folder* opens the right folder;
+PC Options > Options > Display > *Open the menu art folder* opens the right folder;
 *Look for new menu pictures* reads it again without a restart. Without a logo
 the game's name is written in the menu's own letters, and without a character
 its place stays empty.
@@ -139,7 +139,7 @@ them; the game only fills in files that are missing.
 - LCS: 0 Head Radio, 1 Double Clef FM, 2 K-Jah, 3 Rise FM, 4 Lips 106, 5 Radio
   Del Mundo, 6 MSX 98, 7 Flashback FM, 8 The Liberty Jam, 9 LCFR.
 
-**Weapon icons.** F2 > Gameplay Enhancements > Weapons > *Open my icons
+**Weapon icons.** PC Options > Gameplay Enhancements > Weapons > *Open my icons
 folder* opens the folder. Name each file after the weapon, with `_` for spaces:
 `Fist`, `Brass_Knuckles`, `Screwdriver`, `Golf_Club`, `Nightstick`, `Knife`,
 `Baseball_Bat`, `Hammer`, `Meat_Cleaver`, `Machete`, `Katana`, `Chainsaw`,
@@ -160,7 +160,7 @@ fill most of the square, and leave the background transparent (a real alpha
 channel, not a checkerboard painted in).
 
 **Name font.** The station and weapon names use the port's font (*Name font:
-Modern*) or the game's own (*Original*), in F2 > Gameplay Enhancements. To use
+Modern*) or the game's own (*Original*), in PC Options > Gameplay Enhancements. To use
 your own, put `name_font.png` and `name_font.txt` in `config/`; copy the files
 beside the runner as a starting point. The `.txt` starts with
 `line <height> space <width> size <scale>`, then one line per character:

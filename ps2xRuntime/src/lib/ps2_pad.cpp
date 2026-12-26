@@ -125,58 +125,6 @@ namespace
 
 namespace
 {
-    // Select+Start together opens the settings menu, so neither reaches the
-    // game as part of the combo: a lone Select / Start is passed on once it
-    // has been held 50 ms (a shorter tap is replayed for 100 ms on release).
-    void filterMenuCombo(bool &select, bool &start)
-    {
-        struct Held
-        {
-            double since = -1.0;    // pressed at (not yet passed on)
-            bool passed = false;    // passed on to the game
-            double pulseUntil = -1.0;
-        };
-        static Held s_held[2];
-        static bool s_combo = false;
-        const double now = GetTime();
-        bool *buttons[2] = {&select, &start};
-        if (select && start)
-            s_combo = true;
-        if (s_combo)
-        {
-            if (!select && !start)
-                s_combo = false;
-            for (Held &held : s_held)
-                held = {};
-            select = start = false;
-            return;
-        }
-        constexpr double kGrace = 0.05, kPulse = 0.1;
-        for (int i = 0; i < 2; ++i)
-        {
-            Held &held = s_held[i];
-            bool &down = *buttons[i];
-            if (down)
-            {
-                if (held.since < 0.0)
-                    held.since = now;
-                held.passed = held.passed || now - held.since >= kGrace;
-                down = held.passed;
-            }
-            else
-            {
-                if (held.since >= 0.0 && !held.passed)
-                    held.pulseUntil = now + kPulse; // a quick tap
-                held.since = -1.0;
-                held.passed = false;
-                down = now < held.pulseUntil;
-            }
-        }
-    }
-}
-
-namespace
-{
     std::mutex g_preferredPadMutex;
     std::string g_preferredPad;
 }
@@ -262,12 +210,20 @@ void ps2ApplyGamepadMappings()
     }
 }
 
+// The device's own name. raylib's copy (GetGamepadName) has no end when the name
+// is 64 letters or longer and then runs on into the next slot's.
+const char *ps2GamepadName(int pad)
+{
+    const char *name = pad >= 0 && pad < 4 ? glfwGetJoystickName(pad) : nullptr;
+    return name != nullptr ? name : "";
+}
+
 // What the four joystick slots hold, refreshed at most a few times a second.
 struct PadSnapshot
 {
     bool present[4]{};
     bool mapped[4]{}; // GLFW recognises it as a gamepad
-    std::string name[4];        // the raw device name (raylib's GetGamepadName)
+    std::string name[4];        // the raw device name (ps2GamepadName)
     std::string gamepadName[4]; // GLFW's database name, when mapped (semantic:
                                 // a DualShock 4's raw name is just "Wireless
                                 // Controller", its database name is "PS4 Controller")
@@ -295,7 +251,7 @@ static PadSnapshot padSnapshot()
             const bool present = IsGamepadAvailable(i);
             s_snapshot.present[i] = present;
             s_snapshot.mapped[i] = present && glfwJoystickIsGamepad(i) != 0;
-            const char *name = present ? GetGamepadName(i) : nullptr;
+            const char *name = present ? ps2GamepadName(i) : nullptr;
             s_snapshot.name[i] = name != nullptr ? name : "";
             const char *gamepadName = present ? glfwGetGamepadName(i) : nullptr;
             s_snapshot.gamepadName[i] = gamepadName != nullptr ? gamepadName : "";
@@ -389,7 +345,14 @@ static bool ps2BuildEvdevMapping(const char *guid, const std::string &name, std:
         }
 
         const bool triggerAxes = has(absBits, ABS_GAS) || has(absBits, ABS_BRAKE);
-        const bool rightStickZr = has(absBits, ABS_Z) || has(absBits, ABS_RZ);
+        // With both pairs and no pedals (the PlayStation pads), Z/RZ are the
+        // triggers and RX/RY the right stick.
+        const bool triggersZr = !triggerAxes && has(absBits, ABS_Z) && has(absBits, ABS_RZ) &&
+                                has(absBits, ABS_RX) && has(absBits, ABS_RY);
+        const bool rightStickZr = !triggersZr && (has(absBits, ABS_Z) || has(absBits, ABS_RZ));
+        // BTN_NORTH is the top button on Sony's and Nintendo's pads, but the
+        // left one (X) in the Xbox drivers, which shares its number.
+        const bool northOnTop = vendor == 0x054c || vendor == 0x057e;
 
         std::string map = std::string(guid) + "," + name + ",";
         int index = 0;
@@ -402,13 +365,13 @@ static bool ps2BuildEvdevMapping(const char *guid, const std::string &name, std:
             {
                 case BTN_SOUTH: element = "a"; break;
                 case BTN_EAST: element = "b"; break;
-                case BTN_NORTH: element = "x"; break;
-                case BTN_WEST: element = "y"; break;
+                case BTN_NORTH: element = northOnTop ? "y" : "x"; break;
+                case BTN_WEST: element = northOnTop ? "x" : "y"; break;
                 case BTN_TL: element = "leftshoulder"; break;
                 case BTN_TR: element = "rightshoulder"; break;
                 // The triggers as buttons, only when there are no trigger axes.
-                case BTN_TL2: element = triggerAxes ? nullptr : "lefttrigger"; break;
-                case BTN_TR2: element = triggerAxes ? nullptr : "righttrigger"; break;
+                case BTN_TL2: element = triggerAxes || triggersZr ? nullptr : "lefttrigger"; break;
+                case BTN_TR2: element = triggerAxes || triggersZr ? nullptr : "righttrigger"; break;
                 case BTN_SELECT: element = "back"; break;
                 case BTN_START: element = "start"; break;
                 case BTN_MODE: element = "guide"; break;
@@ -445,8 +408,8 @@ static bool ps2BuildEvdevMapping(const char *guid, const std::string &name, std:
             {
                 case ABS_X: element = "leftx"; break;
                 case ABS_Y: element = "lefty"; break;
-                case ABS_Z: element = "rightx"; break;
-                case ABS_RZ: element = "righty"; break;
+                case ABS_Z: element = triggersZr ? "lefttrigger" : "rightx"; break;
+                case ABS_RZ: element = triggersZr ? "righttrigger" : "righty"; break;
                 case ABS_RX: element = rightStickZr ? nullptr : "rightx"; break;
                 case ABS_RY: element = rightStickZr ? nullptr : "righty"; break;
                 case ABS_GAS: element = "righttrigger"; break;
@@ -505,7 +468,15 @@ static void ps2MapUnrecognisedPads()
             bool family = false;
             for (const char *needle : kFamilies)
                 family = family || lower.find(needle) != std::string::npos;
-            if (!family)
+            // A PlayStation pad's motion sensors and touchpad are devices of
+            // their own with the pad's GUID. They are no gamepads, and a
+            // mapping made for one replaces the pad's own, which is right.
+            if (!family || lower.find("motion sensors") != std::string::npos || lower.find("touchpad") != std::string::npos)
+                continue;
+            bool sameAsMapped = false;
+            for (int j = 0; j < 4; ++j)
+                sameAsMapped = sameAsMapped || (snapshot.mapped[j] && snapshot.guid[j] == snapshot.guid[i]);
+            if (sameAsMapped)
                 continue;
             const char *guid = glfwGetJoystickGUID(i);
             if (guid == nullptr || s_attempted.count(guid) != 0u)
@@ -1138,7 +1109,6 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                 ps2CheatsHostButtons(classic);
             }
         }
-        filterMenuCombo(hostDown[ps2controls::PadBack], hostDown[ps2controls::PadStart]);
         if (s_padHeldByMenu && !anyDown)
             s_padHeldByMenu = false;
         if (!s_padHeldByMenu)
@@ -1533,7 +1503,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             {
                 if (!IsGamepadAvailable(i))
                     continue;
-                const char *nm = GetGamepadName(i);
+                const char *nm = ps2GamepadName(i);
                 unsigned mask = 0;
                 for (int b = GAMEPAD_BUTTON_LEFT_FACE_UP; b <= GAMEPAD_BUTTON_RIGHT_THUMB; ++b)
                     if (IsGamepadButtonDown(i, static_cast<GamepadButton>(b)))
@@ -1547,7 +1517,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                          "(mapped=" + (glfwJoystickIsGamepad(i) ? "1" : "0") + ",btn=" + std::to_string(mask) +
                          ",ax=" + axes + ")";
             }
-            const char *name = pad >= 0 ? GetGamepadName(pad) : nullptr;
+            const char *name = pad >= 0 ? ps2GamepadName(pad) : nullptr;
             std::string pressureText;
             for (int bit = 0; bit < 16; ++bit)
                 if (pressure[bit] != 0)
