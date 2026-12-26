@@ -27,6 +27,8 @@ namespace
     // did, and what stood still starts slowly.
     constexpr double kMaxChange = 0.25;         // of the step, per VBlank
     constexpr double kMinCosine = 0.85;         // of the turn of what stood still
+    constexpr double kMinSpin = 0.1;            // per VBlank, in radians: from here on it matters what it turns about
+    constexpr double kMaxCentre = 2.0;          // of that from the object's place
     constexpr double kMaxTurn = 0.6;            // of the camera per VBlank, in radians: beyond it, a cut
     constexpr double kMaxCameraStep = 3.0;      // per VBlank
     constexpr double kMinShift = 20.0;          // of the point the places are counted from
@@ -163,7 +165,7 @@ namespace
     uint64_t hashMatrix(const float *m) { return XXH3_64bits(m, 64u); }
 }
 
-void Vif1InBetween::between(const float *a, const float *b, double f, float *out)
+void Vif1InBetween::between(const float *a, const float *b, double f, float *out, const double *centre)
 {
     double ra[9], rb[9], la[3], lb[3];
     if (rotationOf(a, ra, la) && rotationOf(b, rb, lb) && determinant3(ra) * determinant3(rb) > 0.0)
@@ -191,7 +193,14 @@ void Vif1InBetween::between(const float *a, const float *b, double f, float *out
         for (int i = 0; i < 12; ++i)
             out[i] = static_cast<float>(b[i] + (static_cast<double>(a[i]) - b[i]) * (1.0 - f));
     for (int i = 12; i < 15; ++i)
-        out[i] = static_cast<float>(b[i] + (static_cast<double>(a[i]) - b[i]) * (1.0 - f));
+    {
+        double place = b[i] + (static_cast<double>(a[i]) - b[i]) * (1.0 - f);
+        if (centre != nullptr)
+            for (int j = 0; j < 3; ++j) // that of the centre, and from there back
+                place += centre[j] * (b[j * 4 + i - 12] + (static_cast<double>(a[j * 4 + i - 12]) - b[j * 4 + i - 12]) * (1.0 - f) -
+                                      out[j * 4 + i - 12]);
+        out[i] = static_cast<float>(place);
+    }
     out[15] = b[15];
 }
 
@@ -582,6 +591,65 @@ void Vif1InBetween::screen(const uint8_t *data)
     }
 }
 
+// The centre c goes straight on: what its place gained in speed since the last
+// picture, and what it gained by the turn, cancel out.
+//   step - last.step + c * (turn - last.turn) = 0
+// `before` is what was known; the same if this turn says nothing.
+const double *Vif1InBetween::learnCentre(uint64_t mesh, const float *matrix, const double *turn, const double *step,
+                                         const Object &last, const double *before)
+{
+    double size = 0.0, change = 0.0;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+        {
+            size += static_cast<double>(matrix[i * 4 + j]) * matrix[i * 4 + j];
+            change += turn[i * 3 + j] * turn[i * 3 + j];
+        }
+    // Of a turn by t about one axis: 4/3 (1 - cos t) of the size.
+    if (!(size > 0.0) || change / size * 0.75 < 1.0 - std::cos(kMinSpin))
+        return before;
+    if (m_centres.size() > 4096u) // other models by now
+        m_centres.clear();
+    Centre &centre = m_centres[mesh];
+    double d[9], e[3];
+    for (int i = 0; i < 9; ++i)
+        d[i] = turn[i] - last.turn[i];
+    for (int i = 0; i < 3; ++i)
+        e[i] = step[i] - last.step[i];
+    for (double &v : centre.a)
+        v *= 0.95;
+    for (double &v : centre.b)
+        v *= 0.95;
+    static constexpr int kRow[6] = {0, 0, 0, 1, 1, 2}, kColumn[6] = {0, 1, 2, 1, 2, 2};
+    for (int n = 0; n < 6; ++n)
+        for (int j = 0; j < 3; ++j)
+            centre.a[n] += d[kRow[n] * 3 + j] * d[kColumn[n] * 3 + j];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            centre.b[i] -= d[i * 3 + j] * e[j];
+    // Along the axis nothing can be told: a little towards the origin settles it.
+    const double least = 0.002 * (centre.a[0] + centre.a[3] + centre.a[5]) + 1e-12;
+    const double xx = centre.a[0] + least, xy = centre.a[1], xz = centre.a[2], yy = centre.a[3] + least, yz = centre.a[4],
+                 zz = centre.a[5] + least;
+    const double *b = centre.b;
+    const double cx = yy * zz - yz * yz, cy = xz * yz - xy * zz, cz = xy * yz - xz * yy;
+    const double determinant = xx * cx + xy * cy + xz * cz;
+    centre.known = determinant > 0.0;
+    if (!centre.known)
+        return nullptr;
+    centre.at[0] = (cx * b[0] + cy * b[1] + cz * b[2]) / determinant;
+    centre.at[1] = (cy * b[0] + (xx * zz - xz * xz) * b[1] + (xy * xz - xx * yz) * b[2]) / determinant;
+    centre.at[2] = (cz * b[0] + (xy * xz - xx * yz) * b[1] + (xx * yy - xy * xy) * b[2]) / determinant;
+    double apart = 0.0;
+    for (int j = 0; j < 3; ++j)
+    {
+        const double v = centre.at[0] * matrix[j] + centre.at[1] * matrix[4 + j] + centre.at[2] * matrix[8 + j];
+        apart += v * v;
+    }
+    centre.known = apart <= kMaxCentre * kMaxCentre;
+    return centre.known ? centre.at : nullptr;
+}
+
 void Vif1InBetween::object(const float *matrix, uint64_t mesh, uint32_t address, uint32_t bones, std::vector<Patch> &patches,
                            std::array<std::vector<float>, kMaxPictures> &values)
 {
@@ -602,6 +670,13 @@ void Vif1InBetween::object(const float *matrix, uint64_t mesh, uint32_t address,
 
     Object *last = nullptr;
     std::array<double, 3> shift{};
+    const double *centre = nullptr; // what it turns about, if not its place
+    if (bones == 0u && mesh != 0u)
+        if (const auto it = m_centres.find(now.mesh); it != m_centres.end() && it->second.known)
+            centre = it->second.at;
+    // How far the centre moved more than the place did, by a change of the matrix.
+    const auto byTurn = [&](const auto &turn, int c)
+    { return centre != nullptr ? centre[0] * turn[c] + centre[1] * turn[3 + c] + centre[2] * turn[6 + c] : 0.0; };
     // Most of the world stands still. (A person's bones are in the world, and the
     // object they belong to stands at its origin.)
     const bool still = bones == 0u && m_last.places.find(place) != m_last.places.end();
@@ -617,12 +692,15 @@ void Vif1InBetween::object(const float *matrix, uint64_t mesh, uint32_t address,
                     if (candidate.taken || candidate.bones != bones)
                         continue;
                     // Where it would be now if it went on as it did.
-                    double step = 0.0, off = 0.0;
+                    double step = 0.0, off = 0.0, turn[9];
+                    if (centre != nullptr)
+                        for (int c = 0; c < 9; ++c)
+                            turn[c] = static_cast<double>(now.m[c / 3 * 4 + c % 3]) - candidate.m[c / 3 * 4 + c % 3];
                     for (int c = 0; c < 3; ++c)
                     {
-                        const double d = static_cast<double>(now.m[12 + c]) - candidate.m[12 + c] - from[c];
+                        const double d = static_cast<double>(now.m[12 + c]) - candidate.m[12 + c] - from[c] + byTurn(turn, c);
                         step += d * d;
-                        const double change = d - candidate.step[c] * m_vblanks;
+                        const double change = d - (candidate.step[c] + byTurn(candidate.turn, c)) * m_vblanks;
                         off += change * change;
                     }
                     if (std::sqrt(step) > kMaxStep * m_vblanks || off >= best)
@@ -639,12 +717,18 @@ void Vif1InBetween::object(const float *matrix, uint64_t mesh, uint32_t address,
     bool same = false;
     if (last != nullptr)
     {
-        double change = 0.0, cosine = 0.0, size = 0.0;
+        double change = 0.0, cosine = 0.0, size = 0.0, turn[9], step[3];
+        for (int c = 0; c < 9; ++c)
+        {
+            turn[c] = (static_cast<double>(now.m[c / 3 * 4 + c % 3]) - last->m[c / 3 * 4 + c % 3]) / m_vblanks;
+            now.turn[c] = static_cast<float>(turn[c]);
+        }
         for (int c = 0; c < 3; ++c)
         {
-            const double step = (static_cast<double>(now.m[12 + c]) - last->m[12 + c] - shift[c]) / m_vblanks;
-            change += (step - last->step[c]) * (step - last->step[c]);
-            now.step[c] = static_cast<float>(step);
+            step[c] = (static_cast<double>(now.m[12 + c]) - last->m[12 + c] - shift[c]) / m_vblanks;
+            const double gained = step[c] - last->step[c] + byTurn(turn, c) - byTurn(last->turn, c);
+            change += gained * gained;
+            now.step[c] = static_cast<float>(step[c]);
             for (int j = 0; j < 3; ++j)
             {
                 cosine += static_cast<double>(now.m[c * 4 + j]) * last->m[c * 4 + j];
@@ -654,6 +738,8 @@ void Vif1InBetween::object(const float *matrix, uint64_t mesh, uint32_t address,
         // Trace of the turn: 1 + 2 cos.
         same = std::sqrt(change) <= kMaxChange &&
                (last->motion == Motion::Moving || size <= 0.0 || cosine / size * 3.0 >= 1.0 + 2.0 * kMinCosine);
+        if (bones == 0u && last->motion == Motion::Moving)
+            centre = learnCentre(now.mesh, now.m, turn, step, *last, centre);
         // Not yet: if it goes on like that in the next picture, it was moving.
         // (Its first picture says nothing about how it moves.)
         now.motion = Motion::Moving;
@@ -696,7 +782,7 @@ void Vif1InBetween::object(const float *matrix, uint64_t mesh, uint32_t address,
                 std::memcpy(start, from + i * 16u, 64u);
                 for (int c = 0; c < 3; ++c)
                     start[12 + c] = static_cast<float>(start[12 + c] + shift[c]);
-                between(start, matrix + i * 16u, m_fractions[k], &values[k][first + i * 16u]);
+                between(start, matrix + i * 16u, m_fractions[k], &values[k][first + i * 16u], centre);
             }
     }
 }

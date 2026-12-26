@@ -369,6 +369,8 @@ void ps2HostSettingsLoad()
             s.vsync = std::atoi(v) != 0;
         else if (key == "smooth_motion")
             s.smoothMotion = std::atoi(v) != 0;
+        else if (key == "smooth_motion_rate")
+            s.smoothMotionRate = std::clamp(std::atoi(v), 0, 1000);
         else if (key == "frame_rate")
         {
             const int hz = std::atoi(v);
@@ -487,6 +489,8 @@ void ps2HostSettingsLoad()
             s.showAtLaunch = std::atoi(v) != 0;
         else if (key == "show_fps")
             s.showFps = std::atoi(v) != 0;
+        else if (key == "performance_items")
+            s.perfItems = ps2PerfItemsFromNames(value);
         else if (key == "fps60")
             s.fps60 = std::atoi(v) != 0;
         else if (key == "present_pacing")
@@ -797,6 +801,7 @@ void ps2HostSettingsSave()
     out << "# PS2Recomp host settings (also editable in game: F2)\n"
         << "show_at_launch=" << (s.showAtLaunch ? 1 : 0) << "\n"
         << "show_fps=" << (s.showFps ? 1 : 0) << "\n"
+        << "performance_items=" << ps2PerfItemsToNames(s.perfItems) << "\n"
         << "fps60=" << (s.fps60 ? 1 : 0) << "\n"
         << "present_pacing=" << (s.presentPacing ? 1 : 0) << "\n"
         << "display_sync=" << (s.displaySync ? 1 : 0) << "\n"
@@ -820,6 +825,7 @@ void ps2HostSettingsSave()
         << "vsync=" << (s.vsync ? 1 : 0) << "\n"
         << "frame_rate=" << static_cast<int>(s.frameRate) << "\n"
         << "smooth_motion=" << (s.smoothMotion ? 1 : 0) << "\n"
+        << "smooth_motion_rate=" << s.smoothMotionRate << "\n"
         << "motion_blur=" << static_cast<int>(s.motionBlur) << "\n"
         << "motion_blur_strength=" << s.motionBlurStrength << "\n"
         << "colour_grading=" << (s.colourGrading ? 1 : 0) << "\n"

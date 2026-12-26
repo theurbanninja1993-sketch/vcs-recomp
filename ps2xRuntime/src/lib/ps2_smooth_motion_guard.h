@@ -4,6 +4,29 @@
 #include <cmath>
 #include <cstdint>
 
+// How to show `wanted` pictures a second (0: as many as the display refreshes).
+struct SmoothMotionPlan
+{
+    int rate = 0;          // pictures a second
+    int refreshesEach = 1; // each stays up for as many
+    bool cap = false;      // the window itself runs at `rate`
+
+    static SmoothMotionPlan make(int refresh, int wanted, bool vsync)
+    {
+        SmoothMotionPlan plan;
+        const int display = std::max(60, refresh);
+        plan.rate = wanted > 60 && (wanted < display || refresh <= 0) ? wanted : display;
+        if (plan.rate == display)
+            return plan;
+        const double each = static_cast<double>(display) / plan.rate;
+        if (vsync && refresh > 0 && std::fabs(each - std::round(each)) < 0.03)
+            plan.refreshesEach = static_cast<int>(std::lround(each));
+        else // even only on a display that refreshes with the window
+            plan.cap = true;
+        return plan;
+    }
+};
+
 // Smooth motion on a PC that cannot keep up: the game's own pictures come
 // first. When they fall behind for some seconds, fewer are drawn in between;
 // when that does not help (a scene the game itself draws slowly), all are drawn

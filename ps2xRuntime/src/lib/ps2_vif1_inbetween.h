@@ -86,8 +86,10 @@ public:
     };
     const Stats &stats() const { return m_stats; }
 
-    // For tests: a rigid motion part of the way from a to b (4x4, row vectors).
-    static void between(const float *a, const float *b, double f, float *out);
+    // A rigid motion part of the way from a to b (4x4, row vectors). `centre`: the
+    // point of the object that goes straight on while it turns, in its own space
+    // (null: its origin).
+    static void between(const float *a, const float *b, double f, float *out, const double *centre = nullptr);
 
 private:
     struct Camera
@@ -106,11 +108,21 @@ private:
         uint64_t mesh = 0;
         float m[16];
         float step[3] = {}; // how far it moved to get here, per VBlank
+        float turn[9] = {}; // and how its matrix changed
         Motion motion = Motion::New;
         uint32_t bones = 0; // of m_bones, from firstBone; 0: a plain object
         uint32_t firstBone = 0;
         bool taken = false;
         int32_t next = -1; // with the same mesh
+    };
+    // What an object turns about, from how it moved in three pictures in a row:
+    // the vertices of a bike's wheel are not counted from its hub, so its place
+    // goes round the hub. The sums of a least squares fit, over time.
+    struct Centre
+    {
+        double a[6] = {}, b[3] = {}; // xx xy xz yy yz zz
+        double at[3] = {};
+        bool known = false;
     };
     struct Picture
     {
@@ -126,9 +138,12 @@ private:
     void object(const float *matrix, uint64_t mesh, uint32_t address, uint32_t bones, std::vector<Patch> &patches,
                 std::array<std::vector<float>, kMaxPictures> &values);
     void screen(const uint8_t *data);
+    const double *learnCentre(uint64_t mesh, const float *matrix, const double *turn, const double *step, const Object &last,
+                              const double *before);
     static uint64_t meshKey(const Place &place, unsigned objectsBefore);
 
     Picture m_now, m_last;
+    std::unordered_map<uint64_t, Centre> m_centres; // by mesh
     unsigned m_count = 0;
     std::array<float, kMaxPictures> m_fractions{};
     double m_vblanks = 1.0;

@@ -4700,11 +4700,17 @@ void PS2Runtime::run()
         // than the game produces pictures, and the frames in between are the ones
         // the interpolation fills in.
         static const bool s_rateFromEnv = std::getenv("PS2X_FRAME_RATE") != nullptr;
+        SmoothMotionPlan smoothPlan;
         if (!s_rateFromEnv)
-            g_gsFrameRate.store(ps2HostSettings().smoothMotion && ps2HostSettingsGpuRenderer()
-                                    ? static_cast<uint32_t>(std::max(60, GetMonitorRefreshRate(GetCurrentMonitor())))
-                                    : 60u,
-                                std::memory_order_relaxed);
+        {
+            const bool wantsSmooth = ps2HostSettings().smoothMotion && ps2HostSettingsGpuRenderer();
+            if (wantsSmooth)
+                smoothPlan = SmoothMotionPlan::make(GetMonitorRefreshRate(GetCurrentMonitor()), ps2HostSettings().smoothMotionRate,
+                                                    ps2HostSettings().vsync);
+            g_gsFrameRate.store(wantsSmooth ? static_cast<uint32_t>(smoothPlan.rate) : 60u, std::memory_order_relaxed);
+        }
+        extern uint32_t g_ps2HostRefreshesEach; // ps2_host_interp.cpp
+        g_ps2HostRefreshesEach = static_cast<uint32_t>(smoothPlan.refreshesEach);
         {
             static int s_appliedRate = -1;
             const uint32_t rate = std::max<uint32_t>(60u, g_gsFrameRate.load(std::memory_order_relaxed));
@@ -4734,7 +4740,9 @@ void PS2Runtime::run()
             // refresh (a guard of twice the refresh for a driver that forces
             // VSync off).
             const bool genlock = g_ps2GenlockWanted.load(std::memory_order_relaxed);
-            if (genlock)
+            if (smoothPlan.cap)
+                wanted = smoothPlan.rate; // a FreeSync or G-Sync display refreshes with it
+            else if (genlock)
                 wanted = GetMonitorRefreshRate(GetCurrentMonitor()) * 2;
             else if (ps2HostSettings().vsync && s_pacingOff)
                 wanted = rate > 60u ? 0 : static_cast<int>(rate);
@@ -4787,7 +4795,9 @@ void PS2Runtime::run()
             // than that while it is in step with the game (then every n-th
             // refresh is the game's own), or all. PS2X_INTERP_PICTURES=<n> sets it.
             static const char *s_pictures = std::getenv("PS2X_INTERP_PICTURES");
-            const int refresh = ps2HostSettings().vsync ? GetMonitorRefreshRate(GetCurrentMonitor()) : 0;
+            const int refresh = !ps2HostSettings().vsync ? 0
+                                : smoothPlan.rate > 0    ? smoothPlan.rate
+                                                         : GetMonitorRefreshRate(GetCurrentMonitor());
             const uint32_t pictures = s_pictures != nullptr ? static_cast<uint32_t>(std::atoi(s_pictures))
                                       : !ps2HostSettings().fps60 ? 3u // twice as long between two of the game's
                                       : refresh > 0         ? static_cast<uint32_t>(refresh + 55) / 60u
@@ -5184,35 +5194,27 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         ps2WeaponWheelDraw(dstRect.x, dstRect.y, dstRect.width, dstRect.height); // only while open
         if (hostSettings.showFps)
         {
-            // Two different rates, and the one that matters is the game's. The
-            // host loop presents at the target frame rate whether or not the game
-            // has produced a new picture, so GetFPS() alone reads the host rate.
-            // The game's rate is the VBlank clock, which is what its logic runs
-            // on; counting presented frames instead reads double once the host
-            // loop is faster than the game.
-            static uint64_t s_lastTicks = 0;
-            static uint64_t s_lastDrawn = 0;
-            static double s_lastSample = 0.0;
-            static int s_gameFps = 0;
-            static int s_drawnFps = 0;
-            const uint64_t ticks = m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0u;
+            // Pictures: the game's VBlank clock is what its logic runs on, the
+            // window is presented whether or not there is a new one, and with
+            // smooth motion the game's own are only some of those shown.
+            extern uint64_t g_ps2HostShownPictures; // ps2_host_interp.cpp
+            static PS2PerfFrame s_perf;
+            static uint64_t s_shownBefore = 0;
             const uint64_t drawn = m_gs.latchedPresentationFrameId();
-            const double now = GetTime();
-            const double elapsed = now - s_lastSample;
-            if (elapsed >= 0.5)
+            if (g_ps2HostShownPictures != s_shownBefore || (!g_hostBetween && drawn != s_perf.drawn))
+                ++s_perf.shown;
+            s_shownBefore = g_ps2HostShownPictures;
+            s_perf.drawn = drawn;
+            s_perf.vblanks = m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0u;
+            s_perf.smooth = g_gsFrameRate.load(std::memory_order_relaxed) > 60u;
+            s_perf.between = g_ps2InBetweenPictures.load(std::memory_order_relaxed);
+            HostPicture picture;
+            if ((hostSettings.perfItems & kPerfResolution) != 0u && m_gs.latchedHostPicture(picture) && picture.width != 0u)
             {
-                s_gameFps = static_cast<int>((ticks - s_lastTicks) / elapsed + 0.5);
-                s_drawnFps = static_cast<int>((drawn - s_lastDrawn) / elapsed + 0.5);
-                s_lastTicks = ticks;
-                s_lastDrawn = drawn;
-                s_lastSample = now;
+                s_perf.width = picture.glWidth, s_perf.height = picture.glHeight;
+                s_perf.scale = static_cast<uint32_t>(std::max(1, ps2HostSettingsEffectiveScale()));
             }
-            // "game" is the emulated clock and "host" the present rate; neither is
-            // what the player sees when a present repeats or the game draws less
-            // often than it presents. "drawn" counts new pictures.
-            DrawText(TextFormat("game %d fps", s_gameFps), 10, 10, 20, LIME);
-            DrawText(TextFormat("drawn %d fps", s_drawnFps), 10, 34, 20, ORANGE);
-            DrawText(TextFormat("host %d fps  %.1f ms", GetFPS(), GetFrameTime() * 1000.0f), 10, 58, 20, RAYWHITE);
+            ps2PerfOverlayDraw(hostSettings.perfItems, s_perf);
         }
         // The unlock banner, over the game and under nothing: it is drawn whether
         // or not the fps overlay is on, because it is the game talking to the

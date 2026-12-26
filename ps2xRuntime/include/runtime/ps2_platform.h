@@ -82,6 +82,8 @@ void ps2PreferLargePages(void *memory, size_t bytes);
 // Resident memory of this process in MB (0 when unavailable). Reported in the
 // perf log: a footprint that keeps climbing over a session is a leak.
 size_t ps2ProcessResidentMb();
+// Processor time this process has used, all threads together.
+double ps2ProcessCpuSeconds();
 
 // Opens a folder in the desktop's file manager.
 void ps2OpenFolder(const std::string &path);

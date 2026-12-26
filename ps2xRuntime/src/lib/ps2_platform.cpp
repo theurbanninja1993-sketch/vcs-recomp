@@ -395,6 +395,21 @@ size_t ps2ProcessResidentMb()
 #endif
 }
 
+double ps2ProcessCpuSeconds()
+{
+#if defined(_WIN32)
+    FILETIME created, ended, kernel, user;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &ended, &kernel, &user))
+        return 0.0;
+    const auto seconds = [](const FILETIME &t)
+    { return static_cast<double>((static_cast<uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime) * 1e-7; };
+    return seconds(kernel) + seconds(user);
+#else
+    timespec t{};
+    return clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) == 0 ? static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_nsec) * 1e-9 : 0.0;
+#endif
+}
+
 std::filesystem::path ps2ConfigDirectory()
 {
     static const std::filesystem::path s_dir = []()

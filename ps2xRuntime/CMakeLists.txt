@@ -486,6 +486,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_host_settings.cpp
     src/lib/ps2_host_ring.cpp
     src/lib/ps2_host_interp.cpp
+    src/lib/ps2_perf_overlay.cpp
     src/lib/ps2_camera.cpp
     src/lib/ps2_mods.cpp
     src/lib/ps2_pad.cpp

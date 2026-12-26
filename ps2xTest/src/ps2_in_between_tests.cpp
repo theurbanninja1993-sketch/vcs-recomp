@@ -2,12 +2,15 @@
 // in the last picture, and where it is put.
 #include "ps2_smooth_motion_guard.h"
 #include "MiniTest.h"
+#include "runtime/ps2_perf_overlay.h"
 #include "../../ps2xRuntime/src/lib/ps2_vif1_inbetween.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace
@@ -56,6 +59,24 @@ namespace
             between.beforeProgram(kView, 0u, data.data(), {}, patches, values);
         }
 
+        // A wheel `spin` radians round, its vertices counted from a point 0.4
+        // units off the hub: where the picture in between has the hub.
+        std::array<float, 2> wheel(const Mesh &mesh, float x, float z, float spin, bool &moved)
+        {
+            const float c = std::cos(spin), s = std::sin(spin), hub = 0.4f;
+            const float matrix[16] = {c, 0, s, 0, 0, 1, 0, 0, -s, 0, c, 0, x - hub * c, 3.0f, z - hub * s, 1};
+            std::memcpy(&data[0x100u * 16], matrix, sizeof matrix);
+            const Vif1Stretch stream[] = {{mesh.commands.data(), static_cast<uint32_t>(mesh.commands.size())},
+                                          {mesh.vertices.data(), static_cast<uint32_t>(mesh.vertices.size())}};
+            const size_t before = patches.size();
+            between.beforeProgram(kObject, 0x100u, data.data(), {mesh.commands.data(), stream, stream + 2}, patches, values);
+            moved = patches.size() != before;
+            if (!moved)
+                return {};
+            const float *m = &values[0][patches.back().first];
+            return {m[12] + hub * m[0], m[14] + hub * m[2]};
+        }
+
         // Where the picture in between has it; NaN: where the game has.
         float object(const Mesh &mesh, float x, float y, uint32_t program = kObject, bool turned = false)
         {
@@ -92,6 +113,52 @@ void register_ps2_in_between_tests()
                 }
                 t.IsTrue(std::fabs(at - (5.0f + 0.8f * 2.5f)) < 1e-3f, "the fourth picture's object should be between the third's place and its own");
             }
+        });
+
+        tc.Run("a wheel whose place is not its hub stays on its bike", [](TestCase &t)
+        {
+            Scene scene;
+            const Mesh wheel(3u, kObject);
+            float x = 5.0f, spin = 0.0f, worst = 0.0f;
+            int missing = 0;
+            for (int picture = 0; picture < 120; ++picture)
+            {
+                const float speed = std::min(0.8f, 0.01f * picture), before = x; // up to 48 m/s
+                x += speed, spin += speed / 0.35f;
+                scene.begin(0.0f, 0.0f);
+                bool moved = false;
+                const float bump = 0.01f * std::sin(0.7f * picture), last = 0.01f * std::sin(0.7f * (picture - 1));
+                const auto hub = scene.wheel(wheel, x, 1.0f + bump, spin, moved);
+                scene.between.finish();
+                if (picture < 5)
+                    continue;
+                missing += moved ? 0 : 1;
+                if (moved)
+                    worst = std::max({worst, std::fabs(hub[0] - 0.5f * (x + before)), std::fabs(hub[1] - 1.0f - 0.5f * (bump + last))});
+            }
+            t.IsTrue(missing == 0, "the wheel should be found in every picture, at any speed");
+            t.IsTrue(worst < 0.01f, "its hub should go straight on, and is off by up to " + std::to_string(worst));
+        });
+
+        tc.Run("a chosen number of pictures a second", [](TestCase &t)
+        {
+            const auto is = [](SmoothMotionPlan plan, int rate, int each, bool cap)
+            { return plan.rate == rate && plan.refreshesEach == each && plan.cap == cap; };
+            t.IsTrue(is(SmoothMotionPlan::make(180, 0, true), 180, 1, false), "as the display");
+            t.IsTrue(is(SmoothMotionPlan::make(180, 90, true), 90, 2, false), "90 on 180 Hz: two refreshes each");
+            t.IsTrue(is(SmoothMotionPlan::make(240, 120, true), 120, 2, false), "120 on 240 Hz: two refreshes each");
+            t.IsTrue(is(SmoothMotionPlan::make(165, 82, true), 82, 2, false), "half of 165 Hz");
+            t.IsTrue(is(SmoothMotionPlan::make(180, 120, true), 120, 1, true), "120 on 180 Hz: the window at 120");
+            t.IsTrue(is(SmoothMotionPlan::make(180, 90, false), 90, 1, true), "without VSync: the window at 90");
+            t.IsTrue(is(SmoothMotionPlan::make(144, 180, true), 144, 1, false), "more than the display shows");
+            t.IsTrue(is(SmoothMotionPlan::make(0, 0, true), 60, 1, false), "a display that is not known");
+        });
+
+        tc.Run("the performance display's lines by name", [](TestCase &t)
+        {
+            t.IsTrue(ps2PerfItemsFromNames(ps2PerfItemsToNames(kPerfDefault)) == kPerfDefault, "the same set back");
+            t.IsTrue(ps2PerfItemsFromNames("game,nothing,graph") == (kPerfGame | kPerfGraph), "unknown names are passed over");
+            t.IsTrue(ps2PerfItemsFromNames("") == 0u, "none");
         });
 
         tc.Run("another copy of a thing that stands still is not the same thing", [](TestCase &t)

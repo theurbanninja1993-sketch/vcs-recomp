@@ -1,6 +1,7 @@
 #ifndef PS2_HOST_SETTINGS_H
 #define PS2_HOST_SETTINGS_H
 
+#include "runtime/ps2_perf_overlay.h"
 #include <atomic>
 #include <string>
 #include <vector>
@@ -114,6 +115,7 @@ struct PS2HostSettings
     // Pictures in between, as many as the display refreshes: drawn from the
     // game's own geometry with everything part of the way (ps2_vif1_inbetween.h).
     bool smoothMotion = false;
+    int smoothMotionRate = 0; // pictures a second with it; 0: as many as the display refreshes
     int internalScale = 1;       // GPU renderer resolution multiplier (1 = native 640x448; 0 = Auto, from the window height)
     bool fixTreeTransparency = false;
     // Which renderer draws the game (takes effect at the next start): OpenGL,
@@ -221,7 +223,8 @@ struct PS2HostSettings
     ButtonPrompts buttonPrompts = ButtonPrompts::Auto;
     std::vector<std::string> disabledMods; // mod folder names switched off
     bool showAtLaunch = false; // open the settings before the game starts, every launch (always on the first)
-    bool showFps = false;      // draw the frame rate over the picture (Display options)
+    bool showFps = false;      // the performance display over the picture (Display options)
+    uint32_t perfItems = kPerfDefault; // and what is in it
     // LCS and VCS, experimental: let the game draw a picture every VBlank instead
     // of every other one (see lcsVBlankCounter60/vcsVBlankCounter60). Live.
     // Needs a fast PC: when frames run late the game slows down.

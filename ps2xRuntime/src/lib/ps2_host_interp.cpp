@@ -953,6 +953,9 @@ namespace
 
 // The game's own pictures seen so far (host thread), for SmoothMotionGuard.
 uint64_t g_ps2HostOwnPictures = 0;
+// Different pictures shown so far, and refreshes for each at least (SmoothMotionPlan).
+uint64_t g_ps2HostShownPictures = 0;
+uint32_t g_ps2HostRefreshesEach = 1;
 
 bool ps2HostBetweenDraw(const GS &gs, Rectangle srcRect, Rectangle dstRect)
 {
@@ -1031,7 +1034,7 @@ bool ps2HostBetweenDraw(const GS &gs, Rectangle srcRect, Rectangle dstRect)
     // Tell the maker of the pictures when they will be shown (g_ps2InBetweenShow).
     // With more refreshes than it can make pictures: every second, every third.
     const uint32_t most = g_ps2InBetweenPictures.load(std::memory_order_relaxed);
-    const double every = step > 0.0 ? std::max(1.0, std::ceil(s.longest / (step * (most + 1.0)) - 0.05)) : 1.0;
+    const double every = step > 0.0 ? std::max<double>(g_ps2HostRefreshesEach, std::ceil(s.longest / (step * (most + 1.0)) - 0.05)) : 1.0;
     const double stride = step * every;
     if (s.show >= s.target + stride - 0.5 * step || s.show < s.target - step)
     {
@@ -1071,11 +1074,13 @@ bool ps2HostBetweenDraw(const GS &gs, Rectangle srcRect, Rectangle dstRect)
     ++s.frames;
     s.apart = std::max(s.apart, std::fabs(shown.tick - s.target));
     s.apartSum += std::fabs(shown.tick - s.target);
+    if (shown.tick != s.shownTick)
+        ++g_ps2HostShownPictures;
     if (shown.tick == s.shownTick)
         ++s.repeats;
     else if (shown.tick < s.shownTick)
         ++s.back;
-    else if (s.shownTick >= 0.0 && shown.tick - s.shownTick > 1.5 * std::max(step, 0.01))
+    else if (s.shownTick >= 0.0 && shown.tick - s.shownTick > 1.5 * std::max(stride, 0.01))
         ++s.skips;
     if (s.show > s.pictures.back().tick + 0.5 * step)
         ++s.late; // nothing newer yet

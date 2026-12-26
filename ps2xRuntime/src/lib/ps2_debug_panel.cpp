@@ -17,6 +17,7 @@
 #include "runtime/ps2_mods.h"
 #include "runtime/ps2_achievements.h"
 #include "ps2_memory_search.h"
+#include "ps2_smooth_motion_guard.h"
 
 #include <unordered_set>
 #include <utility>
@@ -34,6 +35,8 @@ extern int (*g_ps2xImGuiPadSelector)();
 #endif
 
 #include <algorithm>
+#include <functional>
+#include <iterator>
 #include <cmath>
 #include <array>
 #include <cstdint>
@@ -2864,9 +2867,30 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                     ImGui::TextDisabled("The game's own Widescreen option is switched off automatically.");
 
                 changed |= ImGui::Checkbox("Smooth scaling", &settings.smoothFiltering);
-                changed |= ImGui::Checkbox("FPS overlay", &settings.showFps);
-                ImGui::SameLine();
-                ImGui::TextDisabled("frame rate and frame time over the picture");
+                changed |= ImGui::Checkbox("Performance display", &settings.showFps);
+                if (settings.showFps)
+                {
+                    int chosen = 0;
+                    for (const PS2PerfItemInfo &item : kPerfItems)
+                        chosen += (settings.perfItems & item.bit) != 0u ? 1 : 0;
+                    char preview[48];
+                    std::snprintf(preview, sizeof(preview), "%d of %d shown", chosen, static_cast<int>(std::size(kPerfItems)));
+                    if (ImGui::BeginCombo("What it shows", preview, ImGuiComboFlags_HeightLargest))
+                    {
+                        for (const PS2PerfItemInfo &item : kPerfItems)
+                        {
+                            bool on = (settings.perfItems & item.bit) != 0u;
+                            if (ImGui::Checkbox(item.label, &on))
+                            {
+                                settings.perfItems ^= item.bit;
+                                changed = true;
+                            }
+                            if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+                                ImGui::SetTooltip("%s", item.hint);
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
 
                 extern std::atomic<bool> g_ps2Fps60Available; // game_overrides.cpp
                 if (g_ps2Fps60Available.load(std::memory_order_relaxed))
@@ -2880,6 +2904,48 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
                     changed |= ImGui::Checkbox("Smooth motion (experimental)", &settings.smoothMotion);
                     ImGui::TextDisabled("Draws extra pictures between the game's own, as many as the display shows");
                     ImGui::TextDisabled("(120, 144, 180, 240 Hz). Needs a fast PC and adds a very small delay.");
+                    if (settings.smoothMotion)
+                    {
+                        const int refresh = GetMonitorRefreshRate(GetCurrentMonitor());
+                        // `even`: every picture stays up for as many refreshes.
+                        const auto label = [&](int rate, char *text, size_t size)
+                        {
+                            if (rate == 0 || rate >= refresh)
+                                std::snprintf(text, size, "As the display (%d)", refresh);
+                            else
+                                std::snprintf(text, size, "%d%s", rate,
+                                              SmoothMotionPlan::make(refresh, rate, true).cap ? " (FreeSync / G-Sync)" : "");
+                        };
+                        char text[64];
+                        label(settings.smoothMotionRate, text, sizeof(text));
+                        if (ImGui::BeginCombo("Pictures per second", text))
+                        {
+                            std::vector<int> rates = {200, 180, 165, 144, 120, 100, 90, 75};
+                            for (int parts = 2; refresh / parts > 60; ++parts)
+                                rates.push_back(refresh / parts);
+                            std::sort(rates.begin(), rates.end(), std::greater<int>());
+                            rates.erase(std::unique(rates.begin(), rates.end()), rates.end());
+                            rates.insert(rates.begin(), 0);
+                            for (const int rate : rates)
+                            {
+                                if (rate >= refresh)
+                                    continue;
+                                label(rate, text, sizeof(text));
+                                if (ImGui::Selectable(text, rate == settings.smoothMotionRate))
+                                {
+                                    settings.smoothMotionRate = rate;
+                                    changed = true;
+                                }
+                            }
+                            ImGui::EndCombo();
+                        }
+                        if (settings.smoothMotionRate > 0 && settings.smoothMotionRate < refresh && settings.vsync &&
+                            SmoothMotionPlan::make(refresh, settings.smoothMotionRate, true).cap)
+                        {
+                            ImGui::TextDisabled("%d does not go evenly into %d Hz: smooth only while FreeSync or G-Sync", settings.smoothMotionRate, refresh);
+                            ImGui::TextDisabled("is working (usually in full screen). Without it, movement will judder.");
+                        }
+                    }
                 }
                 changed |= ImGui::Checkbox("Lock to display refresh", &settings.displaySync);
                 ImGui::TextDisabled("With VSync on and a 60/120/180/240 Hz display: the game runs in step with the");
