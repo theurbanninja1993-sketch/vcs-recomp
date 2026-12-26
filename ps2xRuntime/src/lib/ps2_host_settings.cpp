@@ -409,6 +409,12 @@ void ps2HostSettingsLoad()
             s.mouseTurnsPlayer = std::atoi(v) != 0;
         else if (key == "free_aim")
             s.freeAim = std::atoi(v) != 0;
+        else if (key == "gyro")
+            s.gyro = static_cast<PS2HostSettings::Gyro>(std::clamp(std::atoi(v), 0, 2));
+        else if (key == "gyro_sensitivity")
+            s.gyroSensitivity = std::clamp(std::strtof(v, nullptr), 0.25f, 8.0f);
+        else if (key == "gyro_invert_y")
+            s.gyroInvertY = std::atoi(v) != 0;
         else if (key == "gps_route")
             s.gpsRoute = std::atoi(v) != 0;
         else if (key == "radio_wheel")
@@ -841,6 +847,9 @@ void ps2HostSettingsSave()
         << "mouse_invert_y=" << (s.mouseInvertY ? 1 : 0) << "\n"
         << "mouse_turns_player=" << (s.mouseTurnsPlayer ? 1 : 0) << "\n"
         << "free_aim=" << (s.freeAim ? 1 : 0) << "\n"
+        << "gyro=" << static_cast<int>(s.gyro) << "\n"
+        << "gyro_sensitivity=" << s.gyroSensitivity << "\n"
+        << "gyro_invert_y=" << (s.gyroInvertY ? 1 : 0) << "\n"
         << "gps_route=" << (s.gpsRoute ? 1 : 0) << "\n"
         << "radio_wheel=" << (s.radioWheel ? 1 : 0) << "\n"
         << "radio_wheel_slowmo=" << s.radioWheelSlowMo << "\n"

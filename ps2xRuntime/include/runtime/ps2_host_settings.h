@@ -161,6 +161,12 @@ struct PS2HostSettings
     // aim trigger on the Modern/Custom pad layouts) aims where the camera
     // looks, with a crosshair, instead of locking on (the PS2's R1).
     bool freeAim = true;
+    // Motion aiming with a DualSense / DualShock 4: turning the pad turns the
+    // camera on foot. 1 = the camera turns exactly as far as the pad.
+    enum class Gyro : int { Off = 0, Aiming = 1, Always = 2 };
+    Gyro gyro = Gyro::Off;
+    float gyroSensitivity = 2.0f;
+    bool gyroInvertY = false;
     // GPS (LCS for now): in a vehicle, a route to the mission marker on the
     // radar, drawn in the game's colour (Gameplay Enhancements tab).
     bool gpsRoute = true;

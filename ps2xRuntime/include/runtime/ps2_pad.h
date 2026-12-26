@@ -2,6 +2,7 @@
 #define PS2_PAD_H
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -13,6 +14,28 @@
 int ps2ActiveGamepad();
 const char *ps2GamepadName(int pad); // the device's own name; "" for none
 void ps2SetPreferredGamepad(const std::string &name);
+
+// Motion aiming (ps2_pad_gyro.cpp). Read: how far the pad has turned since the
+// last call, in radians (right and up positive); false without motion sensors.
+// Host thread only.
+bool ps2GyroSupported();
+bool ps2GyroRead(int pad, float &right, float &up);
+
+// Turns the sensors' readings (deg/s and g; x: the pad's right, y: out of its
+// face, z: towards the player) into those angles.
+class Ps2GyroFilter
+{
+public:
+    void sample(const float gyro[3], const float accel[3], float seconds);
+    void take(float &right, float &up);
+
+private:
+    float m_rest[3] = {}, m_low[3] = {}, m_high[3] = {}, m_sum[3] = {};
+    float m_time = 0.0f;
+    float m_up[3] = {0.0f, 1.0f, 0.0f};
+    bool m_upKnown = false;
+    float m_right = 0.0f, m_lift = 0.0f;
+};
 
 // True when the raylib slot holds a device GLFW recognises as a gamepad: a
 // keyboard or mouse exposing a phantom joystick node is not one, and such a
@@ -89,7 +112,14 @@ public:
     {
         yaw = m_lookYaw.exchange(0.0f, std::memory_order_relaxed);
         pitch = m_lookPitch.exchange(0.0f, std::memory_order_relaxed);
-        return m_mouseCaptured.load(std::memory_order_relaxed) || applyFakeMouse(yaw, pitch);
+        // Another camera had the view meanwhile (aiming without a gun, a
+        // cutscene): what was turned during it is no turn of this one.
+        const auto now = std::chrono::steady_clock::now();
+        if (now - m_lookTakenAt > std::chrono::milliseconds(250))
+            yaw = pitch = 0.0f;
+        m_lookTakenAt = now;
+        return m_mouseCaptured.load(std::memory_order_relaxed) || m_gyroActive.load(std::memory_order_relaxed) ||
+               applyFakeMouse(yaw, pitch);
     }
 
     // The left stick the game last read (keyboard WASD, gamepad, script)
@@ -144,6 +174,10 @@ private:
     FreeAimProbe m_freeAimProbe = nullptr;
     const uint8_t *m_freeAimRdram = nullptr;
     std::atomic<bool> m_freeAimHeld{false};
+    void updateGyro(); // host thread: adds the pad's turn to the look below
+    std::atomic<bool> m_aimHeld{false};    // on foot, with the aim button (lock on or free aim)
+    std::atomic<bool> m_onFoot{false};     // in play, not in a vehicle or a menu
+    std::atomic<bool> m_gyroActive{false}; // the pad's turn has the camera
     VehicleProbe m_vehicleProbe = nullptr;
     const uint8_t *m_rdram = nullptr;
     MenuProbe m_menuProbe = nullptr;
@@ -151,6 +185,7 @@ private:
     CutsceneProbe m_cutsceneProbe = nullptr;
     const uint8_t *m_cutsceneRdram = nullptr;
     std::atomic<bool> m_mouseCaptured{false};
+    std::chrono::steady_clock::time_point m_lookTakenAt{}; // game thread
     std::atomic<float> m_lookYaw{0.0f}, m_lookPitch{0.0f}; // radians not yet applied
     std::atomic<int> m_wheelSteps{0};
     std::atomic<bool> m_movingInput{false};

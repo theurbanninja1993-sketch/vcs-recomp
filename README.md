@@ -114,6 +114,9 @@ It opens from the game's own pause menu: *PC Options* on the *Display and PC* pa
 the place of Screen Position, which moved the picture on a television). It also comes
 up before the game at the first start, or at every start if you choose so.
 
+**Motion aiming** (Linux for now, DualSense and DualShock 4): turn the controller to
+move the camera on foot, while aiming or always. PC Options > Options > Gamepad.
+
 The menu plays the game's own menu sounds, read from your copy of the game (none
 are included); *Menu sounds* on the same page turns them off.
 

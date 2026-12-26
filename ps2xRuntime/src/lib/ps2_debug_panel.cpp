@@ -3135,6 +3135,25 @@ bool PS2DebugPanel::drawGamepadPage()
     }
     menu::help("Modern: the triggers drive and shoot. Custom: your own, in the table below.");
 
+    if (ps2GyroSupported())
+    {
+        menu::section("Motion aiming");
+        static const char *const kGyro[] = {"Off", "While aiming", "Always"};
+        int gyro = static_cast<int>(settings.gyro);
+        if (menu::choice("Turn the controller to look", &gyro, kGyro, IM_ARRAYSIZE(kGyro)))
+        {
+            settings.gyro = static_cast<PS2HostSettings::Gyro>(gyro);
+            changed = true;
+        }
+        menu::help("On foot, with a DualSense or DualShock 4: turning the controller itself moves the camera, together with the "
+                   "right stick. Lay it down for a second if the camera drifts.");
+        ImGui::BeginDisabled(settings.gyro == PS2HostSettings::Gyro::Off);
+        changed |= menu::slider("Motion sensitivity", &settings.gyroSensitivity, 0.25f, 8.0f, "%.2f", true);
+        menu::help("1.00: the camera turns exactly as far as the controller.");
+        changed |= menu::toggle("Invert motion up / down", &settings.gyroInvertY);
+        ImGui::EndDisabled();
+    }
+
     menu::section("Buttons");
     if (ImGui::BeginTable("pad-map", 4, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_PadOuterX))
     {

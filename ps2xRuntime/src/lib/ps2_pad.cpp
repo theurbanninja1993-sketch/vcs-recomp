@@ -1466,6 +1466,8 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             data[4] = data[5] = kPadStickCenter;
     }
     m_freeAimHeld.store(freeAimHeld, std::memory_order_relaxed);
+    m_onFoot.store(context == ps2controls::OnFoot, std::memory_order_relaxed);
+    m_aimHeld.store(context == ps2controls::OnFoot && (freeAimHeld || (btns & (1u << kPs2R1)) == 0u), std::memory_order_relaxed);
     m_movingInput.store(moving, std::memory_order_relaxed);
     {
         // Whether the player is scrolling with the D-pad / left stick (bits 4-7
@@ -1552,10 +1554,55 @@ bool PSPadBackend::applyFakeMouse(float &yaw, float &pitch)
     return true;
 }
 
+void PSPadBackend::updateGyro()
+{
+    const PS2HostSettings &settings = ps2HostSettings();
+    float right = 0.0f, up = 0.0f;
+    bool active = false;
+    if (settings.gyro != PS2HostSettings::Gyro::Off)
+    {
+        // Read even while it is not used, so that nothing piles up and the
+        // sensors' rest value stays known.
+        active = ps2GyroRead(ps2ActiveGamepad(), right, up);
+        // PS2X_GYRO_FAKE=<right>,<up> in degrees a second, for scripted tests.
+        static const char *const s_fake = std::getenv("PS2X_GYRO_FAKE");
+        float fakeRight = 0.0f, fakeUp = 0.0f;
+        if (s_fake != nullptr && std::sscanf(s_fake, "%f,%f", &fakeRight, &fakeUp) == 2)
+        {
+            const float step = GetFrameTime() * 0.01745329f;
+            right = fakeRight * step, up = fakeUp * step;
+            active = true;
+        }
+        active = active && m_onFoot.load(std::memory_order_relaxed) &&
+                 (settings.gyro == PS2HostSettings::Gyro::Always || m_aimHeld.load(std::memory_order_relaxed)) &&
+                 !g_ps2SettingsMenuOpen.load(std::memory_order_relaxed) && !ps2RetryScreenIsOpen() &&
+                 !ps2WeaponWheelOpen() && !ps2RadioWheelOpen();
+        if (ps2PadDebugEnabled())
+        {
+            static float s_right = 0.0f, s_up = 0.0f;
+            static double s_next = 0.0;
+            s_right += right, s_up += up;
+            if (GetTime() >= s_next)
+            {
+                std::fprintf(stderr, "[gyro] active=%d turned right %.2f, up %.2f degrees in all\n", active ? 1 : 0,
+                             s_right * 57.29578f, s_up * 57.29578f);
+                s_next = GetTime() + 1.0;
+            }
+        }
+    }
+    m_gyroActive.store(active, std::memory_order_relaxed);
+    if (!active || (right == 0.0f && up == 0.0f))
+        return;
+    m_lookYaw.store(m_lookYaw.load(std::memory_order_relaxed) + right * settings.gyroSensitivity, std::memory_order_relaxed);
+    m_lookPitch.store(m_lookPitch.load(std::memory_order_relaxed) + up * settings.gyroSensitivity * (settings.gyroInvertY ? -1.0f : 1.0f),
+                      std::memory_order_relaxed);
+}
+
 void PSPadBackend::updateHostInput()
 {
     ps2SetHostThread();
     ps2MapUnrecognisedPads();
+    updateGyro();
     // Before the early returns below: the game's rumble must keep reaching the
     // controller while the settings menu is open or the mouse is released.
     ps2PadRumbleTick();

@@ -1,9 +1,11 @@
+#include "runtime/ps2_pad.h"
 #include "runtime/ps2_host_settings.h"
 #include "MiniTest.h"
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "Stubs/Pad.h"
 
+#include <cmath>
 #include <vector>
 #include <cstdint>
 #include <string>
@@ -83,6 +85,35 @@ void register_pad_input_tests()
             int classic[pc::kContextCount][pc::kHostButtonCount];
             pc::presetGamepad(pc::GamepadLayout::Classic, classic);
             t.Equals(classic[pc::OnFoot][pc::PadB], kCircle, "play is unchanged");
+        });
+
+        tc.Run("motion aiming: directions, tilt, drift", [](TestCase &t)
+        {
+            constexpr float kStep = 0.004f, kDegrees = 57.29578f;
+            const auto turn = [&](Ps2GyroFilter &f, float x, float y, float z, float upY, float upZ, int samples, float &right, float &up)
+            {
+                const float gyro[3] = {x, y, z}, accel[3] = {0.0f, upY, upZ};
+                for (int i = 0; i < samples; ++i)
+                    f.sample(gyro, accel, kStep);
+                f.take(right, up);
+                right *= kDegrees, up *= kDegrees;
+            };
+            const auto near = [](float a, float b) { return std::fabs(a - b) < 0.5f; };
+            float right = 0.0f, up = 0.0f;
+            Ps2GyroFilter flat;
+            turn(flat, 0.0f, -90.0f, 0.0f, 1.0f, 0.0f, 125, right, up); // half a second, clockwise from above
+            t.IsTrue(near(right, 45.0f) && near(up, 0.0f), "flat: a turn to the right");
+            turn(flat, 60.0f, 0.0f, 0.0f, 1.0f, 0.0f, 125, right, up);
+            t.IsTrue(near(right, 0.0f) && near(up, 30.0f), "the front lifted looks up");
+            // Held at 45 degrees, the same turn about the vertical is in two axes.
+            Ps2GyroFilter tilted;
+            turn(tilted, 0.0f, -63.64f, -63.64f, 0.7071f, 0.7071f, 125, right, up);
+            t.IsTrue(near(right, 45.0f), "tilted: as far as when flat");
+            // A sensor at rest that reads 1 degree a second is not a turn.
+            Ps2GyroFilter drifting;
+            turn(drifting, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 300, right, up);
+            turn(drifting, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 2500, right, up);
+            t.IsTrue(std::fabs(right) < 0.05f && std::fabs(up) < 0.05f, "drift is learnt while the pad lies still");
         });
 
         tc.Run("scePadRead uses override state", [](TestCase &t)
