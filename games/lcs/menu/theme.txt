@@ -1,0 +1,17 @@
+# The settings menu's look for this game (see README, "Customising the art").
+# Colours are RRGGBB or RRGGBBAA.
+name=lcs
+title=Liberty City|Stories
+accent=d3202b
+accent_text=ffffff
+text=e9eef2
+text_dim=a9b4be
+list_text=ffffff
+tab=2c353fee
+row_a=2b343ee0
+row_b=39434ee0
+row_hot=8d2a30f0
+help=161b20d8
+popup=242c35
+ribbon=c9a45c
+ribbon_text=1b1408

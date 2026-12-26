@@ -1,0 +1,17 @@
+# The settings menu's look for this game (see README, "Customising the art").
+# Colours are RRGGBB or RRGGBBAA.
+name=vcs
+title=Vice City|Stories
+accent=ff4fa3
+accent_text=ffffff
+text=4a2470
+text_dim=7c5a9c
+list_text=ffffff
+tab=fff6fbdc
+row_a=ffffffe4
+row_b=fdeaf6cc
+row_hot=ff8cc4f4
+help=ffffffd0
+popup=fff4fb
+ribbon=ffd27a
+ribbon_text=4a2470

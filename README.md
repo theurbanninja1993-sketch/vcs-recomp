@@ -23,6 +23,8 @@ name fonts (`games/*/name_font.png`, redrawn after the games' own fonts) were
 generated with Google Gemini, then cut out and resized. The weapon wheel can show the game's
 own icons instead (F2 > Gameplay Enhancements > Weapons > Icon style), and any
 of this art can be replaced with your own: see *Customising the art* below.
+The settings menu's backgrounds and heading letters (`games/*/menu/`,
+`tools/menu_art/`) were drawn by scripts that Claude wrote.
 
 This is here, near the top, on purpose: some people would rather not use
 software made this way, and that is a fair position to hold. If it is yours, no
@@ -94,6 +96,19 @@ survive updates.
 | Radio station logos | `config/radio_icons/<game>/station_N.png` | square, 64 x 64 or larger | full colour, transparent background; drawn as they are |
 | Weapon icons | `config/weapon_icons/<Weapon>.png` | square, 256 x 256 recommended | **white or light grey art with a dark outline**, transparent background; the wheel recolours it (see below) |
 | Name font (both wheels) | `config/name_font.png` + `config/name_font.txt` | any; letters about 100 px tall | **white letters on a transparent background** (tinted when drawn); the `.txt` lists each letter's box (see below) |
+
+**Settings menu.** Its look comes from `menu/` beside the runner
+(`games/<game>/menu` here): `background.jpg` and the colours in `theme.txt`.
+Your own pictures go in `config/menu/lcs/` or `config/menu/vcs/`, as `.png` or
+`.jpg`, and are used instead:
+
+- `background`: 16:9, 2560 x 1440 recommended. Keep the right side calm: the
+  settings are drawn over it.
+- `character`: shown on the first page, right of the middle, as tall as the
+  window. Transparent background, cut off at the bottom edge, 1400 pixels tall
+  or more. None is included.
+- `logo`: top left, in place of the game's name. Transparent background, about
+  square, 600 pixels wide or more. None is included.
 
 **Radio station logos.** The game's own logos are copied to
 `config/radio_icons/vcs/` (or `lcs/`) the first time the game starts, as

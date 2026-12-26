@@ -564,6 +564,15 @@ if [ "$FROM" -le 6 ] && [ "$TO" -ge 6 ]; then
             run cp -r "$GAME_DIR/retry" "$PS2RECOMP/build-win/ps2xRuntime/retry"
         fi
     fi
+    # The settings menu's background and colours (games/<id>/menu), beside the runner too.
+    if [ -d "$GAME_DIR/menu" ]; then
+        run rm -rf "$PS2RECOMP/build/ps2xRuntime/menu"
+        run cp -r "$GAME_DIR/menu" "$PS2RECOMP/build/ps2xRuntime/menu"
+        if [ -d "$PS2RECOMP/build-win/ps2xRuntime" ]; then
+            run rm -rf "$PS2RECOMP/build-win/ps2xRuntime/menu"
+            run cp -r "$GAME_DIR/menu" "$PS2RECOMP/build-win/ps2xRuntime/menu"
+        fi
+    fi
     # The wheels' name font (games/<id>/name_font.png + .txt), beside the runner.
     for f in name_font.png name_font.txt; do
         if [ -f "$GAME_DIR/$f" ]; then

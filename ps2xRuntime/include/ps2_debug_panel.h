@@ -18,12 +18,24 @@ private:
     void drawDebugger(PS2Runtime &runtime);
     void drawSettingsMenu(PS2Runtime &runtime);
     void drawSettingsHint();
+    // The pages of the settings menu; true when a setting was changed.
+    bool drawDisplayPage();
+    bool drawGraphicsPage();
+    bool drawGamepadPage();
+    bool drawKeyboardPage();
+    bool drawGameplayPage();
+    bool drawModsPage();
+    bool drawMusicPage();
+    bool drawCheatsPage();
+    bool drawReportPage();
 
-    // Key rebinding in progress (Controls tab): action and slot, -1 = none.
+    // Key rebinding in progress (Keyboard tab): action and slot, -1 = none.
     int m_captureAction = -1;
     int m_captureSlot = 0;
-    int m_settingsTab = 0;        // selected settings tab (L1/R1 switch tabs)
-    int m_settingsTabRequest = -1; // tab to select on the next frame
+    bool m_menuShown = false; // the settings menu was drawn in the frame before
+    bool m_menuBusy = false;  // ...with a list or a question open
+    int m_menuPage = -1;      // -1: the title page
+    int m_menuTab = 0;        // L1/R1 switch tabs
     bool m_padComboLatched = false; // Select+Start toggled the menu; wait for release
     bool m_initialized = false;
     bool m_visible = false; // F1

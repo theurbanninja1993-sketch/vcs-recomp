@@ -138,6 +138,9 @@ else()
         string(REPLACE "IsGamepadButtonPressed(0, " "IsGamepadButtonPressed(ps2xImGuiPad(), " PS2X_RLIMGUI_CPP "${PS2X_RLIMGUI_CPP}")
         string(REPLACE "IsGamepadButtonReleased(0, " "IsGamepadButtonReleased(ps2xImGuiPad(), " PS2X_RLIMGUI_CPP "${PS2X_RLIMGUI_CPP}")
         string(REPLACE "GetGamepadAxisMovement(0, " "GetGamepadAxisMovement(ps2xImGuiPad(), " PS2X_RLIMGUI_CPP "${PS2X_RLIMGUI_CPP}")
+        # The left stick moves the menu's cursor (ps2_menu_style.cpp); the right one scrolls.
+        string(REPLACE "GAMEPAD_AXIS_LEFT_X, ImGuiKey_GamepadLStick" "GAMEPAD_AXIS_RIGHT_X, ImGuiKey_GamepadLStick" PS2X_RLIMGUI_CPP "${PS2X_RLIMGUI_CPP}")
+        string(REPLACE "GAMEPAD_AXIS_LEFT_Y, ImGuiKey_GamepadLStick" "GAMEPAD_AXIS_RIGHT_Y, ImGuiKey_GamepadLStick" PS2X_RLIMGUI_CPP "${PS2X_RLIMGUI_CPP}")
         string(REPLACE "#include \"rlImGui.h\"" "#include \"rlImGui.h\"\nint (*g_ps2xImGuiPadSelector)() = nullptr;\nstatic int ps2xImGuiPad() { if (g_ps2xImGuiPadSelector) { const int pad = g_ps2xImGuiPadSelector(); return pad < 0 ? 0 : pad; } for (int i = 0; i < 4; ++i) if (IsGamepadAvailable(i)) return i; return 0; }"
                PS2X_RLIMGUI_CPP "${PS2X_RLIMGUI_CPP}")
         set(PS2X_RLIMGUI_PATCHED "${CMAKE_CURRENT_BINARY_DIR}/rlImGui_patched.cpp")
@@ -811,6 +814,7 @@ target_link_libraries(ps2EntryRunner
 if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
     target_sources(ps2EntryRunner PRIVATE
         src/lib/ps2_debug_panel.cpp
+        src/lib/ps2_menu_style.cpp
     )
     target_link_libraries(ps2EntryRunner PRIVATE rlImGui imgui)
     target_compile_definitions(ps2EntryRunner PRIVATE PS2X_ENABLE_DEBUG_UI=1)
