@@ -543,11 +543,39 @@ void main()
 )";
 
         const char *kFragmentShader = R"(
+// DRAW_KIND: Renderer::DrawKind. What the kind settles is a constant here, and
+// the compiler leaves the other ways out.
+#if DRAW_KIND == 1
+#define IS_TEXTURED false
+#elif DRAW_KIND == 0
+#define IS_TEXTURED (u_tme != 0)
+#else
+#define IS_TEXTURED true
+#endif
+#if DRAW_KIND == 3
+#define IS_RUN (u_replace == 3)
+#define IS_DECODED true
+#define IS_IMAGE false
+#elif DRAW_KIND == 0
+#define IS_RUN false
+#define IS_DECODED (TEXEL_POOL == 0 && u_replace == 2)
+#define IS_IMAGE (u_replace == 1)
+#else
+#define IS_RUN false
+#define IS_DECODED false
+#define IS_IMAGE false
+#endif
+#define IS_TARGET (DRAW_KIND == 2)
 in vec4 v_color;
 noperspective in vec3 v_stq;
 noperspective in float v_fog;
+#if FACTOR_OUT
 layout(location = 0, index = 0) out vec4 o_color;
 layout(location = 0, index = 1) out vec4 o_factor;
+#else
+layout(location = 0) out vec4 o_color; // the factor is the blend state's
+vec4 o_factor;
+#endif
 layout(binding = 1) uniform sampler2D u_target;
 uniform int u_alphaPass; // 0 all, 1 alpha pass, 2 alpha fail
 layout(binding = 3) uniform sampler2D u_rtTex;
@@ -562,13 +590,13 @@ layout(std430, binding = 5) readonly buffer TexelPool { uint pool[]; };
 flat in uint v_texel; // kRunTexel*
 ivec2 textureSizeGs()
 {
-    return u_replace == 3 ? ivec2(1 << int((v_texel >> 20) & 15u), 1 << int((v_texel >> 24) & 15u)) : u_texSize;
+    return IS_RUN ? ivec2(1 << int((v_texel >> 20) & 15u), 1 << int((v_texel >> 24) & 15u)) : u_texSize;
 }
-bool textureLinear() { return u_replace == 3 ? (v_texel & 0x40000000u) != 0u : u_tex2.w != 0u; }
-bool textureAlpha() { return u_replace == 3 ? (v_texel & 0x80000000u) != 0u : u_tcc != 0; }
+bool textureLinear() { return IS_RUN ? (v_texel & 0x40000000u) != 0u : u_tex2.w != 0u; }
+bool textureAlpha() { return IS_RUN ? (v_texel & 0x80000000u) != 0u : u_tcc != 0; }
 #if PACK_UNITS
 layout(binding = 6) uniform sampler2DArray u_packs[PACK_UNITS];
-bool isPack() { return u_replace == 3 && (v_texel & 0x00F00000u) == 0x00F00000u; }
+bool isPack() { return IS_RUN && (v_texel & 0x00F00000u) == 0x00F00000u; }
 // All pixels of a primitive take the same way through this, so those the mip
 // level is worked out from do too.
 vec4 packTexel(vec2 st)
@@ -655,7 +683,7 @@ int wrapCoordinate(int coordinate, int size, uint mode, int regionMin, int regio
 uint texel(int u, int v)
 {
 #if TEXEL_POOL
-    if (u_replace == 3)
+    if (IS_RUN)
     {
         uint widthLog2 = (v_texel >> 20) & 15u;
         int maxU = (1 << int(widthLog2)) - 1, maxV = (1 << int((v_texel >> 24) & 15u)) - 1;
@@ -666,7 +694,7 @@ uint texel(int u, int v)
 #endif
     u = wrapCoordinate(u, u_texSize.x, u_tex2.z & 3u, u_region.x, u_region.y);
     v = wrapCoordinate(v, u_texSize.y, (u_tex2.z >> 2) & 3u, u_region.z, u_region.w);
-    if (u_replace == 2)
+    if (IS_DECODED)
 #if TEXEL_POOL
         return pool[uint(p_clut.y) + uint(v) * uint(u_texSize.x) + uint(u)];
 #else
@@ -711,16 +739,35 @@ uint rtTexel(int uh, int vh)
 
 uint sampleTexture(vec2 uv)
 {
-    if (u_rtScale != 0)
+    if (IS_TARGET)
     {
         // A pixel drawn at GS position p is texel position p + 0.5, so
         // target pixel k (drawn at k / scale) sits at k / scale + 0.5.
         vec2 s = (uv - 0.5) * float(u_rtScale);
         if (u_tex2.w == 0u)
-            return rtTexel(int(floor(s.x + 0.5)), int(floor(s.y + 0.5)));
+        {
+            ivec2 p = ivec2(floor(s + 0.5));
+            if (u_tex.z == 0u && (u_tex2.z & 10u) == 0u && p.x >= 0 && p.y >= 0 && p.x < u_texSize.x * u_rtScale &&
+                p.y < u_texSize.y * u_rtScale)
+                return packUnorm4x8(texelFetch(u_rtTex, p, 0)); // as below
+            return rtTexel(p.x, p.y);
+        }
         int u0 = int(floor(s.x)), v0 = int(floor(s.y));
         uint wx = uint((s.x - float(u0)) * 256.0 + 0.5);
         uint wy = uint((s.y - float(v0)) * 256.0 + 0.5);
+        // Inside the texture and in 32-bit colour (a full-screen pass): the
+        // pixels as they are, no wrapping or conversion to do. Same result.
+        if (u_tex.z == 0u && (u_tex2.z & 10u) == 0u && u0 >= 0 && v0 >= 0 && u0 + 1 < u_texSize.x * u_rtScale &&
+            v0 + 1 < u_texSize.y * u_rtScale)
+        {
+            ivec2 p = ivec2(u0, v0);
+            uvec4 top = uvec4(texelFetch(u_rtTex, p, 0) * 255.0 + 0.5) * (256u - wx) +
+                        uvec4(texelFetch(u_rtTex, p + ivec2(1, 0), 0) * 255.0 + 0.5) * wx;
+            uvec4 low = uvec4(texelFetch(u_rtTex, p + ivec2(0, 1), 0) * 255.0 + 0.5) * (256u - wx) +
+                        uvec4(texelFetch(u_rtTex, p + ivec2(1, 1), 0) * 255.0 + 0.5) * wx;
+            uvec4 c = (((top + 128u) >> 8) * (256u - wy) + ((low + 128u) >> 8) * wy + 128u) >> 8;
+            return c.r | (c.g << 8) | (c.b << 16) | (c.a << 24);
+        }
         uint c00 = rtTexel(u0, v0), c10 = rtTexel(u0 + 1, v0), c01 = rtTexel(u0, v0 + 1), c11 = rtTexel(u0 + 1, v0 + 1);
         uint even = lerp2(lerp2(c00 & 0x00FF00FFu, c10 & 0x00FF00FFu, wx), lerp2(c01 & 0x00FF00FFu, c11 & 0x00FF00FFu, wx), wy);
         uint odd = lerp2(lerp2((c00 >> 8) & 0x00FF00FFu, (c10 >> 8) & 0x00FF00FFu, wx),
@@ -744,12 +791,12 @@ void main()
 {
     vec4 cf = floor(v_color * 255.0 + 0.5);
     vec4 c = cf;
-    if (u_tme != 0)
+    if (IS_TEXTURED)
     {
         float q = abs(v_stq.z) > 1.0e-8 ? v_stq.z : 1.0;
         vec2 uv = v_stq.xy * (1.0 / q) * vec2(textureSizeGs());
         vec4 ct;
-        if (u_replace == 1)
+        if (IS_IMAGE)
         {
             ct = floor(texture(u_replTex, vec3(uv / vec2(u_texSize), float(p_clut.z))) * 255.0 + 0.5);
         }
@@ -1477,13 +1524,8 @@ void main()
     void Renderer::buildDrawProgram(uint32_t packUnits)
     {
         GL &gl = m_context.gl;
-        if (m_draw.id != 0)
-        {
-            m_glState.program = ~0u;
-            gl.glDeleteProgram(m_draw.id);
-        }
-        m_draw.uniforms.clear();
-        m_draw.locations.clear();
+        // Only the Pool program knows the packs.
+        const bool packsOnly = m_draws[kDrawAny].id != 0 && packUnits != m_packUnitCount;
         m_packUnitCount = packUnits;
         // Its vertex stage reads u_targetSize from DrawParams; the mask programs
         // keep the plain-uniform kVertexShader.
@@ -1512,12 +1554,28 @@ void main()
         std::string fragment = kFragmentShader;
         const std::string mark = "//PACK_CASES\n";
         fragment.replace(fragment.find(mark), mark.size(), cases);
-        m_draw.id = linkProgram(gl, {compileShader(gl, GL_VERTEX_SHADER, vertex),
-                                     compileShader(gl, GL_FRAGMENT_SHADER,
-                                                   std::string("#version 450 core\n") + kVramGlsl +
-                                                       (m_texelBuffer != 0 ? "#define TEXEL_POOL 1\n" : "#define TEXEL_POOL 0\n") +
-                                                       "#define PACK_UNITS " + std::to_string(packUnits) + "\n" +
-                                                       kDrawParamsGlsl + fragment)});
+        for (uint32_t i = 0; i < std::size(m_draws); ++i)
+        {
+            // Twice each: without and with the second colour output (FACTOR_OUT).
+            const uint32_t kind = i % kDrawKinds;
+            if (kind == kDrawPool ? m_texelBuffer == 0 : packsOnly)
+                continue;
+            Program &program = m_draws[i];
+            if (program.id != 0)
+            {
+                m_glState.program = ~0u;
+                gl.glDeleteProgram(program.id);
+            }
+            program.uniforms.clear();
+            program.locations.clear();
+            const std::string source = std::string("#version 450 core\n") + kVramGlsl +
+                                       (m_texelBuffer != 0 ? "#define TEXEL_POOL 1\n" : "#define TEXEL_POOL 0\n") +
+                                       "#define PACK_UNITS " + std::to_string(kind == kDrawPool ? packUnits : 0u) +
+                                       "\n#define DRAW_KIND " + std::to_string(kind) +
+                                       "\n#define FACTOR_OUT " + std::to_string(i / kDrawKinds) + "\n" + kDrawParamsGlsl + fragment;
+            program.id = linkProgram(gl, {compileShader(gl, GL_VERTEX_SHADER, vertex),
+                                          compileShader(gl, GL_FRAGMENT_SHADER, source)});
+        }
     }
 
     void Renderer::initGpuObjects()
@@ -1547,7 +1605,8 @@ void main()
             }
         }
         {
-            m_draw.id = 0; // of an earlier context
+            for (Program &program : m_draws)
+                program.id = 0; // of an earlier context
             m_packArrays.clear();
             for (PackUnit &unit : m_packUnits)
                 unit = PackUnit{};
@@ -2677,8 +2736,10 @@ void main()
             }
         }
 
-        Program &p = m_draw;
-        useProgram(p.id);
+        m_draw = &m_draws[!state.prim.tme                                      ? kDrawNone
+                          : m_texelBuffer != 0 && (run || decoded != nullptr) ? kDrawPool
+                          : textureSource != 0                                ? kDrawTarget
+                                                                              : kDrawAny];
         // Every layer at once, unless what the draw reads differs between them.
         const bool readsDrawn = ((ctx.test >> 14) & 1u) != 0u || (state.prim.abe && ((ctx.alpha >> 4) & 3u) == 1u);
         m_drawsAllLayers = m_layers != 0u && m_layeredDraws && m_textureSourceTarget == nullptr && !readsDrawn;
@@ -2752,11 +2813,30 @@ void main()
                 equation = GL_FUNC_SUBTRACT; // Cs*as - Cd*|ad|
             else if (sk < 0.0f && sc == 0.0f)
                 equation = GL_FUNC_REVERSE_SUBTRACT; // Cd*ad - Cs*|as|
+            // What the picture so far is multiplied by. The shader hands it over per
+            // pixel (a second colour output), which costs the GPU half its blending
+            // speed or more; when it is one number for the whole draw (C is FIX, or
+            // D counts fully or not at all) it is set here instead. Same result.
+            // PABE decides per pixel.
+            float factor = -1.0f; // the shader's
+            if (m_constantBlend && !state.pabe && (dk == 0.0f || c >= 2u))
+                factor = std::min(std::abs((c >= 2u ? float((alpha >> 32) & 0xFFu) / 128.0f : 0.0f) * dk + dc), 1.0f);
+            if (factor < 0.0f)
+                m_draw += kDrawKinds; // the program that has the output
+            if (m_glState.blendEquation == -1 || m_glState.blendFactor != factor)
+            {
+                m_glState.blendFactor = factor;
+                if (factor > 0.0f && factor < 1.0f)
+                    gl.glBlendColor(factor, factor, factor, factor);
+                gl.glBlendFuncSeparate(GL_ONE,
+                                       factor < 0.0f    ? GL_SRC1_COLOR
+                                       : factor == 0.0f ? GL_ZERO
+                                       : factor == 1.0f ? GL_ONE
+                                                        : GL_CONSTANT_COLOR,
+                                       GL_ONE, GL_ZERO);
+            }
             if (m_glState.blendEquation != static_cast<int32_t>(equation))
             {
-                // The function is the same for every draw: set with the first equation.
-                if (m_glState.blendEquation == -1)
-                    gl.glBlendFuncSeparate(GL_ONE, GL_SRC1_COLOR, GL_ONE, GL_ZERO);
                 m_glState.blendEquation = static_cast<int32_t>(equation);
                 gl.glBlendEquationSeparate(equation, GL_FUNC_ADD);
             }
@@ -2848,6 +2928,7 @@ void main()
         if (readsVram)
             overlayParams(params);
         setDrawParams(params);
+        useProgram(m_draw->id);
         if (replacement)
         {
             const uint8_t sampler = packSampler(state);
@@ -2981,7 +3062,7 @@ void main()
             return;
         }
 
-        const GLint alphaPass = uniform(m_draw, "u_alphaPass");
+        const GLint alphaPass = uniform(*m_draw, "u_alphaPass");
         // The Stories foliage state uses source-alpha blending and a high
         // cutoff for depth writes. Draw the solid fragments first, then blend
         // the translucent fragments against that depth. Intersecting foliage
@@ -2995,12 +3076,12 @@ void main()
                                   (!m_textureSourceTarget || m_textureSourceTarget != m_drawColor);
         if (foliageState && !orderedAlphaFail)
         {
-            gl.glProgramUniform1i(m_draw.id, alphaPass, 1);
+            gl.glProgramUniform1i(m_draw->id, alphaPass, 1);
             drawBatch(0, count);
             setDepthMask(GL_FALSE);
-            gl.glProgramUniform1i(m_draw.id, alphaPass, 2);
+            gl.glProgramUniform1i(m_draw->id, alphaPass, 2);
             drawBatch(0, count);
-            gl.glProgramUniform1i(m_draw.id, alphaPass, 0);
+            gl.glProgramUniform1i(m_draw->id, alphaPass, 0);
             setDepthMask(GL_TRUE);
             return;
         }
@@ -3033,14 +3114,14 @@ void main()
                           std::min(bounds.top, next.top), std::max(bounds.bottom, next.bottom)};
             }
             setDepthMask(GL_TRUE);
-            gl.glProgramUniform1i(m_draw.id, alphaPass, 1);
+            gl.glProgramUniform1i(m_draw->id, alphaPass, 1);
             drawBatch(begin, end - begin);
             setDepthMask(GL_FALSE);
-            gl.glProgramUniform1i(m_draw.id, alphaPass, 2);
+            gl.glProgramUniform1i(m_draw->id, alphaPass, 2);
             drawBatch(begin, end - begin);
             begin = end;
         }
-        gl.glProgramUniform1i(m_draw.id, alphaPass, 0);
+        gl.glProgramUniform1i(m_draw->id, alphaPass, 0);
         setDepthMask(GL_TRUE);
     }
 
@@ -3503,8 +3584,8 @@ void main()
         {
             // As drawAlphaBatch: the solid texels of all of them, then the
             // others of the draws that have such, against that depth.
-            const GLint alphaPass = uniform(m_draw, "u_alphaPass");
-            gl.glProgramUniform1i(m_draw.id, alphaPass, 1);
+            const GLint alphaPass = uniform(*m_draw, "u_alphaPass");
+            gl.glProgramUniform1i(m_draw->id, alphaPass, 1);
             draw(m_run.indexBegin, m_run.indexEnd);
             if (!m_run.second.empty())
             {
@@ -3516,14 +3597,14 @@ void main()
                 if (at != SIZE_MAX)
                     std::memcpy(m_indexRing.base + at, m_run.second.data(), bytes);
                 setDepthMask(GL_FALSE);
-                gl.glProgramUniform1i(m_draw.id, alphaPass, 2);
+                gl.glProgramUniform1i(m_draw->id, alphaPass, 2);
                 if (at != SIZE_MAX)
                     draw(at, at + bytes);
                 else
                     draw(m_run.indexBegin, m_run.indexEnd);
                 setDepthMask(GL_TRUE);
             }
-            gl.glProgramUniform1i(m_draw.id, alphaPass, 0);
+            gl.glProgramUniform1i(m_draw->id, alphaPass, 0);
         }
         else
             draw(m_run.indexBegin, m_run.indexEnd);
@@ -3688,10 +3769,19 @@ void main()
                     tmin = std::min(tmin, v.t);
                     tmax = std::max(tmax, v.t);
                 }
+                // What the triangles cover, in GS pixels (outside the target too).
+                double area = 0.0;
+                const size_t corners = m_indices.empty() ? m_vertices.size() : m_indices.size();
+                const auto corner = [&](size_t i) -> const Vertex & { return m_vertices[m_indices.empty() ? i : m_indices[i]]; };
+                for (size_t i = 0; i + 2u < corners; i += 3u)
+                {
+                    const Vertex &v0 = corner(i), &v1 = corner(i + 1u), &v2 = corner(i + 2u);
+                    area += 0.5 * std::fabs((v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y));
+                }
                 std::fprintf(stderr,
                              "[gs:draw] n=%llu target=%dx%d %dx%d at (%d,%d) ztst=%u zw=%u tme=%d abe=%d tbp=%u tw=%u "
                              "th=%u psm=%u fbp=%u q=%.4f..%.4f z=%u..%u st=(%.3f,%.3f)..(%.3f,%.3f) v=%zu rgba=%08x alpha=%llx "
-                             "test=%llx fbmsk=%08x tfx=%u tcc=%u\n",
+                             "test=%llx fbmsk=%08x tfx=%u tcc=%u area=%.0f clamp=%llx linear=%d\n",
                              (unsigned long long)++m_frameDrawIndex, col ? static_cast<int>(col->width) : 0,
                              col ? static_cast<int>(col->height) : 0, m_batchX1 - m_batchX0 + 1,
                              m_batchY1 - m_batchY0 + 1, m_batchX0, m_batchY0, (c.test >> 17) & 3u, c.zbuf.zmask,
@@ -3701,7 +3791,8 @@ void main()
                              static_cast<double>(tmin), static_cast<double>(smax), static_cast<double>(tmax),
                              m_vertices.size(), static_cast<unsigned>(m_vertices[0].rgba), static_cast<unsigned long long>(c.alpha),
                              static_cast<unsigned long long>(c.test), static_cast<unsigned>(c.frame.fbmsk),
-                             static_cast<unsigned>(c.tex0.tfx), static_cast<unsigned>(c.tex0.tcc));
+                             static_cast<unsigned>(c.tex0.tfx), static_cast<unsigned>(c.tex0.tcc), area,
+                             static_cast<unsigned long long>(c.clamp), m_keyState.linearFilter ? 1 : 0);
             }
         }
         m_batchY0 = static_cast<int32_t>(std::floor(minY));
@@ -3716,7 +3807,27 @@ void main()
         {
             uploadPart();
             gpuMark(GpuWork::Draw);
+            // PS2X_GS_TRACE_DRAWS=<n>,time: the GPU time of each draw as well,
+            // with the GPU idle before and after it (not with PS2X_GS_GPU_TIMERS).
+            static const char *s_traced = std::getenv("PS2X_GS_TRACE_DRAWS");
+            static const bool s_timed = s_traced != nullptr && std::strstr(s_traced, ",time") != nullptr;
+            GLuint query = 0;
+            if (s_timed && !m_gpuTimers && std::strtoull(s_traced, nullptr, 10) == m_presentIndex)
+            {
+                gl.glFinish();
+                gl.glGenQueries(1, &query);
+                gl.glBeginQuery(GL_TIME_ELAPSED, query);
+            }
             drawAlphaBatch(m_firstVertex, m_vertices, m_indices);
+            if (query != 0)
+            {
+                GLuint64 ns = 0;
+                gl.glEndQuery(GL_TIME_ELAPSED);
+                gl.glGetQueryObjectui64v(query, GL_QUERY_RESULT, &ns);
+                m_gpuFreeQueries.push_back(query);
+                std::fprintf(stderr, "[gs:drawtime] n=%llu us=%.1f\n", static_cast<unsigned long long>(m_frameDrawIndex),
+                             static_cast<double>(ns) / 1000.0);
+            }
         }
         if (m_layerVertices != 0u)
         {

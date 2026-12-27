@@ -319,7 +319,9 @@ namespace gsgpu
         // cached against the old program objects and skip setting them.
         void clearUniformCaches()
         {
-            for (Program *p : {&m_draw, &m_loadColor, &m_loadDepth, &m_resolve, &m_hostToLocal, &m_localToLocal,
+            for (Program &p : m_draws)
+                p.uniforms.clear();
+            for (Program *p : {&m_loadColor, &m_loadDepth, &m_resolve, &m_hostToLocal, &m_localToLocal,
                                &m_clutLoad, &m_compose, &m_mask, &m_maskCopy, &m_blur, &m_synth})
                 p->uniforms.clear();
         }
@@ -601,6 +603,11 @@ namespace gsgpu
         int packUnit(uint16_t array, uint8_t sampler); // -1: the run uses all of them
         void bindPackUnits();
         void buildDrawProgram(uint32_t packUnits);
+        // The game's draws, by where their texture comes from: one program that
+        // can do all of it makes every pixel pay for the worst of it (registers).
+        // Any: local memory or a replacement image; None: untextured; Target:
+        // another render target; Pool: decoded textures and runs of draws.
+        enum DrawKind : uint32_t { kDrawAny, kDrawNone, kDrawTarget, kDrawPool, kDrawKinds };
         struct Replacement
         {
             PackPicture picture;
@@ -748,7 +755,11 @@ namespace gsgpu
 
         GLuint m_vramBuffer = 0, m_swizzleBuffer = 0, m_clutBuffer = 0, m_stagingBuffer = 0;
         size_t m_stagingCapacity = 0;
-        Program m_draw, m_loadColor, m_loadDepth, m_resolve, m_hostToLocal, m_localToLocal, m_clutLoad, m_compose;
+        Program m_draws[2 * kDrawKinds]; // DrawKind; + kDrawKinds: also hands over the blend factor
+        Program *m_draw = &m_draws[0]; // of the draw being made
+        // PS2X_GS_CONSTANT_BLEND=0: every blended draw takes the shader's factor.
+        const bool m_constantBlend = std::getenv("PS2X_GS_CONSTANT_BLEND") == nullptr || std::atoi(std::getenv("PS2X_GS_CONSTANT_BLEND")) != 0;
+        Program m_loadColor, m_loadDepth, m_resolve, m_hostToLocal, m_localToLocal, m_clutLoad, m_compose;
         // Writes 1 wherever a screen-space overlay primitive lands (see
         // drawOverlayMask); reuses the draw vertex shader so the geometry lands
         // in the same place.
@@ -1087,6 +1098,7 @@ namespace gsgpu
             int32_t viewport[4] = {INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN};
             int32_t scissor[4] = {INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN};
             int32_t scissorTest = -1, depthTest = -1, blend = -1, blendEquation = -1;
+            float blendFactor = -2.0f; // -1: the shader's
             int32_t depthFunc = -1, depthMask = -1;
             int32_t colorMask[4] = {-1, -1, -1, -1};
             uint32_t decodedTexture = ~0u; // on unit 5 (decodedTexture)
