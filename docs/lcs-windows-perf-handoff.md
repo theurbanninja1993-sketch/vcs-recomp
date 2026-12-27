@@ -1711,3 +1711,6 @@ pad_input_tests.cpp, README. Bluetooth is left out on purpose: its motion report
   packaging/recomplauncher/make_release.sh, tools for the recording. Finding: 2982 of 12746 profile names carry this PC's folder, so they would not match on another PC.
 2026-12-27 Claude — Release profiles recorded (pgo/relgen.sh, pgo/relrec.sh -> pgo/relprof/{lcs,vcs}.profdata, 10.8 and 14.1 MB, no folder names): LCS both routes and smooth motion, VCS a drive from Fort Baxter and smooth motion.
   A Windows build with clang 19 picks profile/windows-x64.profdata up by itself; Linux has none (GCC profiles fit one GCC version). In work: v0.1.16 downloads, rel0116-dist.
+2026-12-27 Claude — FIXED, found by the clean-install check of v0.1.16 under Wine: on a first Windows install vu1_recomp.exe could not start (0xC0000135: the FFmpeg DLLs came only with the runner), so
+  ps2x_build printed "compiling from the ELF failed" and ran the two learn passes instead: 53 + 25 programs and a much longer setup. The same line is in the 2026-11-04 test (/mnt/2TBSSD/tmp/rel-win-test/build.log);
+  later checks reused build folders that had the DLLs. An update of an existing install was not affected.

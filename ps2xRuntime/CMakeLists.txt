@@ -940,6 +940,9 @@ if(NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA)
     # file to link into the runner and vu1_replay.
     add_executable(vu1_recomp EXCLUDE_FROM_ALL tools/vu1_recomp.cpp)
     target_link_libraries(vu1_recomp PRIVATE ps2_runtime)
+    # A first install runs it before the game, which brings the DLLs, is built.
+    # Without them it cannot start, and the setup falls back to the slow learn passes.
+    ps2x_stage_ffmpeg_runtime_dlls(vu1_recomp)
     set(PS2X_VU1_PROGRAMS "" CACHE PATH "Directory of generated VU1 programs (vu1_recomp output)")
     if(PS2X_VU1_PROGRAMS AND EXISTS "${PS2X_VU1_PROGRAMS}/vu1_programs.cpp")
         file(GLOB PS2X_VU1_PROGRAM_SOURCES CONFIGURE_DEPENDS "${PS2X_VU1_PROGRAMS}/*.cpp")
