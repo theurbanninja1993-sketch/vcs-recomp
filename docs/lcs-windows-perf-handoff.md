@@ -1638,3 +1638,13 @@ pad_input_tests.cpp, README. Bluetooth is left out on purpose: its motion report
   The PowerShell scripts are round 6's with new names; they have never run (no PowerShell here).
 - perf/w4*.sh now refuse a bad name: an unquoted path with a space had made one of them delete three test programs (all restored).
 - Next: REPORT-7 from the Windows PC. LCS only; VCS has not run on a real Windows PC with this code.
+
+### 2026-12-27 Claude - opening videos keep their 4:3 shape (owner's request), on by default
+- CLAIMED: MPEG.cpp/.h (when a movie is on screen), ps2_host_settings.h/.cpp, ps2_runtime.cpp (picture shape), ps2_debug_panel.cpp (Display page), one test, README.
+- The Windows PC's final round started on r7p = d0a9dd1, which does not have this.
+- Done, claim released (also CD.cpp). `videos_keep_shape=1` by default; Options > Display > "Keep opening videos in 4:3", shown for 16:9 and Stretch only.
+  All videos of both games are 512x448 made for 4:3. A video counts as over five pictures after the game stops the disc stream (sceCdStStop: at its own end and
+  when skipped, both games; sceMpegReset only when skipped, sceMpegDelete never), so that the copyright and loading screens are wide.
+- Evidence (perf/fmv.sh, fmvscan.py: pictures of what the host drew, 1280x720): logos and credits 4:3 with it on, stretched with it off; skipped and played to
+  the end in both games, the next screens wide; no bad log lines. 473/473 unit tests (run from the repository's folder; set XDG_CONFIG_HOME, they write a vu_learn file).
+  When a video is skipped, one or two pictures around the change can have the other shape. Not tested: Windows, this change under Wine.

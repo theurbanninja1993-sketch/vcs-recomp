@@ -5080,10 +5080,10 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         // A PS2 picture is shown at the TV's aspect, whatever its pixel dimensions
         // (field-mode games present 640x224/240 per field, frame-mode ones
         // 640x448/480): 4:3, or 16:9 for a game's anamorphic widescreen mode.
-        const float displayAspect = hostSettings.aspect == PS2HostSettings::Aspect::Widescreen ? 16.0f / 9.0f
-                                    : hostSettings.aspect == PS2HostSettings::Aspect::Stretch
-                                        ? screenWidth / std::max(1.0f, screenHeight)
-                                        : 4.0f / 3.0f;
+        // The games' videos keep 4:3 (videosKeepShape).
+        const float displayAspect = hostSettings.displayAspect(
+            screenWidth, screenHeight,
+            ps2_stubs::isMpegMovieShown(g_ps2PresentedFrameCounter.load(std::memory_order_relaxed)));
         const float dstWidth = std::min(screenWidth, screenHeight * displayAspect);
         const float dstHeight = dstWidth / displayAspect;
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};

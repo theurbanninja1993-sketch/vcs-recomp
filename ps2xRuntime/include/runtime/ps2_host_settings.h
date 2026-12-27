@@ -101,6 +101,16 @@ struct PS2HostSettings
     int windowWidth = 960;
     int windowHeight = 720;
     Aspect aspect = Aspect::Standard;
+    // The games' videos (opening logos and credits) were made for a 4:3 TV: on a
+    // wider picture they keep that shape instead of being stretched.
+    bool videosKeepShape = true;
+    // Width / height at which the game's picture is shown in a window this size.
+    float displayAspect(float screenWidth, float screenHeight, bool videoShown) const
+    {
+        if (aspect == Aspect::Standard || (videoShown && videosKeepShape))
+            return 4.0f / 3.0f;
+        return aspect == Aspect::Widescreen ? 16.0f / 9.0f : screenWidth / (screenHeight < 1.0f ? 1.0f : screenHeight);
+    }
     bool smoothFiltering = true; // bilinear scaling of the picture (off: sharp pixels)
     // Swap interval. On (default) the buffer swap waits for the display, which
     // is what stops the tearing the port had with only SetTargetFPS(60) - that

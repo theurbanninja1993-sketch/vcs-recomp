@@ -77,6 +77,24 @@ void register_pad_input_tests()
 {
     MiniTest::Case("PadInput", [](TestCase &tc)
                    {
+        tc.Run("videos keep 4:3 on a wider picture unless switched off", [](TestCase &t)
+        {
+            const auto is = [](float a, float b) { return a > b - 0.001f && a < b + 0.001f; };
+            PS2HostSettings s;
+            t.IsTrue(s.videosKeepShape, "on by default");
+            t.IsTrue(is(s.displayAspect(1920, 1080, true), 4.0f / 3.0f) && is(s.displayAspect(1920, 1080, false), 4.0f / 3.0f), "4:3 is always 4:3");
+            for (const auto aspect : {PS2HostSettings::Aspect::Widescreen, PS2HostSettings::Aspect::Stretch})
+            {
+                s.aspect = aspect;
+                s.videosKeepShape = true;
+                const float play = aspect == PS2HostSettings::Aspect::Widescreen ? 16.0f / 9.0f : 21.0f / 9.0f;
+                t.IsTrue(is(s.displayAspect(2520, 1080, true), 4.0f / 3.0f), "a video keeps its shape");
+                t.IsTrue(is(s.displayAspect(2520, 1080, false), play), "play does not change");
+                s.videosKeepShape = false;
+                t.IsTrue(is(s.displayAspect(2520, 1080, true), play), "switched off: as before");
+            }
+        });
+
         tc.Run("Circle / B goes back in the menus and is shown for it, in both layouts", [](TestCase &t)
         {
             namespace pc = ps2controls;

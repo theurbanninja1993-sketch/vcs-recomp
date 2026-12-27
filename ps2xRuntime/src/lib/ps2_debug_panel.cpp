@@ -2856,6 +2856,12 @@ bool PS2DebugPanel::drawDisplayPage()
     menu::help(settings.aspect == PS2HostSettings::Aspect::Widescreen
                    ? "The game's own Widescreen option is switched on automatically."
                    : "The game's own Widescreen option is switched off automatically.");
+    if (settings.aspect != PS2HostSettings::Aspect::Standard)
+    {
+        changed |= menu::toggle("Keep opening videos in 4:3", &settings.videosKeepShape);
+        menu::help("The logos and opening credits were made for 4:3 screens. On: shown in their own shape with black "
+                   "bars at the sides. Off: stretched to fill the picture.");
+    }
 
     // VSync: the swap waits for the display. Off, the port only had
     // SetTargetFPS(60) - a software cap, not a sync - which is what tore. On is

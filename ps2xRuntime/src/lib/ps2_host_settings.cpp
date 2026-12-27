@@ -411,6 +411,8 @@ void ps2HostSettingsLoad()
             s.windowWidth = std::clamp(std::atoi(v), 320, 16384);
         else if (key == "window_height")
             s.windowHeight = std::clamp(std::atoi(v), 240, 16384);
+        else if (key == "videos_keep_shape")
+            s.videosKeepShape = std::atoi(v) != 0;
         else if (key == "aspect")
             s.aspect = static_cast<PS2HostSettings::Aspect>(clampMode(std::atoi(v)));
         else if (key == "smooth_filtering")
@@ -892,6 +894,7 @@ void ps2HostSettingsSave()
         << "window_width=" << s.windowWidth << "\n"
         << "window_height=" << s.windowHeight << "\n"
         << "aspect=" << static_cast<int>(s.aspect) << "\n"
+        << "videos_keep_shape=" << (s.videosKeepShape ? 1 : 0) << "\n"
         << "smooth_filtering=" << (s.smoothFiltering ? 1 : 0) << "\n"
         << "internal_scale=" << s.internalScale << "\n"
         << "vsync=" << (s.vsync ? 1 : 0) << "\n"
