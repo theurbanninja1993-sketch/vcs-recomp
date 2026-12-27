@@ -1680,3 +1680,13 @@ pad_input_tests.cpp, README. Bluetooth is left out on purpose: its motion report
   - The old check only looked while the game's own "in a car" flag (+0x356) was set and no announcement ran (+0x9). New, always on: "[radio] silent, frames 300" when a vehicle is tuned and another track
     plays or voices 22/23 of core 1 cannot be heard; "stream reads nothing"; station changes with the time; the first 300 state changes. Next: such a line from the owner's play, then the cause.
   - Checks: 474/474 unit tests; VCS boots, 60 fps. Not run on Windows or under Wine. Trial folder: u11. Scripts perf/radiokey.sh, radiodrive.sh, radioinout.sh.
+2026-12-27 Claude — the silent radio (LCS): CAUSE FOUND AND FIXED; claims released. Replaces "NOT reproduced" above.
+  - The owner's log (u11): silent with the stream playing, volumes `96 80 127 0`: the music volume (0x003DF587) was 31, then 0, while on foot, before the bike.
+  - Cause: 0x00127458 (vehicle in water) takes 4 off the music volume a frame while the driver drowns with health under 30. It does so for any driver, not only the player. Pause menu (0x0033F3A8) and
+    screen fades (0x00292208) set it again. VCS has no such fade, and 0x001896A0 there brings a lowered volume back; not affected.
+  - Why drivers drown (the owner's guess, right): with traffic distance above 1 cars live beyond the PS2's 190 units. One was seen, unprompted, to fall from z 24.5 through the road 366 units away at
+    (536,-478), above water between the islands, in 1 of 4 drives at distance 3; none in 4 drives at 1. Which of the two hit the owner's session is not known. Far cars elsewhere did not fall.
+  - Fixes (game_overrides.cpp): `lcsSetMusicVolume` (only the player's drowning fades the music), `lcsRemoveFallenCar` (a car with physics, beyond 190 units and falling, gets the game's own fade-out mark).
+  - Staged tests (temporary code, removed): a stranger drowning took the music 127 -> 0 in 0.7 s and gave the owner's log line; with the fix 127. Cars put at that spot: all in the water, music down to
+    67 and 31; with both fixes none of 12 reached it, music 127.
+  - Checks: 474/474 unit tests; final builds LCS (2 drives) and VCS 60 fps, no late frames. Not run on Windows or under Wine. Trial folder: u12. Scripts perf/drownwatch.sh, radiosave.sh, fn.sh.

@@ -4301,6 +4301,41 @@ namespace
         count = e[g_gps->vcs ? 8 : 0x10] & 0xF;
     }
 
+    // LCS: cars far away follow the roads without physics, but one that is given
+    // physics out there (0x00215898 keeps them up to 190 units times the
+    // multiplier; the PS2 up to 190) has no ground loaded under it: it fell
+    // through the road, into the water below, 366 units away. The game fades out
+    // and deletes a car it marks with bit 59 of +0x250, after its own checks for
+    // cars that scripts need; so mark those that fall beyond the PS2's distance.
+    uint32_t lcsPlayerPed(const uint8_t *rdram);
+
+    PS2Runtime::RecompiledFunction g_lcsOrigRemoveCar = nullptr;
+
+    void lcsRemoveFallenCar(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        constexpr float kPs2Distance = 190.0f, kFalling = -0.15f; // units; units per 1/50 s
+        constexpr uint64_t kFadeOut = 1ull << 59;
+        const uint32_t car = getRegU32(ctx, 4) & PS2_RAM_MASK;
+        const uint32_t ped = lcsPlayerPed(rdram);
+        if (storiesTrafficDistance() > 1.0f && ped != 0u && car + 0x300u <= PS2_RAM_SIZE)
+        {
+            uint64_t state = 0, flags = 0;
+            float at[2], me[2], fall = 0.0f;
+            std::memcpy(&state, rdram + car + 0x40u, 8);
+            std::memcpy(&flags, rdram + car + 0x250u, 8);
+            std::memcpy(at, rdram + car + 0x30u, sizeof(at));
+            std::memcpy(me, rdram + ped + 0x30u, sizeof(me));
+            std::memcpy(&fall, rdram + car + 0x78u, 4);
+            const float away = std::hypot(at[0] - me[0], at[1] - me[1]);
+            if (((state >> 36) & 0x1Fu) == 3u /* physics */ && away > kPs2Distance && fall < kFalling && (flags & kFadeOut) == 0u)
+            {
+                flags |= kFadeOut;
+                std::memcpy(rdram + car + 0x250u, &flags, 8);
+            }
+        }
+        g_lcsOrigRemoveCar(rdram, ctx, runtime);
+    }
+
     // Where cars may be created: every 32 / 64 frames CPathFind lists up to 250
     // car nodes within 340 (LCS) / 310 (VCS) units of the player, and the car
     // spawner looks among them for a road that crosses the wanted distance: 40
@@ -8601,6 +8636,34 @@ namespace
         }
     }
 
+    // A driver who drowns in a sinking vehicle fades the music out: 4 off its
+    // volume (0x003DF587) a frame once the health is under 30 (0x00127458). The
+    // game asks who is driving only to skip some vehicles, so any driver's
+    // death silenced the player's radio, until the pause menu or a screen fade
+    // set the volume again. Only the player's own drowning may.
+    PS2Runtime::RecompiledFunction g_lcsOrigSetMusicVolume = nullptr;
+
+    void lcsSetMusicVolume(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        constexpr uint32_t kDrowningReturn = 0x00127978u, kDriver = 0x1F8u, kPedType = 0x560u;
+        const uint32_t ra = getRegU32(ctx, 31);
+        if (ra == kDrowningReturn)
+        {
+            const uint32_t vehicle = getRegU32(ctx, 19); // $s3 in 0x00127458
+            const uint32_t driver = vcsRead32(rdram, vehicle + kDriver);
+            if (vcsRead32(rdram, driver + kPedType) != 0u) // 0: the player
+            {
+                static bool s_told = false;
+                if (!s_told)
+                    std::cerr << "[radio] another driver is drowning: the music keeps its volume" << std::endl;
+                s_told = true;
+                ctx->pc = ra;
+                return;
+            }
+        }
+        g_lcsOrigSetMusicVolume(rdram, ctx, runtime);
+    }
+
     uint32_t lcsPlayerVehicle(const uint8_t *rdram)
     {
         if (!ps2_game_overrides::detail::lcsPlayerInVehicle(rdram))
@@ -10810,6 +10873,8 @@ namespace
         if ((g_lcsOrigLineOfSight = runtime.lookupFunction(kLcsLineOfSight)))
             runtime.replaceFunction(kLcsLineOfSight, &lcsLineOfSightHook);
         runtime.padBackend().setFreeAimProbe(&lcsFreeAimWeapon, runtime.memory().getRDRAM());
+        if ((g_lcsOrigSetMusicVolume = runtime.lookupFunction(0x00114D68u)))
+            runtime.replaceFunction(0x00114D68u, &lcsSetMusicVolume);
         if ((g_lcsOrigNextStationPressed = runtime.lookupFunction(0x00171D28u)))
             runtime.replaceFunction(0x00171D28u, &lcsNextStationPressed);
         // Radio wheel: the stations in the game's order (GXT FEA_FM0..9);
@@ -11027,6 +11092,8 @@ namespace
         if ((g_origLcsVerticalLine = runtime.lookupFunction(0x00175CA8u)))
             runtime.replaceFunction(0x00175CA8u, &lcsVerticalLine);
         ScaleGenerationBefore<0x00215898u, 0x0043BD64u>::install(runtime);
+        if ((g_lcsOrigRemoveCar = runtime.lookupFunction(0x00215898u)))
+            runtime.replaceFunction(0x00215898u, &lcsRemoveFallenCar);
         ScaleGenerationBefore<0x00212938u, 0x0043BD64u>::install(runtime);
         ScaleGenerationBefore<0x002EC290u, 0x0043BD64u>::install(runtime);
         KeepPedestriansLonger<0x002EC5B0u, 0x0043BD64u>::install(runtime);
