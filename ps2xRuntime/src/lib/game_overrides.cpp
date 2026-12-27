@@ -64,6 +64,7 @@ extern std::atomic<uint32_t> g_ps2DiscSpeed; // ps2_iop_host.cpp
 namespace ps2_game_overrides::detail
 {
     void lcsTilesInstall(PS2Runtime &runtime); // stories_tiles.cpp
+    std::string lcsHelpButtonText(const std::string &entry, const std::string &original, const std::string &set, int context);
 
     bool lcsPlayerInVehicle(const uint8_t *rdram)
     {
@@ -850,6 +851,82 @@ namespace
         return h;
     }
 
+} // namespace
+
+// The button named in an LCS help text. The texts refer to actions ("hold
+// ~k~ ~VELL~"), and the GXT entry "C<control setup><action>" names the button:
+// "L2 button", or one of the pad symbols ("~X~", which the prompt art draws).
+// `set` is the prompt set, `context` where the player is now.
+std::string ps2_game_overrides::detail::lcsHelpButtonText(const std::string &entry, const std::string &original,
+                                                          const std::string &set, int context)
+{
+    namespace pc = ps2controls;
+    if (set.empty() || entry.size() < 3u || original.empty() || original[0] == '~')
+        return original;
+    const std::string action = entry.substr(2);
+    if (set == "keyboard")
+    {
+        const auto key = [](int id)
+        {
+            const auto &keys = ps2HostSettings().keys[id];
+            const std::string first = pc::promptBindingName(keys[0]);
+            return first.empty() ? pc::promptBindingName(keys[1]) : first;
+        };
+        const auto both = [&](int a, int b)
+        {
+            const std::string one = key(a), two = key(b);
+            return one.empty() || two.empty() ? std::string() : one + " and " + two;
+        };
+        std::string text;
+        if (action == "PDLOO" || action == "VEWEA")
+            text = "the mouse";
+        else if (action == "FREE2")
+            text = "mouse"; // "then use the ..."
+        else if (action == "PDCWE" || action == "PDCTL")
+            text = key(pc::NextWeapon).empty() ? "the mouse wheel" : "the mouse wheel or " + key(pc::NextWeapon);
+        else if (action == "VESTR" || action == "AMMOV")
+            text = both(pc::MoveLeft, pc::MoveRight);
+        else if (action == "VEWEI")
+            text = both(pc::VehicleLeanBack, pc::VehicleLeanForward);
+        else
+        {
+            static const std::pair<const char *, int> kKeys[] = {
+                {"VELL", pc::LookLeft}, {"VELR", pc::LookRight}, {"VELB", pc::LookBehind}, {"PDBAK", pc::LookBehind},
+                {"VEHN", pc::Horn}, {"VECRS", pc::Radio}, {"TGSUB", pc::SideMission}, {"VEHB", pc::Handbrake},
+                {"VEACC", pc::MoveForward}, {"VEBRK", pc::MoveBackward}, {"VEWEP", pc::Fire}, {"PDFW", pc::Fire},
+                {"PDLT", pc::Aim}, {"PUCF", pc::Interact}, {"CVEIW", pc::CameraMode}, {"VEEE", pc::EnterVehicle}};
+            if (action == "ANS") // L1, wherever the player is
+                text = key(context == pc::InVehicle ? pc::Radio : pc::Interact);
+            for (const auto &[name, id] : kKeys)
+                if (action == name)
+                    text = key(id);
+        }
+        return text.empty() ? original : text;
+    }
+    // Controllers: the same words with this controller's names, where the
+    // action is used: "VE..." in vehicles.
+    if (action != "TGSUB" && action != "ANS" && action != "VEEE")
+        context = action.rfind("VE", 0) == 0 ? pc::InVehicle : pc::OnFoot;
+    const char *const *labels = set == "xbox" || set == "steam" ? kHostLabelsXbox
+                                : set == "switch"               ? kHostLabelsSwitch
+                                                                : kHostLabelsPs;
+    std::string text;
+    for (size_t at = 0; at < original.size();)
+    {
+        int found = -1;
+        for (const int t : {VcsBtnL1, VcsBtnR1, VcsBtnL2, VcsBtnR2, VcsBtnL3, VcsBtnR3, VcsBtnSelect})
+            if (original.compare(at, std::strlen(kButtonTokens[t]), kButtonTokens[t]) == 0)
+                found = t;
+        const int host = found >= 0 ? pc::hostButtonForPs2(kVcsTokenPs2[found], static_cast<pc::Context>(context)) : pc::kNone;
+        const std::string word = found >= 0 ? kButtonTokens[found] : original.substr(at, 1);
+        text += host != pc::kNone ? labels[host] : word;
+        at += word.size();
+    }
+    return text;
+}
+
+namespace
+{
     struct VcsButtonTextSite
     {
         uint32_t addr = 0;         // UTF-16 string start in guest RAM
@@ -10121,6 +10198,92 @@ namespace
         g_lcsAutosaveRenamePending = true;
     }
 
+    // Help texts with the player's own keys or buttons: the GXT entries that
+    // name them point at texts of ours, as in gxtRename. The game copies the
+    // name into a message when it shows it.
+    void lcsHelpButtonsFrame(uint8_t *rdram)
+    {
+        struct Entry
+        {
+            uint32_t at, text; // the GXT entry; what we made it point to
+            std::string key, original;
+        };
+        static std::vector<Entry> s_entries;
+        static std::string s_set;
+        static uint64_t s_signature = 0;
+        static int s_cooldown = 0;
+        const auto isKey = [rdram](uint32_t at, const char *key)
+        { return std::strncmp(reinterpret_cast<const char *>(rdram + at + 4u), key, 8u) == 0; };
+        if (!s_entries.empty() && (!isKey(s_entries[0].at, s_entries[0].key.c_str()) ||
+                                   vcsRead32(rdram, s_entries[0].at) != s_entries[0].text))
+            s_entries.clear(); // loaded again
+        if (s_entries.empty())
+        {
+            if (s_cooldown-- > 0)
+                return;
+            s_cooldown = 60;
+            uint32_t at = 0x00100000u;
+            while (at + 24u < PS2_GUEST_RAM_SIZE &&
+                   !(rdram[at + 4u] == 'C' && isKey(at, "C0AMBUY") && isKey(at + 12u, "C0AMEXI")))
+                at += 4u;
+            for (; at + 24u < PS2_GUEST_RAM_SIZE && rdram[at + 4u] == 'C' && rdram[at + 5u] >= '0' && rdram[at + 5u] <= '3'; at += 12u)
+            {
+                Entry entry{at, vcsRead32(rdram, at), {}, {}};
+                for (uint32_t i = 0; i < 8u && rdram[at + 4u + i] != 0u; ++i)
+                    entry.key.push_back(static_cast<char>(rdram[at + 4u + i]));
+                if (entry.text < 0x00100000u || entry.text + 256u > PS2_RAM_SIZE)
+                    continue;
+                for (uint32_t i = 0; i < 100u; ++i)
+                {
+                    const uint16_t c = vcsUtf16At(rdram, entry.text + i * 2u);
+                    if (c == 0u)
+                        break;
+                    entry.original.push_back(static_cast<char>(c < 256u ? c : '?'));
+                }
+                if (!entry.original.empty() && entry.original[0] != '~') // the symbols are pictures
+                    s_entries.push_back(std::move(entry));
+            }
+            if (s_entries.empty())
+                return;
+            s_set = "<none>";
+        }
+        const std::string set = ps2CurrentPromptSet();
+        const uint64_t signature = vcsMappingSignature();
+        if (set == s_set && signature == s_signature)
+            return;
+        s_set = set;
+        s_signature = signature;
+        // Below the pause menu's texts, equal ones once.
+        uint32_t next = 0x000FF000u;
+        std::vector<std::pair<std::string, uint32_t>> written;
+        const bool trace = std::getenv("PS2X_PROMPT_TRACE") != nullptr;
+        for (Entry &entry : s_entries)
+        {
+            const std::string text =
+                ps2_game_overrides::detail::lcsHelpButtonText(entry.key, entry.original, set, ps2controls::currentContext());
+            auto same = std::find_if(written.begin(), written.end(), [&](const auto &w) { return w.first == text; });
+            if (same == written.end())
+            {
+                const uint32_t bytes = (static_cast<uint32_t>(text.size()) * 2u + 2u + 3u) & ~3u;
+                if (next + bytes > 0x000FFF00u)
+                    break;
+                for (size_t i = 0; i <= text.size(); ++i)
+                {
+                    rdram[next + i * 2u] = i < text.size() ? static_cast<uint8_t>(text[i]) : 0u;
+                    rdram[next + i * 2u + 1u] = 0u;
+                }
+                same = written.emplace(written.end(), text, next);
+                next += bytes;
+            }
+            entry.text = same->second;
+            std::memcpy(rdram + entry.at, &entry.text, 4);
+            if (trace && entry.key[1] == '0')
+                std::cerr << "[prompts] " << entry.key << ": " << entry.original << " -> " << text << std::endl;
+        }
+        if (trace)
+            std::cerr << "[prompts] help texts: " << s_entries.size() << " names, set " << set << ", " << next - 0x000FF000u << " bytes" << std::endl;
+    }
+
     void lcsRadioFrame(uint8_t *rdram)
     {
         static const bool s_trace = std::getenv("PS2X_RADIO_TRACE") != nullptr;
@@ -10502,6 +10665,7 @@ namespace
             }
             storiesScaleGeneration(rdram, 0x0043BBF0u + 0x174u);
             lcsRadioFrame(rdram);
+            lcsHelpButtonsFrame(rdram);
             lcsWeaponWheelFrame(rdram, runtime);
             lcsAutosaveFrame(rdram, ctx, runtime);
         }

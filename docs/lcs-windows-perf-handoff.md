@@ -1565,3 +1565,11 @@ Keys by action; keyboard and mouse drive-by; F alone gets in and out.
   100 -> 85, VCS 70 -> 52 -> 43. Old settings: E no longer gets out, F does. Binding a button on the page checked in LCS.
 - Not tested: a motorbike in VCS (same code as the car), a helicopter in either game, a real controller press while binding.
 - Open: LCS help texts still name PS2 buttons ("hold L2 or R2"); VCS replaces them.
+
+### 2026-12-26 Claude - CLAIM: LCS help texts with the real keys / buttons
+Files: game_overrides.cpp (LCS text part, next to the VCS button texts), ps2_prompt_art.cpp if needed, a unit test, README.
+- Done, claim released. The GXT entries "C<setup><action>" (which the help texts refer to) point at our own names:
+  the player's keys, or the controller's button for that action (`lcsHelpButtonText`, `lcsHelpButtonsFrame`).
+- Evidence: 471/471 unit tests; live in LCS: "hold Q or E" with keyboard, "hold SQUARE button or CIRCLE button" and
+  "Use L1 and R1 buttons" with a DualSense on Modern. Other messages checked only as names in the log (PS2X_PROMPT_TRACE=1).
+- A message takes the names when it appears; changing between keyboard and controller shows from the next one.
