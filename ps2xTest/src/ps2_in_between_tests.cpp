@@ -152,6 +152,10 @@ void register_ps2_in_between_tests()
             t.IsTrue(is(SmoothMotionPlan::make(180, 90, false), 90, 1, true), "without VSync: the window at 90");
             t.IsTrue(is(SmoothMotionPlan::make(144, 180, true), 144, 1, false), "more than the display shows");
             t.IsTrue(is(SmoothMotionPlan::make(0, 0, true), 60, 1, false), "a display that is not known");
+            t.IsTrue(SmoothMotionPlan::between(60, true) == 0u && SmoothMotionPlan::between(0, false) == 0u, "nothing to add");
+            t.IsTrue(SmoothMotionPlan::between(60, false) == 1u, "30 on 60 Hz: one");
+            t.IsTrue(SmoothMotionPlan::between(120, true) == 2u && SmoothMotionPlan::between(144, true) == 3u &&
+                         SmoothMotionPlan::between(180, true) == 3u && SmoothMotionPlan::between(240, false) == 3u, "as before above 60");
         });
 
         tc.Run("the performance display's lines by name", [](TestCase &t)
@@ -260,6 +264,9 @@ void register_ps2_in_between_tests()
             t.Equals(Vif1InBetween::times(1.0, 0.1, 0.25, 3u, f), 3u, "240 Hz out of step: four times, three at most");
             t.IsTrue(std::fabs(f[0] - 0.25f) < 1e-4f && std::fabs(f[2] - 0.75f) < 1e-4f, "evenly apart");
             t.Equals(Vif1InBetween::times(1.0, 0.0, 0.0, 1u, f), 1u, "unknown refresh: evenly apart");
+            t.Equals(Vif1InBetween::times(2.0, -6.01, 1.0, 2u, f), 1u, "30 pictures a second at 60 Hz, in step: one");
+            t.IsTrue(std::fabs(f[0] - 0.5f) < 0.01f, "half of the way");
+            t.IsTrue(Vif1InBetween::times(2.0, 0.5, 1.0, 1u, f) == 1u && std::fabs(f[0] - 0.5f) < 1e-4f, "out of step: the same");
         });
     });
 }

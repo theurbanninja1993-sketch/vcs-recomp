@@ -2881,7 +2881,8 @@ bool PS2DebugPanel::drawDisplayPage()
     {
         changed |= menu::toggle("Smooth motion (experimental)", &settings.smoothMotion);
         menu::help("Draws extra pictures between the game's own, as many as the display shows (120, 144, 180, 240 Hz). "
-                   "Needs a fast PC and adds a very small delay.");
+                   "Needs a fast PC and adds a very small delay. On a 60 Hz display it helps only with \"60 FPS\" off: the game "
+                   "draws 30, and this makes 60 of them.");
         if (settings.smoothMotion)
         {
             const int refresh = GetMonitorRefreshRate(GetCurrentMonitor());

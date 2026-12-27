@@ -266,7 +266,7 @@ unsigned Vif1InBetween::times(double span, double show, double step, unsigned mo
 {
     most = std::min(most, kMaxPictures);
     unsigned count = 0;
-    if (step > 0.0 && step < 1.0 && span > 0.0 && span <= 4.0)
+    if (step > 0.0 && step < 0.99 * span && span <= 4.0) // a refresh or more in between
     {
         const double near = 0.15 * step; // as good as the game's own picture
         for (double at = show + std::ceil((near - show) / step) * step; at < span - near; at += step, ++count)

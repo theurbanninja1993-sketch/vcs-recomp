@@ -4709,6 +4709,9 @@ void PS2Runtime::run()
                                                     ps2HostSettings().vsync);
             g_gsFrameRate.store(wantsSmooth ? static_cast<uint32_t>(smoothPlan.rate) : 60u, std::memory_order_relaxed);
         }
+        // More pictures than the game's own: above 60, or at 60 while it draws 30.
+        const bool smoothing = g_gsFrameRate.load(std::memory_order_relaxed) > 60u ||
+                               SmoothMotionPlan::between(smoothPlan.rate, ps2HostSettings().fps60) != 0u;
         extern uint32_t g_ps2HostRefreshesEach; // ps2_host_interp.cpp
         g_ps2HostRefreshesEach = static_cast<uint32_t>(smoothPlan.refreshesEach);
         {
@@ -4777,7 +4780,7 @@ void PS2Runtime::run()
         static const bool s_interpInCutscene = std::getenv("PS2X_INTERP_IN_CUTSCENE") != nullptr;
         const bool inCutscene = ps2_game_overrides::isInCutscene(m_memory.getRDRAM()) && !s_interpInCutscene;
         const bool interp = !s_interpOff && !inCutscene &&
-                            (s_forceInterp || g_gsFrameRate.load(std::memory_order_relaxed) > 60u);
+                            (s_forceInterp || smoothing);
         // The pictures in between are drawn by the renderer itself, from the
         // game's own geometry (ps2_vif1_inbetween.h). The older ways, which move
         // finished pictures: PS2X_INTERP_WARP=1, PS2X_INTERP_OLD=1 and
@@ -4799,9 +4802,9 @@ void PS2Runtime::run()
                                 : smoothPlan.rate > 0    ? smoothPlan.rate
                                                          : GetMonitorRefreshRate(GetCurrentMonitor());
             const uint32_t pictures = s_pictures != nullptr ? static_cast<uint32_t>(std::atoi(s_pictures))
-                                      : !ps2HostSettings().fps60 ? 3u // twice as long between two of the game's
-                                      : refresh > 0         ? static_cast<uint32_t>(refresh + 55) / 60u
-                                                            : (g_gsFrameRate.load(std::memory_order_relaxed) + 30u) / 60u - 1u;
+                                      : SmoothMotionPlan::between(refresh > 0 ? refresh
+                                                                              : static_cast<int>(g_gsFrameRate.load(std::memory_order_relaxed)),
+                                                                  ps2HostSettings().fps60);
             uint32_t between = drawnBetween ? std::min<uint32_t>(pictures, 3u) : 0u;
             // PS2X_INTERP_GUARD=0: all of them, however slow it gets.
             static const char *s_guardEnv = std::getenv("PS2X_INTERP_GUARD");
@@ -5199,7 +5202,7 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
             s_shownBefore = g_ps2HostShownPictures;
             s_perf.drawn = drawn;
             s_perf.vblanks = m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0u;
-            s_perf.smooth = g_gsFrameRate.load(std::memory_order_relaxed) > 60u;
+            s_perf.smooth = smoothing;
             s_perf.between = g_ps2InBetweenPictures.load(std::memory_order_relaxed);
             HostPicture picture;
             if ((hostSettings.perfItems & kPerfResolution) != 0u && m_gs.latchedHostPicture(picture) && picture.width != 0u)
@@ -5511,7 +5514,7 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
             ShowOnce &once = g_showOnce;
             {
                 static const char *s_onceEnv = std::getenv("PS2X_SHOW_ONCE");
-                const bool eligible = !interp && g_gsFrameRate.load(std::memory_order_relaxed) <= 60u &&
+                const bool eligible = !interp && !smoothing &&
                                       (s_onceEnv != nullptr ? std::atoi(s_onceEnv) != 0 : hz >= 100);
                 if (!eligible || hz != once.hz || want != once.want)
                 {

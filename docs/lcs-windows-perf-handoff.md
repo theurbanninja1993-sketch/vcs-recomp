@@ -1622,3 +1622,13 @@ pad_input_tests.cpp, README. Bluetooth is left out on purpose: its motion report
   Steam running): right pad chosen, sensors found, gyro active. Trial folder has u6 of both.
 - Not tested: a real Windows PC; a DualShock 4 (layout from the Linux driver only); the pad being turned by hand under Wine; the game with a
   pad over Bluetooth on Windows (no motion there by design). That DirectInput loses the buttons in the Bluetooth motion mode is from memory, not measured.
+
+### 2026-12-27 Claude - final Windows round (replaces round 6, which was never started; owner's OK)
+- In work: `wintest-pc/LCS-Windows-Final`, program r7p = 84160a8, profile-guided with a NEW profile (`pgo/pgow7.sh`): both routes and
+  a run with smooth motion at 180 Hz, so that its code does not count as never used. No source files claimed.
+- Found while preparing it: smooth motion did nothing at 30 fps play on a 60 Hz display (rate not above 60). Files: ps2_smooth_motion_guard.h,
+  ps2_runtime.cpp, ps2_host_interp.cpp, ps2_vif1_inbetween.cpp (`times`), ps2_debug_panel.cpp (help), ps2_in_between_tests.cpp. Fixed: one picture
+  half way (`SmoothMotionPlan::between`), aligned with the display's refresh. Wine, four cores, invisible 60 Hz display, heavy part of Staunton,
+  Ultra 2x, all threads in % of a core, one run each: 30 fps 94, 30 fps with smooth motion 140, 60 fps 178 (GameThread 20 / 20 / 35). Portland: 0 repeats in
+  3600 refreshes once settled; after a load ~1 s with some repeats while it aligns. 472/472 unit tests.
+- r5p against the new program, profile-guided, same place, two runs each: 145/144 -> 147/148; without the profile 168/167. All at 60 fps.

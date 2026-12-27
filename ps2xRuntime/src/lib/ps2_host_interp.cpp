@@ -1045,7 +1045,7 @@ bool ps2HostBetweenDraw(const GS &gs, Rectangle srcRect, Rectangle dstRect)
         // that every n-th time is that of the game's own picture. One less to
         // make, and those are drawn in any case.
         const double perVBlank = stride > 0.0 ? std::round(1.0 / stride) : 0.0;
-        if (genlock > 0 && perVBlank > 1.0 && std::fabs(perVBlank * stride - 1.0) < 0.02)
+        if (genlock > 0 && perVBlank >= 1.0 && std::fabs(perVBlank * stride - 1.0) < 0.02)
         {
             const double off = s.show * perVBlank - std::round(s.show * perVBlank);
             s.wait += std::clamp(off * stride, -0.005, 0.005);

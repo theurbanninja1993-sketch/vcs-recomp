@@ -25,6 +25,18 @@ struct SmoothMotionPlan
             plan.cap = true;
         return plan;
     }
+
+    // How many pictures between two of the game's (60 or 30 a second) such a
+    // rate can show, at most three; none if the game's own are as many. One less
+    // is used while the display is in step with the game. 30 on a 60 Hz display:
+    // the one half way always does, a refresh is as long as its distance.
+    static unsigned between(int rate, bool game60)
+    {
+        const int own = game60 ? 60 : 30;
+        if (!game60 && rate >= 55 && rate <= 65)
+            return 1u;
+        return rate < own + 5 ? 0u : std::min(static_cast<unsigned>(rate + own - 5) / static_cast<unsigned>(own), 3u);
+    }
 };
 
 // Smooth motion on a PC that cannot keep up: the game's own pictures come
