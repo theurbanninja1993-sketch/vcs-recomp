@@ -632,6 +632,16 @@ int ps2RadioWheelTakeChoice()
     return g_choice.exchange(-1, std::memory_order_relaxed);
 }
 
+void ps2RadioWheelChoose(int entry)
+{
+    g_choice.store(entry, std::memory_order_relaxed);
+}
+
+int ps2RadioWheelCurrent()
+{
+    return g_registered && g_game.current ? g_game.current() : -1;
+}
+
 void ps2RadioWheelScroll(int steps, bool mayOpen)
 {
     if (steps == 0)

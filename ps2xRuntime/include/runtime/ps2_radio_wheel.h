@@ -33,6 +33,10 @@ void ps2RadioWheelRegister(const Ps2RadioWheelGame &game);
 // Game thread, once per frame: the entry the player chose since the last
 // call (station index, kRadioWheelCustom or kRadioWheelOff), or -1.
 int ps2RadioWheelTakeChoice();
+// Any thread: choose an entry as if picked on the wheel; and the entry tuned
+// now (see Ps2RadioWheelGame::current), -1 when unknown.
+void ps2RadioWheelChoose(int entry);
+int ps2RadioWheelCurrent();
 // Game thread: have the pad play one press of L1 to the game (VCS applies a
 // choice in its own station-change handler, which runs on that press).
 void ps2RadioWheelRequestTap();

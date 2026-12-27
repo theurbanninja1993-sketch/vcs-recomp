@@ -143,6 +143,23 @@ void register_pad_input_tests()
             t.Equals(next(-1, true, true, false, -1.4f), 0, "nor after getting out");
         });
 
+        tc.Run("a held button fires once, and never when the press began in a menu", [](TestCase &t)
+               {
+            Ps2HoldButton hold;
+            t.IsFalse(hold.update(true, false, 10.0, 0.75), "just pressed");
+            t.IsTrue(hold.update(true, false, 10.8, 0.75), "held long enough");
+            t.IsFalse(hold.update(true, false, 12.0, 0.75), "once per press");
+            hold.update(false, false, 12.1, 0.75);
+            t.IsFalse(hold.update(true, true, 13.0, 0.75), "scrolling a menu");
+            t.IsFalse(hold.update(true, true, 15.0, 0.75), "however long");
+            t.IsFalse(hold.update(true, false, 16.0, 0.75), "nor once the menu has closed");
+            hold.update(false, false, 16.1, 0.75);
+            hold.update(true, false, 17.0, 0.75);
+            t.IsTrue(hold.update(true, false, 17.8, 0.75), "a new press counts again");
+            Ps2HoldButton key;
+            t.IsTrue(key.update(true, false, 1.0, 0.0), "a tap fires at once");
+        });
+
         tc.Run("binding a controller button by action: two actions trade places", [](TestCase &t)
                {
             namespace pc = ps2controls;

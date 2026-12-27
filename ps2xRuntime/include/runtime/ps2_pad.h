@@ -81,6 +81,35 @@ private:
     double m_movedAt = 0.0, m_quietUntil = 0.0;
 };
 bool ps2MouseInUse();
+
+// A button held for `seconds` fires once. A press that began while blocked
+// (scrolling a menu with the same button) never fires, even if it is still
+// held after the menu has closed.
+class Ps2HoldButton
+{
+public:
+    bool update(bool down, bool blocked, double now, double seconds)
+    {
+        if (!down)
+        {
+            m_since = -1.0;
+            m_spent = false;
+            return false;
+        }
+        if (blocked)
+            m_spent = true;
+        if (m_since < 0.0)
+            m_since = now;
+        if (m_spent || now - m_since < seconds)
+            return false;
+        m_spent = true;
+        return true;
+    }
+
+private:
+    double m_since = -1.0;
+    bool m_spent = false;
+};
 bool ps2MouseCaptured(); // the game has the mouse (last frame)
 // The cursor of the menus; `unit`: a 448th of the picture's height. Host thread.
 void ps2DrawMenuCursor(float x, float y, float unit);

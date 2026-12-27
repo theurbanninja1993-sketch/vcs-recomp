@@ -958,77 +958,50 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     data[3] = 0xFF;
     data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
     // Radio on/off: hold D-pad Down on the controller for 0.75 s, or press "M" on
-    // the keyboard (a key is tapped, not held - requiring the same hold made M
-    // look broken). The Mods settings toggle can disable both. Track skip: a single
-    // press of D-pad Right / Left skips the music folder track (the keyboard
-    // uses F10 for next). The D-pad is unmapped in-game, so neither ever
-    // reaches the game.
+    // the keyboard. The Mods settings toggle can disable both. Track skip: a
+    // single press of D-pad Right / Left skips the music folder track (the
+    // keyboard uses F10 for next). Only while driving and outside every menu:
+    // the same D-pad scrolls the menus (and walks, in the Classic layout), and a
+    // long scroll used to switch the radio off unnoticed.
     {
         const PS2HostSettings &settings = ps2HostSettings();
-        static double s_offSince = 0.0;
-        static bool s_offFired = false;
+        static Ps2HoldButton s_padHold, s_keyHold;
         static bool s_dpadPrev[2] = {};
+        static int s_lastStation = -1;    // tuned before the radio went off
+        static double s_restoredAt = -10.0;
         const int pad = ps2ActiveGamepad();
-        // M: a tap toggles, and so does a hold - one toggle per press either way,
-        // reset on release. (The hold used to be the only way, which made a tap do
-        // nothing; making the tap the only way would break a held key.)
+        const double now = GetTime();
+        const bool blocked = g_ps2SettingsMenuOpen.load(std::memory_order_relaxed) || ps2RetryScreenIsOpen() ||
+                             (m_menuProbe && m_menuRdram && m_menuProbe(m_menuRdram)) ||
+                             !(m_vehicleProbe && m_rdram && m_vehicleProbe(m_rdram));
+        const int station = ps2RadioWheelCurrent();
+        if (!blocked && !ps2MusicStationRadioOff() && now - s_restoredAt > 3.0 && station >= 0 &&
+            (station != kRadioWheelCustom || ps2MusicStationTrackCount() != 0u))
+            s_lastStation = station;
+        const bool key = s_keyHold.update(IsKeyDown(KEY_M), blocked, now, 0.0);
+        const bool held = s_padHold.update(pad >= 0 && IsGamepadButtonDown(pad, GAMEPAD_BUTTON_LEFT_FACE_DOWN),
+                                           blocked, now, 0.75);
+        if (settings.radioOffEnabled && (key || held))
         {
-            static bool s_mDownLast = false;
-            static bool s_mFired = false;
-            static double s_mDownSince = 0.0;
-            const double mNow = GetTime();
-            const bool mDown = IsKeyDown(KEY_M);
-            const bool mPressed = IsKeyPressed(KEY_M);
-            if (settings.radioOffEnabled && (mPressed || mDown))
+            const bool off = !ps2MusicStationRadioOff();
+            // Off re-tunes the game to its silent slot (see game_overrides.cpp),
+            // so on has to tune the station from before again.
+            if (!off && station == kRadioWheelOff && s_lastStation >= 0)
             {
-                if (s_mDownSince == 0.0)
-                    s_mDownSince = mNow;
-                const bool fire = !s_mFired && (mPressed || mNow - s_mDownSince >= 0.75);
-                if (fire)
-                {
-                    s_mFired = true;
-                    const bool off = !ps2MusicStationRadioOff();
-                    ps2MusicStationSetRadioOff(off);
-                    std::fprintf(stderr, "[pad] radio %s (M)\n", off ? "off" : "on");
-                }
+                ps2RadioWheelChoose(s_lastStation);
+                s_restoredAt = now;
             }
-            if (!mDown)
-            {
-                s_mDownSince = 0.0;
-                s_mFired = false;
-            }
-            s_mDownLast = mDown;
-            (void)s_mDownLast;
-        }
-        const bool heldOff = settings.radioOffEnabled && pad >= 0 &&
-                             IsGamepadButtonDown(pad, GAMEPAD_BUTTON_LEFT_FACE_DOWN);
-        if (heldOff)
-        {
-            const double now = GetTime();
-            if (s_offSince == 0.0)
-                s_offSince = now;
-            else if (!s_offFired && now - s_offSince >= 0.75)
-            {
-                s_offFired = true;
-                const bool off = !ps2MusicStationRadioOff();
+            else
                 ps2MusicStationSetRadioOff(off);
-                // The game is re-tuned to its silent slot by vcsFrameUpdate once,
-                // on the first frame of the off state (see game_overrides.cpp).
-                std::fprintf(stderr, "[pad] radio %s\n", off ? "off" : "on");
-            }
-        }
-        else
-        {
-            s_offSince = 0.0;
-            s_offFired = false;
+            std::fprintf(stderr, "[pad] radio %s (%s) at %.1f s\n", off ? "off" : "on", key ? "M" : "D-pad", now);
         }
         if (pad >= 0)
         {
             const bool dpadNext = IsGamepadButtonDown(pad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT);
             const bool dpadPrev = IsGamepadButtonDown(pad, GAMEPAD_BUTTON_LEFT_FACE_LEFT);
-            if (dpadNext && !s_dpadPrev[0])
+            if (dpadNext && !s_dpadPrev[0] && !blocked)
                 ps2MusicStationNextTrack();
-            if (dpadPrev && !s_dpadPrev[1])
+            if (dpadPrev && !s_dpadPrev[1] && !blocked)
                 ps2MusicStationPrevTrack();
             s_dpadPrev[0] = dpadNext;
             s_dpadPrev[1] = dpadPrev;

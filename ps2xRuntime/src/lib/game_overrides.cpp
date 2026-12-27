@@ -55,6 +55,8 @@ void ps2InterpEvent(char event); // gs_frontend.cpp
 extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 extern std::atomic<bool> g_ps2Crosshair;
 extern std::atomic<bool> g_ps2SettingsMenuOpen; // ps2_host_settings.cpp
+extern std::atomic<uint64_t> g_ps2IopFileReads; // ps2_iop_host.cpp: the sound streams come through here
+extern std::atomic<uint32_t> g_ps2AudibleVoices[2]; // ps2_iop_host.cpp
 
 // Set when the running game has the 60 FPS patch (the menu shows the option).
 std::atomic<bool> g_ps2Fps60Available{false};
@@ -10322,8 +10324,17 @@ namespace
         const bool valid = vehicle >= 0x00100000u && vehicle + kLcsRadioField < PS2_RAM_SIZE;
         const uint32_t station = valid ? rdram[vehicle + kLcsRadioField] : 0xFFu;
         const uint32_t previous = g_lcsRadioStation.exchange(station, std::memory_order_relaxed);
-        if (station != previous && s_trace)
-            std::cerr << "[radio] station=" << station << std::endl;
+        // Always on, few and short: the owner heard the radio stop and the log
+        // had no trace of it.
+        static uint32_t s_radioLines = 0;
+        if (station != previous && (s_trace || s_radioLines < 200u))
+        {
+            ++s_radioLines;
+            char line[80];
+            std::snprintf(line, sizeof(line), "[radio] station=%u%s at %.1f s\n", station,
+                          ps2MusicStationRadioOff() ? " (radio off)" : "", GetTime());
+            std::cerr << line << std::flush;
+        }
         {
             // The game's music manager (0x408870). A change of track: +0x352 is
             // 1 until the stream plays, +0x355 once it was asked for, +0x353 the
@@ -10332,22 +10343,28 @@ namespace
             const uint8_t *music = rdram + kMusic;
             const auto report = [&](const char *what, uint32_t frames)
             {
-                char line[256];
+                char line[320];
                 std::snprintf(line, sizeof(line),
-                              "[radio] %s %u: next %02x playing %02x changing %u want %02x asked %u car %u script %u "
+                              "[radio] %s %u: at %.1f s vehicle %02x voices %06x next %02x playing %02x changing %u want %02x asked %u car %u script %u "
                               "announce %02x/%u/%u fade %u %u %u step %u volumes %u %u %u %u",
-                              what, frames, music[0x34D], music[0x34E], music[0x352], music[0x353], music[0x355],
+                              what, frames, GetTime(), station,
+                              g_ps2AudibleVoices[1].load(std::memory_order_relaxed), music[0x34D], music[0x34E], music[0x352], music[0x353], music[0x355],
                               music[0x356], music[0x344], music[0x8], music[0x9], music[0xB], music[0x5], music[0x6],
                               music[0x7], rdram[0x003D0790u], rdram[kStreamVolumes], rdram[kStreamVolumes + 1u],
                               rdram[kStreamVolumes + 2u], rdram[kStreamVolumes + 3u]);
                 std::cerr << line << std::endl;
             };
-            // Always on, for a fault the owner saw twice and no test shows: a
-            // station is tuned in the car, and nothing plays for 5 seconds.
+            // Always on, for a fault the owner heard three times and no test
+            // shows: the player sits in a vehicle tuned to a station, and for 5
+            // seconds another track plays or the stream's two voices (22 and 23
+            // of the second core) cannot be heard, whatever the game believes.
             static uint32_t s_silent = 0, s_reports = 0;
             // (Police cars and the like have a track of their own, 10 or more.)
-            const bool silent = music[0x356] != 0u && music[0x34D] < kLcsSilentSlot && music[0x9] == 0u &&
-                                (music[0x352] != 0u || music[0x34E] != music[0x34D] || music[0x6] == 0u);
+            constexpr uint32_t kStreamVoices = 0xC00000u;
+            const bool silent = valid && station < kLcsSilentSlot && rdram[kLcsPauseMenuOpen] == 0u &&
+                                !ps2MusicStationRadioOff() &&
+                                (music[0x34E] != station ||
+                                 (g_ps2AudibleVoices[1].load(std::memory_order_relaxed) & kStreamVoices) != kStreamVoices);
             if (silent)
             {
                 if (++s_silent == 300u && s_reports < 20u)
@@ -10362,7 +10379,32 @@ namespace
                     report("no longer silent, frames", s_silent);
                 s_silent = 0;
             }
-            if (s_trace)
+            // The game thinks a station plays, but its stream reads nothing any
+            // more (it reads 256 KB every few seconds).
+            {
+                static uint64_t s_reads = 0;
+                static double s_readAt = 0.0;
+                static bool s_starved = false;
+                const uint64_t reads = g_ps2IopFileReads.load(std::memory_order_relaxed);
+                const double now = GetTime();
+                const bool tuned = music[0x356] != 0u && music[0x34E] < kLcsSilentSlot;
+                if (reads != s_reads || !tuned)
+                {
+                    if (s_starved)
+                        report("stream reads again, seconds", static_cast<uint32_t>(now - s_readAt));
+                    s_starved = false;
+                    s_reads = reads;
+                    s_readAt = now;
+                }
+                else if (!s_starved && now - s_readAt > 30.0 && s_reports < 20u)
+                {
+                    s_starved = true;
+                    ++s_reports;
+                    report("stream reads nothing, seconds", static_cast<uint32_t>(now - s_readAt));
+                }
+            }
+            static uint32_t s_changes = 0; // a session's first ones, for the way into the fault
+            if (s_trace || s_changes < 300u)
             {
                 static uint32_t s_frames = 0;
                 static std::array<uint8_t, 8> s_seen{};
@@ -10370,7 +10412,10 @@ namespace
                                                     music[0x355], music[0x356], music[0x9],   music[0x6] != 0u};
                 ++s_frames;
                 if (std::exchange(s_seen, now) != now)
+                {
+                    ++s_changes;
                     report("frame", s_frames);
+                }
             }
         }
         // Radio Off: re-tune the car to the silent slot once per switch-off

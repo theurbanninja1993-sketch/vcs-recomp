@@ -348,12 +348,22 @@ bool PS2IopHostAdapter::hostFileSize(uint64_t handle, uint64_t &size) const
     return true;
 }
 
+std::atomic<uint64_t> g_ps2IopFileReads{0};
+std::atomic<uint32_t> g_ps2AudibleVoices[2]{};
+
+void PS2IopHostAdapter::noteAudibleVoices(uint32_t core0, uint32_t core1)
+{
+    g_ps2AudibleVoices[0].store(core0, std::memory_order_relaxed);
+    g_ps2AudibleVoices[1].store(core1, std::memory_order_relaxed);
+}
+
 bool PS2IopHostAdapter::readHostFile(uint64_t handle,
                                      uint64_t offset,
                                      void *destination,
                                      size_t size,
                                      size_t &bytesRead)
 {
+    g_ps2IopFileReads.fetch_add(1u, std::memory_order_relaxed);
     bytesRead = 0u;
     if (!destination && size != 0u)
     {

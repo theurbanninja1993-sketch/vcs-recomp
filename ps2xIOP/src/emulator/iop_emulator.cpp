@@ -772,6 +772,7 @@ namespace ps2x::iop::detail
             if (audioBuffer.empty())
                 return;
             host.submitAudio(audioBuffer.data(), static_cast<uint32_t>(audioBuffer.size() / 2u));
+            host.noteAudibleVoices(memory.spu2().audibleVoices(0u), memory.spu2().audibleVoices(1u));
             audioBuffer.clear();
         }
 

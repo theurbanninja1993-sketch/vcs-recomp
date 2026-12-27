@@ -1657,3 +1657,26 @@ pad_input_tests.cpp, README. Bluetooth is left out on purpose: its motion report
   `setMpegClearScreenAfterMovie(448)`, set by both games' overrides only). The 4:3 shape now ends three pictures after the close, so the next screen is never narrow.
 - Evidence: pictures of every skip in both games, OpenGL and Vulkan, early and in the middle of the credits: video, black, copyright screen. 473/473 unit tests.
   Not repeated with this build: videos left to end by themselves (they end in black, same signal). Not tested: the CPU renderer, Wine, Windows.
+2026-12-27 Claude — CLAIM, the silent radio (round 7, REPORT-7.md): ps2xRuntime src/lib/{ps2_pad.cpp,ps2_radio_wheel.cpp,ps2_iop_host.cpp}, include/runtime/{ps2_pad.h,ps2_radio_wheel.h},
+  the LCS radio section of src/lib/game_overrides.cpp, ps2xTest/src/pad_input_tests.cpp.
+2026-12-27 Claude — ROUND 7 from the Windows PC (i7-7700, RX 580, 60 Hz; REPORT-7.md, checked against summary3.csv: 75 runs, 0 closed early, 0 bad log lines). Program r7p = d0a9dd1 with PGO.
+  - Heavy Staunton (`stauntonhot`), Ultra 2x: r5p 57.0 with the performance log, 59.0 without; r7p 59.3 / 59.2. The old log's cost is confirmed; without a log r5p and r7p are not proven different there.
+    Whole Staunton route, log on: r5p 58.4/58.1 (11, 12 slow seconds of 139), r7p 59.7/59.7 (5, 4; nearly all at the route's jumps).
+  - Highest setting that holds 60 there: Ultra 3x (59.5-59.7 Staunton, 59.8-59.9 Portland). High fidelity 2x: 50.2. Adjustable 3x: 59.9-60.0, with the most room.
+  - Driver switches (PS2X_GL_DRIVER_SYNC, PS2X_GS_RENDER_NAP): no gain, stay off. The driver keeps its threads. PS2X_VU1_LANES=1: as fast as the default.
+  - Smooth motion at 30: 0 repeats and 0 skips in most steady lines; whole processor 45% against 56% at 60 (Staunton).
+  - Old saves on NTFS: passed; the owner also saved and loaded by hand. The owner's session of 12 minutes: "All fine" except the radio.
+  - The radio stopped by itself, on keyboard and mouse, without a channel change (owner), and came back; no `[radio] silent` line.
+2026-12-27 Claude — CLAIM extended for the silent radio (the fault itself is not found yet; diagnosis only): ps2xIOP include/ps2x/iop/iop_host.h, src/emulator/core/iop_spu2.{h,cpp}, src/emulator/iop_emulator.cpp, ps2xRuntime src/lib/ps2_iop_host.h.
+2026-12-27 Claude — the silent radio: NOT reproduced, NOT fixed; claims released. A second radio fault found on the way is fixed.
+  - Fixed: holding D-pad Down (or M) switched the radio off in every menu too, so a long scroll silenced it; and switching it on again left the car on the silent slot. Now only while driving, outside
+    all menus, and on tunes the station from before (`Ps2HoldButton`, `ps2RadioWheelChoose`). Seen in LCS: off, on (asks for station 7 again), ignored while paused. Not seen: the D-pad itself (unit test
+    only), the return to the station in VCS. The owner's silence was on keyboard and mouse, so this is not it.
+  - What the owner heard: on the bike, in a corner, no radio input, no message on screen; back after pausing. Another time after being thrown off and getting on again.
+  - Ruled out: the end of a station file (Flashback FM read past its end, sound for a minute more); end flags in the .VB files (none); 28 minutes of streaming in four runs and about 36 rides in four runs
+    (Trashmaster, disc speed 100 and 1, down to one core) without a stall.
+  - CDSTREAM.IRX: no disc callback, a queue thread and sceCdSync; each half buffer is started by the SPU interrupt of the one before, so one lost interrupt would stop the chain until the stream is
+    started again. Not shown to happen.
+  - The old check only looked while the game's own "in a car" flag (+0x356) was set and no announcement ran (+0x9). New, always on: "[radio] silent, frames 300" when a vehicle is tuned and another track
+    plays or voices 22/23 of core 1 cannot be heard; "stream reads nothing"; station changes with the time; the first 300 state changes. Next: such a line from the owner's play, then the cause.
+  - Checks: 474/474 unit tests; VCS boots, 60 fps. Not run on Windows or under Wine. Trial folder: u11. Scripts perf/radiokey.sh, radiodrive.sh, radioinout.sh.
