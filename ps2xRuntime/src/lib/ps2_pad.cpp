@@ -268,6 +268,8 @@ static PadSnapshot padSnapshot()
             s_snapshot.gamepadName[i] = gamepadName != nullptr ? gamepadName : "";
             const char *guid = present ? glfwGetJoystickGUID(i) : nullptr;
             s_snapshot.guid[i] = guid != nullptr ? guid : "";
+            // Unplugged between these calls: not a pad to read any more.
+            s_snapshot.mapped[i] = s_snapshot.mapped[i] && s_snapshot.guid[i].size() == 32;
         }
     }
     return s_snapshot;
@@ -623,6 +625,9 @@ int ps2ActiveGamepad()
         // seen (some devices rest at -1).
         static float s_rest[4][4];
         static bool s_restKnown[4]{};
+        bool sonyPad = false;
+        for (int i = 0; i < 4; ++i)
+            sonyPad = sonyPad || (snapshot.mapped[i] && snapshot.guid[i].compare(8, 4, "4c05") == 0);
         const auto look = [&](int pad)
         {
             Ps2PadUse use;
@@ -632,8 +637,12 @@ int ps2ActiveGamepad()
                 s_restKnown[pad] = false;
                 return use;
             }
-            // Steam's virtual gamepad: vendor 28de, product 11ff.
-            use.copy = snapshot.guid[pad].compare(8, 4, "de28") == 0 && snapshot.guid[pad].compare(16, 4, "ff11") == 0;
+            // Steam's virtual gamepad: vendor 28de, product 11ff. On Windows it
+            // (and DS4Windows') is an XInput pad like any other; beside a
+            // PlayStation pad, which never is one, it counts as its copy. A
+            // real Xbox pad there still works: a copy waits for a second only.
+            use.copy = (snapshot.guid[pad].compare(8, 4, "de28") == 0 && snapshot.guid[pad].compare(16, 4, "ff11") == 0) ||
+                       (sonyPad && snapshot.guid[pad].compare(0, 12, "78696e707574") == 0); // "xinput"
             if (!s_restKnown[pad])
             {
                 for (int axis = 0; axis < 4; ++axis)

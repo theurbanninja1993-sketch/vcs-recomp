@@ -3185,7 +3185,11 @@ bool PS2DebugPanel::drawGamepadPage()
             changed = true;
         }
         menu::help("On foot, with a DualSense or DualShock 4: turning the controller itself moves the camera. "
-                   "Lay it down for a second if the camera drifts.");
+                   "Lay it down for a second if the camera drifts."
+#if defined(_WIN32)
+                   " On Windows this needs the USB cable."
+#endif
+        );
         ImGui::BeginDisabled(settings.gyro == PS2HostSettings::Gyro::Off);
         changed |= menu::slider("Motion sensitivity", &settings.gyroSensitivity, 0.25f, 8.0f, "%.2f", true);
         menu::help("1.00: the camera turns exactly as far as the controller.");

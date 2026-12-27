@@ -1,4 +1,5 @@
 #include "runtime/ps2_pad.h"
+#include "runtime/ps2_pad_motion_report.h"
 #include "runtime/ps2_host_settings.h"
 #include "MiniTest.h"
 #include "ps2_stubs.h"
@@ -245,6 +246,50 @@ void register_pad_input_tests()
             turn(drifting, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 300, right, up);
             turn(drifting, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 2500, right, up);
             t.IsTrue(std::fabs(right) < 0.05f && std::fabs(up) < 0.05f, "drift is learnt while the pad lies still");
+        });
+
+        tc.Run("motion sensors in the USB reports of PlayStation pads", [](TestCase &t)
+        {
+            const auto put = [](uint8_t *p, int v) { p[0] = static_cast<uint8_t>(v), p[1] = static_cast<uint8_t>(v >> 8); };
+            const auto near = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
+            for (const bool dualSense : {true, false})
+            {
+                Ps2MotionReport pad;
+                t.IsTrue(pad.setPad(0x054cu, dualSense ? 0x0ce6u : 0x09ccu), "a pad it knows");
+                uint8_t calibration[41] = {pad.calibrationReport()};
+                // 540 degrees a second is 8640, 9000 and 8000 units; 1 g is 8192, off by 100 on the third axis.
+                const int range[3] = {8640, 9000, 8000};
+                for (int i = 0; i < 3; ++i)
+                {
+                    put(calibration + (dualSense ? 7 + i * 4 : 7 + i * 2), range[i]);
+                    put(calibration + (dualSense ? 9 + i * 4 : 13 + i * 2), -range[i]);
+                    put(calibration + 23 + i * 4, 8192 + (i == 2 ? 100 : 0));
+                    put(calibration + 25 + i * 4, -8192 + (i == 2 ? 100 : 0));
+                }
+                put(calibration + 19, 540), put(calibration + 21, 540);
+                t.IsTrue(pad.calibrate(calibration, sizeof calibration), "calibration");
+                uint8_t report[64] = {0x01};
+                const int at = dualSense ? 16 : 13;
+                put(report + at, 864), put(report + at + 2, -900), put(report + at + 4, 800);
+                put(report + at + 6, 0), put(report + at + 8, 8192), put(report + at + 10, 100);
+                float gyro[3], accel[3], seconds = 1.0f;
+                put(report + (dualSense ? 28 : 10), 0xfff0); // about to run over
+                t.IsTrue(pad.read(report, sizeof report, gyro, accel, seconds) && seconds == 0.0f, "the first has no time");
+                t.IsTrue(near(gyro[0], 54.0f) && near(gyro[1], -54.0f) && near(gyro[2], 54.0f), "degrees a second");
+                t.IsTrue(near(accel[0], 0.0f) && near(accel[1], 1.0f) && near(accel[2], 0.0f), "g");
+                // 4 ms later: 12000 thirds of a microsecond, or 750 times 16/3.
+                const int later = 0xfff0 + (dualSense ? 12000 : 750);
+                put(report + (dualSense ? 28 : 10), later);
+                if (dualSense)
+                    report[30] = 1;
+                t.IsTrue(pad.read(report, sizeof report, gyro, accel, seconds) && std::fabs(seconds - 0.004f) < 1.0e-6f, "its clock");
+                report[0] = 0x31;
+                t.IsFalse(pad.read(report, sizeof report, gyro, accel, seconds), "another report");
+                calibration[7] = calibration[8] = 0;
+                t.IsTrue(pad.setPad(0x054cu, 0x0ce6u) && !pad.calibrate(calibration, 10), "too short");
+            }
+            Ps2MotionReport other;
+            t.IsFalse(other.setPad(0x045eu, 0x0ce6u) || other.setPad(0x054cu, 0x0268u), "other pads");
         });
 
         tc.Run("scePadRead uses override state", [](TestCase &t)

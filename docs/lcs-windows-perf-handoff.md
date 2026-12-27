@@ -1602,3 +1602,23 @@ game_overrides.cpp (lcsFollowPed, vcsRunCameraWithMouse), pad_input_tests.cpp, R
 - Evidence: 471/471 unit tests; pictures of the pause menu and PC Options in both games with mouse, then a faked controller press
   (PS2X_FAKE_PAD_USED=<s>); Windows builds of both compile, NOT run. PS2X_HOST_CAPTURE gives a black picture now and then, old builds too.
 - Not tested: a real controller, the retry screen's cursor, windowed mode. Trial folder has u3 (LCS) / u2 (VCS).
+
+### 2026-12-27 Claude - CLAIM: "Both together" as the default
+Files: ps2_host_settings.h, README. The owner tried a71db17 with the real controller: both together feels right and should be the default,
+the cursor stays hidden in the menus with the controller, and the drawn arrow in PC Options keeps up with the mouse.
+
+### 2026-12-27 Claude - CLAIM: motion aiming on Windows (USB cable)
+Files: ps2_pad_gyro.cpp, new ps2_pad_motion_report.h, ps2xRuntime/CMakeLists.txt (setupapi, hid), ps2_debug_panel.cpp (Motion aiming help),
+pad_input_tests.cpp, README. Bluetooth is left out on purpose: its motion reports need a mode in which DirectInput, and so our buttons, may stop.
+- Done, both claims released (also ps2_pad.cpp).
+  1. `gyro_with_stick` is on by default. Never released with the old default, so no conversion of settings.
+  2. Windows: the pad's USB reports are read beside DirectInput (`Ps2MotionReport`, pure; hidsdi in ps2_pad_gyro.cpp). Against the Linux
+     driver on the owner's DualSense, lying still: gyro 0.046 -0.129 0.018 / 0.043 -0.121 0.013 deg/s, gravity 1.0291 / 1.0288 g.
+     A read takes 0.5 ms at most (Wine).
+  3. Windows: Steam's (or DS4Windows') copy of a PlayStation pad is an XInput pad; it was chosen first and has no motion sensors.
+     Beside a PlayStation pad an XInput pad now counts as a copy, as 28de:11ff does on Linux. A pad that vanishes while the list is
+     read is no longer looked at (its empty GUID would have thrown).
+- Evidence: 472/472 unit tests (new: the USB reports of both pads). Final builds of both games, Linux and Windows (Wine, real DualSense by cable,
+  Steam running): right pad chosen, sensors found, gyro active. Trial folder has u6 of both.
+- Not tested: a real Windows PC; a DualShock 4 (layout from the Linux driver only); the pad being turned by hand under Wine; the game with a
+  pad over Bluetooth on Windows (no motion there by design). That DirectInput loses the buttons in the Bluetooth motion mode is from memory, not measured.

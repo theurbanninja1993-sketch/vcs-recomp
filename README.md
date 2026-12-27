@@ -115,10 +115,10 @@ the place of Screen Position, which moved the picture on a television). It also 
 up before the game at the first start, or at every start if you choose so. The line
 that says so while the game starts can be turned off there (*This menu*).
 
-**Motion aiming** (Linux for now, DualSense and DualShock 4): turn the controller to
+**Motion aiming** (DualSense and DualShock 4; on Windows only by USB cable): turn the controller to
 move the camera on foot, while aiming or always. PC Options > Options > Gamepad.
-While you move the right stick, either only the stick counts or both add up, as you
-choose there.
+The right stick and the motion add up; if you would rather have only the stick count while
+you move it, choose "Stick only" there.
 
 **Modern gamepad layout**, in vehicles: the triggers drive and brake, A / Cross is the
 handbrake, RB / R1 shoots, X and B / Square and Circle look left and right, L3 is the

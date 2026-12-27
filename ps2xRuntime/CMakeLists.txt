@@ -798,7 +798,7 @@ endif()
 if(UNIX AND NOT APPLE AND NOT PS2X_IS_ANDROID)
     target_link_libraries(ps2_runtime PUBLIC EGL X11 GLX)
 elseif(WIN32)
-    target_link_libraries(ps2_runtime PUBLIC opengl32 gdi32)
+    target_link_libraries(ps2_runtime PUBLIC opengl32 gdi32 setupapi hid)
 endif()
 target_include_directories(ps2_runtime PUBLIC "${PS2X_GENERATED_DIR}")
 # raylib first on Windows: its CloseWindow and ShowCursor share names with USER32's,
