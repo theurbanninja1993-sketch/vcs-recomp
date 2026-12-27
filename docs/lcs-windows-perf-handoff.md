@@ -1705,3 +1705,5 @@ pad_input_tests.cpp, README. Bluetooth is left out on purpose: its motion report
     lines shows the stream's two voices audible (c00000), volumes 127 and no fade; station 5 kept playing while the vehicle's field (+0x2A0) went 5 -> 7 without a request. The voices between those
     lines are not logged. Open, small: who writes that field at the start of the mission at (1162.44, 0.53); and the check should report the two cases apart.
   - Next: release preparation (needs the owner's OK): profile in the release build or not, Source revision, notes, version.
+  - Owner on the round 8 "silent" lines: getting into that vehicle starts the mission by itself, and the mission has its own music, which began to play then. So nothing was silent; what the stream voices carried was
+    probably that music, not station 5 as guessed above. The check should leave such missions out (small, after the release).
