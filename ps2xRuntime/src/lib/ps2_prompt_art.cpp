@@ -573,6 +573,24 @@ void ps2PromptArtSetContext(int context)
     g_artContext.store(context, std::memory_order_relaxed);
 }
 
+std::vector<unsigned char> ps2PromptArtPreview(const std::string &set, int buttonOrAction, int size)
+{
+    std::vector<unsigned char> rgba;
+    const SetStyle *style = setStyle(set);
+    Image img{};
+    if (set == "keyboard")
+        img = makeKeycap(bindingLabel(buttonOrAction), size, promptFont());
+    else if (style != nullptr)
+        img = makeHostGlyph(*style, buttonOrAction, size, promptFont(), 0.62f);
+    if (img.data == nullptr)
+        return rgba;
+    ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+    const unsigned char *p = static_cast<const unsigned char *>(img.data);
+    rgba.assign(p, p + static_cast<size_t>(img.width) * img.height * 4u);
+    UnloadImage(img);
+    return rgba;
+}
+
 std::string ps2PromptArtDirectory()
 {
     return (ps2ConfigDirectory() / "prompts_rt").string();

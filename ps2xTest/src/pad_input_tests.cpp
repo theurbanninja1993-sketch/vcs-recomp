@@ -80,11 +80,35 @@ void register_pad_input_tests()
                 int map[pc::kContextCount][pc::kHostButtonCount];
                 pc::presetGamepad(layout, map);
                 t.Equals(map[pc::Menus][pc::PadB], kTriangle, "the games' menus read Triangle as back");
-                t.Equals(map[pc::Menus][pc::PadY], kTriangle, "Triangle still works");
+                t.Equals(map[pc::Menus][pc::PadY], pc::kNone, "Triangle does nothing there");
             }
             int classic[pc::kContextCount][pc::kHostButtonCount];
             pc::presetGamepad(pc::GamepadLayout::Classic, classic);
             t.Equals(classic[pc::OnFoot][pc::PadB], kCircle, "play is unchanged");
+        });
+
+        tc.Run("the Modern layout drives with the triggers only, Cross / A is the handbrake", [](TestCase &t)
+        {
+            namespace pc = ps2controls;
+            constexpr int kL2 = 8, kR2 = 9, kR1 = 11, kCircle = 13, kCross = 14, kSquare = 15;
+            int map[pc::kContextCount][pc::kHostButtonCount];
+            pc::presetGamepad(pc::GamepadLayout::Modern, map);
+            const int *car = map[pc::InVehicle];
+            for (int b = 0; b < pc::kHostButtonCount; ++b)
+            {
+                t.Equals(car[b] == kCross, b == pc::PadRT, "only the right trigger accelerates");
+                t.Equals(car[b] == kSquare, b == pc::PadLT, "only the left trigger brakes");
+            }
+            t.Equals(car[pc::PadA], kR1, "handbrake");
+            t.Equals(car[pc::PadRB], kCircle, "shoot");
+            t.Equals(car[pc::PadX], kL2, "look left");
+            t.Equals(car[pc::PadB], kR2, "look right");
+        });
+
+        tc.Run("the right stick counts as held past its rest offset", [](TestCase &t)
+        {
+            t.IsFalse(ps2StickHeld(0.05f, -0.06f), "a worn stick at rest");
+            t.IsTrue(ps2StickHeld(0.0f, 0.3f) && ps2StickHeld(-0.2f, 0.0f), "pushed");
         });
 
         tc.Run("motion aiming: directions, tilt, drift", [](TestCase &t)

@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 // Which game's art the prompt tables describe. Each PS2 title uploads its own
 // textures, so the replacement keys differ per game and the tables live where
@@ -54,6 +55,12 @@ void ps2PromptArtSetTables(const Ps2PromptArtTables *tables);
 // prompts/<set>/ files (last wins). Rewrites are debounced while bindings
 // and the pad context settle.
 std::string ps2PromptArtDirectory();
+
+// One prompt picture of `set` as RGBA, `size` pixels square, for the settings
+// menu: a controller button (ps2controls::PadA...), or for the keyboard set the
+// key bound to an action (ps2controls::ActionId). Empty for an unknown set.
+// Main thread, with the window open.
+std::vector<unsigned char> ps2PromptArtPreview(const std::string &set, int buttonOrAction, int size);
 
 // Regenerates the runtime art when the drawn result would change. Returns
 // true when files were (re)written and the replacement index needs a refresh.

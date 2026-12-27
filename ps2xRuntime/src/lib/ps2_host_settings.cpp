@@ -96,9 +96,11 @@ namespace ps2controls
                 map[context][b] = kClassic[b];
         // Menus keep this map in every layout: menu navigation must not depend
         // on the gameplay bindings (and vice versa). One modern convention on
-        // top: Circle / B goes back. The games' menus read Triangle as back, so
-        // it sends Triangle; Triangle itself and Square (the map's target) stay.
+        // top: Circle / B goes back, and only that. The games' menus read
+        // Triangle as back, so Circle sends it and Triangle itself sends
+        // nothing. Square (the map's target) stays.
         map[Menus][PadB] = Triangle;
+        map[Menus][PadY] = kNone;
         if (layout != GamepadLayout::Modern)
             return;
         // Modern (GTA V style). On foot: RT fire, LT aim / lock on, bumpers
@@ -109,12 +111,17 @@ namespace ps2controls
         foot[PadLB] = L2;
         foot[PadRB] = R2;
         foot[PadB] = L1;
-        // In vehicles: RT accelerate, LT brake / reverse, RB handbrake, LB horn.
+        // In vehicles, as in GTA VI: RT accelerate, LT brake / reverse, A
+        // handbrake, RB shoot, left stick click horn, Y get out. LB stays the
+        // radio. X and B look left and right (both: behind): these games aim
+        // drive-bys that way, and helicopters turn with the same two buttons.
         int *car = map[InVehicle];
         car[PadRT] = Cross;
         car[PadLT] = Square;
-        car[PadRB] = R1;
-        car[PadLB] = L1;
+        car[PadA] = R1;
+        car[PadRB] = Circle;
+        car[PadX] = L2;
+        car[PadB] = R2;
     }
 
     const char *actionName(int action)
@@ -423,6 +430,8 @@ void ps2HostSettingsLoad()
             s.weaponWheelSlowMo = std::clamp(static_cast<float>(std::atof(v)), 0.01f, 1.0f);
         else if (key == "radio_wheel_slowmo")
             s.radioWheelSlowMo = std::clamp(static_cast<float>(std::atof(v)), 0.01f, 1.0f);
+        else if (key == "startup_hint")
+            s.startupHint = std::atoi(v) != 0;
         else if (key == "menu_sounds")
             s.menuSounds = std::atoi(v) != 0;
         else if (key == "typed_cheats")
@@ -856,6 +865,7 @@ void ps2HostSettingsSave()
         << "weapon_wheel_slowmo=" << s.weaponWheelSlowMo << "\n"
         << "radio_wheel_tint=" << hexColour(s.radioWheelTint) << "\n"
         << "radio_wheel_accent=" << hexColour(s.radioWheelAccent) << "\n"
+        << "startup_hint=" << (s.startupHint ? 1 : 0) << "\n"
         << "menu_sounds=" << (s.menuSounds ? 1 : 0) << "\n"
         << "typed_cheats=" << (s.typedCheats ? 1 : 0) << "\n"
         << "weapon_wheel=" << (s.weaponWheel ? 1 : 0) << "\n"

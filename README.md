@@ -112,10 +112,16 @@ Your own pictures go in `config/menu/lcs/` or `config/menu/vcs/`, as `.png` or
 
 It opens from the game's own pause menu: *PC Options* on the *Display and PC* page (in
 the place of Screen Position, which moved the picture on a television). It also comes
-up before the game at the first start, or at every start if you choose so.
+up before the game at the first start, or at every start if you choose so. The line
+that says so while the game starts can be turned off there (*This menu*).
 
 **Motion aiming** (Linux for now, DualSense and DualShock 4): turn the controller to
 move the camera on foot, while aiming or always. PC Options > Options > Gamepad.
+The right stick goes first: while you move it, the motion does nothing.
+
+**Modern gamepad layout**, in vehicles: the triggers drive and brake, A / Cross is the
+handbrake, RB / R1 shoots, X and B / Square and Circle look left and right, L3 is the
+horn. Every button can be changed in the table on the same page.
 
 The menu plays the game's own menu sounds, read from your copy of the game (none
 are included); *Menu sounds* on the same page turns them off.

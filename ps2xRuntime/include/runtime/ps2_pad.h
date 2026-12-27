@@ -21,6 +21,12 @@ void ps2SetPreferredGamepad(const std::string &name);
 bool ps2GyroSupported();
 bool ps2GyroRead(int pad, float &right, float &up);
 
+// Whether a stick is pushed on purpose (more than a worn stick's rest offset).
+inline bool ps2StickHeld(float x, float y)
+{
+    return x * x + y * y > 0.15f * 0.15f;
+}
+
 // Turns the sensors' readings (deg/s and g; x: the pad's right, y: out of its
 // face, z: towards the player) into those angles.
 class Ps2GyroFilter

@@ -165,7 +165,7 @@ struct PS2HostSettings
     // camera on foot. 1 = the camera turns exactly as far as the pad.
     enum class Gyro : int { Off = 0, Aiming = 1, Always = 2 };
     Gyro gyro = Gyro::Off;
-    float gyroSensitivity = 2.0f;
+    float gyroSensitivity = 2.5f;
     bool gyroInvertY = false;
     // GPS (LCS for now): in a vehicle, a route to the mission marker on the
     // radar, drawn in the game's colour (Gameplay Enhancements tab).
@@ -228,6 +228,7 @@ struct PS2HostSettings
     };
     ButtonPrompts buttonPrompts = ButtonPrompts::Auto;
     std::vector<std::string> disabledMods; // mod folder names switched off
+    bool startupHint = true;   // the first seconds of a run say where the settings are
     bool menuSounds = true;    // the settings menu plays the game's own menu sounds
     bool showAtLaunch = false; // open the settings before the game starts, every launch (always on the first)
     bool showFps = false;      // the performance display over the picture (Display options)

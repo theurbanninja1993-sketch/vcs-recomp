@@ -12,6 +12,7 @@
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_pad.h"
+#include "runtime/ps2_prompt_art.h"
 #include "runtime/ps2_music_station.h"
 #include "runtime/ps2_platform.h"
 #include "runtime/ps2_mods.h"
@@ -2294,63 +2295,68 @@ namespace
         }
     }
 
-    // The active prompt set's glyph textures in the settings menu: loads
-    // prompts/<set>/manifest.txt ("button=file.png" per line, written by
-    // make_prompt_packs.py) and draws the images with tooltips, instead of a
-    // text-only description.
+    // The pictures of the prompt set in use, drawn like the ones the game gets
+    // (ps2_prompt_art) and made again when the set or a key changes. For a
+    // controller: one per host button; for the keyboard: the keys below.
+    constexpr int kPreviewActions[] = {ps2controls::Sprint, ps2controls::Jump, ps2controls::Fire, ps2controls::Aim,
+                                       ps2controls::Interact, ps2controls::EnterVehicle, ps2controls::Handbrake,
+                                       ps2controls::Pause, ps2controls::MenuAccept, ps2controls::MenuBack};
+    std::vector<Texture2D> g_promptPreview;
+    bool g_promptPreviewIsPad = false;
+
+    void refreshPromptPreview()
+    {
+        static std::string s_made = "-";
+        const std::string set = ps2CurrentPromptSet();
+        const bool keyboard = set == "keyboard";
+        std::string wanted = set;
+        if (keyboard)
+            for (const int action : kPreviewActions)
+                for (const int key : ps2HostSettings().keys[action])
+                    wanted += "," + std::to_string(key);
+        if (wanted == s_made)
+            return;
+        s_made = wanted;
+        for (Texture2D &t : g_promptPreview)
+            UnloadTexture(t);
+        g_promptPreview.clear();
+        g_promptPreviewIsPad = !keyboard;
+        constexpr int kSize = 128;
+        const int count = keyboard ? static_cast<int>(std::size(kPreviewActions)) : static_cast<int>(ps2controls::kHostButtonCount);
+        for (int i = 0; i < count && !set.empty(); ++i)
+        {
+            std::vector<unsigned char> rgba = ps2PromptArtPreview(set, keyboard ? kPreviewActions[i] : i, kSize);
+            if (rgba.size() != static_cast<size_t>(kSize) * kSize * 4u)
+                break;
+            Image img{rgba.data(), kSize, kSize, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+            Texture2D tex = LoadTextureFromImage(img);
+            GenTextureMipmaps(&tex);
+            SetTextureFilter(tex, TEXTURE_FILTER_TRILINEAR);
+            g_promptPreview.push_back(tex);
+        }
+    }
+
+    void promptPreviewImage(int i, float size)
+    {
+        ImGui::Image(static_cast<ImTextureID>(static_cast<uint64_t>(g_promptPreview[i].id)), ImVec2(size, size));
+    }
+
     void drawPromptSetPreview()
     {
-        const std::string set = ps2CurrentPromptSet();
-        static std::string s_set;
-        static std::vector<Texture2D> s_tex;
-        static std::vector<std::string> s_names;
-        if (set != s_set)
-        {
-            for (Texture2D &t : s_tex)
-                UnloadTexture(t);
-            s_tex.clear();
-            s_names.clear();
-            s_set = set;
-            if (!set.empty())
-            {
-                std::ifstream in(std::filesystem::path(ps2PromptsDirectory()) / set / "manifest.txt");
-                std::string line;
-                while (std::getline(in, line))
-                {
-                    const size_t eq = line.find('=');
-                    if (eq == std::string::npos)
-                        continue;
-                    const std::string name = line.substr(0, eq), file = line.substr(eq + 1);
-                    if (file.empty() || file.find("..") != std::string::npos)
-                        continue;
-                    Texture2D tex = LoadTexture((std::filesystem::path(ps2PromptsDirectory()) / set / file).string().c_str());
-                    if (tex.id != 0)
-                    {
-                        s_tex.push_back(tex);
-                        s_names.push_back(name);
-                    }
-                }
-            }
-        }
-        if (s_tex.empty())
-        {
-            if (!s_set.empty())
-                ImGui::TextDisabled("(no manifest.txt in this set - glyph preview unavailable)");
+        refreshPromptPreview();
+        if (g_promptPreview.empty())
             return;
-        }
-        const float scale = std::max(1.0f, static_cast<float>(GetScreenHeight()) / 720.0f);
+        const float size = std::round(30.0f * std::max(1.0f, static_cast<float>(GetScreenHeight()) / 720.0f));
         ImGui::Spacing();
-        const int shown = std::min<int>(static_cast<int>(s_tex.size()), 10);
+        const int shown = std::min(static_cast<int>(g_promptPreview.size()), static_cast<int>(ps2controls::PadUp));
         for (int i = 0; i < shown; ++i)
         {
-            const float size = 30.0f * scale;
-            ImGui::PushID(i);
-            ImGui::Image(static_cast<ImTextureID>(static_cast<uint64_t>(s_tex[i].id)), ImVec2(size, size));
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", s_names[i].c_str());
-            ImGui::PopID();
-            if (i + 1 < shown)
+            if (i > 0)
                 ImGui::SameLine(0.0f, 6.0f);
+            promptPreviewImage(i, size);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", g_promptPreviewIsPad ? ps2controls::hostButtonName(i)
+                                                             : ps2controls::actionName(kPreviewActions[i]));
         }
         ImGui::Spacing();
     }
@@ -2374,7 +2380,7 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         g_ps2SettingsMenuOpen.store(true, std::memory_order_relaxed);
 
     // Where the settings are, for the first seconds of a run.
-    const bool showHint = GetTime() < 10.0;
+    const bool showHint = ps2HostSettings().startupHint && GetTime() < 10.0;
     const bool settingsOpen = g_ps2SettingsMenuOpen.load(std::memory_order_relaxed);
     // Typed cheat words, while the game has the keyboard (before ImGui takes
     // the typed characters for the frame).
@@ -2917,6 +2923,8 @@ bool PS2DebugPanel::drawDisplayPage()
 
     menu::section("This menu");
     changed |= menu::toggle("Show this menu every time the game starts", &settings.showAtLaunch);
+    changed |= menu::toggle("Say where this menu is when the game starts", &settings.startupHint);
+    menu::help("The line in the corner during the first ten seconds.");
     changed |= menu::toggle("Menu sounds", &settings.menuSounds);
     menu::help("The game's own menu sounds, read from your copy of the game.");
     if (menu::action("Open the menu art folder"))
@@ -3133,7 +3141,7 @@ bool PS2DebugPanel::drawGamepadPage()
             pc::presetGamepad(settings.gamepadLayout, settings.gamepadMap);
         changed = true;
     }
-    menu::help("Modern: the triggers drive and shoot. Custom: your own, in the table below.");
+    menu::help("Modern, after GTA 6: the triggers drive and shoot, A / Cross is the handbrake, RB / R1 shoots from vehicles, X and B / Square and Circle look left and right there. Custom: your own, in the table below.");
 
     if (ps2GyroSupported())
     {
@@ -3169,6 +3177,11 @@ bool PS2DebugPanel::drawGamepadPage()
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::AlignTextToFramePadding();
+            if (g_promptPreviewIsPad && b < static_cast<int>(g_promptPreview.size()))
+            {
+                promptPreviewImage(b, ImGui::GetFrameHeight());
+                ImGui::SameLine();
+            }
             ImGui::TextUnformatted(pc::hostButtonName(b));
             for (int context = 0; context < pc::kContextCount; ++context)
             {

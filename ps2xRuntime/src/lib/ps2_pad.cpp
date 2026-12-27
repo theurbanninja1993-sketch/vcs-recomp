@@ -1577,6 +1577,17 @@ void PSPadBackend::updateGyro()
                  (settings.gyro == PS2HostSettings::Gyro::Always || m_aimHeld.load(std::memory_order_relaxed)) &&
                  !g_ps2SettingsMenuOpen.load(std::memory_order_relaxed) && !ps2RetryScreenIsOpen() &&
                  !ps2WeaponWheelOpen() && !ps2RadioWheelOpen();
+        // The right stick comes first. The camera hooks replace the game's own
+        // turning speed, which the stick works through, while there is motion
+        // to add - and a held controller is never quite still.
+        const int pad = ps2ActiveGamepad();
+        if (active && pad >= 0 &&
+            ps2StickHeld(GetGamepadAxisMovement(pad, GAMEPAD_AXIS_RIGHT_X), GetGamepadAxisMovement(pad, GAMEPAD_AXIS_RIGHT_Y)))
+        {
+            active = false;
+            m_lookYaw.store(0.0f, std::memory_order_relaxed);
+            m_lookPitch.store(0.0f, std::memory_order_relaxed);
+        }
         if (ps2PadDebugEnabled())
         {
             static float s_right = 0.0f, s_up = 0.0f;
