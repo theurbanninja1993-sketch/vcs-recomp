@@ -577,7 +577,25 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     # llvm-profdata merge, same default.profdata.
     set(PS2X_PGO_GENERATE_FLAGS -fprofile-generate)
     set(PS2X_PGO_GENERATE_LINK_FLAGS -fprofile-generate)
-    set(PS2X_PGO_USE_FLAGS -fprofile-use=${PS2X_PGO_DIR}/default.profdata -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled)
+    set(PS2X_PGO_PROFILE "${PS2X_PGO_DIR}/default.profdata")
+    # A Windows release carries a profile recorded for its game. Only the compiler
+    # generation that recorded it hashes functions the same way.
+    option(PS2X_RELEASE_PROFILE "Use the profile a release carries (profile/windows-x64.profdata)" ON)
+    set(PS2X_RELEASE_PROFILE_FILE "${CMAKE_SOURCE_DIR}/profile/windows-x64.profdata")
+    if(PS2X_RELEASE_PROFILE AND PS2X_PGO STREQUAL "off" AND WIN32 AND EXISTS "${PS2X_RELEASE_PROFILE_FILE}")
+        if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 19 AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 20)
+            set(PS2X_PGO "use")
+            set(PS2X_PGO_PROFILE "${PS2X_RELEASE_PROFILE_FILE}")
+            message(STATUS "Speed profile: ${PS2X_PGO_PROFILE}")
+        else()
+            message(STATUS "Speed profile not used: it is for clang 19, this is ${CMAKE_CXX_COMPILER_VERSION}")
+        endif()
+    endif()
+    # Static functions are named with their source file. Without its folder, or a
+    # profile fits only builds in the folder it was recorded from.
+    set(PS2X_PGO_NAME_FLAGS "SHELL:-mllvm -static-func-full-module-prefix=false")
+    list(APPEND PS2X_PGO_GENERATE_FLAGS ${PS2X_PGO_NAME_FLAGS})
+    set(PS2X_PGO_USE_FLAGS "-fprofile-use=${PS2X_PGO_PROFILE}" ${PS2X_PGO_NAME_FLAGS} -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled)
 endif()
 if(PS2X_ENABLE_RUNTIME_LOGS)
     target_compile_definitions(ps2_runtime PUBLIC

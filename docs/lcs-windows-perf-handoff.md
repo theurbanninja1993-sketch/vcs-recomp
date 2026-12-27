@@ -1707,3 +1707,7 @@ pad_input_tests.cpp, README. Bluetooth is left out on purpose: its motion report
   - Next: release preparation (needs the owner's OK): profile in the release build or not, Source revision, notes, version.
   - Owner on the round 8 "silent" lines: getting into that vehicle starts the mission by itself, and the mission has its own music, which began to play then. So nothing was silent; what the stream voices carried was
     probably that music, not station 5 as guessed above. The check should leave such missions out (small, after the release).
+2026-12-27 Claude — CLAIM: release preparation (owner's OK to prepare, with the speed profile; publishing and pushing need a new OK): ps2xRuntime/CMakeLists.txt (profile in the download),
+  packaging/recomplauncher/make_release.sh, tools for the recording. Finding: 2982 of 12746 profile names carry this PC's folder, so they would not match on another PC.
+2026-12-27 Claude — Release profiles recorded (pgo/relgen.sh, pgo/relrec.sh -> pgo/relprof/{lcs,vcs}.profdata, 10.8 and 14.1 MB, no folder names): LCS both routes and smooth motion, VCS a drive from Fort Baxter and smooth motion.
+  A Windows build with clang 19 picks profile/windows-x64.profdata up by itself; Linux has none (GCC profiles fit one GCC version). In work: v0.1.16 downloads, rel0116-dist.

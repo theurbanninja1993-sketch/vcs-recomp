@@ -56,7 +56,7 @@
     {
       "id": "fps60",
       "label": "60 FPS (experimental)",
-      "help": "The game normally draws 30 new pictures a second. On lets it draw 60, which is much smoother, but needs a fast PC: if your PC cannot keep up, the whole game slows down. Can also be switched in the game's F2 menu.",
+      "help": "The game normally draws 30 new pictures a second. On lets it draw 60, which is much smoother, but needs a fast PC: if your PC cannot keep up, the whole game slows down. Can also be switched in the game: pause menu > Display and PC > PC Options.",
       "choices": [
         { "label": "Off", "set": { "fps60": "0" } },
         { "label": "On", "set": { "fps60": "1" } }

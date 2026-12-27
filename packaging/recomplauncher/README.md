@@ -47,6 +47,20 @@ Environment: `PS2X_LAUNCHER_DIR` (the launcher checkout with the built drivers),
 `MINGW_PREFIX` (for the Windows placeholder's compiler; defaults to the
 launcher's `toolchains/llvm-mingw-*`), `VERSION` (folder name).
 
+### The speed profile (Windows)
+
+`PROFILE_DIR` names the folder with `lcs.profdata` and `vcs.profdata`. A profile says
+which functions and branches run most; the compiler then arranges the code for them.
+It is not in git (about 11 MB each, recorded anew for a release) and holds function
+names and counts only. The build finds it as `profile/windows-x64.profdata` and uses it
+with clang 19, the compiler `ps2x_build` fetches on Windows; any other compiler
+builds without it. Linux releases have none: GCC reads a profile only from the same
+GCC version, and players bring their own.
+
+To record one: build with `-DPS2X_PGO=generate` and llvm-mingw 20241217, play the
+routes with `LLVM_PROFILE_FILE` set and `PS2X_PGO_EXIT=1`, then merge the files with
+`llvm-profdata merge`.
+
 Naming is what the launcher reads: `-Windows-x64`, `-Linux-x64`,
 `-Windows-arm64`. One folder at the top of the archive is fine.
 

@@ -12,6 +12,9 @@
 #   PS2X_LAUNCHER_DIR  checkout of ps2x-launcher (default: ../../../ps2x-launcher)
 #   MINGW_PREFIX       directory holding x86_64-w64-mingw32-clang (Windows only;
 #                      default: the llvm-mingw in the launcher's toolchains/)
+#   PROFILE_DIR        directory with lcs.profdata / vcs.profdata, the recorded speed
+#                      profiles for the Windows build (see README.md). Required for a
+#                      Windows release; NO_PROFILE=1 makes one without.
 #   VERSION            version in the folder name (default: 0.1.0)
 set -euo pipefail
 
@@ -56,6 +59,21 @@ if [ "$PLATFORM" = windows ]; then
     "$CC_MINGW/x86_64-w64-mingw32-clang" -O2 -s -DGAME_ID="\"$GAME\"" \
         "$REPO/packaging/recomplauncher/stub/not_built.c" \
         -o "$DIR/src/build/ps2xRuntime/ps2EntryRunner.exe"
+    # The speed profile: which code of the game runs most (function names, counts).
+    if [ -z "${NO_PROFILE:-}" ]; then
+        PROFILE="${PROFILE_DIR:-}/$GAME.profdata"
+        [ -n "${PROFILE_DIR:-}" ] && [ -f "$PROFILE" ] || {
+            echo "no speed profile: set PROFILE_DIR, or NO_PROFILE=1 to go without" >&2; exit 1; }
+        # A name with a folder in it came from a recording that fits only that folder.
+        NAMES="$(mktemp)"
+        "$CC_MINGW/llvm-profdata" show --all-functions "$PROFILE" > "$NAMES"
+        if grep -qE '^ +[^ ]*[/\\][^ ]*;' "$NAMES"; then
+            rm -f "$NAMES"; echo "$PROFILE names this PC's folders; record it again" >&2; exit 1
+        fi
+        rm -f "$NAMES"
+        mkdir -p "$DIR/src/profile"
+        cp "$PROFILE" "$DIR/src/profile/windows-x64.profdata"
+    fi
 else
     [ -x "$LAUNCHER/build-driver/ps2x_build" ] || {
         echo "build it first: cmake -S $LAUNCHER -B $LAUNCHER/build-driver && \\" >&2

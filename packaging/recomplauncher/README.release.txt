@@ -38,8 +38,11 @@ Start the game with Play in RecompLauncher, or by hand with
 (ps2EntryRunner takes the extracted game program from src/build/disc/, not the
 disc image).
 
-If the game feels slow, set Internal resolution to 2x in game (F2). 1x is the
-console's own and the lightest; 3x and 4x cost much more.
+Settings are in the game's pause menu: Display and PC > PC Options.
+
+If the game feels slow, set Internal resolution to 2x there. 1x is the
+console's own and the lightest; 3x and 4x cost much more. High fidelity mode is
+for fast PCs.
 
 If new areas stutter, the build has met a VU program it had not seen (it runs
 interpreted, about ten times slower). Compile them with:
@@ -65,7 +68,7 @@ if you make one, is used instead and is not touched when the port is rebuilt.
 Replace any of them with your own files under the same names. To have no art
 at all, delete the retry folder: the screen is then plain - black, with
 simple boxes and the overlay's own font. Mission retry itself can be turned
-off in F2 > Gameplay Enhancements > Missions.
+off in PC Options > Options > Gameplay.
 
 Credits
 -------
