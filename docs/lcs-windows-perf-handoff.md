@@ -1699,3 +1699,9 @@ pad_input_tests.cpp, README. Bluetooth is left out on purpose: its motion report
   (prof19; nine small functions changed since and lost theirs). GitHub: all jobs pass on 66ad29b, 474/474 on Linux (gcc, clang) and Windows.
   - Under Wine: opening video 4:3 on a wide window; Portland Ultra 2x 60 fps, no slow second. Heavy part of Staunton, four cores, two runs each, M instructions / M cycles per 1/60 s:
     r7p 363.9 / 106.8 and 365.6 / 107.0, r8p 362.0 / 108.1 and 361.7 / 109.2: no difference beyond the noise. LCS only. Next: REPORT-8.
+2026-12-27 Claude — ROUND 8 from the Windows PC (REPORT-8.md; raw log in wintest-pc/results8): no reason against the release. r7p 59.3, r8p 59.4 fps on the heavy part of Staunton (three runs each,
+  spread 0.8); no crash, no freeze, 0 bad log lines; videos, radio, menu sounds, save and load fine for the owner. Not tried there: a controller (D-pad Down held), VCS.
+  - The two "[radio] silent" reports (139-158 s, 160-167 s) are most likely a false alarm of our check: it also fires when the playing track differs from the vehicle's station. Each of the four
+    lines shows the stream's two voices audible (c00000), volumes 127 and no fade; station 5 kept playing while the vehicle's field (+0x2A0) went 5 -> 7 without a request. The voices between those
+    lines are not logged. Open, small: who writes that field at the start of the mission at (1162.44, 0.53); and the check should report the two cases apart.
+  - Next: release preparation (needs the owner's OK): profile in the release build or not, Source revision, notes, version.
