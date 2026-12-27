@@ -1632,3 +1632,9 @@ pad_input_tests.cpp, README. Bluetooth is left out on purpose: its motion report
   Ultra 2x, all threads in % of a core, one run each: 30 fps 94, 30 fps with smooth motion 140, 60 fps 178 (GameThread 20 / 20 / 35). Portland: 0 repeats in
   3600 refreshes once settled; after a load ~1 s with some repeats while it aligns. 472/472 unit tests.
 - r5p against the new program, profile-guided, same place, two runs each: 145/144 -> 147/148; without the profile 168/167. All at 60 fps.
+- PACKED: `wintest-pc/LCS-Windows-Final.zip` (16.4 MiB, private: holds game code; symbols in `round7-symbols/`), r7p = d0a9dd1 with the new profile. Counted work
+  (perf/abw.sh, heavy part of Staunton, four cores, two runs each, M instructions / M cycles per 1/60 s): r5p 311.8 / 93.5, r7p 318.7 / 97.3,
+  without the profile 341.0 / 108.6 (cycles of its undisturbed run). So the profile saves ~7% / 10%, and all that is new since round 5 costs 2-4%.
+  The PowerShell scripts are round 6's with new names; they have never run (no PowerShell here).
+- perf/w4*.sh now refuse a bad name: an unquoted path with a space had made one of them delete three test programs (all restored).
+- Next: REPORT-7 from the Windows PC. LCS only; VCS has not run on a real Windows PC with this code.
