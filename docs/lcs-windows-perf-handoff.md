@@ -1695,3 +1695,7 @@ pad_input_tests.cpp, README. Bluetooth is left out on purpose: its motion report
     thread), VCS 0xC5 (`vcsMenuMouseHighlight`). Ids read from the sound calls while keys were pressed; the mouse then compared in both games (tabs, Display, Audio, Game pages).
   - Not tried with the mouse: the safehouse save lists and the questions. 474/474 unit tests; final builds of both games 60 fps. Trial folder: u13.
   - Owner: 10 minutes of driving in LCS (u12) without the radio stopping. Next feature after the release: achievements.
+2026-12-27 Claude — ROUND 8 for the Windows PC, the last before the release: `wintest-pc/LCS-Windows-Round8.zip` (16.4 MiB, private: holds game code), program r8p = 66ad29b with round 7's profile
+  (prof19; nine small functions changed since and lost theirs). GitHub: all jobs pass on 66ad29b, 474/474 on Linux (gcc, clang) and Windows.
+  - Under Wine: opening video 4:3 on a wide window; Portland Ultra 2x 60 fps, no slow second. Heavy part of Staunton, four cores, two runs each, M instructions / M cycles per 1/60 s:
+    r7p 363.9 / 106.8 and 365.6 / 107.0, r8p 362.0 / 108.1 and 361.7 / 109.2: no difference beyond the noise. LCS only. Next: REPORT-8.
