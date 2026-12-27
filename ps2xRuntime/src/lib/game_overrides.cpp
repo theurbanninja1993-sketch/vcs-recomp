@@ -6621,6 +6621,9 @@ namespace
     // presses nothing new.)
     struct LcsPendingRow { int tab = 0, row = -1; int64_t fromMs = 0, untilMs = 0; };
     LcsPendingRow g_lcsPendingRow;
+    // The mouse writes the selection itself, which is silent: the menu's next
+    // frame (lcsMenuProcess) plays the sound the keys make.
+    std::atomic<bool> g_lcsMenuMoveSound{false};
     bool lcsMapMouseHook(float dx, float dy, bool click)
     {
         const uint8_t *rdram = g_lcsRdram.load(std::memory_order_acquire);
@@ -6655,11 +6658,23 @@ namespace
         const bool rightClick = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
         const bool moved = dx != 0.0f || dy != 0.0f || click;
         uint8_t *const ram = const_cast<uint8_t *>(rdram);
+        // One sound for each row the cursor comes to, also when the game does
+        // not take the row and this writes it again with every motion.
+        const auto hovered = [](int what)
+        {
+            static int s_last = -1;
+            return std::exchange(s_last, what) != what;
+        };
         const auto selectRow = [&](int row)
         {
             const uint32_t want = static_cast<uint32_t>(row);
+            const bool arrived = hovered(static_cast<int>(vcsRead32(rdram, 0x00634B98u)) * 100 + row);
             if (vcsRead32(rdram, 0x00634B9Cu) != want)
+            {
                 std::memcpy(ram + 0x00634B9Cu, &want, 4);
+                if (arrived)
+                    g_lcsMenuMoveSound.store(true);
+            }
         };
         // Another screen over the tab's own page: the save and load lists
         // and their questions, or a message. Hovering a row selects it and a
@@ -6737,6 +6752,7 @@ namespace
             {
                 const uint32_t want = static_cast<uint32_t>(hoveredTab);
                 std::memcpy(ram + 0x00634610u, &want, 4);
+                g_lcsMenuMoveSound.store(true);
             }
             else if (click)
                 ps2PadInjectPress(14, 4);
@@ -6877,6 +6893,8 @@ namespace
     void lcsMenuProcess(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         lcsPcOptionsFrame(rdram);
+        if (g_lcsMenuMoveSound.exchange(false))
+            lcsCallGuest(rdram, ctx, runtime, 0x002A2120u, (getRegU32(ctx, 29) - 0x400u) & ~0xFu, {0x003D99E0u, 0xC4u, 0u});
         g_lcsOrigMenuProcess(rdram, ctx, runtime);
     }
 
@@ -7146,6 +7164,18 @@ namespace
         return true;
     }
 
+    // The highlight moved by the mouse, with the sound the keys make.
+    bool vcsMenuMouseHighlight(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp,
+                               uint32_t page, uint32_t item)
+    {
+        const bool moves = vcsRead32(rdram, page + 0x3Cu) != item;
+        if (!vcsMenuHighlight(rdram, ctx, runtime, sp, page, item))
+            return false;
+        if (moves)
+            lcsCallGuest(rdram, ctx, runtime, 0x002FA808u, sp, {0x00520D60u, 0xC5u, 0u});
+        return true;
+    }
+
     // The row's Select moves the page's selection to the item that moves the
     // picture, "screen_pos_MA" (the row itself is "screen_pos_MI").
     void vcsPcOptionsFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t sp)
@@ -7216,7 +7246,7 @@ namespace
         {
             if (item != 0u)
             {
-                if (!vcsMenuHighlight(rdram, ctx, runtime, sp, page, item))
+                if (!vcsMenuMouseHighlight(rdram, ctx, runtime, sp, page, item))
                     return;
                 const uint32_t activePage = vcsMenuPage(rdram, false);
                 if (pointer.click && vcsRead32(rdram, manager + 0x28u) != 0u)
@@ -7230,7 +7260,7 @@ namespace
                 uint32_t pageItem = vcsMenuItemAt(rdram, activePage, false, pointer.x, pointer.y);
                 if (pageItem != 0u)
                 {
-                    if (vcsMenuHighlight(rdram, ctx, runtime, sp, activePage, pageItem))
+                    if (vcsMenuMouseHighlight(rdram, ctx, runtime, sp, activePage, pageItem))
                         vcsMenuTrigger(rdram, ctx, runtime, sp, pageItem, VcsMenuTrigger::Select);
                 }
                 else
@@ -7247,7 +7277,7 @@ namespace
             page = activePage;
         }
 
-        if (item == 0u || !vcsMenuHighlight(rdram, ctx, runtime, sp, page, item))
+        if (item == 0u || !vcsMenuMouseHighlight(rdram, ctx, runtime, sp, page, item))
             return;
         if (pointer.click)
         {

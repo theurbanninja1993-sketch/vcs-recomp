@@ -1690,3 +1690,8 @@ pad_input_tests.cpp, README. Bluetooth is left out on purpose: its motion report
   - Staged tests (temporary code, removed): a stranger drowning took the music 127 -> 0 in 0.7 s and gave the owner's log line; with the fix 127. Cars put at that spot: all in the water, music down to
     67 and 31; with both fixes none of 12 reached it, music 127.
   - Checks: 474/474 unit tests; final builds LCS (2 drives) and VCS 60 fps, no late frames. Not run on Windows or under Wine. Trial folder: u12. Scripts perf/drownwatch.sh, radiosave.sh, fn.sh.
+2026-12-27 Claude — the mouse makes the pause menus' own sound; claim released.
+  - A highlight moved by the mouse was silent (the selection is written directly). Now one sound per tab and row reached, the one the keys make: LCS 0xC4 (played by `lcsMenuProcess` for the window
+    thread), VCS 0xC5 (`vcsMenuMouseHighlight`). Ids read from the sound calls while keys were pressed; the mouse then compared in both games (tabs, Display, Audio, Game pages).
+  - Not tried with the mouse: the safehouse save lists and the questions. 474/474 unit tests; final builds of both games 60 fps. Trial folder: u13.
+  - Owner: 10 minutes of driving in LCS (u12) without the radio stopping. Next feature after the release: achievements.
