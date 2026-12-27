@@ -478,6 +478,57 @@ namespace
         return driver == ped ? vehicle : 0u;
     }
 
+    // Looking to the side in a vehicle (L2 / R2: keys, pad or a mouse
+    // drive-by) is the game's own view: the mouse offset comes off meanwhile,
+    // or the camera would turn twice. After a mouse drive-by the offset
+    // continues on the side the player was looking at.
+    struct VehicleSideView
+    {
+        bool active = false;
+        float after = 0.0f;
+        // True while the game's side view is on; yaw / pitch are adjusted.
+        bool update(const PSPadBackend &pad, bool hasSideViews, float &yaw, float &pitch, uint32_t &idleUpdates)
+        {
+            constexpr float kSide = 1.5707963f;
+            if (hasSideViews && pad.lookingSideways())
+            {
+                active = true;
+                after = static_cast<float>(pad.sideFire()) * kSide;
+                yaw = pitch = 0.0f;
+                return true;
+            }
+            if (active)
+            {
+                active = false;
+                yaw = after;
+                idleUpdates = 0;
+            }
+            return false;
+        }
+    };
+
+    // Helicopters and planes turn with the look buttons; the fire truck and
+    // the Rhino have guns of their own. Vehicle: model info +0x160 (kind flags
+    // at +0xD0, as 0x3E6938 reads them), model number +0x56.
+    bool vcsVehicleHasSideViews(const uint8_t *rdram, uint32_t vehicle)
+    {
+        uint32_t info = 0u, flags = 0u;
+        if (vehicle == 0u)
+            return false;
+        std::memcpy(&info, rdram + vehicle + 0x160u, 4);
+        if (info < 0x00100000u || info > PS2_RAM_SIZE - 0xD4u)
+            return false;
+        std::memcpy(&flags, rdram + info + 0xD0u, 4);
+        return (flags & 0x06000000u) == 0u;
+    }
+
+    bool vcsVehicleHasOwnGun(const uint8_t *rdram, uint32_t vehicle)
+    {
+        int16_t model = 0;
+        std::memcpy(&model, rdram + vehicle + 0x56u, 2);
+        return model == 194 || model == 246; // fire truck, Rhino
+    }
+
     bool vcsPlayerInVehicle(const uint8_t *rdram)
     {
         return findPlayerVehicle(rdram) != 0u;
@@ -732,13 +783,14 @@ namespace
         case 13: return pc::Fire; // Circle
         case 15: return driving ? pc::MoveBackward : pc::Jump; // Square
         case 12: return pc::MenuBack; // Triangle
-        case 10: return driving ? pc::Horn : pc::Interact; // L1
+        case 10: return driving ? pc::Radio : pc::Interact; // L1
+        case 1: return driving ? pc::Horn : pc::kNone; // L3
         case 11: return driving ? pc::Handbrake : pc::Aim; // R1
-        case 8:
-        case 9: return pc::NextWeapon; // L2 / R2
-        case 2: return pc::LookBehind; // R3
+        case 8: return driving ? pc::LookLeft : pc::NextWeapon; // L2
+        case 9: return driving ? pc::LookRight : pc::NextWeapon; // R2
+        case 2: return driving ? pc::SideMission : pc::LookBehind; // R3
         case 0: return pc::CameraMode; // Select
-        default: return pc::kNone; // L3, Start
+        default: return pc::kNone; // Start
         }
     }
 
@@ -1633,6 +1685,7 @@ namespace
         uint32_t idleUpdates = 0;
         uint32_t vehicleCam = 0;        // CCam of the last vehicle-camera update
         uint64_t vehicleFrame = 0;      // presented frame of that update
+        VehicleSideView side;
     };
     VcsCarLook g_vcsCarLook;
 
@@ -1747,7 +1800,11 @@ namespace
         look.vehicleFrame = now;
         float yaw = 0.0f, pitch = 0.0f;
         const bool captured = runtime->padBackend().consumeMouseLook(yaw, pitch);
-        if (captured && (yaw != 0.0f || pitch != 0.0f))
+        const uint32_t vehicle = findPlayerVehicle(rdram);
+        const bool sideViews = vcsVehicleHasSideViews(rdram, vehicle);
+        if (look.side.update(runtime->padBackend(), sideViews, look.yaw, look.pitch, look.idleUpdates))
+            ; // the game's own side view
+        else if (captured && (yaw != 0.0f || pitch != 0.0f))
         {
             look.yaw = std::remainder(look.yaw + yaw, 6.2831853f);
             look.pitch = std::clamp(look.pitch + pitch, -0.6f, 0.9f);
@@ -1760,9 +1817,11 @@ namespace
         }
         if (std::fabs(look.yaw) < 1.0e-3f && std::fabs(look.pitch) < 1.0e-3f)
             look.yaw = look.pitch = 0.0f;
+        runtime->padBackend().setVehicleLook(look.yaw, sideViews && !vcsVehicleHasOwnGun(rdram, vehicle));
         if (s_log)
-            std::fprintf(s_log, "f=%llu followCarCam cam=0x%x yaw=%.3f pitch=%.3f\n",
-                         (unsigned long long)now, getRegU32(ctx, 4), look.yaw, look.pitch);
+            std::fprintf(s_log, "f=%llu followCarCam cam=0x%x yaw=%.3f pitch=%.3f side=%d fire=%d\n",
+                         (unsigned long long)now, getRegU32(ctx, 4), look.yaw, look.pitch, look.side.active ? 1 : 0,
+                         runtime->padBackend().sideFire());
         g_vcsOrigFollowCarCam(rdram, ctx, runtime);
     }
 
@@ -1888,7 +1947,7 @@ namespace
         static FILE *s_log = []() -> FILE *
         {
             const char *path = std::getenv("PS2X_CARLOOK_DEBUG");
-            return path ? std::fopen(path, "w") : nullptr;
+            return path ? std::fopen(path, "a") : nullptr;
         }();
         const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
         if (look.yaw == 0.0f && look.pitch == 0.0f)
@@ -7733,6 +7792,7 @@ namespace
         uint32_t idleUpdates = 0;
         uint32_t cam = 0;   // CCam of the last vehicle-camera update
         uint64_t frame = 0; // presented frame of that update
+        VehicleSideView side;
     };
     LcsCarLook g_lcsCarLook;
 
@@ -7855,7 +7915,7 @@ namespace
         static FILE *s_log = []() -> FILE *
         {
             const char *path = std::getenv("PS2X_CARLOOK_DEBUG");
-            return path ? std::fopen(path, "w") : nullptr;
+            return path ? std::fopen(path, "a") : nullptr;
         }();
         return s_log;
     }
@@ -8030,6 +8090,27 @@ namespace
         wall.raised = true;
     }
 
+    uint32_t lcsPlayerPed(const uint8_t *rdram);
+
+    uint32_t lcsPlayerVehicle(const uint8_t *rdram);
+
+    // As in VCS: model info +0x150 (kind in bits 16-19 of +0xD0, as 0x3279D0
+    // reads them: 2 helicopter, 4 plane), model number +0x58.
+    bool lcsVehicleHasSideViews(const uint8_t *rdram, uint32_t vehicle)
+    {
+        const uint32_t info = vehicle != 0u && vehicle <= PS2_RAM_SIZE - 0x160u ? vcsRead32(rdram, vehicle + 0x150u) : 0u;
+        if (info < 0x00100000u || info > PS2_RAM_SIZE - 0xD4u)
+            return false;
+        const uint32_t kind = (vcsRead32(rdram, info + 0xD0u) >> 16) & 0xFu;
+        return kind != 2u && kind != 4u;
+    }
+
+    bool lcsVehicleHasOwnGun(const uint8_t *rdram, uint32_t vehicle)
+    {
+        const int model = static_cast<int16_t>(vcsRead32(rdram, vehicle + 0x58u));
+        return model == 138 || model == 162; // fire truck, Rhino
+    }
+
     // The vehicle camera mode: entry only (the runtime can resume a hooked
     // function part-way through, so nothing here depends on running after it).
     void lcsFollowCar(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -8044,7 +8125,11 @@ namespace
         look.frame = now;
         float yaw = 0.0f, pitch = 0.0f;
         const bool captured = runtime->padBackend().consumeMouseLook(yaw, pitch);
-        if (captured && (yaw != 0.0f || pitch != 0.0f) && std::isfinite(yaw + pitch))
+        const uint32_t vehicle = lcsPlayerVehicle(rdram);
+        const bool sideViews = lcsVehicleHasSideViews(rdram, vehicle);
+        if (look.side.update(runtime->padBackend(), sideViews, look.yaw, look.pitch, look.idleUpdates))
+            ; // the game's own side view
+        else if (captured && (yaw != 0.0f || pitch != 0.0f) && std::isfinite(yaw + pitch))
         {
             look.yaw = std::remainder(look.yaw + yaw, 6.2831853f);
             look.pitch = std::clamp(look.pitch + pitch, -0.6f, 0.9f);
@@ -8057,6 +8142,15 @@ namespace
         }
         if (std::fabs(look.yaw) < 1.0e-3f && std::fabs(look.pitch) < 1.0e-3f)
             look.yaw = look.pitch = 0.0f;
+        runtime->padBackend().setVehicleLook(look.yaw, sideViews && !lcsVehicleHasOwnGun(rdram, vehicle));
+        static FILE *s_log = []() -> FILE *
+        {
+            const char *path = std::getenv("PS2X_CARLOOK_DEBUG");
+            return path ? std::fopen(path, "a") : nullptr;
+        }();
+        if (s_log)
+            std::fprintf(s_log, "f=%llu followCar yaw=%.3f pitch=%.3f side=%d fire=%d\n", (unsigned long long)now, look.yaw,
+                         look.pitch, look.side.active ? 1 : 0, runtime->padBackend().sideFire());
         g_lcsOrigFollowCar(rdram, ctx, runtime);
     }
 

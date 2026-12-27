@@ -1551,3 +1551,17 @@ Codex foliage investigation reserves the LCS scratch build for target gs_replay 
 - Tried and dropped: a program per draw state (~1%), as the shader is not what costs.
 - Controls and menu (e0290ff): seen in both games: prompt previews (all sets), startup hint on / off. By unit test only (467/467): Modern driving, Triangle dead in the games' menus, right stick before motion. Commits 473818b, e0290ff local, NOT pushed. Trial folder has n6 of both games.
 - Build scripts are pinned to four cores (the LTO link took 13 threads).
+2026-12-26 Claude (night) — owner: look left / right for drive-bys on keyboard and mouse; F the only enter / exit key; the gamepad table by action (on foot, in a vehicle, in menus) instead of PS2 buttons. CLAIM: ps2_pad.{h,cpp}, ps2_host_settings.*, game_overrides.cpp (vehicle camera hooks, keyboard prompts), ps2_debug_panel.* (Gamepad / Keyboard pages), Kernel/Stubs/Pad.cpp, pad_input_tests.cpp, README.
+
+### 2026-12-26 Claude (night) - done, claim released (also ps2_prompt_art.cpp)
+Keys by action; keyboard and mouse drive-by; F alone gets in and out.
+- Horn was on L1 (radio) and look behind on R3 (side missions) in vehicles: now L3 and L2+R2. New actions
+  look left / right (Q / E), radio (R), side missions (T). Saved keys are converted once (`keys_version=2`).
+- Mouse: camera 45-135 degrees to a side, then fire = the game's side view until fire is let go
+  (`PSPadBackend::nextSideFire`, `VehicleSideView` in game_overrides.cpp; not in helicopters).
+- Gamepad page: lists on foot / in a vehicle / in menus by action, press to bind, clashes trade places.
+- Evidence: 470/470 unit tests. Live, scripted mouse and keys (perf/kbm.sh, look.txt): LCS car and motorbike,
+  VCS car: side views left/right by mouse and by Q/E, C behind, no yaw jump on release. Shots: LCS ammo
+  100 -> 85, VCS 70 -> 52 -> 43. Old settings: E no longer gets out, F does. Binding a button on the page checked in LCS.
+- Not tested: a motorbike in VCS (same code as the car), a helicopter in either game, a real controller press while binding.
+- Open: LCS help texts still name PS2 buttons ("hold L2 or R2"); VCS replaces them.

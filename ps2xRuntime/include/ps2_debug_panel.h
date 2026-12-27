@@ -22,6 +22,7 @@ private:
     bool drawDisplayPage();
     bool drawGraphicsPage();
     bool drawGamepadPage();
+    bool drawPadActions(int context);
     bool drawKeyboardPage();
     bool drawGameplayPage();
     bool drawModsPage();
@@ -32,6 +33,10 @@ private:
     // Key rebinding in progress (Keyboard tab): action and slot, -1 = none.
     int m_captureAction = -1;
     int m_captureSlot = 0;
+    // The same for a controller button: context and PS2 button (the action).
+    int m_padCaptureContext = -1;
+    int m_padCaptureAction = 0;
+    uint32_t m_padCaptureDown = 0; // host buttons down in the frame before
     bool m_menuShown = false; // the settings menu was drawn in the frame before
     bool m_menuBusy = false;  // ...with a list or a question open
     int m_menuPage = -1;      // -1: the title page

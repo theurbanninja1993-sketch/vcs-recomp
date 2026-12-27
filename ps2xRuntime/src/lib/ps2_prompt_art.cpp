@@ -153,16 +153,19 @@ namespace
             default: break;
             }
         }
+        const bool driving = ps2controls::currentContext() == ps2controls::InVehicle;
         switch (ps2Button)
         {
-        case 14: return MoveForward; // Cross
+        case 14: return driving ? MoveForward : Sprint; // Cross
         case 13: return Fire; // Circle
         case 12: return EnterVehicle; // Triangle
-        case 15: return MoveBackward; // Square
-        case 10: return Interact; // L1
-        case 11: return Aim; // R1
-        case 8:
-        case 9: return NextWeapon;
+        case 15: return driving ? MoveBackward : Jump; // Square
+        case 10: return driving ? Radio : Interact; // L1
+        case 11: return driving ? Handbrake : Aim; // R1
+        case 8: return driving ? LookLeft : NextWeapon; // L2
+        case 9: return driving ? LookRight : NextWeapon; // R2
+        case 1: return driving ? Horn : kNone; // L3
+        case 2: return driving ? SideMission : LookBehind; // R3
         case 0: return ps2controls::CameraMode; // (raylib also names a type CameraMode)
         case 4: return MenuUp;
         case 6: return MenuDown;
@@ -544,13 +547,18 @@ namespace
         const Ps2PromptArtTables &tables = promptTables();
         if (set == "keyboard")
         {
-            for (size_t i = 0; i < tables.textureCount; ++i)
+            auto mixKeys = [&h](int ps2Button)
+            {
+                const int action = keyboardActionFor(ps2Button);
                 for (int k = 0; k < 2; ++k)
-                    mix(h, ps2HostSettings().keys[keyboardActionFor(tables.textures[i].ps2Button)][k]);
+                    mix(h, action != kNone ? ps2HostSettings().keys[action][k] : kNone);
+            };
+            mix(h, currentContext() == Menus); // the mouse prompts below
+            for (size_t i = 0; i < tables.textureCount; ++i)
+                mixKeys(tables.textures[i].ps2Button);
             for (size_t i = 0; i < tables.sheetCount; ++i)
                 for (size_t c = 0; c < tables.sheets[i].cellCount; ++c)
-                    for (int k = 0; k < 2; ++k)
-                        mix(h, ps2HostSettings().keys[keyboardActionFor(tables.sheets[i].cells[c].ps2Button)][k]);
+                    mixKeys(tables.sheets[i].cells[c].ps2Button);
             return h;
         }
         const int context = artContextValue();
@@ -678,9 +686,10 @@ bool ps2PromptArtRefreshIfNeeded()
         {
             // The map zoom is the mouse wheel for the keyboard set: one prompt
             // on the first icon, nothing on the second (the pair collapses).
-            if (ps2Button == 10)
+            const bool inMenus = ps2controls::currentContext() == ps2controls::Menus;
+            if (ps2Button == 10 && inMenus)
                 return makeKeycap("MOUSE WHEEL", size, font);
-            if (ps2Button == 11)
+            if (ps2Button == 11 && inMenus)
                 return GenImageColor(size, size, BLANK);
             // The map target: the mouse's left button (Space works too).
             if (ps2Button == 15 && ps2controls::currentContext() == ps2controls::Menus)

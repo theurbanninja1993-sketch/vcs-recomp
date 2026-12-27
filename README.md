@@ -121,7 +121,13 @@ The right stick goes first: while you move it, the motion does nothing.
 
 **Modern gamepad layout**, in vehicles: the triggers drive and brake, A / Cross is the
 handbrake, RB / R1 shoots, X and B / Square and Circle look left and right, L3 is the
-horn. Every button can be changed in the table on the same page.
+horn. Every button can be changed on the same page, by what it does: on foot, in a
+vehicle and in menus.
+
+**Drive-bys with keyboard and mouse** (with a sub-machine gun): turn the camera to one
+side with the mouse and hold fire; the game's side view stays until you let go. Or hold
+Q / E to look left / right and fire (in helicopters they turn). C looks behind, H is the
+horn, R the radio, T starts taxi, vigilante and other side missions, F gets in and out.
 
 The menu plays the game's own menu sounds, read from your copy of the game (none
 are included); *Menu sounds* on the same page turns them off.

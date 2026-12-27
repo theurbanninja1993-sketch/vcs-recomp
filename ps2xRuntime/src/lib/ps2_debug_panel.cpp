@@ -33,10 +33,12 @@
 #include "rlImGui.h"
 // Our patched rlImGui (see CMakeLists.txt) asks this which controller to read.
 extern int (*g_ps2xImGuiPadSelector)();
+static bool g_padCapture = false; // the Gamepad page waits for a button: it is no menu input
 #include "raylib.h"
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <functional>
 #include <iterator>
 #include <cmath>
@@ -2207,7 +2209,8 @@ void PS2DebugPanel::initialize()
         rlImGuiSetup(true);
         ps2menu::initialize();
         ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad; // menus work with a controller
-        g_ps2xImGuiPadSelector = &ps2ActiveGamepad;                     // ...the one the game uses
+        // ...the one the game uses; none while a button is being chosen.
+        g_ps2xImGuiPadSelector = []() { return g_padCapture ? 99 : ps2ActiveGamepad(); };
         m_initialized = true;
     }
 #endif
@@ -2341,6 +2344,29 @@ namespace
         ImGui::Image(static_cast<ImTextureID>(static_cast<uint64_t>(g_promptPreview[i].id)), ImVec2(size, size));
     }
 
+    // The host buttons that reach `ps2Button`, the first two of them.
+    void padActionButtons(const int (&map)[ps2controls::kHostButtonCount], int ps2Button, int (&bound)[2])
+    {
+        bound[0] = bound[1] = ps2controls::kNone;
+        int found = 0;
+        for (int b = 0; b < ps2controls::kHostButtonCount && found < 2; ++b)
+            if (map[b] == ps2Button)
+                bound[found++] = b;
+    }
+
+    // A controller button by the name on that controller.
+    const char *padButtonLabel(int button)
+    {
+        static const char *kPlayStation[ps2controls::kHostButtonCount] = {
+            "Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2", "L3 (left stick)", "R3 (right stick)",
+            "Create / Share", "Options", "D-pad up", "D-pad down", "D-pad left", "D-pad right"};
+        const InputDeviceKind device = activeInputDevice();
+        const std::string set = ps2CurrentPromptSet();
+        const bool playStation = device == InputDeviceKind::DualSense || device == InputDeviceKind::DualShock || set == "dualsense" ||
+                                 set == "dualshock";
+        return playStation ? kPlayStation[button] : ps2controls::hostButtonName(button);
+    }
+
     void drawPromptSetPreview()
     {
         refreshPromptPreview();
@@ -2398,7 +2424,7 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
     }
 
     if (settingsOpen)
-        ps2menu::feedStick(ps2ActiveGamepad());
+        ps2menu::feedStick(g_padCapture ? -1 : ps2ActiveGamepad());
     rlImGuiBegin();
     if (settingsOpen)
         drawSettingsMenu(runtime);
@@ -3141,7 +3167,7 @@ bool PS2DebugPanel::drawGamepadPage()
             pc::presetGamepad(settings.gamepadLayout, settings.gamepadMap);
         changed = true;
     }
-    menu::help("Modern, after GTA 6: the triggers drive and shoot, A / Cross is the handbrake, RB / R1 shoots from vehicles, X and B / Square and Circle look left and right there. Custom: your own, in the table below.");
+    menu::help("Modern, after GTA 6: the triggers drive and shoot, A / Cross is the handbrake, RB / R1 shoots from vehicles, X and B / Square and Circle look left and right there. Custom: your own, in the lists below.");
 
     if (ps2GyroSupported())
     {
@@ -3162,49 +3188,109 @@ bool PS2DebugPanel::drawGamepadPage()
         ImGui::EndDisabled();
     }
 
-    menu::section("Buttons");
-    if (ImGui::BeginTable("pad-map", 4, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_PadOuterX))
+    // Waiting for a controller button for an action.
+    if (m_padCaptureContext >= 0)
     {
-        ImGui::TableSetupColumn("Button");
-        ImGui::TableSetupColumn("On foot");
-        ImGui::TableSetupColumn("In a vehicle");
-        // The menus keep their own layout (classic by default) so gameplay
-        // remaps never break menu navigation.
-        ImGui::TableSetupColumn("In menus");
-        ImGui::TableHeadersRow();
+        uint32_t down = 0u;
         for (int b = 0; b < pc::kHostButtonCount; ++b)
+            down |= ps2HostButtonDown(b) ? 1u << b : 0u;
+        const uint32_t pressed = down & ~std::exchange(m_padCaptureDown, down);
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+            m_padCaptureContext = -1;
+        else if (pressed != 0u)
         {
+            int(&map)[pc::kHostButtonCount] = settings.gamepadMap[m_padCaptureContext];
+            int bound[2];
+            padActionButtons(map, m_padCaptureAction, bound);
+            pc::bindPadAction(map, m_padCaptureAction, std::countr_zero(pressed), bound[m_captureSlot]);
+            settings.gamepadLayout = pc::GamepadLayout::Custom;
+            m_padCaptureContext = -1;
+            changed = true;
+        }
+    }
+    menu::section("Buttons");
+    menu::info(activePad >= 0 ? "Choose a button, then press the new one on the controller (Esc: cancel). Two actions that want the "
+                                "same button trade places. A right click clears one."
+                              : "Connect a controller to change its buttons.");
+    ImGui::BeginDisabled(activePad < 0 && std::getenv("PS2X_HOST_BUTTON_TEST") == nullptr);
+    static const char *const kTitles[pc::kContextCount] = {"On foot", "In a vehicle", "In menus"};
+    for (int context = 0; context < pc::kContextCount; ++context)
+    {
+        menu::section(kTitles[context]);
+        changed |= drawPadActions(context);
+    }
+    ImGui::EndDisabled();
+    return changed;
+}
+
+// One row per action the game knows in `context`, with the controller
+// buttons that reach it. The PS2 button in between stays out of sight.
+bool PS2DebugPanel::drawPadActions(int context)
+{
+    namespace pc = ps2controls;
+    PS2HostSettings &settings = ps2HostSettings();
+    // In the order one would look for them, not the PS2 pad's.
+    static constexpr int kOrder[] = {14, 15, 13, 11, 12, 8, 9, 10, 1, 2, 0, 3, 4, 6, 7, 5};
+    bool changed = false;
+    ImGui::PushID(context);
+    if (ImGui::BeginTable("pad-actions", 3, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX))
+    {
+        ImGui::TableSetupColumn("Action", 0, 1.5f);
+        ImGui::TableSetupColumn("Button", 0, 1.0f);
+        ImGui::TableSetupColumn("Alternate", 0, 1.0f);
+        ImGui::TableHeadersRow();
+        for (const int action : kOrder)
+        {
+            const char *name = pc::padActionName(context, action);
+            if (name == nullptr)
+                continue;
+            int bound[2];
+            padActionButtons(settings.gamepadMap[context], action, bound);
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::AlignTextToFramePadding();
-            if (g_promptPreviewIsPad && b < static_cast<int>(g_promptPreview.size()))
-            {
-                promptPreviewImage(b, ImGui::GetFrameHeight());
-                ImGui::SameLine();
-            }
-            ImGui::TextUnformatted(pc::hostButtonName(b));
-            for (int context = 0; context < pc::kContextCount; ++context)
+            ImGui::TextUnformatted(name);
+            for (int slot = 0; slot < 2; ++slot)
             {
                 ImGui::TableNextColumn();
-                ImGui::PushID(b * 4 + context);
-                ImGui::SetNextItemWidth(-FLT_MIN);
-                int &mapped = settings.gamepadMap[context][b];
-                if (ImGui::BeginCombo("##ps2", pc::ps2ButtonName(mapped), ImGuiComboFlags_NoArrowButton))
+                ImGui::PushID(action * 2 + slot);
+                const bool capturing = m_padCaptureContext == context && m_padCaptureAction == action && m_captureSlot == slot;
+                const int button = bound[slot];
+                const std::string label = capturing ? "Press a button..." : button != pc::kNone ? padButtonLabel(button) : "-";
+                const bool picture = !capturing && button != pc::kNone && g_promptPreviewIsPad &&
+                                     button < static_cast<int>(g_promptPreview.size());
+                const ImVec2 at = ImGui::GetCursorScreenPos();
+                if (ImGui::Button(((picture ? "" : label) + "##b").c_str(), ImVec2(-FLT_MIN, 0.0f)))
                 {
-                    for (int ps2 = pc::kNone; ps2 < pc::kPs2ButtonCount; ++ps2)
-                        if (ImGui::Selectable(pc::ps2ButtonName(ps2), ps2 == mapped))
-                        {
-                            mapped = ps2;
-                            settings.gamepadLayout = pc::GamepadLayout::Custom;
-                            changed = true;
-                        }
-                    ImGui::EndCombo();
+                    m_padCaptureContext = capturing ? -1 : context;
+                    m_padCaptureAction = action;
+                    m_captureSlot = slot;
+                    m_padCaptureDown = ~0u; // a button held now counts once it was let go
+                    ImGui::GetIO().ClearInputKeys(); // the menu does not read the controller meanwhile
+                }
+                if (button != pc::kNone && ImGui::IsItemClicked(ImGuiMouseButton_Right))
+                {
+                    pc::bindPadAction(settings.gamepadMap[context], action, pc::kNone, button);
+                    settings.gamepadLayout = pc::GamepadLayout::Custom;
+                    m_padCaptureContext = -1;
+                    changed = true;
+                }
+                if (picture)
+                {
+                    const ImVec2 size = ImGui::GetItemRectSize(), text = ImGui::CalcTextSize(label.c_str());
+                    const float icon = size.y * 0.9f, gap = size.y * 0.25f;
+                    const float x = at.x + (size.x - icon - gap - text.x) * 0.5f, y = at.y + (size.y - icon) * 0.5f;
+                    ImDrawList *draw = ImGui::GetWindowDrawList();
+                    draw->AddImage(static_cast<ImTextureID>(static_cast<uint64_t>(g_promptPreview[button].id)), ImVec2(x, y),
+                                   ImVec2(x + icon, y + icon));
+                    draw->AddText(ImVec2(x + icon + gap, at.y + (size.y - text.y) * 0.5f), ImGui::GetColorU32(ImGuiCol_Text), label.c_str());
                 }
                 ImGui::PopID();
             }
         }
         ImGui::EndTable();
     }
+    ImGui::PopID();
     return changed;
 }
 
@@ -3218,7 +3304,8 @@ bool PS2DebugPanel::drawKeyboardPage()
     changed |= menu::toggle("Invert vertical look", &settings.mouseInvertY);
     changed |= menu::toggle("Player turns with the camera while moving", &settings.mouseTurnsPlayer);
     menu::help("On: no skid stop when the mouse turns you while running (pressing back still skids).");
-    menu::info("The mouse wheel cycles weapons. Left Alt releases the mouse.");
+    menu::info("Drive-bys: look to the side with the mouse and hold fire, or hold the look left / right key. The mouse wheel "
+               "cycles weapons, or radio stations in a vehicle. Left Alt releases the mouse.");
 
     // Waiting for a key / mouse button for a binding.
     if (m_captureAction >= 0)
@@ -3278,8 +3365,8 @@ bool PS2DebugPanel::drawKeyboardPage()
     menu::info("Choose a binding, then press a key or mouse button. A right click clears it.");
     keyTable("keys", 0, pc::kActionCount - 1);
     menu::section("Menu keys");
-    menu::info("For the game's own menus, apart from the keys above. The wheel zooms the map; Backspace sends Triangle (back, "
-               "and the map legend). Skip cutscene works during cutscenes too (it sends Cross).");
+    menu::info("For the game's own menus, apart from the keys above. The wheel zooms the map; Backspace goes back "
+               "and opens the map legend. Skip cutscene works during cutscenes only.");
     keyTable("menu-keys", pc::MenuAccept, pc::SkipCutscene);
     if (menu::action("Restore the default keys"))
     {
@@ -3562,7 +3649,8 @@ bool PS2DebugPanel::drawReportPage()
 void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
 {
     const bool launch = g_ps2LaunchMenuPending.load(std::memory_order_relaxed);
-    const bool capturing = m_captureAction >= 0;
+    const bool capturing = m_captureAction >= 0 || m_padCaptureContext >= 0;
+    g_padCapture = m_padCaptureContext >= 0;
     bool changed = false, open = true;
 
     struct Page
@@ -3640,6 +3728,8 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
         const int shown = m_menuPage * 10 + m_menuTab;
         if (shown != 3)
             m_captureAction = -1;
+        if (shown != 2)
+            m_padCaptureContext = -1;
         menu::beginRows(page.tabs[m_menuTab]);
         switch (shown)
         {
@@ -3733,6 +3823,8 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
     if (!open)
     {
         m_captureAction = -1;
+        m_padCaptureContext = -1;
+        g_padCapture = false;
         m_menuShown = false; // the game may open it again before the next frame
         g_ps2SettingsMenuOpen.store(false, std::memory_order_relaxed);
     }

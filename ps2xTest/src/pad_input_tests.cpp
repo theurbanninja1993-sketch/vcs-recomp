@@ -105,6 +105,62 @@ void register_pad_input_tests()
             t.Equals(car[pc::PadB], kR2, "look right");
         });
 
+        tc.Run("a mouse drive-by takes the side looked at when fire is pressed, until it is released", [](TestCase &t)
+               {
+            auto next = PSPadBackend::nextSideFire;
+            t.Equals(next(0, true, false, true, 0.2f), 0, "looking forward: fire as before");
+            t.Equals(next(0, true, false, true, -1.4f), -1, "left");
+            t.Equals(next(0, true, false, true, 1.4f), 1, "right");
+            t.Equals(next(0, true, false, true, 3.0f), 0, "behind is no side");
+            t.Equals(next(-1, true, true, true, 0.0f), -1, "kept while fire is held");
+            t.Equals(next(0, true, true, true, 1.4f), 0, "turning while firing forward changes nothing");
+            t.Equals(next(-1, false, true, true, -1.4f), 0, "ends with the release");
+            t.Equals(next(0, true, false, false, -1.4f), 0, "not in helicopters");
+            t.Equals(next(-1, true, true, false, -1.4f), 0, "nor after getting out");
+        });
+
+        tc.Run("binding a controller button by action: two actions trade places", [](TestCase &t)
+               {
+            namespace pc = ps2controls;
+            int map[pc::kContextCount][pc::kHostButtonCount];
+            pc::presetGamepad(pc::GamepadLayout::Modern, map);
+            int *car = map[pc::InVehicle];
+            // Accelerate (Cross, 14) from RT to A, which was the handbrake (R1, 11).
+            pc::bindPadAction(car, 14, pc::PadA, pc::PadRT);
+            t.Equals(car[pc::PadA], 14, "A accelerates");
+            t.Equals(car[pc::PadRT], 11, "RT took the handbrake");
+            pc::bindPadAction(car, 14, pc::PadLS, pc::kNone);
+            t.Equals(car[pc::PadLS], 14, "an alternate is added");
+            t.Equals(car[pc::PadA], 14, "and the first stays");
+            pc::bindPadAction(car, 14, pc::PadA, pc::PadLS);
+            t.Equals(car[pc::PadLS], pc::kNone, "the same action twice on one button: the other is free");
+            pc::bindPadAction(car, 14, pc::kNone, pc::PadA);
+            t.Equals(car[pc::PadA], pc::kNone, "cleared");
+            for (int b = 0; b < pc::kPs2ButtonCount; ++b)
+            {
+                t.IsTrue(pc::padActionName(pc::OnFoot, b) != nullptr, "every button has an action on foot");
+                t.IsTrue(pc::padActionName(pc::InVehicle, b) != nullptr, "and in vehicles");
+            }
+        });
+
+        tc.Run("keys saved before look left / right: F alone enters, the horn leaves Q", [](TestCase &t)
+               {
+            namespace pc = ps2controls;
+            int keys[pc::kActionCount][2];
+            pc::defaultKeys(keys);
+            t.Equals(keys[pc::EnterVehicle][0], 70, "F by default");
+            t.Equals(keys[pc::EnterVehicle][1], pc::kNone, "and nothing else");
+            keys[pc::EnterVehicle][0] = 69, keys[pc::EnterVehicle][1] = 70;
+            keys[pc::Horn][0] = 81;
+            pc::migrateKeys(keys);
+            t.Equals(keys[pc::EnterVehicle][0], 70, "E goes");
+            t.Equals(keys[pc::EnterVehicle][1], pc::kNone, "F moves up");
+            t.Equals(keys[pc::Horn][0], 72, "H");
+            keys[pc::EnterVehicle][0] = 69;
+            pc::migrateKeys(keys);
+            t.Equals(keys[pc::EnterVehicle][0], 70, "never without a key");
+        });
+
         tc.Run("the right stick counts as held past its rest offset", [](TestCase &t)
         {
             t.IsFalse(ps2StickHeld(0.05f, -0.06f), "a worn stick at rest");

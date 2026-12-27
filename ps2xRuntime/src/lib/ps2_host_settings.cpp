@@ -39,6 +39,38 @@ namespace ps2controls
         return button >= 0 && button < kHostButtonCount ? kNames[button] : "?";
     }
 
+    const char *padActionName(int context, int ps2Button)
+    {
+        // By PS2 button: Select, L3, R3, Start, Up, Right, Down, Left, L2, R2,
+        // L1, R1, Triangle, Circle, Cross, Square. As the games' standard
+        // control setup reads them (their help texts name most of these).
+        static const char *kFoot[kPs2ButtonCount] = {
+            "Camera mode", "Melee / free aim while targeting", "Look behind", "Pause", "D-pad: forward", "D-pad: right",
+            "D-pad: back", "D-pad: left", "Previous weapon / target", "Next weapon / target", "Action / answer the phone",
+            "Aim / lock on", "Enter vehicle / pick up", "Fire / attack", "Sprint", "Jump"};
+        static const char *kVehicle[kPs2ButtonCount] = {
+            "Camera mode", "Horn / siren", "Side missions (taxi, vigilante ...)", "Pause", "D-pad: up", "D-pad: steer right",
+            "D-pad: down", "D-pad: steer left", "Look left (helicopter: turn)", "Look right (helicopter: turn)",
+            "Radio (hold: radio wheel)", "Handbrake", "Get out", "Fire / drive-by", "Accelerate", "Brake / reverse"};
+        static const char *kMenus[kPs2ButtonCount] = {
+            nullptr, nullptr, nullptr, "Close the menu", "Up", "Right", "Down", "Left", nullptr, nullptr,
+            "Map: zoom out", "Map: zoom in", "Back", nullptr, "Accept", "Map: set target"};
+        if (ps2Button < 0 || ps2Button >= kPs2ButtonCount)
+            return nullptr;
+        return context == Menus ? kMenus[ps2Button] : context == InVehicle ? kVehicle[ps2Button] : kFoot[ps2Button];
+    }
+
+    void bindPadAction(int map[kHostButtonCount], int ps2Button, int button, int previous)
+    {
+        if (button == previous)
+            return;
+        const int displaced = button == kNone ? kNone : map[button];
+        if (previous != kNone)
+            map[previous] = displaced == ps2Button ? kNone : displaced;
+        if (button != kNone)
+            map[button] = ps2Button;
+    }
+
     namespace
     {
         std::atomic<int> g_currentContext{OnFoot};
@@ -124,6 +156,21 @@ namespace ps2controls
         car[PadB] = R2;
     }
 
+    void migrateKeys(int keys[kActionCount][2])
+    {
+        int(&enter)[2] = keys[EnterVehicle];
+        for (int &key : enter)
+            if (key == KEY_E)
+                key = kNone;
+        if (enter[0] == kNone)
+            std::swap(enter[0], enter[1]);
+        if (enter[0] == kNone)
+            enter[0] = KEY_F;
+        for (int &key : keys[Horn])
+            if (key == KEY_Q)
+                key = KEY_H;
+    }
+
     const char *actionName(int action)
     {
         static const char *kNames[kActionCount] = {
@@ -131,7 +178,8 @@ namespace ps2controls
             "Jump", "Fire / attack", "Aim / lock on", "Action", "Next weapon", "Enter / exit vehicle", "Handbrake",
             "Horn", "Camera mode", "Look behind", "Pause", "Menu: accept", "Menu: back", "Menu: up", "Menu: down",
             "Menu: left", "Menu: right", "Map: target", "Skip cutscene",
-            "Vehicle: lean back (wheelie)", "Vehicle: lean forward (stoppie)", "Release the mouse (mouse look)"};
+            "Vehicle: lean back (wheelie)", "Vehicle: lean forward (stoppie)", "Release the mouse (mouse look)",
+            "Vehicle: look left", "Vehicle: look right", "Radio (hold: radio wheel)", "Side missions (taxi, vigilante ...)"};
         return action >= 0 && action < kActionCount ? kNames[action] : "?";
     }
 
@@ -154,9 +202,14 @@ namespace ps2controls
         set(Aim, kMouseBase + MOUSE_BUTTON_RIGHT);
         set(Interact, KEY_Q);
         set(NextWeapon, KEY_TAB);
-        set(EnterVehicle, KEY_E, KEY_F);
+        set(EnterVehicle, KEY_F);
         set(Handbrake, KEY_SPACE);
         set(Horn, KEY_H);
+        // Only read in vehicles, so Q can be the action key on foot.
+        set(LookLeft, KEY_Q);
+        set(LookRight, KEY_E);
+        set(Radio, KEY_R);
+        set(SideMission, KEY_T);
         set(CameraMode, KEY_V);
         set(LookBehind, KEY_C);
         // In a vehicle the keyboard has no analog stick: pull the left stick
@@ -342,6 +395,8 @@ void ps2HostSettingsLoad()
     std::ifstream in(ps2HostSettingsPath());
     g_firstLaunch = !in.is_open();
     std::string line;
+    bool hadKeys = false;
+    int keysVersion = 1;
     while (std::getline(in, line))
     {
         const size_t eq = line.find('=');
@@ -526,8 +581,11 @@ void ps2HostSettingsLoad()
                 context < ps2controls::kContextCount && button >= 0 && button < ps2controls::kHostButtonCount)
                 s.gamepadMap[context][button] = std::clamp(std::atoi(v), ps2controls::kNone, ps2controls::kPs2ButtonCount - 1);
         }
+        else if (key == "keys_version")
+            keysVersion = std::atoi(v);
         else if (key.rfind("key_", 0) == 0)
         {
+            hadKeys = true;
             // key_<action>=<binding>,<binding>
             int action = 0, first = ps2controls::kNone, second = ps2controls::kNone;
             if (std::sscanf(key.c_str(), "key_%d", &action) == 1 && action >= 0 && action < ps2controls::kActionCount &&
@@ -538,6 +596,8 @@ void ps2HostSettingsLoad()
             }
         }
     }
+    if (hadKeys && keysVersion < 2)
+        ps2controls::migrateKeys(s.keys);
     if (std::getenv("PS2X_MODERN_DRIVING") && s.gamepadLayout == ps2controls::GamepadLayout::Classic)
     {
         s.gamepadLayout = ps2controls::GamepadLayout::Modern; // the old switch for trigger driving
@@ -887,7 +947,8 @@ void ps2HostSettingsSave()
         << "music_station_volume=" << s.musicStationVolume << "\n"
         << "music_shuffle=" << (s.musicShuffle ? 1 : 0) << "\n"
         << "radio_off_enabled=" << (s.radioOffEnabled ? 1 : 0) << "\n"
-        << "gamepad_layout=" << static_cast<int>(s.gamepadLayout) << "\n";
+        << "gamepad_layout=" << static_cast<int>(s.gamepadLayout) << "\n"
+        << "keys_version=2\n";
     out << "mods_disabled=";
     for (size_t i = 0; i < s.disabledMods.size(); ++i)
         out << (i ? "|" : "") << s.disabledMods[i];

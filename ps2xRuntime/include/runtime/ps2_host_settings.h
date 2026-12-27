@@ -22,6 +22,9 @@ namespace ps2controls
         PadUp, PadDown, PadLeft, PadRight, kHostButtonCount
     };
     const char *hostButtonName(int button);
+    // What a PS2 button does in `context`, in the games' own words
+    // ("Accelerate"); nullptr where it does nothing worth binding.
+    const char *padActionName(int context, int ps2Button);
     // The host button that currently reaches `ps2Button` in `context`,
     // preferring remapped buttons over the classic identity (kNone if none).
     int hostButtonForPs2(int ps2Button, int context);
@@ -48,6 +51,10 @@ namespace ps2controls
     };
     // Fills map[context][hostButton] = PS2 button for a preset layout.
     void presetGamepad(GamepadLayout layout, int map[kContextCount][kHostButtonCount]);
+    // Puts `ps2Button`'s action on host button `button` in place of
+    // `previous` (kNone: in addition). An action that loses `button` takes
+    // over `previous`, so swapping two never leaves one without a button.
+    void bindPadAction(int map[kHostButtonCount], int ps2Button, int button, int previous);
 
     // Keyboard / mouse actions; each has two bindings (raylib key codes, or
     // kMouseBase + mouse button).
@@ -58,10 +65,13 @@ namespace ps2controls
         EnterVehicle, Handbrake, Horn, CameraMode, LookBehind, Pause, MenuAccept, MenuBack, MenuUp,
         MenuDown, MenuLeft, MenuRight, MapTarget, SkipCutscene,
         // Appended after the menu keys so saved bindings keep their slots.
-        VehicleLeanBack, VehicleLeanForward, ReleaseMouse, kActionCount
+        VehicleLeanBack, VehicleLeanForward, ReleaseMouse, LookLeft, LookRight, Radio, SideMission, kActionCount
     };
     const char *actionName(int action);
     void defaultKeys(int keys[kActionCount][2]);
+    // Keys saved before looking left / right had keys of its own: E no longer
+    // enters vehicles (F does), and the horn leaves Q.
+    void migrateKeys(int keys[kActionCount][2]);
     // Display name of a binding ("W", "Mouse Left", "-" for none).
     std::string bindingName(int binding);
     // Compact binding name for on-screen prompts ("W", "LMB", "ENTER",

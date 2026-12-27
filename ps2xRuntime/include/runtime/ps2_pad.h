@@ -12,6 +12,9 @@
 // sensors) or one of several pads (Steam Input adds a virtual one).
 // The settings' chosen controller (by name) wins when it is connected.
 int ps2ActiveGamepad();
+// Whether a host button (ps2controls::HostButton) of that pad is down, the
+// analog triggers included. For the button table in the settings.
+bool ps2HostButtonDown(int hostButton);
 const char *ps2GamepadName(int pad); // the device's own name; "" for none
 void ps2SetPreferredGamepad(const std::string &name);
 
@@ -128,6 +131,44 @@ public:
                applyFakeMouse(yaw, pitch);
     }
 
+    // Drive-bys with the mouse. The game aims them with its own look left /
+    // right (L2 / R2), so firing while the camera is turned well to one side
+    // holds that side for the game until the fire button is released.
+    // `yaw`: where the vehicle camera looks (radians, positive = right);
+    // `allowed`: this vehicle has those side views and no gun of its own.
+    void setVehicleLook(float yaw, bool allowed)
+    {
+        m_vehicleYaw.store(yaw, std::memory_order_relaxed);
+        m_vehicleLookAt.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        m_sideFireAllowed.store(allowed, std::memory_order_relaxed);
+    }
+    bool sideFireAllowed() const
+    {
+        // Another camera (first person, a cutscene) reports nothing.
+        const std::chrono::steady_clock::duration age{std::chrono::steady_clock::now().time_since_epoch().count() -
+                                                      m_vehicleLookAt.load(std::memory_order_relaxed)};
+        return m_sideFireAllowed.load(std::memory_order_relaxed) && age < std::chrono::milliseconds(250);
+    }
+    // -1 / 1 while a mouse drive-by holds the left / right side, else 0.
+    int sideFire() const { return m_sideFire.load(std::memory_order_relaxed); }
+    // The next side for a drive-by (pure, for the tests): `side` is the
+    // current one, `down` / `wasDown` the fire key.
+    static int nextSideFire(int side, bool down, bool wasDown, bool allowed, float yaw)
+    {
+        constexpr float kSideways = 0.785f; // 45 degrees
+        constexpr float kBackwards = 2.36f; // 135: behind is no side
+        if (!down || !allowed)
+            return 0;
+        if (wasDown)
+            return side;
+        const float turn = yaw < 0.0f ? -yaw : yaw;
+        return turn < kSideways || turn > kBackwards ? 0 : (yaw < 0.0f ? -1 : 1);
+    }
+    // The buttons the game was given last (bit set = pressed), whatever
+    // pressed them.
+    void setGameButtons(uint32_t pressed) { m_gameButtons.store(pressed, std::memory_order_relaxed); }
+    bool lookingSideways() const { return (m_gameButtons.load(std::memory_order_relaxed) & 0x0300u) != 0u; } // L2 / R2
+
     // The left stick the game last read (keyboard WASD, gamepad, script)
     // is pushed: the player is being moved.
     bool movingInput() const
@@ -180,6 +221,11 @@ private:
     FreeAimProbe m_freeAimProbe = nullptr;
     const uint8_t *m_freeAimRdram = nullptr;
     std::atomic<bool> m_freeAimHeld{false};
+    std::atomic<float> m_vehicleYaw{0.0f};
+    std::atomic<bool> m_sideFireAllowed{false};
+    std::atomic<std::chrono::steady_clock::rep> m_vehicleLookAt{0};
+    std::atomic<int> m_sideFire{0};
+    std::atomic<uint32_t> m_gameButtons{0u};
     void updateGyro(); // host thread: adds the pad's turn to the look below
     std::atomic<bool> m_aimHeld{false};    // on foot, with the aim button (lock on or free aim)
     std::atomic<bool> m_onFoot{false};     // in play, not in a vehicle or a menu

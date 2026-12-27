@@ -494,6 +494,42 @@ static void ps2MapUnrecognisedPads()
 #endif
 }
 
+// Host buttons (ps2controls::HostButton) as raylib numbers them.
+static const int kRaylibButton[ps2controls::kHostButtonCount] = {
+    GAMEPAD_BUTTON_RIGHT_FACE_DOWN, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, GAMEPAD_BUTTON_RIGHT_FACE_LEFT,
+    GAMEPAD_BUTTON_RIGHT_FACE_UP, GAMEPAD_BUTTON_LEFT_TRIGGER_1, GAMEPAD_BUTTON_RIGHT_TRIGGER_1,
+    GAMEPAD_BUTTON_LEFT_TRIGGER_2, GAMEPAD_BUTTON_RIGHT_TRIGGER_2, GAMEPAD_BUTTON_LEFT_THUMB,
+    GAMEPAD_BUTTON_RIGHT_THUMB, GAMEPAD_BUTTON_MIDDLE_LEFT, GAMEPAD_BUTTON_MIDDLE_RIGHT,
+    GAMEPAD_BUTTON_LEFT_FACE_UP, GAMEPAD_BUTTON_LEFT_FACE_DOWN, GAMEPAD_BUTTON_LEFT_FACE_LEFT,
+    GAMEPAD_BUTTON_LEFT_FACE_RIGHT};
+
+bool ps2HostButtonDown(int hostButton)
+{
+    if (hostButton < 0 || hostButton >= ps2controls::kHostButtonCount)
+        return false;
+    // PS2X_HOST_BUTTON_TEST=<seconds>:<host button> (scripted tests): that
+    // button for half a second.
+    static const std::pair<double, int> s_test = []()
+    {
+        double at = -1.0;
+        int button = -1;
+        if (const char *env = std::getenv("PS2X_HOST_BUTTON_TEST"))
+            std::sscanf(env, "%lf:%d", &at, &button);
+        return std::make_pair(at, button);
+    }();
+    if (hostButton == s_test.second && GetTime() >= s_test.first && GetTime() < s_test.first + 0.5)
+        return true;
+    const int pad = ps2ActiveGamepad();
+    if (pad < 0)
+        return false;
+    if (IsGamepadButtonDown(pad, kRaylibButton[hostButton]))
+        return true;
+    if (hostButton == ps2controls::PadLT || hostButton == ps2controls::PadRT)
+        return GetGamepadAxisMovement(pad, hostButton == ps2controls::PadLT ? GAMEPAD_AXIS_LEFT_TRIGGER
+                                                                            : GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.3f;
+    return false;
+}
+
 int ps2ActiveGamepad()
 {
     // Called on every pad read (several times a frame) and again from the host
@@ -1042,13 +1078,6 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     const int kGamepad = ps2ActiveGamepad();
     if (kGamepad >= 0)
     {
-        static const int kRaylibButton[ps2controls::kHostButtonCount] = {
-            GAMEPAD_BUTTON_RIGHT_FACE_DOWN, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, GAMEPAD_BUTTON_RIGHT_FACE_LEFT,
-            GAMEPAD_BUTTON_RIGHT_FACE_UP, GAMEPAD_BUTTON_LEFT_TRIGGER_1, GAMEPAD_BUTTON_RIGHT_TRIGGER_1,
-            GAMEPAD_BUTTON_LEFT_TRIGGER_2, GAMEPAD_BUTTON_RIGHT_TRIGGER_2, GAMEPAD_BUTTON_LEFT_THUMB,
-            GAMEPAD_BUTTON_RIGHT_THUMB, GAMEPAD_BUTTON_MIDDLE_LEFT, GAMEPAD_BUTTON_MIDDLE_RIGHT,
-            GAMEPAD_BUTTON_LEFT_FACE_UP, GAMEPAD_BUTTON_LEFT_FACE_DOWN, GAMEPAD_BUTTON_LEFT_FACE_LEFT,
-            GAMEPAD_BUTTON_LEFT_FACE_RIGHT};
         bool hostDown[ps2controls::kHostButtonCount]{};
         // How far each host button is pulled, for the analog triggers. The
         // DualShock 2's face buttons were pressure-sensitive and the game reads
@@ -1237,9 +1266,29 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             if (held(pc::CameraMode))
                 press(Select);
             if (held(pc::LookBehind))
+            {
+                // On foot R3; in vehicles both look buttons (R3 starts the
+                // side missions there).
+                if (driving)
+                    press(L2), press(R2);
+                else
+                    press(R3);
+            }
+            if (held(pc::SideMission))
                 press(R3);
             if (held(pc::Fire))
                 press(Circle);
+        }
+        {
+            static bool s_fireDown = false;
+            const bool fire = !inMenu && driving && held(pc::Fire);
+            const int side = nextSideFire(m_sideFire.load(std::memory_order_relaxed), fire, s_fireDown,
+                                          sideFireAllowed(),
+                                          m_vehicleYaw.load(std::memory_order_relaxed));
+            s_fireDown = fire;
+            m_sideFire.store(side, std::memory_order_relaxed);
+            if (side != 0)
+                press(side < 0 ? L2 : R2);
         }
 
         // Left stick: WASD; in vehicles forward / back are the pedals. In the
@@ -1308,7 +1357,13 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                 if (held(pc::Handbrake))
                     press(R1);
                 if (held(pc::Horn))
+                    press(L3);
+                if (held(pc::Radio))
                     press(L1);
+                if (held(pc::LookLeft))
+                    press(L2);
+                if (held(pc::LookRight))
+                    press(R2);
                 // Bikes: the keyboard has no analog stick, so this pulls the
                 // left stick back (hold accelerate for a wheelie) or forward
                 // for a stoppie.
