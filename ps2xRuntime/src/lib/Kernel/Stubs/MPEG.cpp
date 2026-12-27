@@ -605,6 +605,7 @@ namespace ps2_stubs
         // is on screen while pictures keep coming (see isMpegMovieActive).
         std::atomic<uint64_t> g_mpegLastPictureFrame{0u};
         std::atomic<uint64_t> g_mpegClosedFrame{0u}; // when the game closed that movie; 0 = open
+        std::atomic<uint32_t> g_mpegClearHeight{0u}; // see setMpegClearScreenAfterMovie
         constexpr uint32_t kMpegPictureWaitType = 1u;
         MpegStubState g_mpeg_stub_state;
 
@@ -2134,17 +2135,27 @@ namespace ps2_stubs
         return last != 0u && currentFrame < last + 45u;
     }
 
-    void notifyMpegCdStreamStop()
+    void setMpegClearScreenAfterMovie(uint32_t height)
     {
-        g_mpegClosedFrame.store(g_ps2PresentedFrameCounter.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        g_mpegClearHeight.store(height, std::memory_order_relaxed);
+    }
+
+    void notifyMpegCdStreamStop(PS2Runtime *runtime)
+    {
+        const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+        const bool shown = isMpegMovieShown(frame);
+        g_mpegClosedFrame.store(frame, std::memory_order_relaxed);
+        const uint32_t height = g_mpegClearHeight.load(std::memory_order_relaxed);
+        if (shown && height != 0u && runtime != nullptr)
+            runtime->gs().clearDisplayedBuffers(height, 0x80000000u);
     }
 
     bool isMpegMovieShown(uint64_t currentFrame)
     {
-        // Its last picture stays on screen for about five frames more, until the game's
-        // next screen (measured in LCS and VCS).
+        // A few frames until its last picture has left the screen; the game's next one
+        // comes after five or more (measured in LCS and VCS).
         const uint64_t closed = g_mpegClosedFrame.load(std::memory_order_relaxed);
-        return isMpegMovieActive(currentFrame) && (closed == 0u || currentFrame < closed + 5u);
+        return isMpegMovieActive(currentFrame) && (closed == 0u || currentFrame < closed + 3u);
     }
 
     bool isMpegStreamFinished(uint32_t mpegAddr, PS2Runtime *runtime)

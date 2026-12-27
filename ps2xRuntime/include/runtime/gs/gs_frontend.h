@@ -191,6 +191,8 @@ public:
                                           uint64_t *outFrameId = nullptr);
     bool clearFramebufferContext(uint32_t contextIndex, uint32_t rgba);
     bool clearActiveFramebuffer(uint32_t rgba);
+    // The first `height` rows of the buffers the display reads, whatever is being drawn to.
+    void clearDisplayedBuffers(uint32_t height, uint32_t rgba);
     uint64_t nativeImageUploadCount() const { return m_nativeImageUploadCount; }
     uint64_t nativePackedGIFPacketCount() const { return m_nativePackedGIFPacketCount; }
 

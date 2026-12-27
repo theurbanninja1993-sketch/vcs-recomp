@@ -1040,7 +1040,7 @@ namespace ps2_stubs
         g_cdStreamTiming.active = false;
         g_cdStreamTiming.paused = false;
         notifyMpegCdStreamEof(runtime);
-        notifyMpegCdStreamStop();
+        notifyMpegCdStreamStop(runtime);
         setReturnS32(ctx, 1);
     }
 

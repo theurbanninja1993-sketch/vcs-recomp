@@ -1648,3 +1648,12 @@ pad_input_tests.cpp, README. Bluetooth is left out on purpose: its motion report
 - Evidence (perf/fmv.sh, fmvscan.py: pictures of what the host drew, 1280x720): logos and credits 4:3 with it on, stretched with it off; skipped and played to
   the end in both games, the next screens wide; no bad log lines. 473/473 unit tests (run from the repository's folder; set XDG_CONFIG_HOME, they write a vu_learn file).
   When a video is skipped, one or two pictures around the change can have the other shape. Not tested: Windows, this change under Wine.
+
+### 2026-12-27 Claude - squashed picture in the top half right after skipping an opening video (owner's report)
+- CLAIMED: ps2_runtime.cpp, Kernel/Stubs/MPEG.cpp/.h, gs/gs_frontend.cpp (present), GS stubs, until the cause is known.
+- Cause: the games' own behaviour. Videos are drawn 240 rows high and shown full height by the display (d1=240). On a skip DISPLAY goes to 448 rows about 10 VBlanks
+  before the next screen is drawn, with the last video picture still in the buffer: it shows in the top half. The copyright screen itself was never squashed.
+- Fixed, claim released: when a video closes (sceCdStStop with a video on screen) the displayed buffer is blacked out (`GS::clearDisplayedBuffers`,
+  `setMpegClearScreenAfterMovie(448)`, set by both games' overrides only). The 4:3 shape now ends three pictures after the close, so the next screen is never narrow.
+- Evidence: pictures of every skip in both games, OpenGL and Vulkan, early and in the middle of the credits: video, black, copyright screen. 473/473 unit tests.
+  Not repeated with this build: videos left to end by themselves (they end in black, same signal). Not tested: the CPU renderer, Wine, Windows.

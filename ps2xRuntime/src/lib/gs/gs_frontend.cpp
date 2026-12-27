@@ -2598,6 +2598,29 @@ bool GS::clearActiveFramebuffer(uint32_t rgba)
     return m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
 }
 
+void GS::clearDisplayedBuffers(uint32_t height, uint32_t rgba)
+{
+    std::lock_guard<Ps2SpinLock> lock(m_stateMutex);
+    flushStagedDraws();
+    if (!m_backend || !m_privRegs || height == 0u)
+        return;
+    const uint64_t buffers[2] = {m_privRegs->dispfb1 & 0xFFFFFull, m_privRegs->dispfb2 & 0xFFFFFull}; // FBP, FBW, PSM
+    for (unsigned i = 0; i < 2u; ++i)
+    {
+        if (i == 1u && buffers[1] == buffers[0])
+            break;
+        GSContext context{};
+        context.frame.fbp = static_cast<uint32_t>(buffers[i] & 0x1FFu);
+        context.frame.fbw = static_cast<uint32_t>((buffers[i] >> 9) & 0x3Fu);
+        context.frame.psm = static_cast<uint8_t>((buffers[i] >> 15) & 0x1Fu);
+        if (context.frame.fbw == 0u)
+            continue;
+        context.scissor.x1 = static_cast<uint16_t>(context.frame.fbw * 64u - 1u);
+        context.scissor.y1 = static_cast<uint16_t>(height - 1u);
+        m_backend->ClearFramebuffer(context, rgba);
+    }
+}
+
 uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
     std::lock_guard<Ps2SpinLock> lock(m_stateMutex);

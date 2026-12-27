@@ -4135,6 +4135,7 @@ namespace
         // The movie player stops taking audio once the file has been read, so
         // demux must not run ahead of the soundtrack (logo / intro audio tails).
         ps2_stubs::setMpegAudioThrottle(16u);
+        ps2_stubs::setMpegClearScreenAfterMovie(448u);
 
         vcsInstallCallCounters(runtime);
     }
@@ -10724,6 +10725,7 @@ namespace
         // The runtime's defaults are VCS's. LCS's movie player keeps one queued
         // audio packet ahead (its logo and cutscene audio was tuned to that).
         ps2_stubs::setMpegAudioThrottle(1u);
+        ps2_stubs::setMpegClearScreenAfterMovie(448u);
         ps2PromptArtSetTables(&kLcsPromptTables);
         g_lcsCamera = true; // the camera reader above; see lcsReadCamera
         runtime.setVu0MissHook(0x0026F014u, &lcsSkipMissedTriangles);

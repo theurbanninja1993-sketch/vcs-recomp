@@ -11,7 +11,12 @@ namespace ps2_stubs
     void notifyMpegCdStreamEof(PS2Runtime *runtime = nullptr);
     // The game stopped the disc stream. LCS and VCS do so when a movie has ended and
     // when it is skipped (sceMpegReset: only when skipped; sceMpegDelete: never).
-    void notifyMpegCdStreamStop();
+    void notifyMpegCdStreamStop(PS2Runtime *runtime);
+    // Black out this many rows of the displayed buffer when a movie is over (0 = off).
+    // LCS and VCS show movies half as high, stretched by the display; they set the
+    // display back to full height some frames before they draw their next screen, and
+    // a skipped movie's last picture was squashed into the top half meanwhile.
+    void setMpegClearScreenAfterMovie(uint32_t height);
     // True once the stream feeding this MPEG has hit producer EOF and its end code
     // and every decoded picture and audio packet has been delivered (or stalled).
     bool isMpegStreamFinished(uint32_t mpegAddr, PS2Runtime *runtime);
