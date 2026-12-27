@@ -190,6 +190,17 @@ void register_pad_input_tests()
         tc.Run("the right stick counts as held past its rest offset", [](TestCase &t)
         {
             t.IsFalse(ps2StickHeld(0.05f, -0.06f), "a worn stick at rest");
+            // A DualSense (1) and Steam's copy of it (3).
+            Ps2PadUse pads[4];
+            pads[1].usable = pads[3].usable = pads[3].copy = true;
+            t.Equals(ps2ChooseGamepad(pads, -1, 99.0), 1, "nothing used yet: the real pad");
+            pads[3].used = pads[3].touched = true;
+            t.Equals(ps2ChooseGamepad(pads, 1, 0.1), 1, "the copy lets go a little later");
+            t.Equals(ps2ChooseGamepad(pads, 1, 2.0), 3, "only the virtual pad is used: a pad Steam alone can read");
+            pads[1].used = pads[1].touched = true;
+            t.Equals(ps2ChooseGamepad(pads, 3, 0.0), 1, "the real pad takes over at once");
+            pads[1] = Ps2PadUse{};
+            t.Equals(ps2ChooseGamepad(pads, 1, 0.1), 3, "unplugged: what is left");
             t.IsTrue(ps2StickHeld(0.0f, 0.3f) && ps2StickHeld(-0.2f, 0.0f), "pushed");
         });
 

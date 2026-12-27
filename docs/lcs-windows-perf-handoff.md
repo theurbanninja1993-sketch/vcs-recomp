@@ -1573,3 +1573,17 @@ Files: game_overrides.cpp (LCS text part, next to the VCS button texts), ps2_pro
 - Evidence: 471/471 unit tests; live in LCS: "hold Q or E" with keyboard, "hold SQUARE button or CIRCLE button" and
   "Use L1 and R1 buttons" with a DualSense on Modern. Other messages checked only as names in the log (PS2X_PROMPT_TRACE=1).
 - A message takes the names when it appears; changing between keyboard and controller shows from the next one.
+
+### 2026-12-26 Claude (late) - CLAIM: owner's LCS trial, three faults
+1. Smooth motion: the weapon icon (not the fist) moves with the camera. 2. Right stick up / down dead on foot in LCS.
+3. The gyro stops after the right stick was used. Files: gs_frontend.cpp (movedVertices), ps2_pad.{h,cpp},
+Kernel/Stubs/Pad.cpp, game_overrides.cpp (lcsFollowPed), pad_input_tests.cpp.
+- Done, claim released.
+  1. The game draws a weapon's icon at a camera distance of exactly 1 (depth 126039, VCS too); `Vif1ScreenMotion::hudZ` marks that depth as HUD.
+     In-between pictures (PS2X_INTERP_CHECK, perf/icon.py) while turning: icon up to 26 px off before, now in place (LCS); VCS in place.
+  2. With the mouse captured (always in fullscreen) lcsFollowPed holds the automatic tilt at 0, and the stick tilts through the same limit: up / down
+     did nothing. Released while the stick is pushed up / down. Scripted stick, fullscreen: -0.05 -> -1.45 -> 0.78 rad, stays when let go. VCS never had it.
+  3. Steam's virtual pad (28de:11ff) repeats the DualSense; "last used" flipped between them (owner's lcs.log) and the copy has no motion sensors.
+     `ps2ChooseGamepad`: the copy counts only once no real pad was touched for 1 s.
+- Evidence: 471/471 unit tests; both games run with the final build; Windows builds of both compile, NOT run.
+- Not tested: the real stick and motion by hand (owner's trial). Trial folder has t3 of both games.

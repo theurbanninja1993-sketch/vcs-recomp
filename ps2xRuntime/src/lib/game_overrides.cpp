@@ -7790,12 +7790,15 @@ namespace
         // the mode part-way through after this hook has returned.)
         static float s_autoPitchRate[2] = {};
         static bool s_pitchHeld = false;
-        if (camOk && captured != s_pitchHeld)
+        // The right stick tilts the camera through the same correction: with it
+        // off, up and down did nothing in fullscreen, where the mouse always is.
+        const bool holdPitch = captured && !runtime->padBackend().lookStickUpDown();
+        if (camOk && holdPitch != s_pitchHeld)
         {
             for (uint32_t i = 0; i < 2u; ++i)
             {
                 const uint32_t address = kLcsFollowPedSettings + i * kLcsFollowPedSettingsStride + kLcsAutoPitchRate;
-                if (captured)
+                if (holdPitch)
                 {
                     s_autoPitchRate[i] = lcsReadF(rdram, address);
                     lcsWriteF(rdram, address, 0.0f);
@@ -7805,7 +7808,7 @@ namespace
                     lcsWriteF(rdram, address, s_autoPitchRate[i]);
                 }
             }
-            s_pitchHeld = captured;
+            s_pitchHeld = holdPitch;
         }
         g_lcsOrigFollowPed(rdram, ctx, runtime);
         if (camOk)

@@ -23,6 +23,7 @@ struct Vif1ScreenMotion
     double m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     double farZ = 0.0;  // the depth of what is infinitely far
     double nearZ = 0.0; // nearer than this is not in the world (the HUD)
+    double hudZ = 0.0;  // at a distance of exactly one: the weapon's icon in the HUD
     bool moves = false;
     double at = 0.0;    // how far the picture is from the last one (0) to this one (1)
     uint64_t tick = 0;  // the VBlank in which the game sent this one

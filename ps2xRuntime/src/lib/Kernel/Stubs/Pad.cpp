@@ -453,6 +453,8 @@ namespace ps2_stubs
                     runtime->padBackend().setGameButtons(static_cast<uint16_t>(~state.buttons));
                 if (runtime)
                     runtime->padBackend().setMovingInput(std::abs(int(state.lx) - 128) > 40 || std::abs(int(state.ly) - 128) > 40);
+                if (runtime && port == 0)
+                    runtime->padBackend().setLookStickUpDown(std::abs(int(state.ry) - 128) > 19);
             }
 
             fillPadStatus(outData, state, portState);

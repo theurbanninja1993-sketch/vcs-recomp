@@ -2830,8 +2830,24 @@ const GSVertex *GS::movedVertices(unsigned picture)
     // corner is no place in the world, or is so near that a small step of the
     // camera takes it far, none of it.
     constexpr double kFarthest = 128.0; // pixels: more is no turn of the camera
+    // The HUD's icon of a weapon is drawn like a light in the world, flat to the
+    // screen at a distance of one.
+    constexpr double kHudDepth = 4.0; // of the 24 bits: 0.003% of that distance
+    const auto isHud = [&](uint32_t first, uint32_t end)
+    {
+        for (uint32_t i = first; i < end; ++i)
+            if (std::fabs(static_cast<double>(m_ownStage.vertices[i].z) - motion.hudZ) > kHudDepth)
+                return false;
+        return true;
+    };
     const auto move = [&](uint32_t first, uint32_t end)
     {
+        if (isHud(first, end))
+        {
+            for (uint32_t i = first; i < end; ++i)
+                gsCopyVertex(between.moved[i], m_ownStage.vertices[i]);
+            return;
+        }
         for (uint32_t i = first; i < end; ++i)
         {
             const GSVertex &from = m_ownStage.vertices[i];

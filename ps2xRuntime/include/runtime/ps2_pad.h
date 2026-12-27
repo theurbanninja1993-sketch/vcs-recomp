@@ -12,6 +12,19 @@
 // sensors) or one of several pads (Steam Input adds a virtual one).
 // The settings' chosen controller (by name) wins when it is connected.
 int ps2ActiveGamepad();
+
+// One of the four joystick slots, for the choice below.
+struct Ps2PadUse
+{
+    bool usable = false; // a gamepad GLFW can read
+    bool copy = false;   // Steam's virtual pad, which repeats what a real one does
+    bool touched = false; // anything off its rest, however little
+    bool used = false;    // a button down or a stick well pushed
+};
+// Which pad to follow: the last one used. A real pad and Steam's copy of it move
+// together, and only the real one has motion sensors, its own lights and names:
+// the copy counts once no real pad was touched for a second (`realIdle`: seconds).
+int ps2ChooseGamepad(const Ps2PadUse (&pads)[4], int current, double realIdle);
 // Whether a host button (ps2controls::HostButton) of that pad is down, the
 // analog triggers included. For the button table in the settings.
 bool ps2HostButtonDown(int hostButton);
@@ -177,6 +190,9 @@ public:
         static const bool s_fake = std::getenv("PS2X_FAKE_MOVING") != nullptr;
         return s_fake || m_movingInput.load(std::memory_order_relaxed);
     }
+    // The right stick the game last read is pushed up or down.
+    bool lookStickUpDown() const { return m_lookStickUpDown.load(std::memory_order_relaxed); }
+    void setLookStickUpDown(bool pushed) { m_lookStickUpDown.store(pushed, std::memory_order_relaxed); }
     void setMovingInput(bool moving) { m_movingInput.store(moving, std::memory_order_relaxed); }
 
     using VehicleProbe = bool (*)(const uint8_t *rdram);
@@ -241,6 +257,7 @@ private:
     std::atomic<float> m_lookYaw{0.0f}, m_lookPitch{0.0f}; // radians not yet applied
     std::atomic<int> m_wheelSteps{0};
     std::atomic<bool> m_movingInput{false};
+    std::atomic<bool> m_lookStickUpDown{false};
     int m_weaponPulse = 0; // pad reads left on a scripted weapon-cycle press (+ next, - previous)
     int m_menuZoomPulse = 0; // the same for the map zoom (wheel in the menu context)
 };

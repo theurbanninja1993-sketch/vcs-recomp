@@ -530,6 +530,33 @@ bool ps2HostButtonDown(int hostButton)
     return false;
 }
 
+int ps2ChooseGamepad(const Ps2PadUse (&pads)[4], int current, double realIdle)
+{
+    if (current < 0 || current >= 4 || !pads[current].usable)
+        current = -1;
+    const auto usedPad = [&](bool copy)
+    {
+        if (current >= 0 && pads[current].copy == copy && pads[current].used)
+            return current;
+        for (int i = 0; i < 4; ++i)
+            if (pads[i].usable && pads[i].copy == copy && pads[i].used)
+                return i;
+        return -1;
+    };
+    if (const int real = usedPad(false); real >= 0)
+        return real;
+    if (realIdle >= 1.0)
+        if (const int copy = usedPad(true); copy >= 0)
+            return copy;
+    if (current >= 0)
+        return current;
+    for (const bool copy : {false, true})
+        for (int i = 0; i < 4; ++i)
+            if (pads[i].usable && pads[i].copy == copy)
+                return i;
+    return -1;
+}
+
 int ps2ActiveGamepad()
 {
     // Called on every pad read (several times a frame) and again from the host
@@ -585,8 +612,17 @@ int ps2ActiveGamepad()
         // seen (some devices rest at -1).
         static float s_rest[4][4];
         static bool s_restKnown[4]{};
-        auto used = [](int pad)
+        const auto look = [&](int pad)
         {
+            Ps2PadUse use;
+            use.usable = snapshot.mapped[pad];
+            if (!use.usable)
+            {
+                s_restKnown[pad] = false;
+                return use;
+            }
+            // Steam's virtual gamepad: vendor 28de, product 11ff.
+            use.copy = snapshot.guid[pad].compare(8, 4, "de28") == 0 && snapshot.guid[pad].compare(16, 4, "ff11") == 0;
             if (!s_restKnown[pad])
             {
                 for (int axis = 0; axis < 4; ++axis)
@@ -594,26 +630,25 @@ int ps2ActiveGamepad()
                 s_restKnown[pad] = true;
             }
             for (int button = GAMEPAD_BUTTON_LEFT_FACE_UP; button <= GAMEPAD_BUTTON_RIGHT_THUMB; ++button)
-                if (IsGamepadButtonDown(pad, button))
-                    return true;
+                use.used = use.used || IsGamepadButtonDown(pad, button);
+            use.touched = use.used;
             for (int axis = 0; axis < 4; ++axis)
-                if (std::fabs(GetGamepadAxisMovement(pad, axis) - s_rest[pad][axis]) > 0.5f)
-                    return true;
-            return false;
+            {
+                const float off = std::fabs(GetGamepadAxisMovement(pad, axis) - s_rest[pad][axis]);
+                use.used = use.used || off > 0.5f;
+                use.touched = use.touched || off > 0.15f;
+            }
+            return use;
         };
-        int current = s_auto.load(std::memory_order_relaxed);
-        if (current < 0 || !snapshot.mapped[current] || !used(current))
-            for (int i = 0; i < 4; ++i)
-                if (i != current && snapshot.mapped[i] && used(i))
-                {
-                    current = i;
-                    break;
-                }
-        if (current >= 0 && !snapshot.mapped[current])
-            current = -1;
-        for (int i = 0; i < 4 && current < 0; ++i)
-            if (snapshot.mapped[i])
-                current = i;
+        static double s_realTouched = -10.0;
+        Ps2PadUse pads[4];
+        for (int i = 0; i < 4; ++i)
+        {
+            pads[i] = look(i);
+            if (pads[i].touched && !pads[i].copy)
+                s_realTouched = GetTime();
+        }
+        const int current = ps2ChooseGamepad(pads, s_auto.load(std::memory_order_relaxed), GetTime() - s_realTouched);
         s_auto.store(current, std::memory_order_relaxed);
         active = current;
     }

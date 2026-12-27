@@ -587,6 +587,7 @@ void Vif1InBetween::screen(const uint8_t *data)
         multiply4(part, toScreen, m_motion[k].m);
         m_motion[k].farZ = farZ;
         m_motion[k].nearZ = nearZ;
+        m_motion[k].hudZ = farZ + (nearZ - farZ) / 20.0;
         m_motion[k].moves = true;
     }
 }
