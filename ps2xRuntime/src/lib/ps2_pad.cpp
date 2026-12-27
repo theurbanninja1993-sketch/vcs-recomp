@@ -17,6 +17,7 @@ extern std::atomic<bool> g_ps2DumpRamRequest; // ps2_runtime.cpp
 #include <mutex>
 #include <set>
 #include <thread>
+#include <utility>
 
 extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 #include <algorithm>
@@ -106,6 +107,16 @@ bool ps2PadMenuCursor(float &x, float &y)
     // or the mouse is released).
     return g_menuCursorShown.load(std::memory_order_relaxed) && GetTime() - g_menuCursorAt.load() < 0.25;
 }
+void ps2DrawMenuCursor(float x, float y, float u)
+{
+    const Vector2 a{x, y}, b{x, y + 16.0f * u}, c{x + 11.0f * u, y + 11.0f * u};
+    DrawTriangle(Vector2{a.x - 1.5f * u, a.y - 2.5f * u}, Vector2{b.x - 1.5f * u, b.y + 2.0f * u},
+                 Vector2{c.x + 2.5f * u, c.y + 1.0f * u}, Color{0, 0, 0, 220});
+    DrawTriangle(a, b, c, Color{255, 255, 255, 245});
+}
+static bool g_mouseInUse = true, g_mouseCapturedNow = false; // host thread
+bool ps2MouseInUse() { return g_mouseInUse; }
+bool ps2MouseCaptured() { return g_mouseCapturedNow; }
 static std::atomic<bool> g_padDirectionHeld{false};
 static std::atomic<uint16_t> g_padButtons{0xFFFFu};
 uint16_t ps2PadButtons() { return g_padButtons.load(std::memory_order_relaxed); }
@@ -860,6 +871,19 @@ bool ps2RadioHintText(char *out, size_t size)
     return true;
 }
 
+static bool padButtonOrStickUsed(int pad)
+{
+    if (pad < 0)
+        return false;
+    for (int b = GAMEPAD_BUTTON_LEFT_FACE_UP; b <= GAMEPAD_BUTTON_LEFT_THUMB; ++b)
+        if (IsGamepadButtonPressed(pad, static_cast<GamepadButton>(b)))
+            return true;
+    for (int a = GAMEPAD_AXIS_LEFT_X; a <= GAMEPAD_AXIS_RIGHT_Y; ++a)
+        if (std::fabs(GetGamepadAxisMovement(pad, static_cast<GamepadAxis>(a))) > 0.5f)
+            return true;
+    return false;
+}
+
 bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
 {
     if (!data || size < 32)
@@ -871,14 +895,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     {
         const PS2HostSettings &settings = ps2HostSettings();
         const int pad = ps2ActiveGamepad();
-        bool padUsed = false;
-        if (pad >= 0)
-        {
-            for (int b = GAMEPAD_BUTTON_LEFT_FACE_UP; b <= GAMEPAD_BUTTON_LEFT_THUMB && !padUsed; ++b)
-                padUsed = IsGamepadButtonPressed(pad, static_cast<GamepadButton>(b));
-            for (int a = GAMEPAD_AXIS_LEFT_X; a <= GAMEPAD_AXIS_RIGHT_Y && !padUsed; ++a)
-                padUsed = std::fabs(GetGamepadAxisMovement(pad, static_cast<GamepadAxis>(a))) > 0.5f;
-        }
+        const bool padUsed = padButtonOrStickUsed(pad);
         bool keyboardUsed = false;
         int keyboardTrigger = -1; // action index*2+slot, or -2 for the mouse wheel
         for (int a = 0; a < ps2controls::kActionCount && !keyboardUsed; ++a)
@@ -1667,11 +1684,12 @@ void PSPadBackend::updateGyro()
                  (settings.gyro == PS2HostSettings::Gyro::Always || m_aimHeld.load(std::memory_order_relaxed)) &&
                  !g_ps2SettingsMenuOpen.load(std::memory_order_relaxed) && !ps2RetryScreenIsOpen() &&
                  !ps2WeaponWheelOpen() && !ps2RadioWheelOpen();
-        // The right stick comes first. The camera hooks replace the game's own
+        // The right stick comes first, unless both are wanted together (the
+        // hooks then leave its speed alone). The camera hooks replace the game's own
         // turning speed, which the stick works through, while there is motion
         // to add - and a held controller is never quite still.
         const int pad = ps2ActiveGamepad();
-        if (active && pad >= 0 &&
+        if (active && pad >= 0 && !settings.gyroWithStick &&
             ps2StickHeld(GetGamepadAxisMovement(pad, GAMEPAD_AXIS_RIGHT_X), GetGamepadAxisMovement(pad, GAMEPAD_AXIS_RIGHT_Y)))
         {
             active = false;
@@ -1699,8 +1717,31 @@ void PSPadBackend::updateGyro()
                       std::memory_order_relaxed);
 }
 
+// Host thread, once per frame: which of mouse and controller was used last.
+static void updateMouseInUse(bool captured)
+{
+    static Ps2PointerUse s_use;
+    static int s_state = -1;
+    const int state = (captured ? 1 : 0) | (g_ps2SettingsMenuOpen.load(std::memory_order_relaxed) ? 2 : 0) |
+                      (ps2RetryScreenIsOpen() ? 4 : 0) | (IsWindowFocused() ? 8 : 0);
+    const bool warped = std::exchange(s_state, state) != state;
+    g_mouseCapturedNow = captured;
+    const Vector2 delta = GetMouseDelta();
+    bool padUsed = padButtonOrStickUsed(ps2ActiveGamepad());
+    // PS2X_FAKE_PAD_USED=<seconds>: a controller is used then (scripted tests).
+    static const char *const s_fake = std::getenv("PS2X_FAKE_PAD_USED");
+    static bool s_faked = false;
+    if (s_fake != nullptr && !s_faked && GetTime() >= std::atof(s_fake))
+        padUsed = s_faked = true;
+    g_mouseInUse = s_use.update(GetTime(), padUsed,
+                                IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) ||
+                                    GetMouseWheelMove() != 0.0f,
+                                std::fabs(delta.x) + std::fabs(delta.y), warped);
+}
+
 void PSPadBackend::updateHostInput()
 {
+    updateMouseInUse(m_mouseCaptured.load(std::memory_order_relaxed));
     ps2SetHostThread();
     ps2MapUnrecognisedPads();
     updateGyro();

@@ -201,6 +201,20 @@ void register_pad_input_tests()
             t.Equals(ps2ChooseGamepad(pads, 3, 0.0), 1, "the real pad takes over at once");
             pads[1] = Ps2PadUse{};
             t.Equals(ps2ChooseGamepad(pads, 1, 0.1), 3, "unplugged: what is left");
+            // The menus' cursor: the mouse shows it, a controller hides it.
+            {
+                Ps2PointerUse use;
+                t.IsTrue(use.update(1.0, false, false, 0.0f, false), "shown before anything is used");
+                t.IsFalse(use.update(2.0, true, false, 0.0f, false), "a controller hides it");
+                t.IsFalse(use.update(2.1, false, true, 50.0f, false), "Steam's mouse from the controller does not count");
+                t.IsFalse(use.update(3.0, false, false, 400.0f, true), "the jump as a menu opens does not count");
+                t.IsFalse(use.update(4.0, false, false, 2.0f, false), "a shaken desk does not count");
+                t.IsFalse(use.update(5.0, false, false, 2.0f, false), "nor another time");
+                t.IsFalse(use.update(5.1, false, false, 2.0f, false), "slow motion...");
+                t.IsTrue(use.update(5.2, false, false, 2.0f, false), "...shows it");
+                use.update(6.0, true, false, 0.0f, false);
+                t.IsTrue(use.update(7.0, false, true, 0.0f, false), "a click shows it");
+            }
             t.IsTrue(ps2StickHeld(0.0f, 0.3f) && ps2StickHeld(-0.2f, 0.0f), "pushed");
         });
 

@@ -1587,3 +1587,18 @@ Kernel/Stubs/Pad.cpp, game_overrides.cpp (lcsFollowPed), pad_input_tests.cpp.
      `ps2ChooseGamepad`: the copy counts only once no real pad was touched for 1 s.
 - Evidence: 471/471 unit tests; both games run with the final build; Windows builds of both compile, NOT run.
 - Not tested: the real stick and motion by hand (owner's trial). Trial folder has t3 of both games.
+
+### 2026-12-27 Claude - CLAIM: gyro and right stick together (option), menu cursor
+Files: ps2_pad.{h,cpp}, Kernel/Stubs/Pad.cpp, ps2_host_settings.{h,cpp}, ps2_debug_panel.cpp (Motion aiming), ps2_runtime.cpp (cursor),
+game_overrides.cpp (lcsFollowPed, vcsRunCameraWithMouse), pad_input_tests.cpp, README. Owner confirmed the three faults of 4104c96 fixed.
+- Done, claim released (also ps2_menu_style.cpp, the lists).
+  1. `gyro_with_stick` (Gamepad > Motion aiming > While the right stick is moved: Stick only / Both together; default Stick only).
+     Turn per update, stick alone / with motion of 0.0023: VCS -0.0412 / -0.0435 and 0.0418 / 0.0395; LCS 0.0412 / 0.0435 and 0.0418 / 0.0395;
+     LCS at 30 fps 0.0823 / 0.0871 (motion 0.0047). LCS eases its turning speed towards what the view lacks and took the added turn back: `share`.
+     VCS gave only ~60% of very slow mouse / motion turns (got 0.0014 of 0.0023): the rest is now added.
+  2. Menu cursor: hidden from the first controller press until the mouse is moved (6 px) or clicked (`Ps2PointerUse`); PC Options and
+     the retry screen have the pause menu's drawn cursor instead of the desktop's.
+  3. PC Options lists open upwards where there is more room and end at the screen's edge; "What it shows" is now "Choose stats".
+- Evidence: 471/471 unit tests; pictures of the pause menu and PC Options in both games with mouse, then a faked controller press
+  (PS2X_FAKE_PAD_USED=<s>); Windows builds of both compile, NOT run. PS2X_HOST_CAPTURE gives a black picture now and then, old builds too.
+- Not tested: a real controller, the retry screen's cursor, windowed mode. Trial folder has u3 (LCS) / u2 (VCS).

@@ -117,7 +117,8 @@ that says so while the game starts can be turned off there (*This menu*).
 
 **Motion aiming** (Linux for now, DualSense and DualShock 4): turn the controller to
 move the camera on foot, while aiming or always. PC Options > Options > Gamepad.
-The right stick goes first: while you move it, the motion does nothing.
+While you move the right stick, either only the stick counts or both add up, as you
+choose there.
 
 **Modern gamepad layout**, in vehicles: the triggers drive and brake, A / Cross is the
 handbrake, RB / R1 shoots, X and B / Square and Circle look left and right, L3 is the

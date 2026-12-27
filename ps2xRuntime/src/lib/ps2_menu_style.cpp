@@ -453,14 +453,21 @@ namespace ps2menu
             ImGui::PushID(label);
             if (open)
                 ImGui::OpenPopup("##list");
-            ImGui::SetNextWindowPos(ImVec2(row.b.x, row.b.y), ImGuiCond_Appearing, ImVec2(1.0f, 0.0f));
-            ImGui::SetNextWindowSizeConstraints(ImVec2(220.0f * g_unit, 0.0f), ImVec2(g_w * 0.7f, 330.0f * g_unit));
+            // Below its row, or above it where there is more room; never past
+            // the edge of the screen (a longer list scrolls).
+            const float wanted = 400.0f * g_unit, margin = 6.0f * g_unit;
+            const float below = g_h - row.b.y - margin, above = row.a.y - margin;
+            const bool up = below < wanted && above > below;
+            ImGui::SetNextWindowPos(ImVec2(row.b.x, up ? row.a.y : row.b.y), ImGuiCond_Appearing, ImVec2(1.0f, up ? 1.0f : 0.0f));
+            ImGui::SetNextWindowSizeConstraints(ImVec2(220.0f * g_unit, 0.0f),
+                                                ImVec2(g_w * 0.7f, std::max(60.0f * g_unit, std::min(wanted, up ? above : below))));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * g_unit, 9.0f * g_unit));
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * g_unit, 8.0f * g_unit));
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * g_unit, 6.0f * g_unit));
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(8.0f * g_unit, 4.0f * g_unit)); // box to its name
             const bool shown = ImGui::BeginPopup("##list", ImGuiWindowFlags_NoSavedSettings);
             if (!shown)
             {
-                ImGui::PopStyleVar(2);
+                ImGui::PopStyleVar(3);
                 ImGui::PopID();
             }
             return shown;
@@ -874,7 +881,7 @@ namespace ps2menu
     void endList()
     {
         ImGui::EndPopup();
-        ImGui::PopStyleVar(2);
+        ImGui::PopStyleVar(3);
         ImGui::PopID();
     }
 

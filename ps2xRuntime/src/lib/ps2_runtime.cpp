@@ -5179,16 +5179,9 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         {
             // The pause menu's mouse cursor (game screen units -> the picture).
             float mx = 0.0f, my = 0.0f;
-            if (ps2PadMenuCursor(mx, my))
-            {
-                const float sx = dstRect.width / 640.0f, sy = dstRect.height / 448.0f;
-                const Vector2 tip{dstRect.x + mx * sx, dstRect.y + my * sy};
-                const float u = dstRect.height / 448.0f;
-                const Vector2 a{tip.x, tip.y}, b{tip.x, tip.y + 16.0f * u}, c{tip.x + 11.0f * u, tip.y + 11.0f * u};
-                DrawTriangle(Vector2{a.x - 1.5f * u, a.y - 2.5f * u}, Vector2{b.x - 1.5f * u, b.y + 2.0f * u},
-                             Vector2{c.x + 2.5f * u, c.y + 1.0f * u}, Color{0, 0, 0, 220});
-                DrawTriangle(a, b, c, Color{255, 255, 255, 245});
-            }
+            if (ps2MouseInUse() && ps2PadMenuCursor(mx, my))
+                ps2DrawMenuCursor(dstRect.x + mx * dstRect.width / 640.0f, dstRect.y + my * dstRect.height / 448.0f,
+                                  dstRect.height / 448.0f);
         }
         ps2RadioWheelDraw(dstRect.x, dstRect.y, dstRect.width, dstRect.height); // only while open
         ps2WeaponWheelDraw(dstRect.x, dstRect.y, dstRect.width, dstRect.height); // only while open
@@ -5433,6 +5426,22 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
+        }
+        {
+            // The settings menu and the retry screen have the pause menu's
+            // cursor in place of the desktop's, and none with a controller.
+            static bool s_ownCursor = false;
+            if (g_ps2SettingsMenuOpen.load(std::memory_order_relaxed) || ps2RetryScreenIsOpen())
+            {
+                s_ownCursor = true;
+                HideCursor();
+                if (ps2MouseInUse() && IsCursorOnScreen())
+                    ps2DrawMenuCursor(GetMousePosition().x, GetMousePosition().y, static_cast<float>(GetScreenHeight()) / 448.0f);
+            }
+            else if (std::exchange(s_ownCursor, false) && !ps2MouseCaptured())
+            {
+                ShowCursor();
+            }
         }
         ps2LoopMark(3);
         EndDrawing();

@@ -477,6 +477,8 @@ void ps2HostSettingsLoad()
             s.gyroSensitivity = std::clamp(std::strtof(v, nullptr), 0.25f, 8.0f);
         else if (key == "gyro_invert_y")
             s.gyroInvertY = std::atoi(v) != 0;
+        else if (key == "gyro_with_stick")
+            s.gyroWithStick = std::atoi(v) != 0;
         else if (key == "gps_route")
             s.gpsRoute = std::atoi(v) != 0;
         else if (key == "radio_wheel")
@@ -919,6 +921,7 @@ void ps2HostSettingsSave()
         << "gyro=" << static_cast<int>(s.gyro) << "\n"
         << "gyro_sensitivity=" << s.gyroSensitivity << "\n"
         << "gyro_invert_y=" << (s.gyroInvertY ? 1 : 0) << "\n"
+        << "gyro_with_stick=" << (s.gyroWithStick ? 1 : 0) << "\n"
         << "gps_route=" << (s.gpsRoute ? 1 : 0) << "\n"
         << "radio_wheel=" << (s.radioWheel ? 1 : 0) << "\n"
         << "radio_wheel_slowmo=" << s.radioWheelSlowMo << "\n"

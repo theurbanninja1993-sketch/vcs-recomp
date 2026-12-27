@@ -1,6 +1,8 @@
 #ifndef PS2_PAD_H
 #define PS2_PAD_H
 
+#include "runtime/ps2_host_settings.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -42,6 +44,46 @@ inline bool ps2StickHeld(float x, float y)
 {
     return x * x + y * y > 0.15f * 0.15f;
 }
+
+// Whether the mouse, rather than a controller, was used last: the menus show
+// their cursor only then. Pure, for the tests; ps2MouseInUse() is the result.
+class Ps2PointerUse
+{
+public:
+    // `moved`: pixels since the last frame; `warped`: the cursor was captured,
+    // released or a menu opened, which moves it without the player.
+    bool update(double now, bool padUsed, bool clicked, float moved, bool warped)
+    {
+        if (warped)
+            m_quietUntil = std::max(m_quietUntil, now + 0.2);
+        if (padUsed)
+        {
+            m_mouse = false;
+            m_travel = 0.0f;
+            // Steam can turn a controller into a mouse as well.
+            m_quietUntil = std::max(m_quietUntil, now + 0.3);
+        }
+        else if (now >= m_quietUntil)
+        {
+            if (now - m_movedAt > 0.3)
+                m_travel = 0.0f; // a shaken desk is no use of the mouse
+            if (moved > 0.0f)
+                m_travel += moved, m_movedAt = now;
+            if (clicked || m_travel >= 6.0f)
+                m_mouse = true;
+        }
+        return m_mouse;
+    }
+
+private:
+    bool m_mouse = true;
+    float m_travel = 0.0f;
+    double m_movedAt = 0.0, m_quietUntil = 0.0;
+};
+bool ps2MouseInUse();
+bool ps2MouseCaptured(); // the game has the mouse (last frame)
+// The cursor of the menus; `unit`: a 448th of the picture's height. Host thread.
+void ps2DrawMenuCursor(float x, float y, float unit);
 
 // Turns the sensors' readings (deg/s and g; x: the pad's right, y: out of its
 // face, z: towards the player) into those angles.
@@ -192,7 +234,13 @@ public:
     }
     // The right stick the game last read is pushed up or down.
     bool lookStickUpDown() const { return m_lookStickUpDown.load(std::memory_order_relaxed); }
-    void setLookStickUpDown(bool pushed) { m_lookStickUpDown.store(pushed, std::memory_order_relaxed); }
+    // It is pushed at all, and its turn and the motion's are to add up.
+    bool lookStickWithMotion() const { return m_lookStickHeld.load(std::memory_order_relaxed) && ps2HostSettings().gyroWithStick; }
+    void setLookStick(bool held, bool upDown)
+    {
+        m_lookStickHeld.store(held, std::memory_order_relaxed);
+        m_lookStickUpDown.store(upDown, std::memory_order_relaxed);
+    }
     void setMovingInput(bool moving) { m_movingInput.store(moving, std::memory_order_relaxed); }
 
     using VehicleProbe = bool (*)(const uint8_t *rdram);
@@ -257,7 +305,7 @@ private:
     std::atomic<float> m_lookYaw{0.0f}, m_lookPitch{0.0f}; // radians not yet applied
     std::atomic<int> m_wheelSteps{0};
     std::atomic<bool> m_movingInput{false};
-    std::atomic<bool> m_lookStickUpDown{false};
+    std::atomic<bool> m_lookStickHeld{false}, m_lookStickUpDown{false};
     int m_weaponPulse = 0; // pad reads left on a scripted weapon-cycle press (+ next, - previous)
     int m_menuZoomPulse = 0; // the same for the map zoom (wheel in the menu context)
 };

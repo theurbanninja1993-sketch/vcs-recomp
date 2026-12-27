@@ -1507,12 +1507,16 @@ namespace
             return v;
         };
         auto writeF = [&](uint32_t off, float v) { std::memcpy(rdram + cam + off, &v, 4); };
+        // The right stick turns the camera through the same speed: with both
+        // wanted, it keeps that, and the motion is added to the result below.
+        const bool together = runtime->padBackend().lookStickWithMotion();
         if (apply)
         {
             // Horizontal: one update turns by ~1.15x the speed (+0x140,
             // positive = left).
             constexpr float kAnglePerSpeed = 1.15f;
-            writeF(0x140u, -yaw / kAnglePerSpeed);
+            if (!together)
+                writeF(0x140u, -yaw / kAnglePerSpeed);
             // Vertical: the stick moves a target camera height (+0x228/+0x238)
             // that the camera position (+0x28, copy +0x98) eases towards,
             // which lags. Moving both by the same amount makes it immediate;
@@ -1541,17 +1545,20 @@ namespace
             return;
         if (apply)
         {
-            writeF(0x140u, 0.0f);
+            if (!together)
+                writeF(0x140u, 0.0f);
             // Some updates ignore the turn speed altogether (about one in
             // 15-20, more while running); carrying the motion to the next one
             // made the view stop, then jump. Turn the result instead: the
             // camera position (+0x20, copy +0x90), its eased targets
             // (+0x220, +0x230) and direction (+0x10) about the player, and
             // the angle beta (+0x7C, increasing = counter-clockwise).
-            const float want = -yaw, got = std::remainder(readF(0x7Cu) - before[1], 6.2831853f);
+            const float want = -yaw, got = together ? 0.0f : std::remainder(readF(0x7Cu) - before[1], 6.2831853f);
             uint32_t target = 0;
             std::memcpy(&target, rdram + cam + 0x70u, 4);
-            if (want != 0.0f && std::fabs(got) < 0.25f * std::fabs(want) && target >= 0x00100000u &&
+            // (Slow turns came out at about 60%.)
+            const bool fellShort = std::fabs(got) < 0.25f * std::fabs(want) || (got * want > 0.0f && std::fabs(got) < 0.95f * std::fabs(want));
+            if (want != 0.0f && fellShort && target >= 0x00100000u &&
                 target + 0x40u <= PS2_RAM_SIZE)
             {
                 const float missing = want - got;
@@ -7765,7 +7772,13 @@ namespace
             if (yawAngle < 0.0f)
                 yawAngle += kTwoPi;
             lcsWriteF(rdram, cam + kLcsCamYaw, yawAngle);
-            lcsWriteF(rdram, cam + kLcsCamYawSpeed, 0.0f);
+            // (The right stick turns the camera through these speeds.)
+            const bool together = runtime->padBackend().lookStickWithMotion();
+            // The mode eases that speed towards what the view lacks, by 1/6 per
+            // update at 60 a second: a turn added here counts as too much and
+            // was all taken back within some updates. Take that share out first.
+            const float share = ps2HostSettings().fps60 ? 0.2f : 0.275f; // measured at both rates
+            lcsWriteF(rdram, cam + kLcsCamYawSpeed, together ? lcsReadF(rdram, cam + kLcsCamYawSpeed) - yaw * share : 0.0f);
             // The mode clamps the pitch to its own limits; the view can also stop
             // short of them (looking up lowers the camera until it meets the
             // ground). Do not wind the angle up past what the view showed last
@@ -7779,7 +7792,8 @@ namespace
             else if (pitch < 0.0f)
                 pitchAngle = std::max(pitchAngle, std::min(shown - kPitchSlack, lcsReadF(rdram, cam + kLcsCamPitch)));
             lcsWriteF(rdram, cam + kLcsCamPitch, pitchAngle);
-            lcsWriteF(rdram, cam + kLcsCamPitchSpeed, 0.0f);
+            if (!together)
+                lcsWriteF(rdram, cam + kLcsCamPitchSpeed, 0.0f);
         }
         const float yawBefore = camOk ? lcsReadF(rdram, cam + kLcsCamYaw) : 0.0f;
         const float pitchBefore = camOk ? lcsReadF(rdram, cam + kLcsCamPitch) : 0.0f;

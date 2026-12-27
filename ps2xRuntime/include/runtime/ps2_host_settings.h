@@ -177,6 +177,9 @@ struct PS2HostSettings
     Gyro gyro = Gyro::Off;
     float gyroSensitivity = 2.5f;
     bool gyroInvertY = false;
+    // The right stick and the motion add up; false: the motion waits while the
+    // stick is moved.
+    bool gyroWithStick = false;
     // GPS (LCS for now): in a vehicle, a route to the mission marker on the
     // radar, drawn in the game's colour (Gameplay Enhancements tab).
     bool gpsRoute = true;

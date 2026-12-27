@@ -2423,6 +2423,11 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         return;
     }
 
+    // The runtime draws the settings menu's cursor.
+    if (settingsOpen)
+        ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    else
+        ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
     if (settingsOpen)
         ps2menu::feedStick(g_padCapture ? -1 : ps2ActiveGamepad());
     rlImGuiBegin();
@@ -2929,8 +2934,8 @@ bool PS2DebugPanel::drawDisplayPage()
         for (const PS2PerfItemInfo &item : kPerfItems)
             chosen += (settings.perfItems & item.bit) != 0u ? 1 : 0;
         char preview[48];
-        std::snprintf(preview, sizeof(preview), "%d of %d shown", chosen, static_cast<int>(std::size(kPerfItems)));
-        if (menu::beginList("What it shows", preview))
+        std::snprintf(preview, sizeof(preview), "%d of %d", chosen, static_cast<int>(std::size(kPerfItems)));
+        if (menu::beginList("Choose stats", preview))
         {
             for (const PS2PerfItemInfo &item : kPerfItems)
             {
@@ -3179,11 +3184,20 @@ bool PS2DebugPanel::drawGamepadPage()
             settings.gyro = static_cast<PS2HostSettings::Gyro>(gyro);
             changed = true;
         }
-        menu::help("On foot, with a DualSense or DualShock 4: turning the controller itself moves the camera, together with the "
-                   "right stick. Lay it down for a second if the camera drifts.");
+        menu::help("On foot, with a DualSense or DualShock 4: turning the controller itself moves the camera. "
+                   "Lay it down for a second if the camera drifts.");
         ImGui::BeginDisabled(settings.gyro == PS2HostSettings::Gyro::Off);
         changed |= menu::slider("Motion sensitivity", &settings.gyroSensitivity, 0.25f, 8.0f, "%.2f", true);
         menu::help("1.00: the camera turns exactly as far as the controller.");
+        static const char *const kWithStick[] = {"Stick only", "Both together"};
+        int withStick = settings.gyroWithStick ? 1 : 0;
+        if (menu::choice("While the right stick is moved", &withStick, kWithStick, IM_ARRAYSIZE(kWithStick)))
+        {
+            settings.gyroWithStick = withStick != 0;
+            changed = true;
+        }
+        menu::help("Stick only: turning the controller does nothing until you let go of the stick. Both together: the stick "
+                   "turns the camera and the controller's motion is added, for big turns with the stick and fine aim by hand.");
         changed |= menu::toggle("Invert motion up / down", &settings.gyroInvertY);
         ImGui::EndDisabled();
     }

@@ -454,7 +454,8 @@ namespace ps2_stubs
                 if (runtime)
                     runtime->padBackend().setMovingInput(std::abs(int(state.lx) - 128) > 40 || std::abs(int(state.ly) - 128) > 40);
                 if (runtime && port == 0)
-                    runtime->padBackend().setLookStickUpDown(std::abs(int(state.ry) - 128) > 19);
+                    runtime->padBackend().setLookStick(
+                        ps2StickHeld((state.rx - 128) / 128.0f, (state.ry - 128) / 128.0f), std::abs(int(state.ry) - 128) > 19);
             }
 
             fillPadStatus(outData, state, portState);
