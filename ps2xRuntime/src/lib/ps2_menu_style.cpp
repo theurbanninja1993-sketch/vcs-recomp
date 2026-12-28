@@ -1026,20 +1026,40 @@ namespace ps2menu
         draw->AddText(g_text, second, ImVec2(left, std::floor(cy + 2.0f * g_unit)), dim, description);
     }
 
-    // unlock.wav, .ogg or .mp3: the player's own, else the one that comes with the
-    // game's set, else the menu's opening sound. Looked for each time, so a file put
+    // The player's own unlock.wav, .ogg or .mp3. Looked for each time, so a file put
     // there while playing is heard at once.
+    static std::filesystem::path ownUnlockSound()
+    {
+        for (const char *name : {"unlock.wav", "unlock.ogg", "unlock.mp3"})
+        {
+            std::error_code ec;
+            const std::filesystem::path file = ownAchievements() / name;
+            if (const auto bytes = std::filesystem::file_size(file, ec); !ec && bytes > 0u && bytes <= 8u << 20)
+                return file;
+        }
+        return {};
+    }
+
+    bool hasOwnUnlockSound()
+    {
+        loadTheme();
+        return !ownUnlockSound().empty();
+    }
+
+    // The chosen sound, else the one of the game's set, else the menu's opening sound.
     static void playUnlock()
     {
         if (!IsAudioDeviceReady())
             return;
         namespace fs = std::filesystem;
         std::error_code ec;
-        fs::path file;
-        for (const fs::path &dir : {ownAchievements(), shippedFolder().parent_path() / "achievements"})
-            for (const char *name : {"unlock.wav", "unlock.ogg", "unlock.mp3"})
-                if (const auto bytes = file.empty() ? fs::file_size(dir / name, ec) : 0u; file.empty() && !ec && bytes > 0u && bytes <= 8u << 20)
-                    file = dir / name;
+        const int chosen = ps2HostSettings().achievementSound;
+        const fs::path shipped = shippedFolder().parent_path() / "achievements";
+        fs::path file = chosen == 3 ? ownUnlockSound() : shipped / (chosen == 2 ? "classic.wav" : "unlock.wav");
+        if (!fs::exists(file, ec))
+            file = shipped / "unlock.wav";
+        if (!fs::exists(file, ec))
+            file.clear();
         const fs::file_time_type time = file.empty() ? fs::file_time_type{} : fs::last_write_time(file, ec);
         if (file != g_sounds.unlockFile || time != g_sounds.unlockTime)
         {
@@ -1062,8 +1082,9 @@ namespace ps2menu
         std::filesystem::create_directories(dir, ec);
         if (const std::filesystem::path note = dir / "README.txt"; !std::filesystem::exists(note, ec))
             std::ofstream(note) << "Your own sound and pictures for the achievements. All are optional:\n\n"
-                                   "unlock.wav      played when an achievement unlocks. unlock.ogg and unlock.mp3\n"
-                                   "                work too. One to three seconds is best; 8 MB at most.\n"
+                                   "unlock.wav      played when an achievement unlocks and Pop-up sound is set to\n"
+                                   "                Your own. unlock.ogg and unlock.mp3 work too. One to three\n"
+                                   "                seconds is best; 8 MB at most.\n"
                                    "<name>.png      an achievement's picture, square, 256 pixels or more. The names\n"
                                    "                are those in the achievements folder beside the game.\n\n"
                                    "A new sound is heard at the next pop-up, a new picture after a restart. Take a\n"
@@ -1081,7 +1102,7 @@ namespace ps2menu
         if (came > s_heard + 0.05)
         {
             s_heard = came;
-            if (ps2HostSettings().achievementSound)
+            if (ps2HostSettings().achievementSound != 0)
                 playUnlock();
         }
         // In from the side of its corner, a moment to read it, and out again.

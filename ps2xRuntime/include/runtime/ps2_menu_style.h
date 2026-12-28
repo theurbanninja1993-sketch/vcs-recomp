@@ -22,6 +22,7 @@ namespace ps2menu
     // The player's own pictures (logo, character, background): the folder, made
     // with a note in it, and reading them again.
     std::string artFolder();
+    bool hasOwnUnlockSound();
     std::string achievementFolder(); // the same for achievements: unlock.wav and pictures
     void reloadArt();
     bool hasOwnLogo();

@@ -10,7 +10,7 @@ namespace
 {
     std::filesystem::path g_folder;
 }
-PS2HostSettings::PS2HostSettings() { menuSounds = false, achievementSound = false, achievementPopupCorner = 2; }
+PS2HostSettings::PS2HostSettings() { menuSounds = false, achievementSound = 0, achievementPopupCorner = 2; }
 PS2HostSettings &ps2HostSettings()
 {
     static PS2HostSettings settings;

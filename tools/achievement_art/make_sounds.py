@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Draws original achievement sounds from nothing but maths: no samples, no recordings.
 make_sounds.py [folder]   -> <folder>/{lcs,vcs}/claude-*.wav, 48 kHz stereo 16 bit
-In use: lcs/claude-block and vcs/claude-drums, as games/<game>/achievements/unlock.wav."""
+In use: lcs/claude-block and vcs/claude-drums, as games/<game>/achievements/unlock.wav; classic/ as classic.wav."""
 import sys, wave, pathlib
 import numpy as np
 SR = 48000
@@ -122,7 +122,25 @@ def vcs_drums():      # toms with a cut off echo, then a chord
     for i, n in enumerate(('F2', 'F3', 'C4', 'E4', 'G4', 'A4')): c.add(saw(hz(n), 1.8, a=.01, d=.42, cut=(6000, 900), dcut=.45, hold=.25), .34, .16, -.4 + .16 * i)
     for i, n in enumerate(('C6', 'E6')): c.add(fm(hz(n), 1.2, 3.5, 2.2, .4, .1), .50 + .12 * i, .22, .4 - .8 * i)
     c.chorus(); c.reverb(1.3, .22, 7000); m.b += c.b; return m
+# The classic kind, for either game: short, clean, friendly. Melodies of our own.
+def glass(f, sec=1.4, d=.45): return bell(f, sec, d, (1, 2.003, 3.01, 4.17, 6.8), (1, .35, .22, .12, .06))
+def all_glass():      # a soft knock, then two glass notes close together
+    m = Mix(1.6); m.add(kick(190, 95, .3, .05), 0, .5)
+    m.add(glass(hz('F5')), .03, .5, -.2); m.add(glass(hz('A#5'), 1.4, .55), .15, .6, .2); m.add(glass(hz('F6'), 1.2, .3), .15, .13, .4); m.reverb(1.1, .22, 9000); return m
+def all_rise():       # four quick mallet notes, and a shimmer
+    m = Mix(1.7)
+    for i, n in enumerate(('D5', 'A5', 'G5', 'E6')): m.add(bell(hz(n), 1.2, .13 + .11 * i, (1, 3.98, 9.2), (1, .28, .06)), .085 * i, .5, -.3 + .2 * i)
+    for i, n in enumerate(('E7', 'B6', 'D7')): m.add(bell(hz(n), .9, .25, (1, 2.01), (1, .2)), .34 + .05 * i, .06, (-1) ** i * .6)
+    m.reverb(1.2, .24, 10000); return m
+def all_pop():        # a round pop, then a clear chord
+    m = Mix(1.5); x = t(.16); m.add(np.sin(2 * np.pi * np.cumsum(260 + 520 * (x / .16) ** 1.6) / SR) * env(x, .006, .06), 0, .6)
+    for i, (n, g) in enumerate((('G5', .42), ('B5', .34), ('F#6', .26))): m.add(fm(hz(n), 1.3, 2, .8, .42, .1), .13 + .012 * i, g, -.3 + .3 * i)
+    m.reverb(.9, .2, 8000); return m
+def all_warm():       # a warm swell with one bell on top
+    m = Mix(1.9)
+    for i, n in enumerate(('A#3', 'F4', 'C5', 'D5')): x = t(1.7); m.add(low(saw(hz(n), 1.7, a=.07, d=.4, cut=(2000, 700), dcut=.4, hold=.12), 2600), 0, .13, -.45 + .3 * i)
+    m.add(glass(hz('D6'), 1.5, .6), .16, .42, .1); m.add(glass(hz('A6'), 1.2, .35), .27, .16, -.3); m.chorus(); m.reverb(1.3, .24, 8000); return m
 if __name__ == '__main__':
     out = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else pathlib.Path(__file__).parent)
-    for name, f in sorted(globals().copy().items()):
-        if name[:4] in ('lcs_', 'vcs_'): f().save(out / name[:3] / f'claude-{name[4:]}.wav')
+    for name, f in sorted(globals().copy().items(), key=lambda x: (x[0][:4] == 'all_', x[0])):  # one stream of noise: the order matters
+        if name[:4] in ('lcs_', 'vcs_', 'all_'): f().save(out / name[:3].replace('all', 'classic') / f'claude-{name[4:]}.wav')

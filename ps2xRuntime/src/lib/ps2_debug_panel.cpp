@@ -3592,15 +3592,25 @@ bool PS2DebugPanel::drawAchievementsPage(PS2Runtime &runtime)
             ps2AchievementsShowExample();
     }
     menu::help("The corner of the screen where pop-ups appear. Changing it shows an example there.");
-    changed |= menu::toggle("Pop-up sound", &settings.achievementSound);
+    const char *const sounds[] = {"Off", "This game's", "Classic", "Your own"};
+    if (menu::choice("Pop-up sound", &settings.achievementSound, sounds, 4))
+    {
+        changed = true;
+        if (settings.achievementSound != 0)
+            ps2AchievementsShowExample();
+    }
+    menu::help(settings.achievementSound == 3 && !menu::hasOwnUnlockSound()
+                   ? "There is no unlock.wav, unlock.ogg or unlock.mp3 in your folder yet, so this game's is played. The folder opens below."
+                   : "This game's was made for it, Classic is a short chime like a console's, and Your own is a file you put in the folder below. "
+                     "Changing it plays the sound.");
     ImGui::EndDisabled();
     if (menu::action("Show an example"))
         ps2AchievementsShowExample();
     menu::help("Shows what a pop-up looks and sounds like. Nothing is unlocked.");
     if (menu::action("Open the folder for your own sound"))
         ps2OpenFolder(menu::achievementFolder());
-    menu::help("Put a sound named unlock.wav, unlock.ogg or unlock.mp3 there and pop-ups play it instead. Your own pictures go there too; a "
-               "note in the folder says more.");
+    menu::help("Put a sound named unlock.wav, unlock.ogg or unlock.mp3 there and set Pop-up sound to Your own. Your own pictures go there "
+               "too; a note in the folder says more.");
 
     // By kind, in the order the set has them.
     std::vector<std::string> kinds;
