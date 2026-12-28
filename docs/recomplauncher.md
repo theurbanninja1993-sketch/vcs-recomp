@@ -81,15 +81,16 @@ lists, unlocks or profiles without their written permission.
 - `tools/recomplauncher_list.py games/<id>/achievements.toml` writes the list for their
   List Builder. Their format has no hidden flag: hidden challenges get a neutral
   description there (their titles show), and are `bonus` and `missable`.
-- The game's name in `launcher_id` (`lcs-recomp`, `vcs-recomp`) is a guess until the
-  entries exist there; a mismatch is only noted in their log.
+- `launcher_id` is the game's id on their site, read 2026-12-28: `vcs-recomp` and
+  **`lcs-recomp-2`** (`lcs-recomp` there is another developer's PSP port).
 
 Tested 2026-12-27 with a stand-in launcher (`/mnt/2TBSSD/tmp/claude-vcs/ach`: `rl/rltest.cpp`,
 `fakelauncher.py`): the client alone on Linux and as a Windows program under Wine; both
 games on Linux, with a dropped connection, a loaded save and a cheat.
 
-Owner's steps, none done: have the two games listed, claim them in the developer hub,
-enter the lists, wait for their check. Not tried with the real RecompLauncher yet.
+Both games are listed there under the owner's verified developer account. Owner's steps:
+enter each list in the developer hub (<https://recomplauncher.com/dev>, PC recomps,
+Achievements), then their team checks it. Not tried with the real RecompLauncher yet.
 
 ## Not done
 

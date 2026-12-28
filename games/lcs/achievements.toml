@@ -31,7 +31,7 @@ cheat_flag = 0x003D9CE0
 clock = 0x003D9B70
 # RecompLauncher's name for the game, and (event, below) for each achievement. The
 # events must stay as they are once released, whatever happens to the titles.
-launcher_id = lcs-recomp
+launcher_id = lcs-recomp-2
 
 # --------------------------------------------------- story (6)
 
