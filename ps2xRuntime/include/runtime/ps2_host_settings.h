@@ -253,7 +253,7 @@ struct PS2HostSettings
     std::vector<std::string> disabledMods; // mod folder names switched off
     bool startupHint = true;   // the first seconds of a run say where the settings are
     int achievementPopups = 0; // 0 unless RecompLauncher says it shows them, 1 always, 2 never
-    int achievementPopupCorner = 0; // 0 top right, 1 top left, 2 bottom right, 3 bottom left
+    int achievementPopupCorner = 1; // 0 top right, 1 top left, 2 bottom right, 3 bottom left; the top left keeps the HUD clear
     bool achievementSound = true; // ...with a sound of the game's
     bool menuSounds = true;    // the settings menu plays the game's own menu sounds
     bool showAtLaunch = false; // open the settings before the game starts, every launch (always on the first)

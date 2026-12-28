@@ -79,7 +79,7 @@ lists, unlocks or profiles without their written permission.
 - `casual: cheats` is sent once if cheats or patches are on; those unlock nothing anyway.
 - While the launcher says it shows the unlocks (`quiet`), our banner stays away.
   That is the setting Pop-ups: Automatic (Extras > Achievements); Always shows ours
-  too, Never shows none. They come up in the corner chosen at Pop-up position (top right). On 2026-12-28 an unlock reached the launcher (0.90 beta 12,
+  too, Never shows none. They come up in the corner chosen at Pop-up position (top left unless changed). On 2026-12-28 an unlock reached the launcher (0.90 beta 12,
   Linux, list still a draft) but its own toast never appeared; cause unknown.
 - The pictures (`games/<game>/achievements/*.png`, 256 px) are also made for the
   launcher's list, where they are uploaded by hand.
