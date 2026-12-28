@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Draws original achievement sounds from nothing but maths: no samples, no recordings.
 make_sounds.py [folder]   -> <folder>/{lcs,vcs}/claude-*.wav, 48 kHz stereo 16 bit
-In use: lcs/claude-block and vcs/claude-drums, as games/<game>/achievements/unlock.wav; classic/ as classic.wav."""
+In use: lcs/claude-block and vcs/claude-drums, as games/<game>/achievements/unlock.wav. See SOUNDS.md."""
 import sys, wave, pathlib
 import numpy as np
 SR = 48000
