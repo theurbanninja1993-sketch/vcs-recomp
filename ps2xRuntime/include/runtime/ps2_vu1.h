@@ -32,6 +32,39 @@ struct VU1CompiledProgram
     bool flagless = false; // reads no MAC/status flags, so computes none
 };
 
+// A whole microcode upload compiled as one region: every pair in [start, end) is
+// an entry, keyed by the region's bytes where they sit (ps2Vu1RegionKey). Used
+// when no program keyed by its reachable code matches - it is what a build
+// compiles straight from the game's ELF, before anything has been recorded.
+struct VU1CompiledRegion
+{
+    uint64_t key;
+    VU1CompiledFn run;
+    uint32_t codeSize; // the unit: 4 KB VU0, 16 KB VU1
+    uint32_t start, end;
+    const uint32_t *entries;   // where it can be entered, sorted
+    const uint64_t *entryKeys; // per entry: ps2Vu1RegionEntryKey when compiled
+    uint32_t entryCount;
+    uint32_t delayEnd;         // end, or end + 8 when its last pair's delay slot lies past it
+    const uint32_t *cuts;      // edges of other uploads inside it, sorted: segments
+    uint32_t cutCount;
+};
+// Key of what a region runs when entered at `entry`: the pairs reachable from it
+// without leaving [start, end) (delay slots up to delayEnd) and without following
+// JR/JALR. Code elsewhere in the region does not change it, so an upload that
+// overwrites part of the region leaves the other entries valid.
+// `cuts` split the region into segments where other uploads begin or end: the
+// pairs stop at the edge of the entry's segment (the code past it can be another
+// upload's), with a delay slot allowed just past it.
+uint64_t ps2Vu1RegionEntryKey(const uint8_t *code, uint32_t codeSize, uint32_t entry, uint32_t start, uint32_t end,
+                              uint32_t delayEnd, const uint32_t *cuts = nullptr, uint32_t cutCount = 0);
+void ps2Vu1RegionEntryPairs(const uint8_t *code, uint32_t codeSize, uint32_t entry, uint32_t start, uint32_t end,
+                            uint32_t delayEnd, std::vector<uint32_t> &pairs, const uint32_t *cuts = nullptr,
+                            uint32_t cutCount = 0);
+// The segment [from, to) of the region holding pc.
+void ps2Vu1RegionSegment(uint32_t pc, uint32_t start, uint32_t end, const uint32_t *cuts, uint32_t cutCount,
+                         uint32_t &from, uint32_t &to);
+
 // Key of the program entered at startPC: entry, plus the address and words of
 // every pair reachable from it (and from `roots`) without following JR/JALR.
 uint64_t ps2Vu1ProgramKey(const uint8_t *code, uint32_t codeSize, uint32_t startPC,
@@ -39,6 +72,7 @@ uint64_t ps2Vu1ProgramKey(const uint8_t *code, uint32_t codeSize, uint32_t start
 
 // VU1 microprogram calls run compiled / interpreted (performance logging).
 extern std::atomic<uint64_t> g_ps2Vu1CompiledCalls, g_ps2Vu1InterpretedCalls;
+extern std::atomic<uint64_t> g_ps2Vu0CompiledCalls, g_ps2Vu0InterpretedCalls;
 // Compiled-program lookups after a code upload: cheap revalidations / full key recomputations.
 extern std::atomic<uint64_t> g_ps2Vu1LookupRevalidations, g_ps2Vu1LookupRecomputes;
 
@@ -85,12 +119,26 @@ public:
     explicit VU1Interpreter(Unit unit = Unit::VU1);
 
     void reset();
+    // The last run stopped at a reserved instruction or a broken XGKICK packet
+    // (compiled programs notice a few pairs later than the interpreter).
+    bool aborted() const { return m_stopRequested; }
+    // reset() without the state and pipeline clears, for a caller that rebuilds
+    // the whole state itself and then calls execute(), which clears the
+    // pipelines (VU0 VCALLMS: ~200k calls a second in LCS gameplay, where
+    // reset() cleared both twice).
+    void resetCycleCounters()
+    {
+        m_cycle = 0;
+        m_nextCommitCycle = 0;
+    }
 
+    // knownEntry: the caller's own lookupCompiled() result for startPC, with
+    // nothing changed since; execute() then does not look it up again.
     void execute(uint8_t *vuCode, uint32_t codeSize,
                  uint8_t *vuData, uint32_t dataSize,
                  GS &gs, PS2Memory *memory = nullptr,
                  uint32_t startPC = 0, uint32_t top = 0, uint32_t itop = 0,
-                 uint32_t maxCycles = 65536);
+                 uint32_t maxCycles = 65536, const VU1CompiledFn *knownEntry = nullptr);
 
     void resume(uint8_t *vuCode, uint32_t codeSize,
                 uint8_t *vuData, uint32_t dataSize,
@@ -229,6 +277,10 @@ private:
         uint32_t currentTagEnd = 0;
         uint32_t cycleCredit = 0;
         uint64_t issueCycle = 0;
+        // The last cycle PATH1 has been advanced through. progressXgkick catches up
+        // to m_cycle, so PATH1 can move several cycles in one call (flushPipelines).
+        uint64_t progressCycle = 0;
+        uint64_t endCycle = 0; // the cycle the transfer ended on (set when it ends)
         bool active = false;
         bool currentTagEop = false;
     };
@@ -315,6 +367,11 @@ private:
     std::array<uint64_t, 32> m_vfRegReady{}; // upper bound of m_vfReady[reg][*]
     std::array<uint64_t, 16> m_viReady{};
     std::array<uint64_t, 4> m_accReady{};
+    // Set when the interpreter loop or a queue*Write touched the write queues
+    // or the latest-write sequences; compiled programs never do, so after a
+    // compiled run resetScheduler has nothing to clear there (~2.3 KB of its
+    // ~4 KB, once per VU0 call - ~200k a second - and per VU1 run).
+    bool m_writeQueuesUsed = false;
     std::array<std::array<uint64_t, 4>, 32> m_vfLatestWrite{};
     std::array<uint64_t, 16> m_viLatestWrite{};
     std::array<uint64_t, 4> m_accLatestWrite{};
@@ -322,8 +379,14 @@ private:
     // Compiled program for the next run() (set by execute()), and the
     // (code generation, entry PC) -> program cache behind it.
     VU1CompiledFn m_compiledEntry = nullptr;
+    bool m_leftCompiled = false; // see leftCompiledLastRun()
+    bool m_ranCompiled = false;   // the last execute() started in compiled code
+    bool m_ranRegion = false;     // see ranRegionLastRun()
+    bool m_lastLookupRegion = false;
+    uint32_t m_leftCompiledAt = 0;
     uint64_t m_compiledGeneration = ~0ull;
     const uint8_t *m_compiledCode = nullptr;
+    uint64_t m_lookupGeneration = 0; // the code generation the last lookup saw
     // Lookups per entry PC: the result for the current code generation, and
     // the code layouts seen before (games cycle through a few), each with the
     // words (pc, lower, upper) its lookup depended on.
@@ -331,21 +394,51 @@ private:
     {
         std::vector<uint32_t> words;
         VU1CompiledFn fn = nullptr;
+        bool region = false; // fn is a region compiled from the ELF
     };
     struct CompiledCacheEntry
     {
         uint64_t generation = ~0ull;
         VU1CompiledFn fn = nullptr;
+        bool region = false;
         std::vector<CompiledLayout> layouts; // most recently used first
     };
     std::unordered_map<uint32_t, CompiledCacheEntry> m_compiledCache;
     bool m_ranFlagless = false; // a flagless compiled program ran (MAC/status not maintained)
+    // Statistics of the runs since addRunCounts() last put them in the totals.
+    // Several interpreters run at once (Vif1Parallel): written to the shared
+    // totals per run, their cache lines went back and forth between the cores.
+    struct RunCounts
+    {
+        uint32_t runs = 0, compiled = 0, interpreted = 0, chained = 0, fellBack = 0;
+        uint32_t exits[3] = {0, 0, 0}; // by VU1CompiledExit
+        uint64_t ticks = 0, cycles = 0;
+    } m_runCounts;
+    void addRunCounts();
+    // lookupCompiled's answers by startPC / 8, each for one code generation.
+    struct FoundProgram
+    {
+        uint64_t generation = ~0ull;
+        VU1CompiledFn fn = nullptr;
+        bool region = false;
+    };
+    std::vector<FoundProgram> m_foundPrograms;
+    VU1CompiledFn findCompiled(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t startPC);
 
 public:
     bool ranFlaglessProgram() const { return m_ranFlagless; }
     void clearRanFlagless() { m_ranFlagless = false; }
     // The compiled program for the code at startPC, or null (cached per code
     // generation; also used by PS2X_VU1_LEARN to spot uncompiled programs).
+    // The last run started compiled but left compiled code at a jump with no
+    // compiled program at its target, so the rest ran interpreted. The runtime
+    // records such runs, so the missing target can be compiled too.
+    bool leftCompiledLastRun() const { return m_leftCompiled; }
+    bool ranCompiledLastRun() const { return m_ranCompiled; }
+    // The last run used code compiled from the ELF (a region) somewhere: recorded
+    // too, so the compile after play can make precise programs of it.
+    bool ranRegionLastRun() const { return m_ranRegion; }
+    uint32_t leftCompiledAt() const { return m_leftCompiledAt; } // the jump target it left at
     VU1CompiledFn lookupCompiled(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t startPC);
 
 private:
@@ -407,6 +500,7 @@ private:
     void advanceOneCycle();
     void advanceTo(uint64_t targetCycle);
     void flushPipelines();
+    // Advances PATH1 from progressCycle to m_cycle (2 cycles per qword).
     void progressXgkick();
     void finishXgkick();
     uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;
@@ -449,5 +543,27 @@ private:
     void reportReservedInstruction(bool upper, uint32_t instruction);
     float broadcast(const float *vf, uint8_t bc);
 };
+
+// Host time, calls and VU cycles inside VU1Interpreter::run() so far, per unit
+// (0 = VU0, 1 = VU1), for the perf log.
+struct Ps2VuRunTotals
+{
+    uint64_t micros = 0;
+    uint64_t calls = 0;
+    uint64_t cycles = 0;
+};
+Ps2VuRunTotals ps2VuRunTotals(int unit);
+// Whether VU runs are timed (Ps2VuRunTotals::micros; 0 otherwise): two clock
+// reads per run, so only while something reads it - the perf log
+// (PS2X_PERF_LOG, the default) or a tool that sets it.
+extern bool g_ps2VuRunTiming;
+// The totals above, and g_ps2Vu1CompiledCalls and the like, are brought up to
+// date every so many runs of an interpreter. 1: always, for a tool that reads
+// them around a run.
+extern uint32_t g_ps2VuCountEvery;
+// Puts the calling thread in the VU's rounding (toward zero) for good, so VU
+// runs on it switch nothing: for a thread that runs only VU code and integer
+// work (the VU1 worker).
+void ps2VuUseVuRoundingOnThisThread();
 
 #endif

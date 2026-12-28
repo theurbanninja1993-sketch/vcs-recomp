@@ -13,6 +13,7 @@
 // The runtime cannot reuse the Python tools, so everything is drawn with
 // raylib's image API and exported as PNGs. Alpha is written in the GS scale
 // (0x80 = opaque) the replacement pipeline expects.
+#include "runtime/gs/gs_texture_capture.h"
 #include "runtime/ps2_prompt_art.h"
 
 #include "runtime/ps2_platform.h"
@@ -23,18 +24,50 @@
 #include "raylib.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <set>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 
 namespace
 {
+    // Write through a temporary name and rename. The texture-replacement index
+    // watches this folder and reloads a file as soon as its stamp changes; a
+    // direct ExportImage on Windows was caught mid-write ("Failed to open
+    // file" then "cannot decode PNG") and the prompt art was dropped for that
+    // refresh. A rename is atomic on both platforms, and the .tmp name does not
+    // parse as a replacement key.
+    bool exportAtomically(Image &image, const fs::path &path)
+    {
+        // ExportImage picks the encoder from the extension, so the temporary
+        // name must end in .png; the leading dot keeps it from parsing as a
+        // replacement key while it exists (parseFileName rejects it).
+        const fs::path temp = path.parent_path() / (".tmp-" + path.filename().string());
+        if (!ExportImage(image, temp.string().c_str()))
+            return false;
+        std::error_code ec;
+        for (int attempt = 0; attempt < 10; ++attempt)
+        {
+            fs::rename(temp, path, ec);
+            if (!ec)
+                return true;
+            // Windows does not replace a file while the renderer reads it.
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        fs::remove(temp, ec);
+        return false;
+    }
+
     using namespace ps2controls;
 
     // The prompts are runtime art, so their resolution is ours to choose. At the
@@ -56,13 +89,16 @@ namespace
     }
 
     // ---------------------------------------------------------------- tables
-    // Which PS2 button each shipped prompt texture shows (ps2controls order).
-    struct TextureArt
-    {
-        const char *fileName;
-        int ps2Button;
-    };
-    const TextureArt kTextures[] = {
+    // Which PS2 button each prompt texture shows (ps2controls order). The keys
+    // are the names the replacement pipeline gives an upload
+    // (<tex0hash>-<cluthash>-<tex0bits>.png), so they are per game: Vice City's
+    // are the built-in default and other titles register theirs through
+    // ps2PromptArtSetTables (game_overrides.cpp, where the disc is identified).
+    using TextureArt = Ps2PromptTextureArt;
+    using SheetCell = Ps2PromptSheetCell;
+    using SheetArt = Ps2PromptSheetArt;
+
+    const TextureArt kVcsTextures[] = {
         {"60a3a644467171e5-acbe9ae672fed823-00001113.png", 14}, // Cross
         {"d0d9f396c36b7411-bd20758f94447ef8-00001113.png", 12}, // Triangle
         {"a1b7cc92002291c5-b97a81b80c22e4c8-00001113.png", 4},  // D-pad Up
@@ -75,18 +111,27 @@ namespace
     };
 
     // The font-atlas cells the tutorial prompts live in (make_font_sheet.py).
-    const char *kSheetName = "3ece7b57667e958b-f663bcea3bca5023-00002213.png";
-    struct SheetCell
-    {
-        int x, y, w, h;
-        int ps2Button;
-    };
-    const SheetCell kSheetCells[] = {
+    const SheetCell kVcsSheetCells[] = {
         {0, 230, 24, 22, 15},   // square
         {24, 230, 22, 22, 14},  // cross
         {46, 230, 22, 22, 13},  // circle
         {212, 206, 22, 22, 12}, // triangle
     };
+    const SheetArt kVcsSheets[] = {
+        {"3ece7b57667e958b-f663bcea3bca5023-00002213.png", kVcsSheetCells,
+         sizeof(kVcsSheetCells) / sizeof(kVcsSheetCells[0])},
+    };
+
+    const Ps2PromptArtTables kVcsTables{kVcsTextures, sizeof(kVcsTextures) / sizeof(kVcsTextures[0]), kVcsSheets,
+                                        sizeof(kVcsSheets) / sizeof(kVcsSheets[0])};
+
+    std::atomic<const Ps2PromptArtTables *> g_tables{nullptr};
+
+    const Ps2PromptArtTables &promptTables()
+    {
+        const Ps2PromptArtTables *tables = g_tables.load(std::memory_order_acquire);
+        return tables != nullptr ? *tables : kVcsTables;
+    }
 
     // Keyboard: the action whose bound key each PS2 button's keycap shows.
     int keyboardActionFor(int ps2Button)
@@ -104,19 +149,23 @@ namespace
             case 6: return MenuDown;
             case 7: return MenuLeft;
             case 5: return MenuRight;
+            case 15: return MapTarget; // Square: Target On/Off on the map
             default: break;
             }
         }
+        const bool driving = ps2controls::currentContext() == ps2controls::InVehicle;
         switch (ps2Button)
         {
-        case 14: return MoveForward; // Cross
+        case 14: return driving ? MoveForward : Sprint; // Cross
         case 13: return Fire; // Circle
         case 12: return EnterVehicle; // Triangle
-        case 15: return MoveBackward; // Square
-        case 10: return Interact; // L1
-        case 11: return Aim; // R1
-        case 8:
-        case 9: return NextWeapon;
+        case 15: return driving ? MoveBackward : Jump; // Square
+        case 10: return driving ? Radio : Interact; // L1
+        case 11: return driving ? Handbrake : Aim; // R1
+        case 8: return driving ? LookLeft : NextWeapon; // L2
+        case 9: return driving ? LookRight : NextWeapon; // R2
+        case 1: return driving ? Horn : kNone; // L3
+        case 2: return driving ? SideMission : LookBehind; // R3
         case 0: return ps2controls::CameraMode; // (raylib also names a type CameraMode)
         case 4: return MenuUp;
         case 6: return MenuDown;
@@ -495,28 +544,59 @@ namespace
         for (char c : set)
             mix(h, c);
         mix(h, static_cast<uint64_t>(promptArtSize())); // a size change must rewrite the art
+        const Ps2PromptArtTables &tables = promptTables();
         if (set == "keyboard")
         {
-            for (const TextureArt &t : kTextures)
-                for (int i = 0; i < 2; ++i)
-                    mix(h, ps2HostSettings().keys[keyboardActionFor(t.ps2Button)][i]);
-            for (const SheetCell &cell : kSheetCells)
-                for (int i = 0; i < 2; ++i)
-                    mix(h, ps2HostSettings().keys[keyboardActionFor(cell.ps2Button)][i]);
+            auto mixKeys = [&h](int ps2Button)
+            {
+                const int action = keyboardActionFor(ps2Button);
+                for (int k = 0; k < 2; ++k)
+                    mix(h, action != kNone ? ps2HostSettings().keys[action][k] : kNone);
+            };
+            mix(h, currentContext() == Menus); // the mouse prompts below
+            for (size_t i = 0; i < tables.textureCount; ++i)
+                mixKeys(tables.textures[i].ps2Button);
+            for (size_t i = 0; i < tables.sheetCount; ++i)
+                for (size_t c = 0; c < tables.sheets[i].cellCount; ++c)
+                    mixKeys(tables.sheets[i].cells[c].ps2Button);
             return h;
         }
         const int context = artContextValue();
-        for (const TextureArt &t : kTextures)
-            mix(h, hostButtonForPs2(t.ps2Button, context));
-        for (const SheetCell &cell : kSheetCells)
-            mix(h, hostButtonForPs2(cell.ps2Button, context));
+        for (size_t i = 0; i < tables.textureCount; ++i)
+            mix(h, hostButtonForPs2(tables.textures[i].ps2Button, context));
+        for (size_t i = 0; i < tables.sheetCount; ++i)
+            for (size_t c = 0; c < tables.sheets[i].cellCount; ++c)
+                mix(h, hostButtonForPs2(tables.sheets[i].cells[c].ps2Button, context));
         return h;
     }
 } // namespace
 
+void ps2PromptArtSetTables(const Ps2PromptArtTables *tables)
+{
+    g_tables.store(tables, std::memory_order_release);
+}
+
 void ps2PromptArtSetContext(int context)
 {
     g_artContext.store(context, std::memory_order_relaxed);
+}
+
+std::vector<unsigned char> ps2PromptArtPreview(const std::string &set, int buttonOrAction, int size)
+{
+    std::vector<unsigned char> rgba;
+    const SetStyle *style = setStyle(set);
+    Image img{};
+    if (set == "keyboard")
+        img = makeKeycap(bindingLabel(buttonOrAction), size, promptFont());
+    else if (style != nullptr)
+        img = makeHostGlyph(*style, buttonOrAction, size, promptFont(), 0.62f);
+    if (img.data == nullptr)
+        return rgba;
+    ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+    const unsigned char *p = static_cast<const unsigned char *>(img.data);
+    rgba.assign(p, p + static_cast<size_t>(img.width) * img.height * 4u);
+    UnloadImage(img);
+    return rgba;
 }
 
 std::string ps2PromptArtDirectory()
@@ -545,7 +625,36 @@ bool ps2PromptArtRefreshIfNeeded()
     static int s_pendingFrames = 0;
 
     const int context = artContextValue();
-    const uint64_t sig = effectiveSignature(set);
+    uint64_t sig = effectiveSignature(set);
+    // The HUD tutorial sheet is drawn over the game's own font texture, captured
+    // from the running game (it comes from the disc, so it cannot ship with the
+    // source). Until the capture lands the sheet is skipped; when it does, the
+    // art is written again.
+    const Ps2PromptArtTables &tablesForSheets = promptTables();
+    static bool s_sheetBaseSeen = false;
+    {
+        std::error_code ec;
+        bool haveBase = true;
+        static bool s_requested = false;
+        for (size_t i = 0; i < tablesForSheets.sheetCount; ++i)
+        {
+            const char *sheetName = tablesForSheets.sheets[i].fileName;
+            const fs::path captured = fs::path(ps2PromptArtDirectory()) / "_base" / sheetName;
+            if (fs::exists(fs::path(ps2PromptsDirectory()) / set / sheetName, ec) || fs::exists(captured, ec))
+                continue;
+            haveBase = false;
+            if (!s_requested)
+                gsTextureCaptureRequest(sheetName, captured.string());
+        }
+        if (!haveBase && !s_requested)
+            s_requested = true;
+        if (haveBase && !s_sheetBaseSeen)
+        {
+            s_sheetBaseSeen = true;
+            s_appliedSig = 0; // write the art again, now with the sheet
+        }
+        sig ^= s_sheetBaseSeen ? 0x5EE7ull : 0u;
+    }
     if (sig == s_appliedSig && set == s_appliedSet)
     {
         s_pendingFrames = 0;
@@ -569,11 +678,7 @@ bool ps2PromptArtRefreshIfNeeded()
     std::error_code ec;
     const fs::path outDir = fs::path(ps2PromptArtDirectory()) / set;
     fs::create_directories(outDir, ec);
-    // The folder is authoritative: remove stale files so dropped mappings
-    // fall back to the shipped art instead of an outdated override.
-    for (const fs::directory_entry &entry : fs::directory_iterator(outDir, ec))
-        if (entry.is_regular_file(ec) && entry.path().extension() == ".png")
-            fs::remove(entry.path(), ec);
+    std::set<fs::path> written;
 
     auto glyphFor = [&](int ps2Button, int size, bool cell = false) -> Image
     {
@@ -581,10 +686,14 @@ bool ps2PromptArtRefreshIfNeeded()
         {
             // The map zoom is the mouse wheel for the keyboard set: one prompt
             // on the first icon, nothing on the second (the pair collapses).
-            if (ps2Button == 10)
+            const bool inMenus = ps2controls::currentContext() == ps2controls::Menus;
+            if (ps2Button == 10 && inMenus)
                 return makeKeycap("MOUSE WHEEL", size, font);
-            if (ps2Button == 11)
+            if (ps2Button == 11 && inMenus)
                 return GenImageColor(size, size, BLANK);
+            // The map target: the mouse's left button (Space works too).
+            if (ps2Button == 15 && ps2controls::currentContext() == ps2controls::Menus)
+                return makeKeycap("LMB", size, font);
             return makeKeycap(bindingLabel(keyboardActionFor(ps2Button)), size, font);
         }
         const int host = hostButtonForPs2(ps2Button, context);
@@ -599,21 +708,34 @@ bool ps2PromptArtRefreshIfNeeded()
         return makeHostGlyph(*style, host, size, font, cell ? 0.8f : 0.44f);
     };
 
-    for (const TextureArt &t : kTextures)
+    const Ps2PromptArtTables &tables = promptTables();
+    for (size_t i = 0; i < tables.textureCount; ++i)
     {
+        const TextureArt &t = tables.textures[i];
         Image img = glyphFor(t.ps2Button, promptArtSize());
         if (img.data == nullptr)
             continue;
         toGsAlpha(img);
-        ExportImage(img, (outDir / t.fileName).string().c_str());
+        if (exportAtomically(img, outDir / t.fileName))
+            written.insert(fs::path(t.fileName));
         UnloadImage(img);
     }
 
-    const fs::path shipped = fs::path(ps2PromptsDirectory()) / set / kSheetName;
-    if (Image sheet = LoadImage(shipped.string().c_str()); sheet.data != nullptr)
+    for (size_t s = 0; s < tables.sheetCount; ++s)
     {
-        for (const SheetCell &cell : kSheetCells)
+        const SheetArt &sheetArt = tables.sheets[s];
+        fs::path shipped = fs::path(ps2PromptsDirectory()) / set / sheetArt.fileName;
         {
+            std::error_code ec;
+            if (!fs::exists(shipped, ec))
+                shipped = fs::path(ps2PromptArtDirectory()) / "_base" / sheetArt.fileName; // the game's own, captured
+        }
+        Image sheet = LoadImage(shipped.string().c_str());
+        if (sheet.data == nullptr)
+            continue;
+        for (size_t c = 0; c < sheetArt.cellCount; ++c)
+        {
+            const SheetCell &cell = sheetArt.cells[c];
             Image cap = glyphFor(cell.ps2Button, 40, true);
             if (cap.data == nullptr)
                 continue; // leave the cell as shipped
@@ -624,9 +746,19 @@ bool ps2PromptArtRefreshIfNeeded()
                       {(float)cell.x, (float)cell.y, (float)cell.w, (float)cell.h}, WHITE);
             UnloadImage(cap);
         }
-        ExportImage(sheet, (outDir / kSheetName).string().c_str());
+        if (exportAtomically(sheet, outDir / sheetArt.fileName))
+            written.insert(fs::path(sheetArt.fileName));
         UnloadImage(sheet);
     }
+    // The folder is authoritative: remove the others so dropped mappings fall
+    // back to the shipped art instead of an outdated override. Last, so the
+    // renderer never looks for one that is about to be written again.
+    std::vector<fs::path> stale;
+    for (const fs::directory_entry &entry : fs::directory_iterator(outDir, ec))
+        if (entry.is_regular_file(ec) && entry.path().extension() == ".png" && !written.contains(entry.path().filename()))
+            stale.push_back(entry.path());
+    for (const fs::path &path : stale)
+        fs::remove(path, ec);
 
     s_appliedSig = sig;
     s_appliedSet = set;

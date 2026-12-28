@@ -38,13 +38,21 @@ namespace gsgpu
     X(PFNGLPIXELSTOREIPROC, glPixelStorei)                                 \
     X(PFNGLREADPIXELSPROC, glReadPixels)                                   \
     X(PFNGLDRAWARRAYSPROC, glDrawArrays)                                   \
+    X(PFNGLDRAWELEMENTSBASEVERTEXPROC, glDrawElementsBaseVertex)           \
+    X(PFNGLVERTEXARRAYELEMENTBUFFERPROC, glVertexArrayElementBuffer)       \
     X(PFNGLTEXTUREBARRIERPROC, glTextureBarrier)                           \
     X(PFNGLDEBUGMESSAGECALLBACKPROC, glDebugMessageCallback)               \
     X(PFNGLCREATETEXTURESPROC, glCreateTextures)                           \
     X(PFNGLDELETETEXTURESPROC, glDeleteTextures)                           \
     X(PFNGLTEXTURESTORAGE2DPROC, glTextureStorage2D)                       \
     X(PFNGLTEXTURESUBIMAGE2DPROC, glTextureSubImage2D)                     \
-    X(PFNGLCOMPRESSEDTEXTURESUBIMAGE2DPROC, glCompressedTextureSubImage2D) \
+    X(PFNGLTEXTURESTORAGE3DPROC, glTextureStorage3D)                       \
+    X(PFNGLTEXTUREVIEWPROC, glTextureView)                                 \
+    X(PFNGLGENTEXTURESPROC, glGenTextures)                                 \
+    X(PFNGLGETSTRINGIPROC, glGetStringi)                                   \
+    X(PFNGLDRAWARRAYSINSTANCEDPROC, glDrawArraysInstanced)                 \
+    X(PFNGLTEXTURESUBIMAGE3DPROC, glTextureSubImage3D)                     \
+    X(PFNGLCOMPRESSEDTEXTURESUBIMAGE3DPROC, glCompressedTextureSubImage3D) \
     X(PFNGLTEXTUREPARAMETERFPROC, glTextureParameterf)                     \
     X(PFNGLTEXTUREPARAMETERIPROC, glTextureParameteri)                     \
     X(PFNGLGETTEXTURESUBIMAGEPROC, glGetTextureSubImage)                   \
@@ -97,6 +105,24 @@ namespace gsgpu
     X(PFNGLDISPATCHCOMPUTEPROC, glDispatchCompute)                         \
     X(PFNGLMEMORYBARRIERPROC, glMemoryBarrier)                             \
     X(PFNGLGETNAMEDBUFFERSUBDATAPROC, glGetNamedBufferSubData)             \
+    X(PFNGLBINDBUFFERPROC, glBindBuffer)                                   \
+    X(PFNGLMAPNAMEDBUFFERRANGEPROC, glMapNamedBufferRange)                 \
+    X(PFNGLUNMAPNAMEDBUFFERPROC, glUnmapNamedBuffer)                       \
+    X(PFNGLFENCESYNCPROC, glFenceSync)                                     \
+    X(PFNGLCLIENTWAITSYNCPROC, glClientWaitSync)                           \
+    X(PFNGLDELETESYNCPROC, glDeleteSync)                                   \
+    X(PFNGLGENQUERIESPROC, glGenQueries)                                   \
+    X(PFNGLBEGINQUERYPROC, glBeginQuery)                                   \
+    X(PFNGLBINDBUFFERRANGEPROC, glBindBufferRange)                         \
+    X(PFNGLCOPYNAMEDBUFFERSUBDATAPROC, glCopyNamedBufferSubData)           \
+    X(PFNGLCREATESAMPLERSPROC, glCreateSamplers)                           \
+    X(PFNGLDELETESAMPLERSPROC, glDeleteSamplers)                           \
+    X(PFNGLSAMPLERPARAMETERIPROC, glSamplerParameteri)                     \
+    X(PFNGLSAMPLERPARAMETERFPROC, glSamplerParameterf)                     \
+    X(PFNGLBINDSAMPLERPROC, glBindSampler)                                 \
+    X(PFNGLENDQUERYPROC, glEndQuery)                                       \
+    X(PFNGLGETQUERYOBJECTIVPROC, glGetQueryObjectiv)                       \
+    X(PFNGLGETQUERYOBJECTUI64VPROC, glGetQueryObjectui64v)                 \
     X(PFNGLPROGRAMUNIFORM2UIPROC, glProgramUniform2ui)                     \
     X(PFNGLPROGRAMUNIFORM2IPROC, glProgramUniform2i)                       \
     X(PFNGLPROGRAMUNIFORM3UIPROC, glProgramUniform3ui)                     \
@@ -109,6 +135,18 @@ namespace gsgpu
 #undef GSGPU_DECLARE
     };
 
+    // PS2X_GS_GL_CALLS=1: prints the GL calls made per present since the last
+    // report (and resets the counts). Does nothing otherwise.
+    void reportGlCalls(uint32_t presents);
+
+    // PS2X_GL_DRIVER_SYNC=<n>, a test: asks the driver to do its work in our calls
+    // instead of on threads of its own, as debug messages in order need it.
+    // 1: the renderer's context, 2: the window's, 3: both; 4 more: without
+    // switching the messages themselves on. On the RX 580 under Windows those
+    // threads take ~90% and ~40% of a core however little there is to draw.
+    // Call with the context current. `context`: 1 or 2.
+    void driverWithoutThreads(uint32_t context, PFNGLENABLEPROC enable, PFNGLDEBUGMESSAGECALLBACKPROC callback);
+
     // The host window's native GL context (raylib's), published by the main
     // thread before the renderer starts. When set, the renderer creates its
     // context in that context's share group, so the composed display texture
@@ -116,6 +154,12 @@ namespace gsgpu
     // Linux: GLXContext + Display*, Windows: HGLRC + HDC.
     extern std::atomic<uintptr_t> g_hostSharedGlContext;
     extern std::atomic<uintptr_t> g_hostSharedGlDisplay;
+    // Windows: the renderer's context, already made in the host's share group by
+    // the main thread (publishHostGlContext), for the render thread to take and
+    // make current. NVIDIA refuses to create a context sharing with one that is
+    // current on another thread (ERROR_INVALID_OPERATION), which the host's
+    // always is; creating it on the host's own thread is what it accepts.
+    extern std::atomic<uintptr_t> g_hostPreparedGlContext;
 
     // Owns the context. create() makes it current on the calling thread and
     // loads `gl`; all GL use must stay on that thread.

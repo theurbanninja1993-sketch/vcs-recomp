@@ -69,7 +69,7 @@ std::vector<PS2PnachEntry> ps2PnachParse(std::string_view text)
         // EE physical address: strip the 0x20xxxxxx uncached / 0x80xxxxxx /
         // 0xA0xxxxxx kernel mirrors, then require it to land in main RAM.
         const uint32_t address = static_cast<uint32_t>(std::strtoul(fields[2].c_str(), nullptr, 16)) & 0x1FFFFFFFu;
-        if (address >= PS2_RAM_SIZE)
+        if (address >= PS2_GUEST_RAM_SIZE) // above it is the port's own (stories_tiles.cpp)
             continue; // MMIO registers / scratchpad
         uint8_t size = 0;
         const std::string &type = fields[3];
@@ -81,7 +81,7 @@ std::vector<PS2PnachEntry> ps2PnachParse(std::string_view text)
             size = 4;
         else
             continue; // "extended" / conditional codes are not supported
-        if (address + size > PS2_RAM_SIZE)
+        if (address + size > PS2_GUEST_RAM_SIZE)
             continue;
         const uint32_t value = static_cast<uint32_t>(std::strtoul(fields[4].c_str(), nullptr, 16));
         // Conditional/pointer code words (0xD0..0xDF, 0xE0..0xEF, 0x50..0x5F)

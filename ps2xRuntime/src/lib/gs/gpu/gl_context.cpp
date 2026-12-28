@@ -8,10 +8,102 @@
 
 #include "runtime/gs/gpu/gl_context.h"
 
+#include <cstdio>
+
+#include <algorithm>
+#include <cstdlib>
+#include <utility>
+#include <vector>
+
 namespace gsgpu
 {
     std::atomic<uintptr_t> g_hostSharedGlContext{0u};
     std::atomic<uintptr_t> g_hostSharedGlDisplay{0u};
+    std::atomic<uintptr_t> g_hostPreparedGlContext{0u};
+
+    // PS2X_GS_GL_CALLS=1: every GL entry point goes through a counter, and
+    // reportGlCalls prints the busiest ones per present. Driver CPU time scales
+    // with the calls made, and the NVIDIA driver cannot be profiled from here.
+    namespace
+    {
+        enum GlFunctionId
+        {
+#define GSGPU_ID(type, name) kGl_##name,
+            GSGPU_GL_FUNCTIONS(GSGPU_ID)
+#undef GSGPU_ID
+                kGlFunctionCount
+        };
+        const char *const kGlFunctionNames[] = {
+#define GSGPU_NAME(type, name) #name,
+            GSGPU_GL_FUNCTIONS(GSGPU_NAME)
+#undef GSGPU_NAME
+        };
+        uint64_t g_glCalls[kGlFunctionCount] = {};
+
+        template <int Id, typename F>
+        struct GlCounter;
+        template <int Id, typename R, typename... A>
+        struct GlCounter<Id, R(APIENTRY *)(A...)>
+        {
+            static inline R(APIENTRY *real)(A...) = nullptr;
+            static R APIENTRY call(A... args)
+            {
+                ++g_glCalls[Id];
+                return real(args...);
+            }
+        };
+
+        void countGlCalls(GL &gl)
+        {
+            static const bool s_count = std::getenv("PS2X_GS_GL_CALLS") != nullptr;
+            if (!s_count)
+                return;
+#define GSGPU_WRAP(type, name)                                \
+    GlCounter<kGl_##name, type>::real = gl.name;              \
+    gl.name = &GlCounter<kGl_##name, type>::call;
+            GSGPU_GL_FUNCTIONS(GSGPU_WRAP)
+#undef GSGPU_WRAP
+        }
+    }
+
+    void driverWithoutThreads(uint32_t context, PFNGLENABLEPROC enable, PFNGLDEBUGMESSAGECALLBACKPROC callback)
+    {
+        static const uint32_t s_which = []()
+        {
+            const char *env = std::getenv("PS2X_GL_DRIVER_SYNC");
+            return env != nullptr ? static_cast<uint32_t>(std::atoi(env)) : 0u;
+        }();
+        if ((s_which & context) == 0u || enable == nullptr)
+            return;
+        if ((s_which & 4u) == 0u && callback != nullptr)
+        {
+            callback([](GLenum, GLenum, GLuint, GLenum, GLsizei, const GLchar *, const void *) {}, nullptr);
+            enable(GL_DEBUG_OUTPUT);
+        }
+        enable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+        std::fprintf(stderr, "[gl] %s context: driver asked to work without threads\n", context == 1u ? "renderer's" : "window's");
+    }
+
+    void reportGlCalls(uint32_t presents)
+    {
+        if (presents == 0u)
+            return;
+        std::vector<std::pair<uint64_t, int>> calls;
+        uint64_t total = 0;
+        for (int i = 0; i < kGlFunctionCount; ++i)
+        {
+            total += g_glCalls[i];
+            if (g_glCalls[i] != 0u)
+                calls.emplace_back(g_glCalls[i], i);
+            g_glCalls[i] = 0u;
+        }
+        std::sort(calls.rbegin(), calls.rend());
+        std::fprintf(stderr, "[gs:glcalls] per present: total=%.0f", static_cast<double>(total) / presents);
+        for (size_t i = 0; i < calls.size() && i < 24u; ++i)
+            std::fprintf(stderr, " %s=%.1f", kGlFunctionNames[calls[i].second] + 2,
+                         static_cast<double>(calls[i].first) / presents);
+        std::fprintf(stderr, "\n");
+    }
 }
 
 #if defined(_WIN32)
@@ -137,15 +229,49 @@ namespace gsgpu
             const char *env = std::getenv("PS2X_GL_VERSION");
             return env != nullptr ? std::atoi(env) : 6;
         }();
+        // Each version is tried shared first, then unshared on the same DC. Sharing
+        // is what lets the composed picture be handed to the host with no readback,
+        // so it is worth knowing precisely which part a driver objects to: the share
+        // (fixable by matching the two contexts) or the DC itself (not). The Windows
+        // error code is the only thing that says which, and nothing was logging it.
         HGLRC context = nullptr;
+        // Whether the context that was actually made is sharing. Not the same as
+        // "a share context existed": the fallback below creates one that does not
+        // share, and the present path must not be told otherwise or it will hand the
+        // host a texture from a context it cannot see.
+        bool usedShare = false;
+        if (!ownDc && shareContext != nullptr)
+        {
+            // Made by the host thread (see g_hostPreparedGlContext): taken once.
+            context = reinterpret_cast<HGLRC>(g_hostPreparedGlContext.exchange(0u, std::memory_order_relaxed));
+            usedShare = context != nullptr;
+        }
         for (int minor = requestedMinor; minor >= 5 && context == nullptr; --minor)
-            context = createContextAttribs ? [&]
+        {
+            if (createContextAttribs == nullptr)
+                break;
+            const int attributes[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, 4, WGL_CONTEXT_MINOR_VERSION_ARB, minor,
+                                      WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, 0};
+            context = createContextAttribs(dc, shareContext, attributes);
+            if (context != nullptr)
             {
-                const int attributes[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, 4, WGL_CONTEXT_MINOR_VERSION_ARB, minor,
-                                          WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, 0};
-                return createContextAttribs(dc, shareContext, attributes);
-            }() : nullptr;
-        m_shared = context != nullptr && shareContext != nullptr;
+                usedShare = shareContext != nullptr;
+                break;
+            }
+            if (shareContext != nullptr)
+            {
+                std::fprintf(stderr, "[gs:gpu] shared 4.%d core refused (Windows error %lu)\n", minor,
+                             static_cast<unsigned long>(GetLastError()));
+                context = createContextAttribs(dc, nullptr, attributes);
+                if (context != nullptr)
+                    std::fprintf(stderr, "[gs:gpu] 4.%d core works on this DC when unshared: it is the share it "
+                                         "objects to\n", minor);
+                else
+                    std::fprintf(stderr, "[gs:gpu] 4.%d core refused on this DC as well (Windows error %lu)\n", minor,
+                                 static_cast<unsigned long>(GetLastError()));
+            }
+        }
+        m_shared = context != nullptr && usedShare;
         wglMakeCurrent(nullptr, nullptr);
         wglDeleteContext(legacy);
         if (!context || !wglMakeCurrent(dc, context))
@@ -156,6 +282,34 @@ namespace gsgpu
             {
                 ReleaseDC(window, dc);
                 DestroyWindow(window);
+            }
+            // Second attempt, on a private window with nothing shared. A driver may
+            // refuse a core context on the host's DC, or refuse to share across the
+            // two context versions, and this is the arrangement that works when it
+            // does: the composed picture comes back through a framebuffer readback,
+            // which costs a round-trip per frame and is still a great deal better
+            // than the CPU rasterizer. What was happening instead - on a Windows
+            // laptop, with the host's DC and its context shared - was falling all
+            // the way to the rasterizer because this was the only attempt made.
+            //
+            // Once only, or this would recurse: the retry suppresses both published
+            // values, so the recursive call takes the private-window path.
+            static bool s_triedPrivate = false;
+            if (!s_triedPrivate && !ownDc)
+            {
+                s_triedPrivate = true;
+                const uintptr_t dcSaved = g_hostSharedGlDisplay.exchange(0u, std::memory_order_relaxed);
+                const uintptr_t ctxSaved = g_hostSharedGlContext.exchange(0u, std::memory_order_relaxed);
+                std::fprintf(stderr, "[gs:gpu] shared core context on the host's DC failed; retrying unshared, "
+                                     "on a private window\n");
+                const bool ok = create(error);
+                g_hostSharedGlDisplay.store(dcSaved, std::memory_order_relaxed);
+                g_hostSharedGlContext.store(ctxSaved, std::memory_order_relaxed);
+                if (ok)
+                {
+                    std::fprintf(stderr, "[gs:gpu] running unshared: the display will go through a readback\n");
+                    return true;
+                }
             }
             error = "wglCreateContextAttribsARB (GL 4.6 core) failed";
             return false;
@@ -175,6 +329,7 @@ namespace gsgpu
     }
         GSGPU_GL_FUNCTIONS(GSGPU_LOAD)
 #undef GSGPU_LOAD
+        countGlCalls(gl);
         return true;
     }
 
@@ -310,6 +465,7 @@ namespace gsgpu
     }
         GSGPU_GL_FUNCTIONS(GSGPU_LOAD)
 #undef GSGPU_LOAD
+        countGlCalls(gl);
         return true;
     }
 
@@ -393,6 +549,7 @@ namespace gsgpu
     }
         GSGPU_GL_FUNCTIONS(GSGPU_LOAD)
 #undef GSGPU_LOAD
+        countGlCalls(gl);
         return true;
     }
 

@@ -264,8 +264,17 @@ public:
     static constexpr int kLastThreadId = 255;
     static constexpr int kPriorityCount = 128;
     static constexpr uint64_t kEeClockHz = 294912000ull;
-    static constexpr uint32_t kGeneratedCheckpointCycles = 32u;
-    static constexpr uint32_t kGuestDispatchCycles = 8u;
+    // What a backward branch and a guest call are charged. The cycle count paces
+    // the guest: once it reaches the next VBlank, the guest sleeps until that
+    // VBlank's real time. So these must stay below what the code would cost a
+    // PS2, or busy frames wait for an imagined CPU while the real one is idle.
+    // At 32 and 8, loops of a few instructions (inflate, byte copies, lists of
+    // objects) were charged several times their cost, and Vice City's beach
+    // dropped to 41-58 fps with half of the game thread's time spent asleep.
+    // Too low is harmless: accountCycles skips the count ahead when real time
+    // is further on. Must match PS2Runtime::eeCheckpointDue's default.
+    static constexpr uint32_t kGeneratedCheckpointCycles = 8u;
+    static constexpr uint32_t kGuestDispatchCycles = 2u;
     static constexpr uint64_t kDefaultTimeSliceCycles = 65536ull;
 
     explicit EeScheduler(PS2Runtime &runtime);
@@ -278,9 +287,46 @@ public:
     void run();
     void requestStop();
     void postEvent(EeEvent event);
-    [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
+    // Charges `cycles` (at least 1) and says whether the caller must return to
+    // the dispatcher. Generated code calls it at every backward branch and the
+    // dispatcher at every guest call - tens of millions of times a second - so
+    // the common case is inline: one add and one compare with m_fastCheckLimit,
+    // the first cycle at which anything could be due (the next timer/IOP sync,
+    // the next deadline, the end of the time slice; 0 while an event, a stop or
+    // a host call is pending). The out-of-line path is the full check.
+    [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept
+    {
+        const uint64_t cycle = m_eeCycle + (cycles != 0u ? cycles : 1u);
+        if (cycle < m_fastCheckLimit.load(std::memory_order_relaxed)) [[likely]]
+        {
+            m_eeCycle = cycle;
+            return false;
+        }
+        return checkpointDueSlow(cycles);
+    }
     void accountCycles(uint32_t cycles) noexcept;
+    // Steps the EE timers and the IOP by every cycle since the last sync.
+    void syncTimersAndIop() noexcept;
+    // What checkpointDue's inline test reads and writes, for PS2Runtime's copy
+    // of it (executor thread only).
+    uint64_t *checkpointCycleRef() noexcept { return &m_eeCycle; }
+    const std::atomic<uint64_t> *checkpointLimitRef() const noexcept { return &m_fastCheckLimit; }
     [[nodiscard]] bool isExecutingGuest() const noexcept;
+    // A host hook calling a guest function to completion (a game query such
+    // as a line-of-sight test): no checkpoints until it returns, which would
+    // otherwise make the function return early with its work undone (a
+    // pending event keeps every checkpoint due until the scheduler runs).
+    // Executor thread only; nests.
+    void beginHostCall() noexcept
+    {
+        ++m_hostCallDepth;
+        m_fastCheckLimit.store(0u, std::memory_order_relaxed); // see checkpointDue
+    }
+    void endHostCall() noexcept
+    {
+        --m_hostCallDepth;
+        m_fastCheckLimit.store(0u, std::memory_order_relaxed);
+    }
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
     // EE executor and therefore need no host synchronization.
@@ -303,6 +349,7 @@ public:
     // unwinds by plain returns instead of an exception: recompiled callers
     // see this through dispatchGuestBranch and return to the dispatcher.
     [[nodiscard]] bool unwindByReturnPending() const { return m_unwindByReturn; }
+    const bool *unwindByReturnRef() const noexcept { return &m_unwindByReturn; } // PS2Runtime::callGuest
 
     int createSemaphore(int initCount, int maxCount, uint32_t attr, uint32_t option);
     int deleteSemaphore(int id, bool interruptSafe);
@@ -362,7 +409,7 @@ public:
     void bindMainContextForSyscall(R5900Context &ctx, uint8_t *rdram);
 
     [[nodiscard]] EeKernelSnapshot snapshot() const;
-    void publishSnapshot();
+    void publishSnapshot(bool idle = false);
 
 private:
     struct ScheduledEvent
@@ -395,6 +442,12 @@ private:
     void writeGuestU32(uint32_t address, uint32_t value);
     void waitForEvent();
     void scheduleEvent(uint64_t deadlineCycle, std::chrono::steady_clock::time_point hostDeadline, EeEvent event);
+    bool checkpointDueSlow(uint32_t cycles) noexcept;
+    bool checkpointDueChecks(uint32_t cycles) noexcept;
+    void refreshFastCheckLimit() noexcept;
+    // Guest dispatch accounts 8-32 cycles at a time; the EE timers and the IOP
+    // are stepped every this many (~14 us).
+    static constexpr uint64_t kSyncQuantum = 4096u;
     void updateNextDeadline();
     [[nodiscard]] bool hasReadyAtOrAbovePriority(int priority) const;
     void renewTimeSlice();
@@ -411,6 +464,7 @@ private:
     // to allocate and sort three vectors, while the readers (the F2 CPU tab and
     // an opt-in run log) are almost always idle.
     mutable std::atomic<bool> m_snapshotWanted{false};
+    mutable std::atomic<bool> m_idleSnapshotWanted{false};
     std::unordered_map<int, EeSemaphore> m_semaphores;
     std::unordered_map<int, EeEventFlag> m_eventFlags;
     std::unordered_map<int, EeAlarm> m_alarms;
@@ -437,17 +491,24 @@ private:
     bool m_insideInterrupt = false;
     uint32_t m_pendingEeTimerInterrupts = 0;
     uint64_t m_eeCycle = 0;
+    // checkpointDue's inline test: below this cycle nothing can be due. Set by
+    // refreshFastCheckLimit on the executor; any thread that raises an event or
+    // a stop, or moves a deadline, stores 0 so the next check takes the full path.
+    std::atomic<uint64_t> m_fastCheckLimit{0};
+    // m_eeCycle at the last timer/IOP sync (accountCycles syncs every kSyncQuantum).
+    uint64_t m_lastSyncCycle = 0;
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
     std::thread::id m_executorThread{};
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_guestExecuting{false};
     std::atomic<bool> m_stopRequested{false};
     std::atomic<bool> m_checkpointPending{false};
+    uint32_t m_hostCallDepth = 0u;
     uint32_t m_debugPublishCountdown = 0u;
 
     mutable std::mutex m_eventMutex;
     std::condition_variable m_eventCv;
-    std::deque<EeEvent> m_events;
+    std::vector<EeEvent> m_events;
     std::vector<ScheduledEvent> m_deadlines;
     std::deque<GuestInvocation> m_pendingInvocations;
     uint64_t m_eventSequence = 0;

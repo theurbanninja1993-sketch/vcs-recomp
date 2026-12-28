@@ -10,6 +10,10 @@ constexpr uint64_t kIopClockHz = 36'864'000ull;
 constexpr uint64_t kVblankPeriodCycles = (kIopClockHz * 1001ull + 30'000ull) / 60'000ull;
 constexpr uint64_t kVblankEndPhaseCycles = kVblankPeriodCycles / 16ull;
 constexpr uint32_t kDefaultSlice = 256u;
+// Upper bound for keeping a thread on the CPU because it has interrupts
+// suspended. Real sections are a few hundred instructions long; the bound only
+// stops a module that never resumes them from stalling everything else.
+constexpr uint32_t kMaxMaskedInstructions = 0x10000u;
 constexpr uint32_t kMaxCallInstructions = 100'000'000u; // libsd init busy-waits for millions of instructions
 constexpr uint32_t kModuleLoadBase = 0x00010000u;
 constexpr uint32_t kStackGuardBytes = 64u;

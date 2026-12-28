@@ -1,5 +1,7 @@
 #include "Common.h"
 #include "MemoryCard.h"
+#include <atomic>
+#include <mutex>
 
 namespace ps2_stubs
 {
@@ -247,7 +249,8 @@ namespace ps2_stubs
             std::filesystem::path resolved = getMcRootPath(port);
             if (guestPath.size() > 1u)
             {
-                resolved /= std::filesystem::path(guestPath.substr(1));
+                for (const std::string &part : splitMcPathComponents(guestPath.substr(1)))
+                    resolved = memoryCardHostPath(resolved, part);
             }
             return resolved.lexically_normal();
         }
@@ -476,6 +479,139 @@ namespace ps2_stubs
 
             return std::fopen(hostPath.string().c_str(), mode);
         }
+    }
+
+    namespace
+    {
+        bool mcSafeNames()
+        {
+#ifdef _WIN32
+            return true;
+#else
+            static const bool s_on = std::getenv("PS2X_MC_SAFE_NAMES") != nullptr;
+            return s_on;
+#endif
+        }
+
+        std::string mcEscapedName(const std::string &cardName)
+        {
+            std::string out;
+            for (size_t i = 0; i < cardName.size(); ++i)
+            {
+                const unsigned char c = static_cast<unsigned char>(cardName[i]);
+                // Windows also drops a dot or space at the end of a name.
+                const bool trimmed = i + 1u == cardName.size() && (c == '.' || c == ' ');
+                if (c < 0x20u || trimmed || std::strchr("<>:\"|?*%", c) != nullptr)
+                {
+                    static const char kHex[] = "0123456789ABCDEF";
+                    out += {'%', kHex[c >> 4], kHex[c & 15u]};
+                }
+                else
+                    out += static_cast<char>(c);
+            }
+            return out;
+        }
+    }
+
+    std::string memoryCardHostName(const std::string &cardName)
+    {
+        return mcSafeNames() ? mcEscapedName(cardName) : cardName;
+    }
+
+    std::filesystem::path memoryCardHostPath(const std::filesystem::path &dir, const std::string &cardName)
+    {
+        const std::filesystem::path path = dir / memoryCardHostName(cardName);
+        std::error_code ec;
+        if (mcSafeNames() || std::filesystem::exists(path, ec))
+            return path;
+        const std::filesystem::path escaped = dir / mcEscapedName(cardName);
+        return std::filesystem::exists(escaped, ec) ? escaped : path;
+    }
+
+    std::string memoryCardName(const std::filesystem::path &hostPath)
+    {
+        const std::string name = hostPath.filename().string();
+        const auto digit = [](char c)
+        { return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+        std::string out;
+        for (size_t i = 0; i < name.size(); ++i)
+        {
+            if (name[i] == '%' && i + 2u < name.size() && digit(name[i + 1u]) >= 0 && digit(name[i + 2u]) >= 0)
+            {
+                out += static_cast<char>(digit(name[i + 1u]) * 16 + digit(name[i + 2u]));
+                i += 2u;
+            }
+            else
+                out += name[i];
+        }
+        // Elsewhere a name may hold a % of its own: only what we would write.
+        return mcSafeNames() || mcEscapedName(out) == name ? out : name;
+    }
+
+    bool memoryCardRescueStreams(const std::filesystem::path &file, const std::vector<Ps2FileStream> &streams,
+                                 const std::filesystem::path &backupDir)
+    {
+        const std::filesystem::path dir = file.parent_path();
+        const std::string number = file.filename().string();
+        const Ps2FileStream *save = nullptr;
+        for (const Ps2FileStream &stream : streams)
+            // Windows itself notes in "Zone.Identifier" where a file came from.
+            if (stream.bytes != 0u && stream.name != "Zone.Identifier" && (save == nullptr || stream.bytes > save->bytes))
+                save = &stream;
+        if (save == nullptr)
+            return false;
+
+        std::error_code ec;
+        const std::string prefix = mcEscapedName(number + ":");
+        bool taken = false;
+        for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+            taken = taken || it->path().filename().string().rfind(prefix, 0) == 0;
+        if (ec)
+            return false;
+        const std::string cardName = number + ":" + save->name;
+        if (!taken)
+        {
+            std::vector<char> bytes(static_cast<size_t>(save->bytes)), check(bytes.size());
+            const std::filesystem::path to = dir / mcEscapedName(cardName);
+            const std::filesystem::path part = dir / (mcEscapedName(cardName) + ".part");
+            bool copied = std::ifstream(save->path, std::ios::binary).read(bytes.data(), static_cast<std::streamsize>(bytes.size())).good();
+            if (copied)
+            {
+                std::ofstream out(part, std::ios::binary | std::ios::trunc);
+                out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+                out.close();
+                copied = out.good() &&
+                         std::ifstream(part, std::ios::binary).read(check.data(), static_cast<std::streamsize>(check.size())).good() &&
+                         check == bytes;
+            }
+            if (copied)
+            {
+                // The game shows and sorts by the date.
+                const auto written = std::filesystem::last_write_time(file, ec);
+                if (!ec)
+                    std::filesystem::last_write_time(part, written, ec);
+                ec.clear();
+                std::filesystem::rename(part, to, ec);
+                copied = !ec;
+            }
+            if (!copied)
+            {
+                std::filesystem::remove(part, ec); // ours, incomplete
+                std::cerr << "[MC] an old save could not be read: " << cardName << std::endl;
+                return false;
+            }
+        }
+
+        // Out of the card, or it would come back after the player deletes the save.
+        std::filesystem::create_directories(backupDir, ec);
+        std::filesystem::path kept = backupDir / number;
+        for (int i = 2; std::filesystem::exists(kept, ec) && i < 100; ++i)
+            kept = backupDir / (number + "-" + std::to_string(i));
+        std::filesystem::rename(file, kept, ec);
+        std::cerr << "[MC] a save of an older version: " << cardName
+                  << (taken ? " (not used, there is a newer one)" : " (carried over)") << ", the original is "
+                  << (ec ? file : kept) << std::endl;
+        return !ec;
     }
 
     MemoryCardDebugSnapshot getMemoryCardDebugSnapshot()
@@ -753,12 +889,7 @@ namespace ps2_stubs
                         pattern = "*";
                     }
 
-                    std::filesystem::path hostDir = getMcRootPath(port);
-                    if (!parentRel.empty())
-                    {
-                        hostDir /= parentRel;
-                    }
-                    hostDir = hostDir.lexically_normal();
+                    const std::filesystem::path hostDir = guestMcPathToHostPath(port, "/" + parentRel.generic_string());
 
                     std::error_code ec;
                     if (std::filesystem::exists(hostDir, ec) && !ec &&
@@ -780,28 +911,71 @@ namespace ps2_stubs
                         appendSpecial("..");
 
                         std::vector<std::filesystem::directory_entry> dirEntries;
-                        for (const auto &entry : std::filesystem::directory_iterator(
-                                 hostDir, std::filesystem::directory_options::skip_permission_denied, ec))
+                        const auto readEntries = [&]()
                         {
-                            if (ec)
+                            dirEntries.clear();
+                            for (const auto &entry : std::filesystem::directory_iterator(
+                                     hostDir, std::filesystem::directory_options::skip_permission_denied, ec))
                             {
-                                break;
+                                if (ec)
+                                {
+                                    break;
+                                }
+                                dirEntries.push_back(entry);
                             }
-                            dirEntries.push_back(entry);
-                        }
+                        };
+                        readEntries();
 
+                        // Saves of older Windows versions (memoryCardRescueStreams).
+                        bool rescued = false;
+                        for (const auto &entry : dirEntries)
+                        {
+                            std::error_code entryEc;
+                            if (!entry.is_regular_file(entryEc) || entry.file_size(entryEc) != 0u || entryEc)
+                                continue;
+                            const std::vector<Ps2FileStream> streams = ps2FileStreams(entry.path());
+                            if (streams.empty())
+                                continue;
+                            const std::filesystem::path root = getMcRootPath(port);
+                            rescued |= memoryCardRescueStreams(
+                                entry.path(), streams,
+                                root.parent_path() / (root.filename().string() + "-old-saves") /
+                                    hostDir.lexically_relative(root));
+                        }
+                        if (rescued)
+                            readEntries();
+
+                        // A real card lists a directory in the order its entries were
+                        // created: the game's fixed files first, numbered saves last.
+                        // The Stories games find saves by their position in that listing
+                        // (VCS scans entries 5..14 for the slot digit), so a plain
+                        // alphabetical order - which puts "1: ..." first - hides them
+                        // and the game starts a new one. Named files first, then
+                        // numbered ones, each group alphabetical (deterministic on any
+                        // host filesystem). Same fix as VCS 905abf2.
                         std::sort(dirEntries.begin(), dirEntries.end(),
                                   [](const std::filesystem::directory_entry &lhs,
                                      const std::filesystem::directory_entry &rhs)
                                   {
-                                      return toLowerAscii(lhs.path().filename().string()) <
-                                             toLowerAscii(rhs.path().filename().string());
+                                      const auto numbered = [](const std::string &name)
+                                      { return !name.empty() && name[0] >= '0' && name[0] <= '9'; };
+                                      const std::string l = toLowerAscii(memoryCardName(lhs.path()));
+                                      const std::string r = toLowerAscii(memoryCardName(rhs.path()));
+                                      if (numbered(l) != numbered(r))
+                                          return !numbered(l);
+                                      return l < r;
                                   });
 
                         for (const auto &entry : dirEntries)
                         {
-                            const std::string name = entry.path().filename().string();
+                            const std::string name = memoryCardName(entry.path());
                             if (!wildcardMatch(pattern, name))
+                            {
+                                continue;
+                            }
+                            // There twice, under its own and its Windows name:
+                            // list the one that opening it would use.
+                            if (memoryCardHostPath(hostDir, name).filename() != entry.path().filename())
                             {
                                 continue;
                             }
@@ -842,7 +1016,7 @@ namespace ps2_stubs
 
             setMcCommandResultLocked(kMcCmdGetDir, result);
         }
-        RUNTIME_LOG("[MC] GetDir port=" << port << " '" << rawPath
+RUNTIME_LOG("[MC] GetDir port=" << port << " '" << rawPath
                                         << "' maxent=" << maxEntries << " -> result=" << result);
         setReturnS32(ctx, 0);
     }
@@ -851,7 +1025,9 @@ namespace ps2_stubs
     {
         {
             std::lock_guard<std::mutex> lock(g_mcStateMutex);
-            setMcCommandResultLocked(kMcCmdGetEntSpace, 1024);
+                        // Same unit and value GetInfo reports: a full 8 MB card has 8192 free
+            // clusters. 1024 here was a placeholder that under-reported it 8x.
+            setMcCommandResultLocked(kMcCmdGetEntSpace, kMcFreeClusters);
         }
         setReturnS32(ctx, 0);
     }
@@ -980,12 +1156,56 @@ namespace ps2_stubs
         setReturnS32(ctx, 0);
     }
 
+    std::atomic<McWriteGuard> g_mcWriteGuard{nullptr};
+    void setMemoryCardWriteGuard(McWriteGuard guard)
+    {
+        g_mcWriteGuard.store(guard);
+    }
+
+    std::mutex g_mcLastReadMutex;
+    std::string g_mcLastRead;
+    uint32_t g_mcLastReadSerial = 0;
+    std::string memoryCardLastRead(uint32_t *serial)
+    {
+        std::lock_guard<std::mutex> lock(g_mcLastReadMutex);
+        if (serial != nullptr)
+            *serial = g_mcLastReadSerial;
+        return g_mcLastRead;
+    }
+
     void sceMcOpen(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const int32_t port = static_cast<int32_t>(getRegU32(ctx, 4));
         const int32_t slot = static_cast<int32_t>(getRegU32(ctx, 5));
         const std::string path = readPs2CStringBounded(rdram, getRegU32(ctx, 6), kMcMaxPathLen);
         const uint32_t flags = getRegU32(ctx, 7);
+        // PS2X_MC_TRACE=1 (research: autosave): each open with its mode and
+        // the guest code that asked.
+        static const bool s_trace = std::getenv("PS2X_MC_TRACE") != nullptr;
+        if (s_trace)
+        {
+            // The callers above: stack words that are return addresses (the
+            // instruction two before them is a jal).
+            std::string chain;
+            const uint32_t sp = getRegU32(ctx, 29);
+            int found = 0;
+            for (uint32_t at = sp; at < sp + 0x800u && at + 4u <= PS2_RAM_SIZE && found < 10; at += 4u)
+            {
+                uint32_t v = 0, insn = 0;
+                std::memcpy(&v, rdram + at, 4);
+                if (v < 0x00100008u || v >= 0x00400000u || (v & 3u) != 0u)
+                    continue;
+                std::memcpy(&insn, rdram + v - 8u, 4);
+                if ((insn >> 26) != 3u)
+                    continue;
+                char text[32];
+                std::snprintf(text, sizeof(text), " 0x%x", v);
+                chain += text;
+                ++found;
+            }
+            std::fprintf(stderr, "[mc] open %d:%d \"%s\" flags 0x%x ra 0x%x callers%s\n", port, slot, path.c_str(),
+                         flags, getRegU32(ctx, 31), chain.c_str());
+        }
 
         int32_t result = kMcResultNoEntry;
         {
@@ -1011,6 +1231,22 @@ namespace ps2_stubs
                     else if (exists && std::filesystem::is_directory(hostPath, ec))
                     {
                         result = kMcResultDeniedPermit;
+                    }
+                    else if (McWriteGuard guard = g_mcWriteGuard.load();
+                             guard != nullptr && ((flags & PS2_FIO_O_WRONLY) != 0u || (flags & PS2_FIO_O_CREAT) != 0u) &&
+                             !guard(guestPath))
+                    {
+                        result = kMcResultDeniedPermit;
+                    }
+                    else if (exists && (flags & (PS2_FIO_O_WRONLY | PS2_FIO_O_CREAT)) == 0u &&
+                             [&]
+                             {
+                                 std::lock_guard<std::mutex> lock(g_mcLastReadMutex);
+                                 g_mcLastRead = guestPath;
+                                 ++g_mcLastReadSerial;
+                                 return false; // only noted; the open goes on below
+                             }())
+                    {
                     }
                     else if (!exists && !create)
                     {
@@ -1039,6 +1275,8 @@ namespace ps2_stubs
                 }
             }
             setMcCommandResultLocked(kMcCmdOpen, result);
+            if (s_trace)
+                std::fprintf(stderr, "[mc] open result %d\n", result);
         }
         setReturnS32(ctx, 0);
     }
@@ -1270,6 +1508,8 @@ namespace ps2_stubs
         const uint32_t srcAddr = getRegU32(ctx, 5);
         const int32_t size = static_cast<int32_t>(getRegU32(ctx, 6));
         const uint8_t *src = (size > 0) ? getConstMemPtr(rdram, srcAddr) : nullptr;
+        if (std::getenv("PS2X_MC_TRACE") != nullptr)
+            std::fprintf(stderr, "[mc] write fd %d size %d ra 0x%x\n", fd, size, getRegU32(ctx, 31));
 
         int32_t result = kMcResultNoEntry;
         {

@@ -2,6 +2,7 @@
 #include <vector>
 #include <atomic>
 #include <sstream>
+#include "runtime/ps2_cheats.h"
 #include "Common.h"
 #include "Pad.h"
 #include "runtime/ps2_pad.h"
@@ -294,11 +295,12 @@ namespace ps2_stubs
             data[19] = pressureValue(state, portState, kPadBtnR2);
         }
 
-        // PS2X_PAD_SCRIPT="<frame>:<button>[+<button>...]:<frames>;..." presses buttons on
-        // port 0 for <frames> presented frames starting at <frame> (headless testing).
+        // PS2X_PAD_SCRIPT="<tick>:<button>[+<button>...]:<ticks>;..." presses buttons on
+        // port 0 for <ticks> frames starting at <tick>. The clock defaults to
+        // host presentations; PS2X_PAD_SCRIPT_CLOCK=vsync selects guest fields.
         // Buttons: up down left right start select l1 l2 l3 r1 r2 r3 cross circle square triangle,
         // plus the left stick pushed fully: sleft sright sup sdown (bits 16-19).
-        uint32_t scriptedPadButtonsDown()
+        uint32_t scriptedPadButtonsDown(PS2Runtime *runtime)
         {
             struct Step
             {
@@ -340,13 +342,37 @@ namespace ps2_stubs
                 }
                 return steps;
             }();
+            static bool s_announced = false;
+            if (!s_announced && std::getenv("PS2X_PAD_SCRIPT_TRACE"))
+            {
+                s_announced = true;
+                { const char *e = std::getenv("PS2X_PAD_SCRIPT"); std::cerr << "[pad:script] " << s_steps.size() << " steps, first call, env=" << (e ? std::string(e).substr(0, 60) : std::string("(unset)")) << std::endl; }
+            }
             if (s_steps.empty())
                 return 0u;
-            const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+            static const bool useVsync = []()
+            {
+                const char *clock = std::getenv("PS2X_PAD_SCRIPT_CLOCK");
+                return clock && std::string(clock) == "vsync";
+            }();
+            const bool guestClock = useVsync && runtime;
+            const uint64_t tick = guestClock
+                ? runtime->memory().gs().vsyncTick.load(std::memory_order_acquire)
+                : g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
             uint32_t mask = 0u;
             for (const Step &step : s_steps)
-                if (frame >= step.start && frame < step.start + step.frames)
+                if (tick >= step.start && tick - step.start < step.frames)
                     mask |= step.mask;
+            static const bool trace = std::getenv("PS2X_PAD_SCRIPT_TRACE") != nullptr;
+            static uint32_t lastMask = 0u;
+            if (trace && mask != lastMask)
+            {
+                std::ostringstream record;
+                record << "[pad:script] clock=" << (guestClock ? "vsync" : "frame")
+                       << " tick=" << tick << " mask=0x" << std::hex << mask << '\n';
+                std::cerr << record.str();
+            }
+            lastMask = mask;
             return mask;
         }
 
@@ -405,8 +431,16 @@ namespace ps2_stubs
 
             if (port == 0)
             {
-                const uint32_t scripted = scriptedPadButtonsDown();
+                // PS2X_PAD_SCRIPT, and a cheat combo from F2 > Cheats or a typed word.
+                const uint32_t scripted =
+                    scriptedPadButtonsDown(runtime) |
+                    ps2CheatsInjectedButtons(runtime ? runtime->memory().gs().vsyncTick.load(std::memory_order_acquire) : 0u);
                 state.buttons = static_cast<uint16_t>(state.buttons & ~scripted);
+                // Pressed fully: a game reading the pad in pressure mode
+                // (VCS) sees a 0-pressure press as no press.
+                for (int bit = 0; bit < 16; ++bit)
+                    if (scripted & (1u << bit))
+                        state.pressure[bit] = 0xFF;
                 if (scripted & 0x10000u) state.lx = 0x00;
                 if (scripted & 0x20000u) state.lx = 0xFF;
                 if (scripted & 0x40000u) state.ly = 0x00;
@@ -416,7 +450,12 @@ namespace ps2_stubs
                 if (scripted & 0x400000u) state.ry = 0x00;
                 if (scripted & 0x800000u) state.ry = 0xFF;
                 if (runtime)
+                    runtime->padBackend().setGameButtons(static_cast<uint16_t>(~state.buttons));
+                if (runtime)
                     runtime->padBackend().setMovingInput(std::abs(int(state.lx) - 128) > 40 || std::abs(int(state.ly) - 128) > 40);
+                if (runtime && port == 0)
+                    runtime->padBackend().setLookStick(
+                        ps2StickHeld((state.rx - 128) / 128.0f, (state.ry - 128) / 128.0f), std::abs(int(state.ry) - 128) > 19);
             }
 
             fillPadStatus(outData, state, portState);
@@ -994,3 +1033,4 @@ namespace ps2_stubs
         g_padOverrideState = PadInputState{};
     }
 }
+

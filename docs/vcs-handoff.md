@@ -1,18 +1,799 @@
 # GTA Vice City Stories (SLUS_215.90) recomp: handoff notes
 
-State as of 2026-10-17 (last commit `50e1556`, and the launcher is its own repo at
-`11245ef`). Read this before changing anything. A reviewer will check work against
-it.
+State as of 2026-10-18 (`vcs-bringup` is the tip the `release` branch players build
+from was cut at, tagged `stories-v0.1.6`; the launcher is its own repo at `4fb059a` =
+`v0.1.21`). Read this before changing anything. A reviewer will check work against it.
+
+**LCS Windows performance work (2026-10/11): see `docs/lcs-windows-perf-handoff.md`** - current state, the owner's test loop, and what to do next.
+
+## 2026-10-18 night (Claude): making the Windows build actually run - five bugs
+
+The owner worked through the Windows build story with me, one report at a time. Every
+one of the five was mine, and the launcher is `v0.1.21` (`4fb059a`) because of them.
+Recorded in full because the *shape* of them repeats.
+
+1. *"nothing happens when I press B on the windows version"* - the Windows launcher
+   has no build to drive (runTool on Windows is a stub), and the guard was an empty
+   block. B now says which of three things is missing, and the Windows release carries
+   the Linux launcher so the route is one command.
+2. *"is there a way to make the windows launcher automatically run the command"* and
+   *"can our launcher install WSL too"* - yes to both: B starts the Linux launcher
+   under WSL on that game's build, and W installs WSL (`wsl --install`, elevated) or
+   the toolchain inside it (as root, no password).
+3. *"clicking B appears to crash"* then *"it just took a while"* - asking WSL anything
+   starts Linux, and three such questions were on the thread that draws the menu. Moved
+   to a background thread with a **waiting** screen whose dots move.
+4. *"it says to press b again but nothing happens"* - the answer was cached including
+   the **no**. Only a yes is remembered now.
+5. *"it still keeps saying WSL is not setup"* - the message was right (a restart), but
+   a no now carries the evidence: what was asked, the exit code, what came back, kept
+   in `logs/wsl.txt`.
+
+Then, once WSL was set up and B reached the handoff:
+
+6. *"a terminal open for a second, but it quickly closes"* - the check now runs
+   `./ps2x_launcher --version` in WSL first, so a launcher that will not start says so
+   instead of flashing.
+7. *"The Linux Launcher will not start"* on v0.1.18 - `readelf` said the shipped binary
+   required **GLIBC 2.43**, because it was built here on a rolling-release
+   distribution. Ubuntu 24.04 has 2.39. **It could not start on any current Ubuntu, so
+   this was a release bug that would have hit every Linux player, not a WSL quirk.**
+   Fixed with link-time wrappers for four float maths functions
+   (`src/glibc_compat.c`), so it asks for 2.38.
+8. *"E: Package 'libasound2' has no installation candidate"* - Ubuntu 24.04 renamed it,
+   and **apt installs nothing at all when one name in a list is unknown**, so the
+   graphics libraries the binary is linked against were never installed. The
+   cannot-start-without three now get a command of their own.
+9. *exit 127, "no output"* - the launcher folder is `GTA The Stories Collection`, and
+   the paths handed to WSL were unquoted, so `--cd` got `/mnt/c/.../GTA` and WSL was
+   asked to run `The`. Reproduced here against a folder with spaces in its name.
+
+**The lesson, twice over:** two of those nine were the same mistake - a command that
+failed and said nothing, because `popen` takes stdout and the reason was on stderr.
+That is the first fetch failure, and the probes' "no output" in the last one. Anything
+that runs a command here keeps both streams and keeps the output somewhere it can be
+sent, which is what finally made these one-round fixes.
+
+## 2026-10-18 evening (Claude): Windows players can build, without a command line
+
+Owner: *"is there a way to make the windows launcher automatically run the command
+when you try to build. Windows users are notoriously affraid of command lines"* and
+*"also is WSL incluided in Windows or would that need to be installed? if it needs
+to be installed can our launcher do that too?"* - the answer to both is yes, and it
+is now what happens. Launcher `v0.1.12` through `v0.1.14` (`397239b`).
+
+**B on Windows hands the build to WSL itself.** The Windows launcher starts the Linux
+launcher under WSL on the build for that game - the same folder, so the same
+`launcher.ini` and the same `port/`, and under WSL the launcher cross-compiles the
+*Windows* port, which is the build the Windows launcher then plays. `--build <n>`
+and `--image <path>` are how it asks (the game by its place in the same config), and
+`make_release.sh` now puts the Linux launcher in the Windows folder, because that one
+line is the whole of the Windows build story.
+
+**WSL is not part of Windows**, and the launcher offers both halves of setting it up,
+each as a script in a window that stays open - the last line of an install is usually
+the one that says what to do next:
+
+- no WSL -> `wsl --install`, elevated through `ShellExecute`'s "runas", which is what
+  raises Windows' consent prompt;
+- WSL without a compiler -> cmake and a C++ toolchain installed as root *inside* WSL,
+  which needs no password and cannot reach anything outside WSL.
+
+**Three reports in a row, and what each one taught:**
+
+1. *"clicking B appears to crash the launcher"* - it did not. `wsl.exe -e uname`
+   *starts* Linux, and three such questions were being asked on the thread that draws
+   the menu, so the window stopped answering. The question is asked in the background
+   now, with a **waiting** screen whose dots move, because a still screen is what a
+   crash looks like.
+2. *"it says to press b again but nothing happens"* - a design error: the answer was
+   remembered, including the **no**, so pressing B after installing WSL re-read the
+   old no and changed nothing. Only a yes is remembered now.
+3. *"it still keeps saying WSL is not setup everytime I click B"* - the message was
+   right (a restart is what an install needs) and the owner reached for it from that
+   message alone. But a no should not need a person to work out what it means, so
+   `v0.1.14` keeps the **evidence**: what was asked, the exit code, and the first line
+   of the answer, shown in the notice. WSL prints UTF-16, so the report makes that
+   readable rather than showing mojibake, and a mention of a restart, the virtual
+   machine platform or no installed distributions is called out explicitly.
+
+The lesson worth carrying: every one of these was a *silent* or *misleading* answer
+from the launcher, and every fix was to make it say what it actually knew. The two
+boolean probes that `v0.1.14` replaced were removed rather than left, because two
+ways to ask one question is two ways to disagree.
+
+## 2026-10-18 later still (Claude): B says why it cannot build on Windows
+
+Owner, after `v0.1.10`: *"nothing happens when I press B on the windows version. the
+Linux version works"* - and that was exactly right, and the worst possible answer.
+The Windows launcher has no build to drive: `runTool` on Windows is a stub returning
+-1 ("there is no Windows build to drive yet"), because the port is built by Linux and
+the Windows port is cross-compiled from Linux. The B handler's guard was an empty
+block with a comment. A key that does nothing reads as a broken key, not as a
+deliberate limit - the same lesson as "pressing U does nothing".
+
+Launcher `v0.1.11` (`171e2b3`). B now says which of the three things is missing - no
+`port=` in launcher.ini, a source that has not been fetched, or a machine that cannot
+build - in the same full-screen notice style as the other reports, and the last one
+prints the route with the player's own folder in it:
+
+    wsl --cd "C:\...\the-launcher" ./ps2x_launcher
+
+**The Windows release now carries the Linux launcher**, which is what makes that one
+line work: same folder, so the same `launcher.ini` and the same `port/`, and under
+WSL the launcher cross-compiles the *Windows* port - so what the WSL build produces
+is what the Windows launcher plays. Before this the Windows build story was "download
+the other release too and work out which folder to be in". `make_release.sh` takes an
+optional extra binary for the folder now.
+
+The notice takes the `--screenshot` capture the other screens take, so it can be
+looked at without a person at the screen. Verified that way: heading, wrapped
+paragraphs and the command on its own line all render as intended.
+
+**Note for whoever reads this next:** `v0.1.10` is the first launcher whose update
+button fetches and installs, and `v0.1.11` is the first release it can be tested
+against, because it needs something newer to exist. From here an update is a click.
+
+## 2026-10-18 late (Claude): the launcher updates itself, and two fetch bugs
+
+Owner: *"updating brings us to the release page which is an okay way to do it I
+guess. is it possible to make it actually fetch the new version and install the
+files to the folder where the launcher exe is?"* - it is, and it does. Launcher
+`v0.1.10` (`d462890`), released for Linux and Windows in both archive formats.
+
+**The shape of it.** A running program cannot replace its own files: on Windows
+they are locked, and on either platform the code that would run afterwards is not
+the code being replaced. So the work is split. The launcher downloads the release
+asset for its platform into the system temp folder and unpacks it there (PowerShell
+`Expand-Archive` on Windows, `tar` elsewhere - the zip exists so that the Windows
+path needs nothing installed, which the `rm` bug below is the argument for). The
+archive's single top folder is flattened, the player's own `launcher.ini` is copied
+over the one that ships, and the staged executable has to actually be there. Only
+then is a script written and handed the swap, and only then does the launcher exit:
+the script waits for the process to end, renames the old executable to
+`ps2x_launcher.old`, overlays the staged files, removes the staging folder and the
+download, starts the launcher again and deletes itself. A failure at any point
+leaves the install untouched and falls back to the release page.
+
+**Two real bugs, both mine, both found by testing this:**
+
+1. **`rm` in the Windows fetch chain.** *"'rm' is not recognized as an internal or
+   external command"* was the whole of a failed fetch - and the fetch log added in
+   `v0.1.9` is what said so, which is the point of it. `rm -f` had been left in the
+   chain by the relative-path rewrite. Deleting a file is now a platform command
+   like the others (`del /q` / `rm -f`).
+2. **The fetch changed into a folder before creating it.** On a *first* fetch the
+   port's parent folder does not exist, and a `cd` into a folder that is not there
+   carries on regardless - so every relative name after it pointed elsewhere: the
+   download landed beside the port instead of in it, and the unpack then failed on
+   the folder it had just been told to create. The parent is now created before the
+   shell moves into it. The owner's install already had `port/` from its git-clone
+   days, which is why his failure was the `rm` and not this.
+
+Verified here end to end on Linux, against a real install with a marker in
+`launcher.ini`, a picture in `art/`, music in `music/` and an image in `discs/`:
+the executable was replaced, the marker and every player file survived, the release
+files arrived, `ps2x_launcher.old` was kept, and the staging folder, the download
+and the script were all gone afterwards. A fetch into a folder that did not exist
+was verified too. `--self-update <version>` is the same update without the window -
+it is how this was tested, and it is how a stuck player can be walked through it.
+The button and the flag build their command from one function so they cannot drift
+apart.
+
+**Note for the owner:** the version he has cannot update itself - the button that
+does the work is in `v0.1.10` - so this one is a manual download. Every one after
+it is a click.
+
+## 2026-12-27 (Claude): eight hidden mission challenges
+
+Owner chose them ("yes, build these eight as they are"): ids 7-10 in both sets, so
+VCS has 35 achievements and LCS 33, 560 points each.
+
+- **Code**: `ps2xRuntime/src/lib/stories_mission_challenges.h` follows a mission from
+  its flag, the mission text table's name (CText +0x23) and the passed-mission key and
+  count, and holds every limit in two tables. It only reads memory. It reports as
+  values 0x2000004-0x2000010, for one second after a pass that met the challenge.
+- `hidden = 1` in the toml: listed as "Hidden challenge" until unlocked, and not
+  needed for the capstone (a save can be past the mission).
+- **Clock**: the game's own milliseconds, so the menu does not count, nor (LCS) the
+  time without control. "First try" = no failure since a save was loaded; a load is
+  seen as that clock jumping. Cheats at any time during the mission void it.
+- **Changed from what was proposed**: Cholo Victory always ends with a stop at the Pay
+  'n' Spray, so "never needing a repair" cannot be done. It is "never catches fire"
+  (health under 250) only.
+- **Chosen here, for the owner to settle in play**: Hot Wheels 3:00, Don in 60 Seconds
+  2:00, Biker Heat 1:00 from Wayne reaching his bike; health 50; helicopter 625 of 1000
+  (half of its bar).
+- Every start, failure and pass of these missions prints a `[challenge]` line with the
+  time, the lowest health and whether it was met.
+- **Tested**: 30 offline cases (`/mnt/2TBSSD/tmp/claude-vcs/ach/chtest.cpp`), and both
+  games live with the mission's start and pass written into memory (all eight; LCS's
+  final mission failed first and was refused). **Not seen yet: any of the eight missions
+  really played**, so the truck, helicopter and Wayne variables are from the script only.
+
+## 2026-12-27 (Claude): both games have a finished achievement set
+
+Supersedes "every trigger is still to be authored" and "that address is not found
+yet" below. `games/vcs/achievements.toml` (31, version 2) and
+`games/lcs/achievements.toml` (29, new) have a condition for every achievement but
+the last, which the port grants. (Ids 7-10, the hidden challenges, came after: above.)
+
+- **The released VCS set was wrong for the story**: it read 0x4CD18C, the 100%
+  counter, as a story counter. `recheck` in `[set]` lists the ids whose old unlocks
+  are dropped once when the file's version goes up; a save that earned them gives
+  them back.
+- **How the addresses were found**: from the game's code. The Stats page pairs every
+  label with its counter, and both main.scm files were decoded (tools and output in
+  `/mnt/2TBSSD/tmp/claude-vcs/ach`, derived from game files: not for git).
+- **LCS trap**: the "mission done" tables at script +0x2400 are cleared on every load.
+  The per-contact "next mission" counters are saved; the set uses those.
+- **Engine**: `cheat_flag` is a 32-bit word now (the count goes up in steps of 1000,
+  whose low byte can be 0). A condition met while cheating may fire later without the
+  cheats. Addresses from 0x2000000 up ask the game hook for a value (0 = the criminal
+  rating, which neither game stores).
+- `PS2X_ACH_POKE=<s>:<hex>=<v>;...` (or `*<ptr>+<off>`) writes a word during a scripted
+  run, to see an unlock without playing for hours.
+- **Not seen in play yet**: a real wheelie, and most of the long ones; those were tested
+  by setting the counter.
+- **RecompLauncher** (docs/recomplauncher.md has the packaging): its "Recomp
+  Achievements" take a list from the developer and events from the game over a local
+  pipe (`RL_SESSION`). Our ids fit its "events" source and our points its 5/10/25/50.
+  Wired up since (docs/recomplauncher.md, "Achievements"); sending anything to them
+  needs the owner's OK.
+
+## 2026-10-18 (Claude): the local achievement set is built
+
+Owner: *"do you think you can build it?"* - it is built, and verified end to end.
+Item 16 below has the design and the reasoning; this is what exists now.
+
+**The engine** (`ps2xRuntime/src/lib/ps2_achievements.cpp`, ~450 lines, plus a
+tab in the settings panel):
+
+- **rcheevos** (MIT) is the evaluator, fetched by the runtime's CMake and pinned
+  to a revision. Only its runtime half is built - the api and client halves are
+  for talking to RetroAchievements, which a set that lives beside the port does
+  not do. Nothing here opens a socket.
+- The set is read from `$PS2X_ACHIEVEMENTS`, else `achievements.toml` beside the
+  runner, else beside the settings. Conditions are RetroAchievements condition
+  strings, so the set is portable if that rule ever changes.
+- Evaluation happens **once per game frame**, in the present path's new-picture
+  block, not per host frame - a host frame that shows the same game frame twice
+  must not count twice, or a "hold this for a second" condition is met at half
+  speed.
+- Unlocks persist in two files beside the settings: the ids (ours, so the list is
+  right even if the evaluator's state is lost) and rcheevos' progress blob (theirs,
+  where hit counts live).
+- A capstone over the others cannot be a condition on memory, so the port grants
+  it: a trigger-less achievement in the `Capstone` category unlocks once every
+  achievement that does have a condition is unlocked.
+- `PS2X_ACHIEVEMENTS_DEBUG=1` prints every state change, the read and event
+  counts, and the two self-test flags - which is how a condition that is not
+  behaving is told apart from one whose address is wrong.
+
+**Three things cost real time and are worth knowing before touching this:**
+
+1. **The RAM mask.** rcheevos' read callback has to mask the guest address the way
+   the hardware does, and the mask is `PS2_RAM_MASK` (32 MB - 1). Using 2 MB - 1
+   by mistake aliases every address above 2 MB - which is every address this game
+   keeps anything interesting at - and looks exactly like a set whose addresses are
+   all wrong.
+2. **Validation.** rcheevos will not evaluate a trigger whose addresses the client
+   has not declared readable (`rc_runtime_validate_addresses`). Without it, every
+   trigger sits there being read and never tested. Validation must come **after**
+   restoring the progress blob, because a restored memref state can otherwise leave
+   them unevaluable - and a stale blob then wedges the engine for good. The blob is
+   therefore stamped (`PS2XACH1`) and ignored if the stamp does not match.
+3. **A trigger that is already true when it is activated never fires.** rcheevos
+   waits for a condition to be false once first, so "the game is running" has to be
+   written as a transition (paused, then not) rather than as a state. Every
+   condition in the real set is a counter going up, which is the shape that works.
+
+**The set** (`games/vcs/achievements.toml`, 35 achievements): the shape and the
+counts are in item 16, and the story milestones are now decided - the first and
+last mission of each chapter, the way the official sets name theirs after the
+mission:
+
+| chapter | first | last |
+|---|---|---|
+| 1 | **Soldier** | **To Victor, the Spoils** |
+| 2 | **Jive Drive** | **From Zero to Hero** |
+| 3 | **Brawn of the Dead** | **Last Stand** |
+
+Every trigger is still to be authored, and that is the playthrough's work: F9 for
+a RAM dump, do the thing, diff, then confirm the address live in
+**Settings > Achievements > Address watcher** - which is why that watcher exists.
+The file's own comments say how, and one hint is worth repeating here: the six
+story milestones are probably **one** progression counter, so they may become six
+`>= n` conditions on a single address rather than six flags.
+
+**What was verified, and what was not.** The engine: a self-test set
+(`games/vcs/achievements-selftest.toml`) on addresses this port already reads for
+its own overrides - the pause flag at `0x4CD2AC` and the cutscene flag at
+`0x6F4D14`. Both a `!=0` transition (pause) and a `=0` transition (unpause)
+unlocked, drew the banner, and persisted across a restart. The panel was captured
+and checked: the list, the counts, the reset button and the address watcher all
+render. **Not verified:** the banner's on-screen appearance - the guest-frame
+screenshot mode deliberately excludes host UI, and the host capture needs a key
+press - and the real set's conditions, which do not exist yet.
+
+**Cheating stops unlocks (owner, 2026-10-18: "using cheats should prevent
+achievements from unlocking in the official release").** Two ways in, and the
+distinction matters:
+
+- **The port's own `.pnach` patches**: cheating is an *enabled mod that actually
+  writes to memory* (`mod.enabled && mod.patches > 0`), not the `pnach_cheats`
+  switch, which is on by default and only means "apply patches from the mods I
+  enabled". A texture mod is not cheating and must not block anything.
+- **The game's own cheat codes** - button sequences, whose meaning the port cannot
+  see - set a flag in the game's memory. The set names its address in
+  `cheat_flag` in `[set]`, and the rule reads it as a byte. **That address is not
+  found yet**, and finding it is a five-minute job with the memory search: enter a
+  cheat that changes almost nothing else (a weather one), search "Changed", and
+  take the address that latched. The file's comments say so where it belongs.
+
+A blocked unlock is not silent: the panel says cheats are on and nothing will
+unlock, and says if something was earned while cheating and not counted. The
+condition is still evaluated, so the list keeps showing progress - which is how a
+player tells a cheat block from a broken set.
+
+**Done 2026-12-27 (top entry).** One thing left for the set to be complete: the four hidden mission challenges
+(ids 7-10) are held back on purpose, to be chosen against the missions once the
+playthrough has been done. That makes the set **31 defined and 4 to come** - the
+"35" in the design table below is the finished size, not what is in the file.
+
+**A memory search, not just a watcher, is in the panel now** - find a value, then
+narrow it by what it does (changed, increased, the same). That is the Cheat-Engine
+loop, and it is what makes the other thirty conditions a matter of minutes each
+rather than an afternoon of dump-diffing: the F9 dumps still work and are what the
+wanted level was found with, but live is faster. Its logic is covered by a test
+against a synthetic 32 MB guest, and the first real condition was found and
+verified with it - *Catch Me if You Can* is `0xH52FC74>=6`, found by entering the
+raise-wanted-level cheat twice and the lower one once with a dump after each:
+exactly one address in 32 MB goes 0, 2, 4, 0.
+
+## 2026-10-18 (Claude): a converted image that would not read, and what a hash mismatch means
+
+The owner converted his CHD back to an image and the build rejected it. Working
+through it with his own CHD turned up two layouts the reader did not know, and
+one thing worth writing down about what the hash check can and cannot tell you.
+
+**Every conversion of *his* CHD, done here, reads correctly.** `chdman extractcd`
+writes a 2048-byte image and it hashes exactly like the CHD; so does the `.bin`
+his own Windows tool produced, and the `iso/vcs.iso` in this project. All four
+CHD copies on the machine are md5-identical. So the image that failed is not on
+this machine, and could not be reproduced from the CHD.
+
+**Two layouts were genuinely unreadable, and are now read** - both of them things
+a person converting a CHD can easily end up with:
+
+| what | stride | how it arises | before | now |
+|---|---|---|---|---|
+| `chdman extractdvd` output | 2448 | the wrong subcommand for a CD-based CHD | not an ISO9660 disc image | reads |
+| raw DVD sectors | 2064 | a raw dump of a PlayStation 2 DVD | not an ISO9660 disc image | reads |
+| 2048-byte ISO | 2048 | `chdman extractcd` | reads | reads |
+| raw CD, data at 0 / 16 / 24 | 2352 | mode 1, mode 2 form 1, or a pass-through tool | reads | reads |
+
+The reader now tries all of them and lets the volume descriptor decide, so a wrong
+guess is never accepted and a right one is never missed. Verified: all six report
+the same boot hash, and each is byte-identical on the boot ELF.
+
+**What a hash mismatch means, since the message said too little.** If an image
+parses as ISO9660 and the boot file still hashes differently, the bytes really do
+differ: it is a different region, a different pressing, or an image a tool has
+edited. That is a different problem from a layout the reader cannot handle, and
+the two used to look alike - "this disc is not the one this source is for" with no
+explanation. The launcher now says which, and `ps2x_iso check` already names the
+disc it found ("Recognised: Grand Theft Auto: Liberty City Stories", or "not one
+of the two games this is for"), which the build log carries. Tested by pointing
+the VCS recipe at the LCS disc.
+
+## 2026-10-18 (Claude): cut `stories-v0.1.3`, with launcher `v0.1.2`
+
+Both are published. The port's `release` branch is a fast-forward of the dev tip,
+tagged `stories-v0.1.3`, and the launcher is `d964ca8` = `v0.1.2` with Linux and
+Windows folders attached to the release.
+
+What a player gets over `stories-v0.1.2`: their disc in whichever shape they keep
+it - `.iso`, `.bin`, `.cue` or `.chd` - plus everything in the launcher section
+below (the fetch recovery and the build log).
+
+Verified end to end, which is what makes this one safe to ship: the launcher's own
+build engine (driven headlessly, `builder::run` against a fresh clone) read the
+owner's **CHD** through every step - check, extract, recompile, install, compile,
+two VU1 learning passes - and the runner it produced boots and renders the game.
+The reads are correct rather than merely plausible: the boot ELF, `/SYSTEM.CNF`,
+`/MAINLA.IMG` (282 MB) and `/BEACH.IMG` (230 MB) all come out byte-identical to the
+same disc extracted from a `.bin`.
+
+**One thing to look at, and it is not something this release changed.** A fresh
+build's VU1 learning passes recorded **15** microprograms with an empty card and
+**13** with the owner's save on it, where `games/vcs/game.toml` documents 22 for
+that route ("the fast-boot script, the opening cutscene, then taking Sgt.
+Martinez's bike"). Same route, same 7000 frames, so the count is not about the
+card: the presses are frame-indexed, and if the game is still in its intro when
+they land, the route never reaches the bike. Only the disc path moved in this
+release, so a player's build has always behaved this way - but a first build
+compiling fewer microprograms than the manifest promises is precisely the thing
+that costs frame rate, so it is worth either re-tuning the route against a fresh
+boot or letting the launcher bake in what the player's own play records (which is
+what `build.sh --optimize` does, and how the 30-program builds were made).
+
+## 2026-10-18 (Claude): CHD discs, and what the launcher does when a build breaks
+
+The owner played the 0.1.1 release as a player would and came back with three
+things. All three are fixed; the first two were the release's own fault, and the
+third is the one that made the release useless to him.
+
+**1. A source folder that a dead fetch or clone left behind could never be
+fetched again.** `fetchCommand` ran `git clone` into `port_dir`, and `git clone`
+refuses a directory that exists and is not empty, so a clone that died partway
+(leaving files, no HEAD) put the launcher in a state where the card said "source
+not fetched - press U", the Build key was refused because there was no revision,
+and `U` could not fix it either. The only way out was to find and delete the
+folder by hand - exactly what the owner did, and why "after deleting the VCS
+folder it started again". Now the folder is cleared first when there is no
+revision to keep, and an existing checkout that can no longer be updated falls
+back to a fresh clone rather than reporting a failure nobody can act on. Wiping
+is guarded (`safeToWipe`) because `port_dir` comes from a config file and
+`rm -rf` should not be able to follow a typo into a home directory.
+
+**2. A failed build dropped the player back on the menu and said nothing at
+all.** Everything the build printed went to `stderr`, which is nowhere when the
+launcher is started from a file manager, and there is no log. The wizard's own
+RECIPE error was the only failure ever surfaced. Now the whole build is written
+to `logs/<id>-build.log` beside the launcher (so it survives the source folder
+being deleted), and when a build ends - finished, failed *or* stopped - the
+launcher says which, puts the last line the build printed on the screen, and
+names the log. A stopped build is distinguished from a failed one.
+
+**3. The owner keeps his PS2 library as CHD, and the launcher could not see
+it.** The picker only offered `.iso`/`.bin`, and what he did instead - renaming a
+`.cue` sheet to `.iso` - was reported as "not an ISO9660 disc image", which is
+true and no help at all.
+
+`ps2x_iso` now sniffs the content rather than the extension:
+
+- `MComprHD` → a CHD, read with **libchdr** (fetched in `ps2xBuilder`, host
+  tools only: `ps2x_iso` is never cross-compiled, so a codec stack that never
+  runs on the target is not worth a configure that can fail). It brings its own
+  lzma, miniz and dr_flac, so it needs nothing installed - which is why it was
+  chosen over writing a reader against system liblzma/libFLAC.
+- text naming a `FILE`/`DATAFILE` → a `.cue` sheet, and the image beside it is
+  opened instead. `DATAFILE` is what the Windows tools write, and is what the
+  owner's own sheet used. A sheet whose image is missing says so by name.
+- otherwise → the image, exactly as before.
+
+**Where the sector data sits in a CHD unit is not fixed.** A CD CHD's unit is
+2448 bytes (2352 + 96 of subcode) and a DVD's is a flat 2048, but chdman passes
+2048-byte sectors *through*: the owner's VCS CHD has unitbytes 2448 with the ISO
+data at offset 0, not behind a 2352-byte sync header. The layout probe therefore
+tries offsets 0, 16 and 24 within the unit, guarded by the unit size. (`2048/0`
+and `2352/0` were added to the plain-image list for the same reason.) Finding
+this cost an hour: the first version only tried 16 and 24 and reported "not an
+ISO9660 disc image" for a CHD whose descriptor was plainly at 0.
+
+**Verified against the owner's own files**, since a wrong reader here is silent
+corruption in a game build:
+
+| what | result |
+|---|---|
+| VCS CHD boot ELF | `7f69b961cc427e3dcfd6582e25362be8` - matches the manifest |
+| LCS CHD boot ELF | `3d2280cadf1a74ce39e121d1ea6941b2` - matches the manifest |
+| `/SYSTEM.CNF` from the CHD vs the extracted folder | identical |
+| `/MAINLA.IMG` (282 MB) and `/BEACH.IMG` (230 MB) | identical to the folder |
+| the owner's `.cue` sheet, renamed `.iso` | reads, follows to its `.bin` |
+| a sheet whose `.bin` is missing | says which file it wants, by name |
+| a file that is not a disc image | says so instead of "not an ISO9660 image" |
+
+Also fixed on the way past: the probe cleared its read error *before* deciding
+the disc was unreadable, so every failure - a drive not ready, a permission
+problem, a short file - came out as "not an ISO9660 disc image". The reason now
+survives to the message.
+
+## 2026-10-18 (Claude): cut `stories-v0.1.2`
+
+The release branch is a fast-forward of the dev tip, tagged `stories-v0.1.2`.
+What a player gets over `stories-v0.1.1` (`f4a8c39`):
+
+- memory-card saves load at last - the listing is in creation-like order, not
+  alphabetical, because the game finds its saves by position (`905abf2`);
+- the card no longer has to live in the game folder (`921e48b`), and
+  `GetEntSpace` reports real free space instead of a hardcoded 1024 (`402fc66`);
+- the mouse is captured automatically at launch in fullscreen and borderless,
+  and re-captured on leaving the settings menu (`1244c2d`..`ccef7b7`) - the fix
+  is that the raw cursor mode is re-asserted, not raylib's `DisableCursor()`,
+  which re-centres the pointer on every call and zeroed the look delta;
+- modern free aim on keyboard/mouse and the Modern/Custom gamepad layouts
+  (`49f137c`), an FPS overlay, display options in display terms with Auto scale
+  (`4305b9f`), no music-folder station during in-engine cutscenes (`35e63af`);
+- the GPU renderer's per-draw overhead and presentation work
+  (`1443223`..`5b7bdfe`), and the VU program set learned during play in player
+  builds (`97ae75b`, `a260eb5`) - the two together are what took the Windows
+  port from 20-30 fps to a steady 60;
+- the generated function registry is untracked again, so a fresh clone builds
+  (`656b6f9`), which is what the launcher hands a player.
+
+Not in it: the game's own invert-look default, which the owner parked
+deliberately - the two RAM dumps taken to find its settings byte were not
+paused, so the byte never surfaced - and frame interpolation, parked earlier.
+
+The launcher is released with it as `v0.1.1` (`d632394`), carrying the
+dual-GPU Optimus/PowerXpress exports and nothing else new. That release is a
+courtesy, not the mechanism: the launcher already follows the port's `release`
+branch, so a player's update picks up `stories-v0.1.2` without a new download.
+
+## 2026-10-18 (Claude): memory card saves now load
+
+**The load never happened - not because of the save, but because the port's
+`GetDir` sorted the save folder's listing alphabetically.** On a real card the
+listing is in directory (creation) order: the game writes its fixed files first
+(`icon.sys`, `vcsicon.ico`, `BASLUS-21590GTA40001`) and its numbered save files
+last (`1 Soldier`). VCS finds its saves *by position*: it reads entries 5..14
+and matches the leading digit against the save slot ("%d"). Alphabetising
+pulled `1 Soldier` forward to position 2, so the game read `icon.sys`,
+concluded the card was valid, and silently started a new game - which looked
+exactly like "the save is not loading" because a fresh game and a save at
+mission 1 start in the same barracks. Fixed in `905abf2`: the listing keeps the
+two special entries first, then named files, then numbered saves (the split
+that reproduces the real creation order, deterministically, on any host
+filesystem). Verified from the card logs: the game now reads the full save file
+(98304 bytes, byte-exact). Owner-confirmed working on a real play session.
+
+**How this was found** (in case the save path breaks again): the port's card
+emulation was verified correct end to end - `GetInfo`/`Chdir`/`GetDir`/open/
+read all answer what the game asks, byte-perfect. The game's own recompiled
+card library (EE code at `0x274d40`-`0x276560`, files `runner/FUN_0027*.cpp`)
+validates the save: finds five files by name, memcmp's `icon.sys` against
+`"PS2D"`, then runs a date-record validator (24-byte records at
+`0x510940 + slot*0x4C0`, u32 Sec/Min/Hour/Day/Month/Year, needs a non-zero
+month). Those records stay zero unless the game's entry-table fill succeeds,
+and that fill only keeps entries whose leading digit matches the slot number -
+hence the positional dependency. The game's decision chain that matters:
+`FUN_277688` (card decision) -> `FUN_276AB0` (validate the save, returns 1) ->
+`FUN_2762A8` (date-record check) -> `FUN_277318` (entry-table scan, gates at
+`+0x120` name byte / `+0x114` attr &0x80 / `+0x110` size <= 0x17FFF).
+
+**Also on the card (`921e48b`, `402fc66`).** The card root no longer defaults
+to inside the game folder (updating game data would take saves with it);
+portable builds put it beside `portable.txt`, and a card already beside the ELF
+still wins. `GetEntSpace` now reports the real free space (8192 clusters)
+instead of a hardcoded 1024.
+
+**Not investigated further:** in headless test runs the post-load world stream
+sat on the loading screen for minutes (the game idles at ~4% CPU, so it is a
+wait, not work). The owner's real sessions load fine, so this was left alone;
+if loads ever feel slow in play, the CD stream timing model
+(`cdStreamWakeTickForSectors` in `CD.cpp`) is the suspect.
+
+## 2026-10-18 evening (Claude): settings.ini changes the launcher must accept
+
+- `internal_scale=0` now means **Auto** (pick 1x-4x from the window height;
+  1080p -> 3x). The launcher must not clamp it to 1-4.
+- `free_aim=0|1` (default 1) - Controls > Aiming > Free aim.
+- Cutscene dialogue: IOP clocked by game time during in-engine cutscenes
+  (`8d9658a`), IOP backlog dropped only after 20 VBlanks.
+
+## 2026-10-18 later (Claude): laptop cutscenes - profile, don't guess
+
+Perf-log thread % is of *emulated* time (>100% = can't keep up). On the owner's
+RTX 3050 laptop the game thread read 200-280% in dense cutscenes vs ~35% on the
+desktop. A Windows sampling profiler now exists: `PS2X_HOST_PROFILE=<file>`
+(stick: `play-profile.cmd`); symbolize with `llvm-nm -C` of the same
+`build-win` exe (nearest symbol; llvm-symbolizer fails on no-debug-info code).
+It cannot run under Wine (thread suspension breaks X). Fixed from its data:
+frame copies on the game thread (`b13553a`), the readback fence wait in the
+NVIDIA driver (`c17a5e6`: never wait, hand over the newest finished copy) and
+stream-ring stalls (`049ef80`: 64 MiB, 8 segments). Owner after `c17a5e6`:
+cutscenes ~60, desync mostly gone, some stutter near the end of the dense one.
+The profiler merges threads that share a name (the IOP worker is also called
+"GameThread").
+
+## 2026-10-18 (Claude): GPU renderer cost on weak GPUs, and free aim
+
+**Renderer (`1443223`, `675f2fb`).** The owner's Windows box is an RTX 3050
+*Laptop*. Three costs fixed, each with an env switch back to the old path:
+- Presentation readback was a synchronous `glGetTextureSubImage` every frame
+  (CPU waited for the whole frame on the GPU). Now a fenced pack-buffer ring,
+  one present of latency; repeat VBlanks collect it via
+  `GSRasterBackend::PollPresentation`. `PS2X_GS_ASYNC_READBACK=0` = old.
+- Stale render-target rows were all reloaded on any draw/texture read/present;
+  the display target is grown to 1024 rows (pow2 texture reads) over the memory
+  the game streams textures into, so ~100 needless reloads a frame at the
+  upscaled size. Loads are now limited to the rows drawn/sampled/shown (dirty
+  and stale kept disjoint). `PS2X_GS_FULL_STALE_LOAD=1` = old. 4x GPU time per
+  game frame on a 9070: 9.5 -> 5.3 ms.
+- Per-draw driver CPU on NVIDIA (cutscenes late at *any* scale, driver thread
+  60-83%): vertices and upload data now stream through persistently mapped
+  rings (`PS2X_GS_STREAM_RING=0` = old `glBufferSubData` path), replacement
+  textures use sampler objects, and the overlay-mask draws no longer issue a
+  `glMemoryBarrier` each. Result on the laptop: gameplay locked 60 at 4x (owner
+  confirmed after the first two). Cutscene result for the third: awaiting the
+  owner's `play-cutscene-new.cmd` / `play-cutscene-old.cmd` A/B on the stick.
+- Measuring: `PS2X_GS_GPU_TIMERS=1` prints GPU ms per present by kind
+  (GL_TIME_ELAPSED) plus ring stalls; `PS2X_GS_LOAD_TRACE=<present>` logs one
+  frame's loads/resolves/stale marks. A fast desktop GPU does not reproduce
+  laptop behaviour - ask for the owner's logs.
+
+**Free aim (`49f137c`).** On foot with a gun the aim button (RMB; LT on the
+Modern/Custom pad layouts) no longer sends R1: crosshair (host overlay), camera
+over the shoulder and levelled, player faces the camera when standing, and the
+player's instant-hit shots are re-aimed at the crosshair ray's hit (rotation
+from the ped's facing, so shotgun spread is kept). Setting `free_aim` (Controls
+> Aiming, default on). Key addresses and hooks are in the commit message and
+next to `vcsFreeAimShot` in `game_overrides.cpp`. Not done: projectiles
+(rockets/grenades) still fly along the ped's heading; no strafe animation while
+moving (the game only strafes in lock-on); LCS parity.
+
+## Read first: the compiled VU program set (2026-10-17, Claude)
+
+**Slowdown since 10-16 found and fixed in the dev build.** The owner saw dips to
+~20 fps, including the cutscenes, with the cutscene audio drifting. The cause is
+the set of compiled VU programs, not textures, scale, draw distance or prompts:
+an A/B of each of those changed nothing.
+- `build` and `build-win` were configured with
+  `PS2X_VU1_PROGRAMS=/tmp/opencode/workspace/build/vu1`, which holds **15
+  programs**: the pipeline's intro-only learn, with no VU0 programs at all. The
+  full set from the three gameplay captures plus the VU0 capture is **30**
+  (`vcs-vu1`). Everything missing ran interpreted: VU1 worker 72-88% (was 14-21%
+  in the 10-14 build), VU0 ~2 s per 10 s on the game thread, and the opening
+  cutscene 155-181/600 VBlanks late with 60-76k audio underruns.
+- **Fix:** regenerated all 30 with today's `vu1_recomp` (replay: mismatches=0 on
+  all four captures, 4.7-6.3 us per VU1 call). Installed into `vcs-vu1` (old set
+  kept in `scratch/vcs-vu1.backup-20261017`). `build` is reconfigured to it.
+  Same test after: cutscene 0-1/600 late, no underruns, VU1 worker 12-20%. The
+  owner reports a locked 60.
+- **Windows: same cause, now fixed.** `build-win` is reconfigured to `vcs-vu1`
+  and rebuilt. The owner's last Windows perf log (RX 9070 XT, real Windows) had
+  17-49k interpreted VU1 calls per 10 s and VU0 ~2.5-3 s per 10 s, at 21-33 fps.
+  OpenCode's "126 us per VU1 call, VU1-bound and serial" in the Windows section
+  below is the interpreter, not compiled VU1. Under Proton with the owner's
+  settings (HD pack, 4x): old exe 45-49 fps in the opening cutscene, 98-117/600
+  late, 112k underruns; new exe 60 fps, 0-1/600 late, no underruns, VU1 worker
+  16-25%. The new exe is on the stick (`windows/ps2EntryRunner.exe`, old kept as
+  `ps2EntryRunner.before-vu-fix.exe.bak`, CHECKSUMS.txt regenerated). Pending:
+  the owner's test on real Windows.
+- **Player builds (`build.sh`):** the learn run now records VU0 programs too
+  (`PS2X_VU0_CAPTURE`), and `games/vcs/game.toml` rides Sgt. Martinez's bike after
+  the intro (7000 frames). Measured with this route: 22 programs (8 VU0) instead
+  of 15. That is still short of 30, because a scripted route cannot reach
+  everything. So the runtime keeps learning during normal play (below).
+- **Learning during play (done; no launcher offer - see the 10-19 entry).** By default the
+  runtime records every VU1/VU0 program it meets that has no compiled version
+  (4 runs each, the same capture format) into `<config>/vu_learn/`, where
+  `<config>` is `<game>/<platform>/config` for portable installs, and writes a
+  `PENDING` marker there. A complete build writes nothing. `PS2X_VU_LEARN=0`
+  turns it off. **Launcher contract:** if `<config>/vu_learn/PENDING` exists,
+  offer "Optimize", which runs `build.sh --optimize --out <game folder> --work
+  <the build's work folder>`. That compiles every played recording so far into
+  `vu1_programs.so` / `.dll` next to the game (the plugin the runtime already
+  loads at startup; no relink, about a minute), keeps the recordings in
+  `<work>/vu_played` (a later full rebuild links them in), and clears the
+  marker. The plugin only holds programs the linked build lacks: plugin calls go
+  through the API table and measured ~8-10 us/call against ~6 linked (with
+  another game running alongside), against ~57 interpreted. Tested end to end
+  in a sandbox: recordings moved, 22 programs built, plugin loaded ("[vu1] 22
+  compiled programs from .../vu1_programs.so"), nothing interpreted.
+
+## 2026-10-19 (Claude): the Optimize button, and a night spent not reading this file
+
+The owner, after a full evening of me chasing the wrong things: *"last time this
+happened claude said that something you changed made the VU1 compiler do only 15 of
+something instead of the full 30 did they leave a note about it in the handoff?"* -
+they had, and it was this section, with the same 20-30 fps in it. Everything below
+about VU1 was already written down; I had the file open and did not read it.
+
+**What the symptom looked like from the outside:** 60 fps inside the barracks, 20-30
+once driving. Which is exactly what a partial VU program set does - the intro's
+programs cover an interior, and everything outside runs interpreted, about ten times
+slower.
+
+**Correction (same day, later): the Optimize offer is removed.** The plugin was not the
+cure and may have made things worse; the cause was the program set itself (below).
+The launcher's card hint and O key are gone (local launcher commit; not published).
+`build.sh --optimize` still exists for testing. Recordings made during play are still
+written to `<config>/vu_learn/`, but nothing reads them now.
+
+**The lesson, in the plainest terms I can put it:** this file had the answer, the
+measurements, and the fix. I spent the evening on the renderer, the generated
+function table and the frame pacing instead, and every one of those was a real bug I
+introduced or found - but none of them was this. Read this file first.
+
+### 2026-10-19 (later): the real cause, and why it kept coming back
+
+**The slowdown was the program set, and it reverted without anyone noticing.** The
+10-17 fix (30 programs in `scratch/vcs-vu1.backup-20261017`, `build` and `build-win`
+pointed at it) was undone by the next `build.sh` run. Stage 5 does
+`rm -rf "$vu1_dir"` and rebuilds `build/vu1` from the scripted learn route (intro
+only, about 21 programs), then configures both builds to it. Anything not in that
+set runs interpreted.
+
+**Durable fix:** `build.sh` stage 5 now also feeds in every `.bin` under
+`$WORK/vu_pinned/` (captures that must always be in the set). The owner's four
+captures are linked there: `scratch/vu1_capture.bin`, `vu1_capture2.bin`,
+`vu1_capture3.bin`, `vu0_capture.bin`. Symlinks are fine. Regenerating with the
+stage's inputs gives **36 programs**: all 30 of the backup plus 6 from recordings made
+during play. The README in the backup says the set is one registry and a subset
+replaces it, so pass everything.
+
+**Measured** on the build's own learn route (7000 frames, the pad script from
+`games/vcs/game.toml`, `PS2X_PERF_LOG`):
+- the 15-program set (10-17, before the fix): VU1 worker 72-88%, cutscene 155-181/600
+  late. The 21-program set (what the build had reverted to) was not re-measured with
+  these counters; it has the same failure mode, with fewer missing programs.
+- 36-program set (this): every VU1 call compiled, **0 interpreted**, 0 late frames
+  in every 600-frame window.
+- The 36-program set is in `build/vu1`; both `build` and `build-win` are configured
+  to it. Driving outside the barracks is still the owner's test to confirm.
+
+**What to do:** the owner's captures live outside the repo. A player's build has
+none of them, so a player's VU1 set will be the intro-only set until a better
+capture route exists. That is the next real problem for the release, not this one.
+
+**Plugin lesson:** the learned plugin (`vu1_programs.so`) was built from play
+recordings and was not verified to help. It is parked as `.so.off` in `build/`.
+Verify with the counters above before using the plugin again.
+
+## 2026-10-19 (Claude, later): the laptop build got past the compile and stopped in the VU1 learn
+
+The owner's log (`vcs-build.log`, 15:00) reached the learn step: tools, the Windows
+cross-compiler, the disc check (passed), extract, recompile, install and the port's
+compile all completed. The stop was the learn pass: `GLXBadFBConfig` (X error, GLX
+opcode 149) with `PS2X_HIDDEN_WINDOW=1`, which recorded nothing, so the launcher stopped
+with "no microprograms were recorded".
+
+- The "Warnings: 1206, errors: 604" in the recompile stage are the recompiler's
+  unhandled-instruction reports, expected for this ELF; they are not what stopped the build.
+- The hidden window is the likely cause: the same pass runs fine here, and the visible game
+  path never hits this error on the laptop. The handoff's own rule is that test runs use a
+  visible window for this reason.
+
+**Fix (launcher `src/builder.cpp`, committed locally):** a learn pass that records nothing
+is run once more with a visible window before the build gives up. A working machine never
+reaches the retry. Not verified on the laptop; compiled and reviewed.
+
+`build.sh` stage 5 still has the hidden-only pass. It is the development path, not what the
+owner's launcher runs, so it is left as it is for now.
+
+## 2026-10-19 (Claude, later): the learn pass failed again, and the visible-window retry did not help
+
+The owner's next log (`vcs-build.log`, 16:49) stopped at the same place. Both attempts failed
+with `GLXBadFBConfig`: the hidden window, then the visible retry. The learn pass also ran on
+`llvmpipe` (Mesa's software renderer), so the laptop's X display is not giving the game a GPU.
+
+**Launcher, local commit (not published):** a third attempt runs the learn pass under a private
+X server (`xvfb-run -a`) when the `xvfb` package is installed, and the WSL setup now installs it.
+Checked here: the VCS runner boots under `xvfb-run` with GL 4.6 (llvmpipe), no GLX error. Not
+verified on the laptop.
+
+## 2026-10-20 (Claude): the virtual-display pass hung on the learn step
+
+The owner's log on the stick (`vcs-build.log`, 07:01): the hidden and visible passes failed
+with `GLXBadFBConfig` as before, and then the virtual-display pass started and printed
+nothing. The owner came back hours later and the build was still on the learn step.
+
+**Cause:** the launcher wrapped the pass as `xvfb-run -a timeout 400 runner ...`. The 400 s
+timeout sat inside the X server, so an X server that never started had no limit at all.
+
+**Fix (launcher `6a4ba54`, local, not published):** the timeout now wraps the whole pass,
+`timeout 1800 xvfb-run -a runner ...`, and the virtual-display pass gets 1800 s, because it
+renders in software. The hidden and visible passes keep their 400 s.
+
+**Still open:** why the X server (or the game on it) does not start on the laptop. The log
+shows no game output for that pass, so the next run will tell us either way.
 
 ## If you are reviewing this
 
 Three things are waiting for a second pair of eyes, and they are the three worth
 your time:
 
-- **The interpolated picture warps.** Search for `FOR THE NEXT PAIR OF EYES`. Frame
-  interpolation is otherwise complete - no black frames, the HUD is protected,
-  cutscenes and FMVs play - and this is the one defect left. Six earlier bugs with
-  the same symptom are written down next to it, because each one alone produced it.
+- **Frame interpolation is parked again, and what is left is pacing, not the
+  picture.** The warp is gone (the two-way blend and the static-pixel rule got it:
+  `cc5abea`, `7e5bf2d`), but on the owner's machine at 120-240 the frame times are
+  still not steady and the result tears, so the option is out of the menu and saved
+  rates above 60 are ignored (`d2df272`). The code is intact behind
+  `PS2X_FRAME_RATE=<hz>`. Search for `FOR THE NEXT PAIR OF EYES`; the six earlier bugs
+  that each produced the *same warp* are written down next to it and are still the
+  right reading of how it was fixed.
 - **Modern motion blur**, implemented and calibrated against captures, parked behind
   `PS2X_MODERN_BLUR=1` rather than offered in the menu.
 - **Windows**, which builds and runs but has had a fraction of Linux's attention.
@@ -28,9 +809,14 @@ heavy AI assistance, which the READMEs state plainly.
 - **Never `git push`** without the owner's explicit OK. Commit locally on
   `main` in `PS2Recomp/`, one logical change per commit, with a message that
   says what changed, why, and how it was verified.
-- **Never commit `ps2xRuntime/src/runner/register_functions.cpp`.** It's the
-  generated function registry (240k lines), and the tracked file is upstream's
-  stub. Stage files explicitly; never `git add -A`.
+- **Never stage `ps2xRuntime/src/runner/register_functions.cpp`, and never
+  `git checkout` it back either.** The tracked file is upstream's 6-line stub and the
+  build generates the real 240k-line registry into the same path, so `git status`
+  reports it as modified permanently. That is the normal state, not something to
+  clean up. Staging it commits 19 MB of generated code; reverting it leaves the
+  *next* game build with an empty function table, and nothing complains until the
+  game runs. On 2026-10-17 a clean-up pass did exactly that, and the game was
+  rebuilt from `build-pipeline/generated/register_functions.cpp`, an identical copy.
 - Never commit game code or data: generated `FUN_*.cpp`, `vcs-vu1/`, VU1/GS
   captures, ISO contents, texture packs.
 - Test runs must use a **visible window** (no `PS2X_HIDDEN_WINDOW`). The owner
@@ -64,19 +850,239 @@ binaries themselves, was byte-identical.
 ### Windows has had the least attention
 
 It builds, and it runs - confirmed on real hardware and under Proton. It has not
-been optimised the way Linux has, and nothing performance-related in this file was
-measured on it. Three concrete leads, in order of how cheap they are to try:
+been optimised the way Linux has.
 
-- **LTO is off on Windows and always has been.** It is *not* needed for the link to
-  succeed - that is the VU1 dependency described above - and nobody has tried LTO on
-  with those programs present. It may be free speed, or it may reproduce the
-  duplicate-symbol failure for a different reason; either answer is worth having.
-- **PGO.** The Linux builds use a profile directory (`build/pgo`), and a Windows
-  cache has `PS2X_PGO_DIR` set, but whether the Windows build is actually
-  profile-guided was never checked.
-- **The VU1 programs are learnt, not known.** Two passes found 15 on this machine.
-  A longer or more varied learning run would likely find more, and every one found
-  is interpreted work removed.
+**What the GPU renderer needed (2026-10-17, the owner's RTX 3050 laptop).** It was
+falling all the way to the CPU rasterizer. Creating a 4.6 core context on the
+host's DC failed and that was the only attempt made; the fix is a retry unshared on
+a private window, plus posting `NvOptimusEnablement` /
+`AmdPowerXpressRequestHighPerformance` so a two-GPU laptop picks the discrete GPU
+at all. The renderer now runs 4.6 there.
+
+**The window's context cannot be shared on Windows.** The renderer would rather
+hand the composed picture over as a texture and skip the readback entirely. The
+driver refuses: `wglCreateContextAttribsARB` with a share context returns null
+(Windows error 3221688541 = `0xC00710DD`) while the same DC accepts a 4.6 core
+context unshared. It is not a version gap - rebuilding raylib's own context at 4.3
+instead of 3.3 changed nothing - so **the readback is the present path on Windows
+and no amount of context work will remove it.** Worth knowing before anyone tries
+again.
+
+**The frame rate that is left is total CPU throughput, not a setting.** Measured on
+the laptop at native: 40 fps with *no* thread saturated - VU1 91% of a core, the
+game thread 56%, the NVIDIA driver 69%, and an in-process thread the port does not
+own at 58%. On this machine the same build runs at 60 with the driver threads at
+~6%. So that laptop spends a core and a bit outside the game, and has about three
+cores to spend. Resolution changes nothing because none of it is fill: the readback
+is capped to the window, and VU1 does not care.
+
+**Measured again with the host timing on (2026-10-17, `play-perfstats.cmd`).** Three
+things came out of one run, and the first two retire work that was next in line:
+
+- **The unnamed thread was the NVIDIA driver.** With the module named for every
+  thread, `0xdd100001` is `nvoglv64.dll:0xdd100001` (7% of a core) beside
+  `nvoglv64.dll:2912` (35%). It was never an overlay or a recorder, and no vendor
+  setting is going to remove it. `0xdd100001` is a description several of the
+  driver's threads share, which is why it looked like one thread on two ids.
+- **The host loop is a rock-steady 60 fps.** `[hosttiming] frameMs avg=16.67
+  p50=16.67 p99=16.7 max=16.9` through a busy stretch. The host draws the latched
+  frame, so a perfect host does not prove the renderer is comfortable - but the
+  renderer's thread was 13% of wall and the driver ~25%, so **the present path is
+  not the critical path.** That deprioritises both the asynchronous readback and the
+  window-present path below: neither is what the frame rate is waiting for.
+- **What it is waiting for is VU1, on one thread.** `Vu1Worker=144%` of its budget
+  with `vu1Ms=14043` in a 16.9 s interval: **83% of a full core on a single thread**,
+  while the frame itself is 28 ms. Per call, 126 us here against 47.8 us on this
+  machine - and the busy samples read 18.0, 22.6, 19.6, 26.2 fps, i.e. ~185 VU1
+  calls a frame at 126 us, which is the whole frame. The game is VU1-bound and VU1
+  is serial.
+
+**PGO does not exist on Windows, and cannot.** The CMake gate is
+`CMAKE_CXX_COMPILER_ID STREQUAL "GNU"`, so `PS2X_PGO=use` applies to the Linux build
+(GCC) and never to the Windows one (clang/llvm-mingw) - confirmed in the caches:
+`build/CMakeCache.txt: PS2X_PGO=use`, `build-win/CMakeCache.txt: PS2X_PGO=off`, and
+`-fprofile-use=...` on the Linux runtime target only. So every Windows player runs an
+unprofiled build while Linux does not. clang can do PGO; the gate is simply written
+for GCC, and collecting a profile needs an instrumented run on the target.
+
+Two smaller finds from the same run, neither urgent:
+
+- **The texture-replacement worker is enormously expensive.** A callgrind profile
+  puts 34% of its instructions in `stbi_zlib_compress` alone (it writes PNG caches).
+  It runs even with the HD pack disabled, and its own decode of what it wrote is
+  already failing on Windows (`cannot decode PNG`).
+- **`PS2X_GS_GPU_STATS` prints nothing on Windows.** Its totals come from the
+  renderer's destructor, which is evidently not reached on the normal exit path, so
+  "time: readback= draw= present=" never appears. The numbers would be useful for
+  settling the present cost; the host timing answered it instead.
+
+### The VU1 harness exists - use it, and watch the build basis
+
+`ps2xRuntime/tools/vu1_replay` replays a `PS2X_VU1_CAPTURE` of MSCALs offline and
+checks the final VU1 state, VU1 data memory and the XGKICK output **bit for bit**
+(`mismatches=0`), and it carries its own RIP profiler (`VU1_PROFILE=<file>`, host RIP
+samples relative to `profileHandler`). Record a capture with
+`PS2X_VU1_CAPTURE=<file>,<startFrame>,<count>`; 900 MSCALs is a few game frames' worth
+and replays in under a second. The tool now prints cycles, calls and **ns per emulated
+VU cycle** beside us/record, because per-call figures are not comparable across scenes
+(a call is 1600-2400 cycles and varies by more than an order of magnitude).
+
+**Its figures are only comparable within one build basis, and there is a trap.**
+`build/` is configured `PS2X_PGO=use` with a profile collected 2026-10-07, and GCC
+consumes a *stale* profile silently - no warning. Recompiling the VU core against it
+(which any change after that date does) made the very same capture replay **five times
+slower in the same tool**. So before trusting any before/after: regenerate the profile
+(`PS2X_PGO=generate`, run `vu1_replay` plus a gameplay session, then `PS2X_PGO=use` -
+the workflow the CMake comment describes), or build `PS2X_PGO=off` and treat the
+figure as conservative. Regenerating is the right answer for anything shipped.
+
+Solid regardless, because these are from single builds:
+
+- **The cost is in the generated per-instruction code**, not in the interpreter choice:
+  compiled VU1 is only 1.35x faster than interpreted, so whatever dominates is shared
+  by both paths rather than being instruction dispatch.
+- `VU1Interpreter::calculateFmacExactResult` (an 80-bit `long double` path) is ~3% of
+  replay samples - small, but it is inside the hot loop and worth a look.
+- **Two dead A/Bs, both measured:** `PS2X_SYNC_GS=1` is worse (46.9 us a call against
+  37.8, because the GS work then happens inside `run()`), and the CPU rasterizer is
+  worse again (63.0 us a call, 46.6 fps against 60) - so the GPU renderer is not
+  costing VU1 anything, it is paying for itself.
+- **Contention is not the explanation.** Eight spinning threads and seven concurrent
+  replays moved the replay's per-record time by under 3% (7.5 to 7.7 us). Note this was
+  measured before the build-basis problem above was found, so re-take it on a clean
+  baseline before relying on it.
+- **`vu1Ms` is wall time inside `run()`, not pure emulation time** - it includes
+  handshake waiting, and with a synchronous GS it includes the GS work. The replay
+  figure is the honest measure of the emulation itself.
+
+### What the VU1 cost is not (measured by ablation)
+
+Seven variants, each with one piece switched off, min of six interleaved runs, one build
+basis (PGO off, so these are conservative), against a gameplay capture whose baseline is
+38.3 us a call and 2359 emulated cycles a call:
+
+| switched off | effect | usable? |
+|---|---|---|
+| the per-instruction pipeline commit | 1.6% faster | yes |
+| the register marks (VF/VI/ACC ready) | 0.7% | yes, and mismatches=0 |
+| the per-instruction budget check | 1.1% | yes, mismatches=0 |
+| the pipeline stall on a read | 1.9% | no, the run diverged |
+| the FMAC 80-bit exact path | 1.4% | yes, mismatches=0 |
+| the flag commit (`syncFlags`) | 15% faster | **no** - it ran 45% fewer cycles |
+| the branch-backup clear | 8.5% slower | no, the run diverged |
+
+Every identifiable per-instruction component is worth about 1%; all of them together are
+roughly 6%. **There is no hot line to remove.** Note the first row: ablating the *entire*
+pipeline commit moves 1.6% while the RIP profiler attributed 39% of VU1 to it. That is
+the second time the sampler's line attribution pointed somewhere wrong - the first cost
+a day chasing the present path - so **trust the ablations over the profile.** Two of the
+clean results are clean because of the file's own design (the tool hands the VU a huge
+budget; normal values take the plain float route), which also says the 80-bit
+recomputation is dead weight on normal data - worth 1.4% at most, not the prize.
+
+**The shape is what matters.** Two generated programs are 99.5% of VU1 time on gameplay
+(62.7% and 36.8%), at 15.0 and 19.2 ns per emulated cycle; the other ten are rounding.
+The cost is spread evenly over the instructions of those two rather than concentrated -
+~17 ns per emulated VU cycle, about 50-60 host cycles per emulated instruction, and about
+42% of one core here at 60 fps. On the owner's laptop, roughly twice as slow per core,
+that is the 83%-of-a-core that makes the frame VU1-shaped. **A 1.5x VU1 speedup would put
+that laptop at 60** - and since no single component is worth more than 2%, it needs a
+systemic change (VU1 across threads, or a generator that keeps VU state in registers
+instead of in memory), not another pass of micro-optimisation.
+
+**And there is an unexplained factor of five.** The tool binary that was sitting in
+`build/` before any of this replayed each of these captures at **7.5-8.2 us a call**;
+every build made from the current source since replays the *same files* at **42-49 us**
+(`mismatches=0` either way, and 329 `vu1p_` symbols present, so both really run the
+compiled programs - 42.1 us with them against 75.1 us with `PS2X_VU1_NO_COMPILED`).
+Removing my own instrumentation changed it by 2%, and switching PGO off by another
+little, so neither explains it. The likeliest reading is that the binary was older than
+the tree it sat in - which would mean the VU1 path got several times slower over the
+days of changes since, and that is worth much more than any micro-optimisation.
+
+**Next step, running: a bisect.** `git worktree add --detach <dir> 65ebb08` plus a
+`vu1_replay` build, configured with the same VU1 programs directory, then the same
+captures. If the old commit is fast, bisect the range; if it is also ~42 us, the fast
+baseline was a build artefact and the absolute figures here are not trustworthy at all
+until a clean, regenerated profile exists.
+
+One admission for whoever reads this next: the fast baseline binary was overwritten by
+these rebuilds before its timestamp or build flags were recorded, so the fast number
+cannot be re-taken. Capture `stat` output before rebuilding anything that is being used
+as a baseline.
+
+Two leads this file used to recommend are **dead**, measured on this machine by
+running the same scripted scene twice:
+
+- **VU1 program coverage buys almost nothing.** The learnt set covers only the boot
+  sequence and the lead looked strong, but interpreted VU1 costs 62.9 us a call
+  against 46.7 compiled - 1.35x (`PS2X_VU1_NO_COMPILED=1` for the all-interpreted
+  run). The VU stack is simply expensive: ~72% of a core at 60 fps here, on one
+  thread (`Vu1Worker`, the async VIF1 worker - `ps2_memory.cpp`), and it is that
+  thread the laptop runs out of. Learning more programs is not the fix.
+- **Running VIF1/VU1 inline is worse.** `PS2X_SYNC_VIF1=1` puts the work on the game
+  thread: 51 fps against 60, game thread pinned at 104%.
+
+Still open, in order of what they are worth:
+
+- **VU1 throughput, and it is the only thing that moves the laptop's ceiling.** It is
+  the critical path - 83% of a core, on one thread, 126 us a call - and the frame is
+  VU1-shaped. Two ways in: find what the per-call cost is actually spent on, or spread
+  it over threads. The compiled/interpreted ratio being only 1.35x says the cost is
+  *shared* between the two paths rather than in the instruction dispatch, which is
+  worth knowing before optimising either. Cycles per call (`m_cycle` delta per run,
+  reported in the perf log) would say whether the emulation spends a sane number of
+  host cycles on a VU cycle or a silly number, and that is cheap to add.
+- **PGO (and LTO) for the Windows build.** The gate is GCC-only, so this is a small
+  CMake change plus a way to collect a clang profile on the target. It is a tenth-ish
+  on every Windows machine rather than a fix for this one, and the pipeline already
+  runs the game twice for the VU1 passes, which is where a profile could be collected.
+- **The Windows present path** - the asynchronous readback, and the window-present
+  design written up above. Both are real; both are now *below* the two items above,
+  because the host is already a steady 60 and the renderer's thread is 13% of wall.
+  This buys headroom, not frame rate.
+- **The texture-replacement worker**, which is expensive and writes PNGs it then
+  cannot decode.
+
+### The window-present path, and why it is not just a blit
+
+The share refusal looks like it ought to have an easy answer. A window's back buffer
+belongs to its DC, not to a context, and on Windows the renderer *already* creates
+its context on the host's DC - `publishHostGlContext` publishes `GetDC(hwnd)` for
+exactly that reason, and the private-window fallback is only for when the DC itself
+refuses. So a renderer context current on that DC can draw into the window's back
+buffer with no share at all: blit the composed frame to framebuffer 0, let the host
+draw its overlay on top, swap once. The diagnostic already proved the half that
+looked doubtful - "4.6 core works on this DC when unshared".
+
+Working the sequencing through, two things make it more than a blit, and both come
+from the same place: **the swap rotates the back buffer, and only the renderer can
+redraw the game frame into the new one.**
+
+1. **Every host frame needs its own blit.** The renderer composes at the game's rate
+   (60); the host presents at up to 240. On the readback path the host redraws the
+   same latched texture into each new back buffer, which is fine because a texture
+   can be drawn any number of times. A blit cannot: after a swap the new back buffer
+   holds what was there two frames ago, so a frame blitted once is shown once and
+   then replaced by stale content. The renderer therefore has to blit once per *host*
+   frame, which means the host drives it.
+2. **Which means a handshake, not a flag.** The host has to ask and *wait* for the
+   blit before drawing its own overlay, or a blit landing between the overlay draw
+   and the swap wipes the overlay. A "do not blit while I draw" flag does not close
+   it: a blit already issued still completes.
+
+So the shape is: at the point where the host draws the frame today, publish a request
+and wait - bounded, with the frame from the readback path as the fallback if it is not
+answered; the renderer's thread blits the newest composed frame to framebuffer 0 and
+acknowledges; the host draws its overlay with no background clear and swaps. Worst
+case the host ends up running at the game's rate, which on Windows is 60 anyway
+(interpolation needs the share and cannot run there), so there is nothing to lose at
+the top.
+
+That is a change to the threading contract of the present path rather than a change
+of destination, which is why it wants hardware and a second pair of eyes in front of
+it - and why the asynchronous readback is worth doing first: nothing can block it, and
+it removes the stall, which is half the measured cost.
 
 ## Layout (project root `/mnt/2TBSSD/projects/Vice City Stories Recomp`)
 
@@ -1457,8 +2463,180 @@ disables the wall stop; `PS2X_CARLOOK_DEBUG=<file>` logs the whole path
       identical (0.56/255 mean difference, filtering only).
 
 
-      **PARKED 2026-10-16: the interpolated picture warps. FOR THE NEXT PAIR OF
-      EYES.** Everything else about interpolation works - no black frames, the
+      **The warp/jitter - cause and fix (Claude, 2026-10-17; code landed in
+      `aa6ede8`). Awaiting the owner's visual check.** The interpolation
+      assumed one game frame per VBlank. `PS2X_INTERP_LOG` with a scripted
+      turn (`PS2X_MOUSE_FAKE`) shows otherwise: a picture is composed every
+      VBlank, but the camera changes only every 2-4 VBlanks. VCS draws a new
+      view at 15-30 fps. So 2-3 of every 4 pairs had identical cameras (no
+      motion, a hold), and the next pair carried the whole multi-VBlank step,
+      swept inside one VBlank (t=0 then ~0.5, then the new picture). That is
+      the jitter. Warping the old image across that large step in a single
+      frame, with the translation modelled at one depth, is the visible
+      warping.
+
+      Two clocks made it worse. The phase came from the host noticing the
+      VBlank, while the pair changes when the render thread composes, so a
+      reset could show the old pair at t=0: a step back, then forward. And
+      the camera was published by the host loop, so a camera could arrive a
+      compose early or late relative to its picture.
+
+      The fix:
+      1. **Each picture carries its camera.** `GSPresentationRequest::camera`
+         is sampled on the game thread at the VBlank latch
+         (`g_gsCameraSampler` → `ps2_game_overrides::readCamera`).
+      2. **The pair shifts only on a new game frame** (the picture's camera
+         changed; `Renderer::trackCamera(request)`). The source picture is
+         copied then and held across the repeats.
+      3. **The renderer owns the phase:** `(now − pair time) / measured
+         game-frame interval`, on its own clock (running average, clamped
+         1/60–1/10 s). The host passes −1 unless `PS2X_INTERP_PHASE_FIXED`
+         is set.
+      4. **Once the sweep reaches 1, or the camera is still,** the synthesis
+         returns 0 and the host draws the newest picture as is (current
+         NPCs and cars, no warp).
+
+      Verified with the same scripted turn at 120: `t` now climbs 0.19 →
+      0.43 → 0.69 → 0.93 → next frame, evenly across each game frame, with
+      no resets mid-frame. A still camera shows plain pictures (`synth=0
+      t=1`). At 60 the synthesis never runs. `PS2X_INTERP_LOG` now also
+      prints the renderer's phase as `t=`. Still possible after this: the
+      parallax approximation (`PS2X_BLUR_DEPTH`) on fast sideways movement
+      near walls - camera-only interpolation can't fix that, but the steps
+      are now small.
+
+      **Status 2026-10-17: the warp is fixed. What remains is frame pacing, and that
+      is why it is parked.** The two-way blend with the static-pixel rule (`cc5abea`)
+      and pairing each picture with its own camera (`7e5bf2d`) removed it, and the
+      owner confirms the picture is right now. But at 120-240 on the owner's machine
+      the frame times are still not steady and the result tears, so `d2df272` took the
+      option out of the menu and made saved rates above 60 be ignored;
+      `PS2X_FRAME_RATE=<hz>` still turns it on for testing. Related: `c16e562` had
+      VSync do the pacing and took the blocking round trip out of the synthesis, which
+      made host frame times even but did not make them *steady* at 4x on that machine.
+      **A reviewer should read the pacing, not the homography** - the homography is
+      verified exact against the true camera mapping, and the visible defect is now
+      uneven frame delivery rather than a distorted picture.
+
+      **Interpolation cannot work on Windows as it is built, whatever the pacing
+      says.** The synthesized frame is handed to the host as a *texture* - the
+      renderer draws it into `m_synthTexture` and the host draws that, it is never
+      read back (the note in `ps2_runtime.cpp` says so) - so it needs the two GL
+      contexts to share. On Windows the driver refuses to share the window's context
+      at all, and after the fix above the renderer honestly reports `[own context]`,
+      so a host frame asking for a synthesized picture would draw a texture name from
+      a context that cannot see it: exactly the corrupt-frame case that the context
+      sharing fixed on Linux. So the feature is *doubly* unreachable there - it wants
+      a readback variant of the handover as well as the pacing work - and a Windows
+      player who sets `PS2X_FRAME_RATE` should expect a broken picture, not an
+      interpolated one.
+
+      **Where Claude left it (2026-10-17, commits `7e5bf2d`, `cc5abea`,
+      `c16e562`, `d2df272`).** Measured facts, so nobody re-derives them:
+      - **VCS draws a new view every 2-4 VBlanks** (15-30 fps), while a picture
+        is composed every VBlank. The interpolation must work in game frames.
+        `PS2X_INTERP_SEQ=1` shows it per compose: `p` = picture changed, `c` =
+        its camera arrived, `B` = both.
+      - **The camera that comes with a picture can be a compose early or
+        late.** Cameras are now stamped into the VIF1 stream order
+        (`ps2CameraStreamPush` after the camera update, looked up by the
+        stream position of the latest scene-buffer draw). The renderer pairs
+        by *picture change* (the composed source's `drawSeq`) and waits at
+        most one compose for the camera.
+      - **The overlay mask covers almost none of VCS's HUD** (a dot and some
+        text boxes), and `m_overlayMaskOriginX/Y` were never assigned. What
+        keeps the HUD and the orbited player still is the static-pixel rule in
+        the synthesis shader (a pixel equal in place in both pictures, with
+        its four neighbours, is shown unwarped).
+      - **Depth 15**: the camera orbits the player at close range.
+        `PS2X_INTERP_ALIGN=1` measured the warp removing ~25% of the frame
+        difference at depth 8-20 vs ~10% at 200. The FOV scale sweep in the
+        same diagnostic puts the best fit at 1.0 and the reversed direction
+        2-3x worse, so the projection and direction are right.
+      - **Pacing**: VSync now paces alone when interpolating, and the host
+        requests frames without blocking (`RequestSynthesis` /
+        `LatestSynthesis`). `PS2X_HOST_TIMING=1` with the owner's settings
+        (4x, VSync, 180 Hz display): 5.56 ms frames, p99 <= 7 ms through a
+        scene that used to spike to 30 ms.
+      - **A real interpolated frame looks right:**
+        `PS2X_INTERP_ALIGN=1 PS2X_INTERP_DUMP_PAIR=<prefix>` writes
+        prev/mid/next PPMs and the two mask PGMs. After `cc5abea` the HUD and
+        the player are crisp and single and the world sits between the two
+        pictures.
+      - **Still unexplained:** the owner still saw judder and tearing after
+        `c16e562`, and none of the measurements above reproduces it. Not
+        covered yet: driving (an object that moves on screen), the static-pixel
+        rule on flat surfaces (seams), the async path showing each result one
+        host frame after it was requested for, and motion blur on top. The next
+        useful instrument is a recording of the *screen* at the display rate
+        (OBS at 180), or an in-memory ring of host frames written out
+        afterwards (PNG writes during capture slow the host 6x, so
+        `PS2X_HOST_CAPTURE` is not representative).
+
+      **2026-11-22 (Claude): the symptoms reproduced and measured.** New
+      instrument: `PS2X_HOST_RING=<frames>,<file>[,<startHostFrame>]` records a
+      band of every *presented* frame (back buffer before the swap, PBO readback
+      4 frames late, no host slowdown), and `tools/host_ring_analyze.py` measures
+      the picture shift between consecutive shown frames (phase correlation,
+      left 40% of the band, away from the centred player). Drive a steady turn
+      with `PS2X_MOUSE_FAKE=0.02,0,<fromPicture>`. LCS apartment, 180 Hz,
+      600 frames each:
+      - native 30, no interp: steps -8.5,0,-8.5,0 (even 2-frame holds);
+      - **old interp, 60 fps patch**: should be an even -3.0 per refresh; got
+        repeats, -11.8/-17.7 jumps and **83 of 599 steps backwards** (+11.8 px):
+        the jitter/"tearing" the owner saw;
+      - **old interp, native 30**: should be ~-1.4 per refresh; the warp creeps
+        0.1-0.4 px then snaps -2.2 at each picture: the smear/judder.
+      - On LCS the interpolation never ran before today: `isInCutscene()` read
+        VCS's flag address in LCS memory (nonzero in gameplay). Fixed: LCS uses
+        its own flag 0x003D70CC.
+      Engineering faults found in the chain (each enough for the symptoms):
+      (1) the synthesized and shared present textures cross from the render
+      thread's context to the host's with only `glFlush` - no fence, so the host
+      can sample a texture still being written (a tear line VSync cannot stop);
+      (2) only two shared present textures at 120-180 Hz; (3) the host draws the
+      *latest finished* synthesis, which was requested for an earlier refresh
+      and queues behind ~1000 GS batches per picture, so the shown phase lags by
+      a varying number of refreshes (judder, backward steps when it catches up);
+      (4) the phase runs on compose-finish time, not the game's VBlank clock.
+      Plan: interpolate on the host thread at draw time - the renderer
+      publishes each picture (ring of >=4 textures, a fence each, camera, the
+      VBlank it belongs to), the host picks the pair around its display time on
+      the game clock and draws the warp itself. Target on the ring metric: an
+      even step per refresh, zero backward steps.
+
+      **2026-11-22 (Claude), later: host-side interpolation is the default.**
+      `ps2_host_interp.cpp`. The renderer publishes each picture in a ring of 8
+      shared textures with a fence each, its request VBlank and its stream
+      camera (LCS now pushes cameras too, after 0x287020); with interpolation
+      on, the shared path is used at any scale. The host keeps the last 8
+      distinct-camera pictures, places "now" on the VBlank clock
+      (`g_ps2VBlankHostNs/Tick`), shows the game an eased latency behind (the
+      longest recent gap + 1 VBlank) and draws a GLSL 330 warp (two-way blend,
+      HUD = pixels bit-identical in place, < 0.006). Fallbacks draw from the
+      history, never the latest latch. Ring metric, LCS, steady turn, 180 Hz:
+      native 30: steps 1.23 px, sd 0.23, 0 repeats, 0 backward (old: never ran
+      on LCS; with the gate bypassed it crept and snapped). 60 fps patch:
+      sd 1.35, 0 backward, 47 holds where the patched game stalled (old:
+      sd 5.72, 83 backward). What fixed what: the empty latch (async backend)
+      must not clear the history; the readback path had to give way to shared
+      textures; 4 ring slots let the renderer overwrite a pair mid-sweep; a
+      latency tied to the last gap lurched; the LCS FOV was 27% narrow
+      (0.7 -> 0.889, measured); the renderer's 2% static-pixel rule froze dark
+      rooms and was the "ghosting" blamed on the two-way blend.
+      **Open:** the player (fixed on screen while the camera orbits) doubles
+      slightly in the blend - camera-only warp at one depth; next is a
+      depth-aware warp or a player mask. VCS, Windows and the menu option are
+      untested/unexposed: test with `PS2X_FRAME_RATE=120/180`.
+
+      **Attribution:** `aa6ede8` ("handoff: bring it up to date...") also
+      contains Claude's first interpolation change (game frames, renderer-owned
+      phase). OpenCode committed it from the shared working tree. It is
+      published (in `vcs-bringup`, `release` and the `stories-v0.1.1` tag), so
+      history was not rewritten; this note is the record.
+
+      **(Previous notes, kept for the record.) PARKED 2026-10-16: the
+      interpolated picture warps. FOR THE NEXT PAIR OF EYES.** Everything else about interpolation works - no black frames, the
       HUD is protected, cutscenes and FMVs play, the picture stream is correct -
       but with a moving camera the whole picture visibly warps against the
       motion. Six real bugs were found and fixed on the way here, all worth
@@ -1550,6 +2728,213 @@ disables the wall stop; `PS2X_CARLOOK_DEBUG=<file>` logs the whole path
       240/4.17 at 240) and the emulation holds 60 throughout, but the boot scene
       is too light to show the synthesis cost - a gameplay check on the owner's
       machine is still the one that counts.
+
+15. **Other versions of the game - PAL, and other regional builds (owner ask,
+    2026-10-18: "how much work would it be to support other versions of the game?
+    like pal.").** Parked deliberately: not started, and the owner said not to
+    worry about it for now. What follows is the survey, so whoever picks it up
+    starts from evidence rather than from the question again.
+
+    **Nothing is measurable here yet** - there is no PAL disc on this machine
+    (only the NTSC-U VCS and LCS), so the layout question below is open. Today a
+    PAL disc is refused at the boot-hash check, so it cannot even be tried.
+
+    **What is already version-agnostic**, which is most of it:
+
+    - the runtime itself - graphics, VU1, memory card, pads, audio - holds no game
+      addresses at all (the ones in `ps2_runtime.cpp` are the guest heap base and
+      COP0 constants, not game-specific);
+    - the override registry matches a game by **ELF filename + entry point (+
+      optional CRC32)**: `PS2_REGISTER_GAME_OVERRIDE("… (SLUS_215.90)",
+      "SLUS_215.90", 0x001DD6A0u, 0u, …)`. A second version is another descriptor,
+      which is what the mechanism is for;
+    - `games/<id>/game.toml` already carries `region`, `boot_file` and
+      `boot_hash_xxh3_128`, and `[runtime] override` names the registration;
+    - the VU1 program set is learned from the disc at build time, so it needs
+      nothing per version;
+    - the disc supplies every byte of game data, so a PAL build ships nothing new.
+
+    **What is version-specific, counted (all of it in
+    `ps2xRuntime/src/lib/game_overrides.cpp` unless said otherwise):**
+
+    | what | count | notes |
+    |---|---|---|
+    | hook code addresses | 16 | camera process, follow-ped cam, follow-car cam, after-cam-process, frame update, set view window, set far clip, line of sight, radio entity, radio update, movie finished, movie push-end-code, GIF add-GS-AD, GIF close-GIF-tag, `sceCdSearchFile`, `sceMpegIsEnd` |
+    | game data addresses | 13 | camera struct, view window, cutscene flag `0x6F4D14`, pause flag `0x4CD2AC`, radio/station tables, the settings bytes near `0x4E47xx` |
+    | struct offsets the hooks read | ~a dozen | camera and ped fields; usually identical if the build is the same engine revision |
+    | `config/vcs_clean.csv` | 10,224 functions | **regenerated**: a Ghidra auto-analysis of the PAL ELF, then `games/vcs/tools/rebuild_function_map.py` |
+    | `config/vcs_clean.toml` stub bindings | 351 `name@addr` | **regenerated** by ElfAnalyzer |
+    | prompt art / font table | 1 address | what `games/vcs/tools/make_prompt_packs.py` reads the game's font from |
+
+    **The cost turns on one question: is PAL's `.text` the same code at the same
+    addresses?** Regional builds of the same revision are often identical code with
+    different data, and the localisation lives in the data segment - in which case
+    most of those 29 addresses carry over and the work is verification rather than
+    discovery. If it is a genuinely different build, each of the 16 hooks has to be
+    re-found by matching it against the *named* NTSC-U function in the new map -
+    which is what `games/vcs/tools/` (`mips_dis.py`, `find_refs.py`,
+    `jal_callers.py`) exists for. **So: about a week if the code matches, two to
+    three weeks if it does not**, for one regional variant, plus the same again per
+    further revision (v2.0, a different pressing).
+
+    **An hour settles which case it is**, given the PAL ELF: compare the entry
+    point, the `.text` size, and whether those 16 addresses still point at
+    recognisable code. Do that before planning anything.
+
+    **Two things beyond the addresses.** PAL runs at **50 Hz** and the port presents
+    at 60, with the audio clock following the game clock (that work is done for
+    NTSC-U) - a PAL build's frame-rate-dependent logic needs the same treatment.
+    And PAL's internal resolution differs (512x512 against 512x448); the port
+    already overrides the game's view window and far clip through the
+    `set view window` / `set far clip` hooks, so those need PAL values.
+
+    **The cheap enabling step, worth doing first (~an hour).** Let the builder
+    **warn instead of refuse** when the disc's boot file does not match the
+    manifest - "this is not the disc this source was built for; building anyway".
+    Without it a PAL disc cannot be tried at all. The overrides would *not* apply
+    (they match by ELF name and entry point), so expect visible corruption rather
+    than a working game - but it is real information, and it is the step that makes
+    the measurement above possible for anyone holding the disc.
+
+    **The same shape applies to LCS**, and note that the LCS project *vendors* a
+    copy of this runtime (`Liberty City Stories Recomp/vendor/ps2recomp/`, with its
+    own `game_overrides.cpp`). So a multi-version mechanism belongs in the runtime,
+    with the per-version data kept per game - otherwise every version has to be
+    added twice.
+
+16. **RetroAchievements support (owner ask, 2026-10-18: "is retroachievements
+    support doable?").** Technically yes, and unusually cheaply - but the answer
+    today is **no, and not for a technical reason**. Recorded here so nobody spends
+    a week before finding that out.
+
+    **Why it would be cheap, which is worth knowing.** A *recompilation* keeps the
+    game's memory layout: the recompiled code runs at the ELF's own addresses and
+    the game's globals sit where the retail build put them - the overrides in this
+    repo are the proof, reading the cutscene flag at `0x6F4D14`, the pause flag at
+    `0x4CD2AC` and the settings bytes near `0x4E47xx`, and the runtime's HLE arena
+    (`0x00080000`-`0x00100000`) stays below the game's heap base. So RA's *existing*
+    PS2 sets, which are authored against PCSX2's view of retail memory, would
+    evaluate against the port's RDRAM **unchanged** - no re-authoring, which is the
+    part that makes this normally expensive. Vice City Stories already has a set
+    (167 achievements, plus a subset).
+
+    **What it would take:**
+
+    - **rcheevos** (MIT) with its `rc_client` - it parses and evaluates the
+      conditions, keeps the session, and reports unlocks. The client supplies only a
+      memory-read callback, which for this port is a `memcpy` out of RDRAM.
+    - **The game ID**: RA's PS2 hash is the `BOOT2=` path from `SYSTEM.CNF` followed
+      by the boot executable's contents, hashed. The port has both (`ps2x_iso`
+      already parses `SYSTEM.CNF` for the boot file).
+    - **An HTTP client with TLS**, which would be this port's first networked
+      feature: libcurl on Linux, and something cross-buildable for the Windows
+      target. This is the heaviest piece by far.
+    - **UI**: a login field, an achievements list and unlock toasts, in the existing
+      ImGui settings menu.
+
+    Roughly one to two weeks, most of it the HTTP/TLS plumbing and testing (which
+    needs an RA account). Not blocked by anything in the port.
+
+    **Why it is not allowed.** RA's standalone-support rules say it outright:
+    *"Decompilations, recompilations, and other unofficial ports are not eligible
+    for standalone sets."* And the port is not an emulator, so it cannot be an
+    approved emulator client either. Reporting as PCSX2 to get around it would be
+    against the rules and would put players' accounts at risk - not something to
+    build, and not something to suggest to players.
+
+    **So the options are:**
+
+    - **watch the policy.** Recompilation is a live subject there - there are forum
+      threads asking for it, and the exclusion line is a recent addition to the
+      docs, so it is being actively decided rather than long settled. If it changes,
+      the work above is a week.
+    - **a local set, which is the intended route (owner, 2026-10-18: "park that for
+      later incase the rules change. maybe we could make our own set that just the
+      port uses").** Parked, but this is what to build when it is picked up - see
+      below.
+    - **note for whoever does it**: RA's hardcore mode forbids cheats, and this port
+      ships a `mods/` folder with cheats in it - an RA client would have to switch
+      those off, or restrict them to casual.
+
+    **The local set, in the shape it should take.** Everything above stays, minus
+    the HTTP client and the server:
+
+    - **Use rcheevos as the evaluator, and its condition format for the set.** It is
+      MIT, it is the format the RA tooling and editor already speak, and it keeps
+      the set *portable*: if RA ever accepts recompilations, the same definitions
+      can be submitted rather than re-authored. Writing our own evaluator and format
+      would be more work for less.
+    - **No network at all**, which removes the whole libcurl/TLS problem and the
+      need for an account. Definitions ship in the repo as our own content (like the
+      prompt packs and `mods/`), and unlocks are a small local file.
+    - **The addresses are ours to find, and the tools are already here**: the
+      port's F9 RAM dump, the ped dump and the camera trace exist for exactly this
+      kind of hunt, and conditions authored against this port's memory are authored
+      against retail's, because the layout matches.
+    - **Cost**: the integration is small - a few days for rcheevos, a memory
+      callback, a list and unlock toasts in the settings menu, and the local file.
+      The set itself is the real work, and it is authoring rather than programming:
+      a set worth having is weeks of playing with the debugger open, the way the 167
+      on RA's set were made.
+    - **UI placement** is the one open design question: the settings menu is the
+      obvious home, with unlocks as an in-game toast the way the game itself would
+      show one.
+
+    **The set itself: what the official trilogy does, so ours feels the same.** The
+    reference is *The Trilogy - The Definitive Edition* (2021), which is the only
+    official achievement set these games have ever had. Pulled from Steam's public
+    achievement data (2026-10-18), complete lists:
+
+    | game | achievements | hidden |
+    |---|---|---|
+    | GTA III - Definitive Edition | **29** | 4 |
+    | GTA Vice City - Definitive Edition | **34** | 4 |
+    | GTA San Andreas - Definitive Edition | **35** | 3 |
+
+    **The categories are stable across all three**, which is the useful part - it is
+    a house style, not three unrelated sets. Counted across the trilogy:
+
+    | category | III | VC | SA | what it looks like |
+    |---|---|---|---|---|
+    | story milestones | 5 | 7 | 5 | one per act, named after the mission: *"Complete 'The Exchange'."* |
+    | mission challenges | 4 | 4 | 3 | a special way through one mission, almost always hidden: *"Keep the two mafia members alive during 'Triads and Tribulations'."* |
+    | side activities | 6 | 9 | 8 | the whole job ladder: Paramedic 12, Firefighter, Vigilante 12, taxi fares, pizza, RC races, import/export, properties, vehicle school |
+    | collectibles / sets | 3 | 3 | 0 | *"Collect 100 hidden packages."*, *"Complete 20 unique jumps."*, *"Use every weapon at least once."* - always the whole set in one achievement, never one per item |
+    | stat and rating milestones | 5 | 6 | 6 | criminal rating tiers, respect, sex appeal, weight, six-star wanted level, $1,000,000, property damage |
+    | quirky one-offs | 3 | 4 | 9 | the flavour: listen to every station, a 30-second wheelie, keepie-uppy, buy a meal 8 times, drown, win at roulette |
+    | capstones | 2 | 2 | 3 | 100% completion, unlock everything ("the platinum"), and SA's *"...Here we go again"* for a new game after 100% |
+
+    **The rules that make it feel official**, worth following exactly:
+
+    - **Broad, not deep.** ~30 achievements spanning every system in the game, one to
+      three each. There is *no* achievement per story mission (VC has 59 missions and
+      7 story achievements), and no grinding spam - the whole of a collectible set is
+      one achievement.
+    - **Name is a joke or a quote; the description is the instruction.** *"Wheels Up -
+      Complete 20 unique jumps."* Consistent to the letter across all three sets.
+    - **Hidden means a spoiler or a special method** - never just "secret".
+    - **Exactly two capstones** in III and VC (100%, and unlock-all), which is the
+      shape a player reads as "the platinum".
+    - **Nothing difficulty-based**: these games have no difficulty setting, so no
+      achievement references one.
+
+    **Ours, by that recipe - 34 achievements, the same mix** (VCS's own content, all
+    of it verified against the game's guides):
+
+    | category | count | proposed |
+    |---|---|---|
+    | story milestones | 6 | **decided** (owner, 2026-10-18): the first and last mission of each chapter - **Soldier** / **To Victor, the Spoils**, **Jive Drive** / **From Zero to Hero**, **Brawn of the Dead** / **Last Stand** |
+    | mission challenges | 4 | hidden, authored per mission: a no-damage delivery, keeping Lance alive, a kill with a named weapon, a stealth route - the same shape as *"Kill the property developer with a Golf Club during 'Four Iron'."* |
+    | side activities | 9 | **Vice Sights** (5 levels), **Beach Patrol** (15), **Air Rescue** (15), **Fire Copter** (15), Paramedic 15, Firefighter 15, Vigilante 15, taxi fares, the **Shooting Range** (5 rounds) - plus **Empire Builder: acquire all 30 Empire Building Sites**, which is VCS's own system and deserves its slot |
+    | collectibles / sets | 3 | all **99 Red Balloons**, all **36 unique stunt jumps**, every **Rampage** |
+    | stat and rating milestones | 6 | $1,000,000, the top criminal rating, a six-star wanted level, maximum empire reputation, 100 gang kills, $1,000,000 in property damage |
+    | quirky one-offs | 4 | listen to every radio station at least once, a long wheelie, a round of Golf, **Crash!** |
+    | capstones | 2 | 100% completion, and unlock everything |
+
+    That lands at **34**, level with Vice City DE, which is the right sibling to match.
+    For contrast, RA's community set for VCS has **167** - a different philosophy
+    (exhaustive, plus subsets), and a far bigger authoring job. The official scale is
+    both more authentic and much less work.
 
 ## Third-party assets (release-page credits)
 

@@ -140,3 +140,10 @@ inline Ps2CameraHomography ps2CameraHomography(const Ps2CameraState &prev, const
     out.usable = true;
     return out;
 }
+
+// The camera a fraction t of the way from prev to cur, as homographies from the
+// output picture to prev (out) and to cur (back), normalised, in the picture's
+// v-down convention. False when the cameras barely differ or are unusable.
+// Defined in gs_gpu_renderer.cpp.
+bool ps2InterpolateCameraHomography(const Ps2CameraState &prev, const Ps2CameraState &cur, float t, float depth,
+                                    float out[9], float back[9]);

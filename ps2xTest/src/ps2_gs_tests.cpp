@@ -3,7 +3,11 @@
 #include "ps2_runtime.h"
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
+#include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gpu/gs_alpha_range.h"
+#include "runtime/gs/gs_texture_replacements.h"
+#include "runtime/gs/gpu/gs_buddy_allocator.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -12,10 +16,13 @@
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -87,6 +94,41 @@ namespace
         appendU64(dst, value);
         appendU64(dst, reg);
     }
+
+    // Keeps what the frontend hands over; nothing is drawn.
+    class RecordingBackend final : public GSRasterBackend
+    {
+    public:
+        struct Drawn
+        {
+            GSPrimitiveBatch batch;
+            bool stateChanged;
+        };
+        explicit RecordingBackend(std::vector<Drawn> &drawn) : m_drawn(drawn) {}
+        void Initialize(uint8_t *, uint32_t) override {}
+        void Reset() override {}
+        void Submit(const GSPrimitiveBatch &batch) override { SubmitDraw(batch, true); }
+        void SubmitDraw(const GSPrimitiveBatch &batch, bool stateChanged) override
+        {
+            m_drawn.push_back(Drawn{batch, stateChanged});
+        }
+        void LoadClut(const GSTex0Reg &, const GSTexClutReg &) override {}
+        void BeginTransfer(const GSTransferCommand &) override {}
+        void UploadImage(const uint8_t *, uint32_t) override {}
+        void Flush() override {}
+        void TextureFlush() override {}
+        void Sync(GSSyncReason) override {}
+        PresentationFrame Present(const GSPresentationRequest &) override { return {}; }
+        bool ClearFramebuffer(const GSContext &, uint32_t) override { return false; }
+        uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { return 0u; }
+        uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { return 0u; }
+        void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
+        void SnapshotVram(std::vector<uint8_t> &out) const override { out.clear(); }
+        GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
+
+    private:
+        std::vector<Drawn> &m_drawn;
+    };
 
     template <typename Predicate>
     bool waitUntil(Predicate pred, std::chrono::milliseconds timeout)
@@ -414,6 +456,146 @@ void register_ps2_gs_tests()
 {
     MiniTest::Case("PS2GS", [](TestCase &tc)
     {
+        tc.Run("texel pool pieces are aligned, never overlap and join again when freed", [](TestCase &t)
+        {
+            gsgpu::BuddyAllocator pool;
+            pool.grow(6u);
+            struct Piece
+            {
+                uint32_t place, order;
+            };
+            std::vector<Piece> pieces;
+            std::vector<uint8_t> taken(1u << 10, 0u);
+            uint32_t seed = 12345u, used = 0u;
+            const auto next = [&seed](uint32_t count)
+            {
+                seed = seed * 1664525u + 1013904223u;
+                return (seed >> 16) % count;
+            };
+            bool aligned = true, apart = true, counted = true;
+            const auto drop = [&](size_t index)
+            {
+                const Piece piece = pieces[index];
+                pieces[index] = pieces.back();
+                pieces.pop_back();
+                std::fill_n(taken.begin() + piece.place, 1u << piece.order, uint8_t{0});
+                pool.release(piece.place, piece.order);
+                used -= 1u << piece.order;
+            };
+            for (int step = 0; step < 20000; ++step)
+            {
+                if (pieces.empty() || next(5u) < 3u)
+                {
+                    const uint32_t order = next(5u);
+                    uint32_t place = pool.allocate(order);
+                    if (place == gsgpu::BuddyAllocator::kNone)
+                    {
+                        if (pool.units() < taken.size())
+                            pool.grow(gsgpu::BuddyAllocator::orderOf(pool.units() * 2u)); // what is in use stays
+                        else
+                            for (int i = 0; i < 8 && !pieces.empty(); ++i)
+                                drop(next(static_cast<uint32_t>(pieces.size())));
+                        continue;
+                    }
+                    aligned = aligned && (place & ((1u << order) - 1u)) == 0u && place + (1u << order) <= pool.units();
+                    for (uint32_t i = 0; i < (1u << order); ++i)
+                    {
+                        apart = apart && taken[place + i] == 0u;
+                        taken[place + i] = 1u;
+                    }
+                    pieces.push_back({place, order});
+                    used += 1u << order;
+                }
+                else
+                    drop(next(static_cast<uint32_t>(pieces.size())));
+                counted = counted && pool.used() == used;
+            }
+            t.IsTrue(aligned, "a piece should lie at a multiple of its size, inside the pool");
+            t.IsTrue(apart, "pieces should never overlap");
+            t.IsTrue(counted, "the units in use should add up");
+            t.Equals(pool.units(), 1024u, "the pool should have grown to its limit");
+            while (!pieces.empty())
+                drop(0);
+            t.Equals(pool.used(), 0u, "nothing should be in use");
+            t.Equals(pool.allocate(10u), 0u, "the freed pieces should have joined into the whole pool");
+        });
+
+        tc.Run("alpha test of a range agrees with the test of every alpha in it", [](TestCase &t)
+        {
+            const auto passes = [](uint32_t atst, uint32_t aref, uint32_t alpha)
+            {
+                switch (atst)
+                {
+                case 0u: return false;
+                case 1u: return true;
+                case 2u: return alpha < aref;
+                case 3u: return alpha <= aref;
+                case 4u: return alpha == aref;
+                case 5u: return alpha >= aref;
+                case 6u: return alpha > aref;
+                default: return alpha != aref;
+                }
+            };
+            int wrong = 0;
+            for (uint32_t atst = 0; atst < 8u; ++atst)
+                for (uint32_t aref : {0u, 1u, 7u, 120u, 128u, 254u, 255u})
+                    for (uint32_t low = 0; low < 256u; low += 1u + (low % 3u))
+                    {
+                        bool any = false, all = true;
+                        for (uint32_t high = low; high < 256u; ++high)
+                        {
+                            const bool pass = passes(atst, aref, high);
+                            any = any || pass;
+                            all = all && pass;
+                            wrong += gsgpu::alphaTestRange(atst, aref, low, high) != (all ? 1 : any ? 2 : 0);
+                        }
+                    }
+            t.Equals(wrong, 0, "all pass, none does, or it depends");
+        });
+
+        tc.Run("GS pack pictures: the range of their alpha is what decoding them gives", [](TestCase &t)
+        {
+            // Two blocks by two: 8x8, or 7x6, which leaves texels out. Every BC7
+            // mode comes up: it is the lowest bit set of the first byte.
+            std::mt19937 random(20261225u);
+            int wrong = 0, narrow = 0;
+            for (const uint32_t format : {0x8E8Cu, 0x83F1u, 0x83F2u, 0x83F3u, 0x8058u})
+                for (int round = 0; round < 4000; ++round)
+                {
+                    gsrepl::Image image;
+                    image.glFormat = format;
+                    image.compressed = format != 0x8058u;
+                    const bool cut = (round & 1) != 0;
+                    auto &level = image.levels.emplace_back();
+                    level.width = cut ? 7u : 8u;
+                    level.height = cut ? 6u : 8u;
+                    level.data.resize(!image.compressed ? level.width * level.height * 4u : format == 0x83F1u ? 32u : 64u);
+                    for (uint8_t &byte : level.data)
+                        byte = static_cast<uint8_t>(random());
+                    if (format == 0x8E8Cu)
+                        for (size_t block = 0; block < 64u; block += 16u)
+                            level.data[block] = static_cast<uint8_t>((level.data[block] << 1 | 1u) << (round / 2 % 9));
+                    gsrepl::measureAlpha(image);
+                    std::vector<uint8_t> rgba;
+                    uint32_t width = 0, height = 0;
+                    if (!gsrepl::decodeRgba(image, rgba, width, height))
+                    {
+                        ++wrong;
+                        continue;
+                    }
+                    uint8_t low = 255u, high = 0u;
+                    for (size_t i = 3; i < rgba.size(); i += 4)
+                    {
+                        low = std::min(low, rgba[i]);
+                        high = std::max(high, rgba[i]);
+                    }
+                    wrong += low != image.alphaLow || high != image.alphaHigh;
+                    narrow += low != 0u || high != 255u;
+                }
+            t.Equals(wrong, 0, "the lowest and highest alpha are exact");
+            t.IsTrue(narrow > 1000, "sanity: many ranges are not the whole one");
+        });
+
         tc.Run("GS CSR/IMR support coherent 64-bit and 32-bit access", [](TestCase &t)
         {
             PS2Memory mem;
@@ -1001,8 +1183,8 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, kUvRow1);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
-            gs.writeRegister(GS_REG_UV, kUvRow1);
-            gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.writeRegister(GS_REG_UV, kUvRow1 + (16ull | (16ull << 16))); // 1x1 sprite: [X0, X1) must not be empty
+            gs.writeRegister(GS_REG_XYZ2, (16ull | (16ull << 16)));
 
             const uint32_t dstPixel = readReferenceFramePSMCT32Pixel(vram, 150u, 1u, 0u, 0u);
             t.Equals(dstPixel, static_cast<uint32_t>(kSourceColor),
@@ -1282,6 +1464,12 @@ void register_ps2_gs_tests()
                      "latched host presentation should normalize framebuffer alpha for host upload");
 
             std::memcpy(vram.data() + 0u, &kUpdatedSourcePixel, sizeof(kUpdatedSourcePixel));
+            // A present with no GS input since the last latch is a repeat and
+            // is skipped, so redraw the copy as the next frame would.
+            gs.writeRegister(GS_REG_UV, kUv0);
+            gs.writeRegister(GS_REG_XYZ2, kXyz0);
+            gs.writeRegister(GS_REG_UV, kUv1);
+            gs.writeRegister(GS_REG_XYZ2, kXyz1);
 
             std::vector<uint8_t> staleFrame;
             uint32_t staleWidth = 0u;
@@ -2652,8 +2840,8 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
-            gs.writeRegister(GS_REG_UV, 0ull);
-            gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.writeRegister(GS_REG_UV, (16ull | (16ull << 16))); // 1x1 sprite: [X0, X1) must not be empty
+            gs.writeRegister(GS_REG_XYZ2, (16ull | (16ull << 16)));
 
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
@@ -2797,8 +2985,8 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
-            gs.writeRegister(GS_REG_UV, 0ull);
-            gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.writeRegister(GS_REG_UV, (16ull | (16ull << 16))); // 1x1 sprite: [X0, X1) must not be empty
+            gs.writeRegister(GS_REG_XYZ2, (16ull | (16ull << 16)));
 
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
@@ -2859,8 +3047,8 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
-            gs.writeRegister(GS_REG_UV, 0ull);
-            gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.writeRegister(GS_REG_UV, (16ull | (16ull << 16))); // 1x1 sprite: [X0, X1) must not be empty
+            gs.writeRegister(GS_REG_XYZ2, (16ull | (16ull << 16)));
 
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
@@ -2925,8 +3113,8 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
-            gs.writeRegister(GS_REG_UV, 0ull);
-            gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.writeRegister(GS_REG_UV, (16ull | (16ull << 16))); // 1x1 sprite: [X0, X1) must not be empty
+            gs.writeRegister(GS_REG_XYZ2, (16ull | (16ull << 16)));
 
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
@@ -3462,7 +3650,9 @@ void register_ps2_gs_tests()
                 gs.writeRegister(GS_REG_FRAME_1, kFrame);
                 gs.writeRegister(GS_REG_ZBUF_1, kZbuf);
                 gs.writeRegister(GS_REG_SCISSOR_1, kScissor);
-                gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                // GS pixel centres are integer: offset the triangle by half a pixel so
+                // pixel (1,1) samples the primitive at (1.5, 1.5).
+                gs.writeRegister(GS_REG_XYOFFSET_1, 8ull | (8ull << 32));
                 gs.writeRegister(GS_REG_TEST_1, 0x30000ull);
                 gs.writeRegister(GS_REG_ALPHA_1, 0ull);
                 gs.writeRegister(GS_REG_TEX0_1, kTex0);
@@ -3629,7 +3819,9 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_FRAME_1, kFrame);
             gs.writeRegister(GS_REG_ZBUF_1, kZbuf);
             gs.writeRegister(GS_REG_SCISSOR_1, (4ull << 16) | (4ull << 48));
-            gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+            // GS pixel centres are integer: offset the triangle by half a pixel so
+            // pixel (1,1) samples the primitive at (1.5, 1.5).
+            gs.writeRegister(GS_REG_XYOFFSET_1, 8ull | (8ull << 32));
             gs.writeRegister(GS_REG_TEST_1, 0x30000ull);
             gs.writeRegister(GS_REG_TEX0_1, kTex0);
             gs.writeRegister(GS_REG_CLAMP_1, 1ull);
@@ -3854,7 +4046,7 @@ void register_ps2_gs_tests()
                 int last = -1;
                 for (uint32_t x = 6u; x <= 26u; ++x)
                 {
-                    const size_t offset = (static_cast<size_t>(y) * 64u + static_cast<size_t>(x)) * 4u;
+                    const size_t offset = GSPSMCT32::addrPSMCT32(0u, 1u, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
                     uint32_t pixel = 0u;
                     std::memcpy(&pixel, vram.data() + offset, sizeof(pixel));
                     if ((pixel & 0x00FFFFFFu) != 0u)
@@ -3875,7 +4067,7 @@ void register_ps2_gs_tests()
                 sawFilledRow = true;
                 for (int x = first; x <= last; ++x)
                 {
-                    const size_t offset = (static_cast<size_t>(y) * 64u + static_cast<size_t>(x)) * 4u;
+                    const size_t offset = GSPSMCT32::addrPSMCT32(0u, 1u, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
                     uint32_t pixel = 0u;
                     std::memcpy(&pixel, vram.data() + offset, sizeof(pixel));
                     if ((pixel & 0x00FFFFFFu) == 0u)
@@ -3914,20 +4106,24 @@ void register_ps2_gs_tests()
             setRegU32(loadCtx, 4, kImageAddr);
             setRegU32(loadCtx, 5, kSrcAddr);
             ps2_stubs::sceGsExecLoadImage(rdram, &loadCtx, &runtime);
+            // The temporary GIF packet comes from the HLE arena (35d6846) and is
+            // freed again, so the next arena allocation lands where it was.
+            const uint32_t packetAddr = runtime.hleMalloc(16u);
+            runtime.guestFree(packetAddr);
             t.Equals(static_cast<int32_t>(getRegU32Test(loadCtx, 2)), 0,
                      "sceGsExecLoadImage should succeed for a simple CT32 upload");
             uint64_t loadTag = 0u;
-            std::memcpy(&loadTag, rdram + runtime.guestHeapBase(), sizeof(loadTag));
+            std::memcpy(&loadTag, rdram + packetAddr, sizeof(loadTag));
             t.Equals(loadTag, 0x1000000000008004ull,
                      "sceGsExecLoadImage should populate the packed A+D GIF tag in guest RAM");
             uint64_t loadReg1 = 0u;
             uint64_t loadReg2 = 0u;
             uint64_t loadReg3 = 0u;
             uint64_t loadReg4 = 0u;
-            std::memcpy(&loadReg1, rdram + runtime.guestHeapBase() + 24u, sizeof(loadReg1));
-            std::memcpy(&loadReg2, rdram + runtime.guestHeapBase() + 40u, sizeof(loadReg2));
-            std::memcpy(&loadReg3, rdram + runtime.guestHeapBase() + 56u, sizeof(loadReg3));
-            std::memcpy(&loadReg4, rdram + runtime.guestHeapBase() + 72u, sizeof(loadReg4));
+            std::memcpy(&loadReg1, rdram + packetAddr + 24u, sizeof(loadReg1));
+            std::memcpy(&loadReg2, rdram + packetAddr + 40u, sizeof(loadReg2));
+            std::memcpy(&loadReg3, rdram + packetAddr + 56u, sizeof(loadReg3));
+            std::memcpy(&loadReg4, rdram + packetAddr + 72u, sizeof(loadReg4));
             t.Equals(loadReg1, 0x50ull, "sceGsExecLoadImage should encode BITBLTBUF as A+D register 0x50");
             t.Equals(loadReg2, 0x51ull, "sceGsExecLoadImage should encode TRXPOS as A+D register 0x51");
             t.Equals(loadReg3, 0x52ull, "sceGsExecLoadImage should encode TRXREG as A+D register 0x52");
@@ -3942,17 +4138,17 @@ void register_ps2_gs_tests()
             t.Equals(static_cast<int32_t>(getRegU32Test(storeCtx, 2)), 0,
                      "sceGsExecStoreImage should succeed for a matching CT32 readback");
             uint64_t storeTag = 0u;
-            std::memcpy(&storeTag, rdram + runtime.guestHeapBase(), sizeof(storeTag));
+            std::memcpy(&storeTag, rdram + packetAddr, sizeof(storeTag));
             t.Equals(storeTag, 0x1000000000008004ull,
                      "sceGsExecStoreImage should populate the packed A+D GIF tag in guest RAM");
             uint64_t storeReg1 = 0u;
             uint64_t storeReg2 = 0u;
             uint64_t storeReg3 = 0u;
             uint64_t storeReg4 = 0u;
-            std::memcpy(&storeReg1, rdram + runtime.guestHeapBase() + 24u, sizeof(storeReg1));
-            std::memcpy(&storeReg2, rdram + runtime.guestHeapBase() + 40u, sizeof(storeReg2));
-            std::memcpy(&storeReg3, rdram + runtime.guestHeapBase() + 56u, sizeof(storeReg3));
-            std::memcpy(&storeReg4, rdram + runtime.guestHeapBase() + 72u, sizeof(storeReg4));
+            std::memcpy(&storeReg1, rdram + packetAddr + 24u, sizeof(storeReg1));
+            std::memcpy(&storeReg2, rdram + packetAddr + 40u, sizeof(storeReg2));
+            std::memcpy(&storeReg3, rdram + packetAddr + 56u, sizeof(storeReg3));
+            std::memcpy(&storeReg4, rdram + packetAddr + 72u, sizeof(storeReg4));
             t.Equals(storeReg1, 0x50ull, "sceGsExecStoreImage should encode BITBLTBUF as A+D register 0x50");
             t.Equals(storeReg2, 0x51ull, "sceGsExecStoreImage should encode TRXPOS as A+D register 0x51");
             t.Equals(storeReg3, 0x52ull, "sceGsExecStoreImage should encode TRXREG as A+D register 0x52");
@@ -4139,7 +4335,10 @@ void register_ps2_gs_tests()
                      "VSync callback should receive a positive tick value");
             t.Equals(g_gsSyncCallbackGp.load(std::memory_order_acquire), kGsCallbackGp,
                      "callback invocation should preserve the registered GP");
-            t.IsTrue(g_gsSyncCallbackSp.load(std::memory_order_acquire) >= 0x01F00000u,
+            // Callback stacks are carved from kernel RAM (0x10000-0x80000), not
+            // the top of user RAM where they aliased the game's stacks (2aea131).
+            const uint32_t callbackSp = g_gsSyncCallbackSp.load(std::memory_order_acquire);
+            t.IsTrue(callbackSp >= 0x00010000u && callbackSp < 0x00080000u,
                      "callback invocation should use the reserved async stack pool");
             t.IsTrue(g_gsSyncCallbackSp.load(std::memory_order_acquire) != kGsCallbackCallerSp,
                      "callback invocation must not reuse the caller stack");
@@ -4466,8 +4665,8 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
-            gs.writeRegister(GS_REG_UV, 0ull);
-            gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.writeRegister(GS_REG_UV, (16ull | (16ull << 16))); // 1x1 sprite: [X0, X1) must not be empty
+            gs.writeRegister(GS_REG_XYZ2, (16ull | (16ull << 16)));
 
             uint32_t pixelHL = 0u;
             std::memcpy(&pixelHL, vram.data(), sizeof(pixelHL));
@@ -4489,8 +4688,8 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_TEX0_1, kTex0HH);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
-            gs.writeRegister(GS_REG_UV, 0ull);
-            gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.writeRegister(GS_REG_UV, (16ull | (16ull << 16))); // 1x1 sprite: [X0, X1) must not be empty
+            gs.writeRegister(GS_REG_XYZ2, (16ull | (16ull << 16)));
 
             uint32_t pixelHH = 0u;
             std::memcpy(&pixelHH, vram.data(), sizeof(pixelHH));
@@ -4616,6 +4815,174 @@ void register_ps2_gs_tests()
             }
             t.IsTrue(pattern2Ok,
                      "second T4HL transfer to a different DBP should be byte-correct, proving the discarded excess bytes from the first transfer did not leak into subsequent transfer state");
+        });
+
+        tc.Run("GS triangle strips staged in one go match the ones kicked vertex by vertex", [](TestCase &t)
+        {
+            // The debug history keeps a GS on the path that queues each vertex.
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            std::vector<RecordingBackend::Drawn> quick, plain;
+            GS quickGs, plainGs;
+            quickGs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+            plainGs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+            quickGs.setRasterBackend(std::make_unique<RecordingBackend>(quick));
+            plainGs.setRasterBackend(std::make_unique<RecordingBackend>(plain));
+            quickGs.setDebugHistoryPaused(true);
+            plainGs.setDebugHistoryPaused(false);
+
+            std::mt19937 random(20261224u);
+            const auto upTo = [&](uint32_t n) { return static_cast<uint32_t>(random() % (n + 1u)); };
+            const auto send = [&](const std::vector<uint8_t> &packet)
+            {
+                quickGs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+                plainGs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+            };
+            const auto appendFloats = [](std::vector<uint8_t> &packet, float a, float b, float c)
+            {
+                const float values[4] = {a, b, c, 7.0f};
+                const size_t at = packet.size();
+                packet.resize(at + 16u);
+                std::memcpy(packet.data() + at, values, 16u);
+            };
+            for (uint32_t round = 0; round < 200u; ++round)
+            {
+                std::vector<uint8_t> packet;
+                // Now and then a new state, or a single vertex by A+D (which
+                // takes colour, ST and Q from the vertex before it).
+                if (upTo(3u) == 0u)
+                {
+                    appendU64(packet, makeGifTag(2u, GIF_FMT_PACKED, 1u, false));
+                    appendU64(packet, 0x0Eull);
+                    appendGifAd(packet, random() & 0xFFull, GS_REG_ALPHA_1);
+                    appendGifAd(packet, (static_cast<uint64_t>(random()) << 32) | random(), GS_REG_XYZF2);
+                }
+                // A strip of any length (the staging holds 384 vertices), with a
+                // new PRIM or carrying on; mostly strips, sometimes a list.
+                const uint32_t nloop = 1u + (upTo(9u) == 0u ? 300u + upTo(900u) : upTo(40u));
+                uint64_t tag = makeGifTag(static_cast<uint16_t>(nloop), GIF_FMT_PACKED, 3u, true);
+                if (upTo(2u) != 0u || round == 0u)
+                    tag |= (1ull << 46) | (static_cast<uint64_t>((upTo(7u) == 0u ? 3u : 4u) | 0x18u) << 47);
+                appendU64(packet, tag);
+                appendU64(packet, 0x412ull); // ST, RGBAQ, XYZF2
+                const uint32_t skipped = upTo(4u); // in 4 vertices: none to all
+                for (uint32_t i = 0; i < nloop; ++i)
+                {
+                    const float q = upTo(5u) == 0u ? (upTo(1u) ? 0.0f : -0.0f) : static_cast<float>(upTo(1000u)) / 64.0f;
+                    appendFloats(packet, static_cast<float>(upTo(4096u)) / 256.0f - 8.0f, static_cast<float>(upTo(4096u)) / 256.0f, q);
+                    for (uint32_t c = 0; c < 4u; ++c) // each byte's word has bits above it
+                    {
+                        const uint32_t word = random();
+                        const size_t at = packet.size();
+                        packet.resize(at + 4u);
+                        std::memcpy(packet.data() + at, &word, 4u);
+                    }
+                    appendU64(packet, (static_cast<uint64_t>(random()) << 32) | random());
+                    const uint64_t adc = upTo(3u) < skipped ? 1ull << 47 : 0ull;
+                    appendU64(packet, (((static_cast<uint64_t>(random()) << 32) | random()) & ~(1ull << 47)) | adc);
+                }
+                send(packet);
+            }
+            t.Equals(quick.size(), plain.size(), "the same number of triangles");
+            t.IsTrue(plain.size() > 5000u, "sanity: there were triangles to compare");
+            size_t different = 0;
+            for (size_t i = 0; i < std::min(quick.size(), plain.size()); ++i)
+            {
+                const GSPrimitiveBatch &a = quick[i].batch, &b = plain[i].batch;
+                bool same = a.vertexCount == b.vertexCount && a.state == b.state && quick[i].stateChanged == plain[i].stateChanged;
+                for (uint32_t v = 0; same && v < a.vertexCount; ++v)
+                {
+                    const GSVertex &p = a.vertices[v], &q = b.vertices[v];
+                    same = p.x == q.x && p.y == q.y && p.z == q.z && p.r == q.r && p.g == q.g && p.b == q.b && p.a == q.a &&
+                           p.q == q.q && p.s == q.s && p.t == q.t && p.u == q.u && p.v == q.v && p.fog == q.fog;
+                }
+                different += same ? 0u : 1u;
+            }
+            t.Equals(different, static_cast<size_t>(0), "every triangle's state and corners are the same");
+        });
+
+        tc.Run("GS whole images written at once match images uploaded in pieces", [](TestCase &t)
+        {
+            std::mt19937 random(1224u);
+            const auto upTo = [&](uint32_t n) { return static_cast<uint32_t>(random() % (n + 1u)); };
+            std::vector<uint8_t> atOnce(PS2_GS_VRAM_SIZE), pieces(PS2_GS_VRAM_SIZE);
+            for (uint8_t &byte : atOnce)
+                byte = static_cast<uint8_t>(random());
+            pieces = atOnce;
+            GSCpuBackend first, second;
+            first.Initialize(atOnce.data(), static_cast<uint32_t>(atOnce.size()));
+            second.Initialize(pieces.data(), static_cast<uint32_t>(pieces.size()));
+            constexpr uint8_t kFormats[] = {GS_PSM_CT32, GS_PSM_CT16, GS_PSM_CT16S, GS_PSM_T8, GS_PSM_T4};
+            constexpr uint32_t kBits[] = {32u, 16u, 16u, 8u, 4u};
+            uint32_t written = 0, different = 0;
+            for (uint32_t round = 0; round < 600u; ++round)
+            {
+                const uint32_t format = upTo(4u);
+                GSTransferCommand command{};
+                command.bitbltbuf.dbp = upTo(8191u);
+                command.bitbltbuf.dbw = static_cast<uint8_t>(1u + upTo(9u));
+                command.bitbltbuf.dpsm = kFormats[format];
+                // Textures (whole blocks), palettes and mip levels (anything).
+                const bool aligned = upTo(1u) != 0u;
+                command.trxpos.dsax = static_cast<uint16_t>(aligned ? upTo(3u) * 32u : upTo(40u) * 2u);
+                command.trxpos.dsay = static_cast<uint16_t>(aligned ? upTo(3u) * 16u : upTo(40u));
+                command.trxreg.rrw = static_cast<uint16_t>(aligned ? (1u + upTo(3u)) * 32u : (1u + upTo(20u)) * 2u);
+                command.trxreg.rrh = static_cast<uint16_t>(aligned ? (1u + upTo(3u)) * 16u : 1u + upTo(20u));
+                command.direction = 0u;
+                const uint32_t bytes = (static_cast<uint32_t>(command.trxreg.rrw) * command.trxreg.rrh * kBits[format] + 7u) / 8u;
+                std::vector<uint8_t> image(bytes);
+                for (uint8_t &byte : image)
+                    byte = static_cast<uint8_t>(random());
+                if (bytes < 8u || !first.WriteWholeImage(command, image.data(), bytes))
+                    continue;
+                ++written;
+                const uint32_t head = 4u * (1u + upTo(bytes / 4u - 2u)); // whole pixels
+                second.BeginTransfer(command);
+                second.UploadImage(image.data(), head);
+                second.UploadImage(image.data() + head, bytes - head);
+                if (atOnce != pieces)
+                {
+                    ++different;
+                    pieces = atOnce;
+                }
+            }
+            t.IsTrue(written > 300u, "sanity: most of these shapes are written at once");
+            t.Equals(different, 0u, "both leave the same local memory");
+        });
+
+        tc.Run("GS images sent apart from their setup, by reference, reach local memory", [](TestCase &t)
+        {
+            // How LCS sends textures: four registers and an IMAGE tag, then the
+            // data in a packet of its own.
+            std::mt19937 random(7u);
+            std::vector<uint8_t> joinedVram(PS2_GS_VRAM_SIZE, 0u), apartVram(PS2_GS_VRAM_SIZE, 0u);
+            GS joined, apart;
+            joined.init(joinedVram.data(), static_cast<uint32_t>(joinedVram.size()), nullptr);
+            apart.init(apartVram.data(), static_cast<uint32_t>(apartVram.size()), nullptr);
+            std::vector<uint8_t> image(64u * 32u);
+            for (uint32_t round = 0; round < 40u; ++round)
+            {
+                if (round % 3u != 2u) // every third: the same image again
+                    for (uint8_t &byte : image)
+                        byte = static_cast<uint8_t>(random());
+                std::vector<uint8_t> packet;
+                appendU64(packet, makeGifTag(4u, GIF_FMT_PACKED, 1u, false));
+                appendU64(packet, 0x0Eull);
+                appendGifAd(packet, (static_cast<uint64_t>(random() % 4096u) << 32) | (1ull << 48) | (static_cast<uint64_t>(GS_PSM_T8) << 56),
+                            GS_REG_BITBLTBUF);
+                appendGifAd(packet, 0ull, GS_REG_TRXPOS);
+                appendGifAd(packet, 64ull | (32ull << 32), GS_REG_TRXREG);
+                appendGifAd(packet, 0ull, GS_REG_TRXDIR);
+                appendU64(packet, makeGifTag(static_cast<uint16_t>(image.size() / 16u), GIF_FMT_IMAGE, 0u, true));
+                appendU64(packet, 0ull);
+                apart.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+                apart.processStableImage(image.data(), static_cast<uint32_t>(image.size()));
+                apart.endStableImages();
+                packet.insert(packet.end(), image.begin(), image.end());
+                joined.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+            }
+            t.IsTrue(joinedVram == apartVram, "the same local memory as with both in one packet");
+            t.IsTrue(std::any_of(apartVram.begin(), apartVram.end(), [](uint8_t byte) { return byte != 0u; }),
+                     "sanity: the images were written");
         });
     });
 }

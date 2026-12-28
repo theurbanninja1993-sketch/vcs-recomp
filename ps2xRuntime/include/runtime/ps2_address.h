@@ -5,6 +5,19 @@
 
 #include "runtime/ps2_memory.h"
 
+// For the helpers generated code calls on every guest load and store: in its
+// largest functions GCC hits its growth limits and stops inlining even tiny
+// ones, so each access became a call (and the spills around it).
+#ifndef PS2_ALWAYS_INLINE
+#if defined(__GNUC__) || defined(__clang__)
+#define PS2_ALWAYS_INLINE inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#define PS2_ALWAYS_INLINE __forceinline
+#else
+#define PS2_ALWAYS_INLINE inline
+#endif
+#endif
+
 static inline constexpr uint32_t PS2_EE_UNCACHED_RAM_MIRROR_BASE = 0x20000000u;
 static inline constexpr uint32_t PS2_EE_UNCACHED_RAM_MIRROR_SIZE = 0x20000000u;
 static inline constexpr uint32_t PS2_KSEG0_BASE = 0x80000000u;
@@ -50,8 +63,19 @@ static inline constexpr bool Ps2IsPhysicalSpecialAddress(uint32_t physAddr)
            (physAddr >= PS2_VU0_DATA_BASE && physAddr < (PS2_VU1_CODE_BASE + PS2_VU1_CODE_SIZE));
 }
 
-static inline constexpr bool Ps2IsSpecialAddress(uint32_t addr)
+// No special range (I/O, VU memory, GS privileged registers, BIOS,
+// scratchpad, KSEG2/3) starts below this: everything under it is RAM or one of
+// its mirrors.
+static inline constexpr uint32_t PS2_FIRST_SPECIAL_ADDRESS = PS2_IO_BASE;
+static_assert(PS2_IO_BASE >= PS2_FIRST_SPECIAL_ADDRESS && PS2_VU0_DATA_BASE >= PS2_FIRST_SPECIAL_ADDRESS &&
+                  PS2_GS_PRIV_REG_BASE >= PS2_FIRST_SPECIAL_ADDRESS && PS2_BIOS_BASE >= PS2_FIRST_SPECIAL_ADDRESS &&
+                  PS2_SCRATCHPAD_BASE >= PS2_FIRST_SPECIAL_ADDRESS && PS2_KSEG2_BASE >= PS2_FIRST_SPECIAL_ADDRESS,
+              "Ps2IsSpecialAddress's early out assumes no special range below PS2_FIRST_SPECIAL_ADDRESS");
+
+static PS2_ALWAYS_INLINE constexpr bool Ps2IsSpecialAddress(uint32_t addr)
 {
+    if (addr < PS2_FIRST_SPECIAL_ADDRESS)
+        return false; // the common case: guest code works in RAM
     if (Ps2IsKseg23Address(addr))
         return true;
 

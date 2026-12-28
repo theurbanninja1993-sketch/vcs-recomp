@@ -2,8 +2,10 @@
 #include <sys/prctl.h>
 #endif
 #include <cstdlib>
+#include "runtime/ps2_log_capture.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_platform.h"
+#include "runtime/ps2_disc_prepare.h"
 #include "games_database.h"
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
 #include "ps2_debug_panel.h"
@@ -13,12 +15,17 @@
 #include "ps2_log.h"
 #endif
 
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <filesystem>
 #include <exception>
 #include <algorithm>
 #include <cstdlib>
+
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -187,8 +194,26 @@ namespace
     }
 }
 
+#if defined(__clang__)
+// clang's profile runtime writes its counters on the way out, but main ends in
+// std::_Exit, which terminates without running atexit handlers - so an instrumented
+// run left a 0-byte .profraw on both Proton and Windows. Asking for the write
+// explicitly is one call and does not depend on exit ordering. The reference is weak,
+// so it does nothing at all in a build that is not instrumented.
+extern "C" void __llvm_profile_write_file(void) __attribute__((weak));
+#endif
+
 int main(int argc, char *argv[])
 {
+    // RecompLauncher's setup step runs this same executable before any start
+    // (see docs/recomplauncher.md): unpack the player's own disc image, print
+    // progress, exit. It must not open a window, so it runs before anything else.
+#if !defined(__ANDROID__) && !defined(PLATFORM_VITA)
+    for (int i = 1; i < argc; ++i)
+        if (argv[i] != nullptr && std::strcmp(argv[i], "--prepare") == 0)
+            return ps2xPrepareDisc(argc, argv);
+#endif
+    ps2UseLargePages(); // before any thread starts
 #if defined(__linux__)
     // PS2X_ALLOW_PTRACE: let a non-parent profiler (eu-stack, gdb -p) attach.
     if (std::getenv("PS2X_ALLOW_PTRACE"))
@@ -197,7 +222,29 @@ int main(int argc, char *argv[])
 #if defined(__ANDROID__)
     redirectStdioToLogcat();
 #endif
+    // Everything printed from here on also goes to <config>/logs (the
+    // Windows build has no console); see ps2_log_capture.h.
+    ps2LogCaptureStart(argc, argv);
     setupTerminateLogger();
+
+#if defined(__linux__)
+    // Mesa's GL threading (glthread) runs GL calls on a second thread, but the
+    // GPU renderer's frequent buffer/sync round trips make the two threads
+    // take turns: in a busy LCS driving scene the GS stage halved and the game
+    // fell to 80-90% speed; with it off the same scene holds 100%. Must be set
+    // before the GL context exists. Forced: launchers (Steam) export
+    // mesa_glthread=true, and the owner's runs from there still had the GL
+    // thread - with stalls of 40-160 ms per VBlank while every thread sat idle,
+    // and the cutscene audio underrunning. PS2X_GLTHREAD=1 leaves it on.
+    if (std::getenv("PS2X_GLTHREAD") == nullptr)
+        setenv("mesa_glthread", "false", 1);
+
+    // PS2X_ALLOW_PTRACE=1 lets any process ptrace this one, so external samplers
+    // (eu-stack / gdb) can capture thread stacks under yama ptrace_scope=1.
+    // Diagnostic only; default off.
+    if (std::getenv("PS2X_ALLOW_PTRACE") != nullptr)
+        prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
 
     try
     {
@@ -261,7 +308,11 @@ int main(int argc, char *argv[])
 #endif
         std::cout.flush();
         std::cerr.flush();
-        std::_Exit(0);
+#if defined(__clang__)
+        if (__llvm_profile_write_file != nullptr)
+            __llvm_profile_write_file();
+#endif
+std::_Exit(0);
     }
     catch (const std::exception &e)
     {
@@ -274,5 +325,9 @@ int main(int argc, char *argv[])
 
     std::cout.flush();
     std::cerr.flush();
-    std::_Exit(1);
+#if defined(__clang__)
+    if (__llvm_profile_write_file != nullptr)
+        __llvm_profile_write_file();
+#endif
+std::_Exit(1);
 }

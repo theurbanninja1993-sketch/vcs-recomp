@@ -31,6 +31,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$PWD/dist"
 GAME=""
+ACH=""
 DO_LINUX=0 DO_WINDOWS=0 DO_GAME=1 LINK_GAME=0
 
 while [ $# -gt 0 ]; do
@@ -40,6 +41,7 @@ while [ $# -gt 0 ]; do
         --both) DO_LINUX=1; DO_WINDOWS=1 ;;
         --out) OUT="$2"; shift ;;
         --game) GAME="$2"; shift ;;
+        --achievements) ACH="$2"; shift ;;
         --no-game-data) DO_GAME=0 ;;
         --link-game) LINK_GAME=1 ;;
         -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
@@ -58,10 +60,21 @@ say() { printf '%s\n' "$*"; }
 # Clears a platform folder before writing it, but keeps config/: that is the
 # player's settings, and re-running this script to update a build must not
 # throw them away.
+# Only a folder this script made (it carries a marker) or an empty one is
+# cleared: --out pointed somewhere unexpected (a home folder that happens to
+# have a "linux" directory) must not lose unrelated files.
 reset_dest() {
-    local dest="$1"
+    local dest="$1" marker=".ps2x-portable-build"
     mkdir -p "$dest"
-    find "$dest" -mindepth 1 -maxdepth 1 ! -name config -exec rm -rf {} +
+    # A build made before the marker existed is recognised by its executable.
+    if [ -n "$(ls -A "$dest")" ] && [ ! -e "$dest/$marker" ] && [ ! -e "$dest/ps2EntryRunner" ] &&
+        [ ! -e "$dest/ps2EntryRunner.exe" ]; then
+        echo "refusing to clear $dest: it has files this script did not put there" >&2
+        echo "(choose an empty --out, or delete the folder first)" >&2
+        exit 1
+    fi
+    find "$dest" -mindepth 1 -maxdepth 1 ! -name config ! -name "$marker" -exec rm -rf {} +
+    : > "$dest/$marker"
 }
 
 # Assets the port reads from its own folder (see ps2ExecutableDirectory users).
@@ -69,7 +82,19 @@ copy_assets() {
     local dest="$1" src="$2"
     # -L: follow symlinks. The build tree may hold mods as links to a folder
     # elsewhere, and a stick (exFAT, NTFS) cannot store a symlink at all.
-    for item in prompts music mods custom_logo.png vu1_programs.so vu1_programs.dll; do
+    # The achievement set, read from beside the runner. It is the game's own
+    # content, like the prompt art: no game code and nothing of Rockstar's.
+    if [ -n "$ACH" ]; then
+        [ -e "$ACH" ] || { echo "no achievement set at $ACH" >&2; exit 1; }
+        cp "$ACH" "$dest/achievements.toml"
+    elif [ -e "$GAME/achievements.toml" ]; then
+        cp "$GAME/achievements.toml" "$dest/achievements.toml"
+    elif [ -e "$GAME/games" ]; then
+        set_file=$(find "$GAME/games" -maxdepth 2 -name achievements.toml | head -1)
+        [ -n "$set_file" ] && cp "$set_file" "$dest/achievements.toml"
+    fi
+
+    for item in prompts music mods custom_logo.png weapon_icons retry menu name_font.png name_font.txt vu1_programs.so vu1_programs.dll; do
         [ -e "$src/$item" ] && cp -rL "$src/$item" "$dest/" || true
     done
     mkdir -p "$dest/mods"

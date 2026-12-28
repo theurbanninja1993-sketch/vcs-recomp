@@ -1,0 +1,126 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Grand Theft Auto: Vice City Stories",
+  "repo": "theurbanninja1993-sketch/vcs-recomp",
+  "game": {
+    "kind": "iso",
+    "label": "Your own Vice City Stories disc image (.iso), USA release, serial SLUS-215.90.",
+    "check": { "iso9660": "SLUS_215.90" }
+  },
+  "prepare": {
+    "program": ["ps2x_build.exe", "ps2x_build"],
+    "args": ["--prepare", "--game", "{game}", "--id", "vcs"],
+    "label": "Building the game from your disc (a few minutes)",
+    "timeout": 3600
+  },
+  "start": {
+    "program": ["ps2x_build.exe", "ps2x_build"],
+    "args": ["--play", "--", "{install}/src/build/disc/SLUS_215.90"]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        { "path": "{install}/src/build/ps2xRuntime/config/settings.ini" }
+      ],
+      "new": {
+        "internal_scale": "1",
+        "display_mode": "0",
+        "aspect": "0",
+        "vsync": "1",
+        "motion_blur": "0",
+        "show_fps": "0",
+        "fps60": "0"
+      }
+    }
+  ],
+  "folders": {
+    "logs": [{ "path": "{install}/src/build/ps2xRuntime/config/logs" }]
+  },
+  "settings": [
+    {
+      "id": "resolution",
+      "label": "Internal resolution",
+      "help": "What the game draws at, before it is fitted to your screen. 1x is the console's own 640x448 and the lightest. 2x suits most PCs and laptops; 3x and 4x need a strong desktop GPU and can make the game stutter. Auto follows the window and steps down by itself if your PC cannot keep up.",
+      "choices": [
+        { "label": "1x (console)", "set": { "internal_scale": "1" } },
+        { "label": "2x", "set": { "internal_scale": "2" } },
+        { "label": "3x", "set": { "internal_scale": "3" } },
+        { "label": "4x", "set": { "internal_scale": "4" } },
+        { "label": "Auto", "set": { "internal_scale": "0" } }
+      ],
+      "defaults": { "internal_scale": "1" }
+    },
+    {
+      "id": "fps60",
+      "label": "60 FPS (experimental)",
+      "help": "The game normally draws 30 new pictures a second. On lets it draw 60, which is much smoother, but needs a fast PC: if your PC cannot keep up, the whole game slows down. Can also be switched in the game: pause menu > Display and PC > PC Options.",
+      "choices": [
+        { "label": "Off", "set": { "fps60": "0" } },
+        { "label": "On", "set": { "fps60": "1" } }
+      ],
+      "defaults": { "fps60": "0" }
+    },
+    {
+      "id": "window",
+      "label": "Window",
+      "help": "Fullscreen covers your screen without changing its mode. Exclusive gives the game the screen to itself.",
+      "choices": [
+        { "label": "Windowed", "set": { "display_mode": "0" } },
+        { "label": "Fullscreen", "set": { "display_mode": "1" } },
+        { "label": "Exclusive", "set": { "display_mode": "2" } }
+      ],
+      "defaults": { "display_mode": "0" }
+    },
+    {
+      "id": "vsync",
+      "label": "V-Sync",
+      "help": "Keeps the picture from tearing by waiting for the screen. Turn it off only if the game feels late.",
+      "choices": [
+        { "label": "On", "set": { "vsync": "1" } },
+        { "label": "Off", "set": { "vsync": "0" } }
+      ],
+      "defaults": { "vsync": "1" }
+    },
+    {
+      "id": "motion_blur",
+      "label": "Motion blur",
+      "help": "The trail the game adds when the camera turns. Off is sharper and costs a little less.",
+      "choices": [
+        { "label": "As on console", "set": { "motion_blur": "0" } },
+        { "label": "Off", "set": { "motion_blur": "1" } }
+      ],
+      "defaults": { "motion_blur": "0" }
+    },
+    {
+      "id": "aspect",
+      "label": "Aspect ratio",
+      "help": "4:3 is how the PlayStation 2 drew it. 16:9 pairs with the game's own widescreen option in its display menu.",
+      "choices": [
+        { "label": "4:3", "set": { "aspect": "0" } },
+        { "label": "16:9", "set": { "aspect": "1" } },
+        { "label": "Stretch", "set": { "aspect": "2" } }
+      ],
+      "defaults": { "aspect": "0" }
+    },
+    {
+      "id": "fps",
+      "label": "Show FPS",
+      "help": "The frame rate over the picture.",
+      "choices": [
+        { "label": "Off", "set": { "show_fps": "0" } },
+        { "label": "On", "set": { "show_fps": "1" } }
+      ],
+      "defaults": { "show_fps": "0" }
+    }
+  ],
+  "saves": [
+    "{install}/src/build/ps2xRuntime/mc0",
+    "{install}/src/build/ps2xRuntime/mc1",
+    "{install}/src/build/ps2xRuntime/config/settings.ini",
+    "{install}/src/build/ps2xRuntime/config/achievements.unlocked",
+    "{install}/src/build/ps2xRuntime/config/achievements.state"
+  ]
+}

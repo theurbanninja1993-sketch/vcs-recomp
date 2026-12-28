@@ -717,6 +717,18 @@ namespace ps2x::iop::detail
         std::cerr << std::endl;
     }
 
+    uint32_t Spu2::audibleVoices(uint32_t core) const
+    {
+        uint32_t mask = 0u;
+        for (uint32_t index = 0; index < kVoiceCount; ++index)
+        {
+            const Voice &v = m_cores[core & 1u].voices[index];
+            if (v.phase != EnvelopePhase::Off && v.envelope > 0 && (volumeValue(v.volL) != 0 || volumeValue(v.volR) != 0))
+                mask |= 1u << index;
+        }
+        return mask;
+    }
+
     uint32_t Spu2::takeDmaIrqMask()
     {
         const uint32_t mask = m_dmaIrqMask;

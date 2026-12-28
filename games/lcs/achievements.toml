@@ -1,0 +1,353 @@
+# Grand Theft Auto: Liberty City Stories - the port's own achievement set.
+#
+# Ours, not RetroAchievements'; the shape and the language of the conditions are
+# explained at the top of games/vcs/achievements.toml. The addresses are facts about
+# the US game (SLUS-21423), read from its code and its script, not from watching.
+#
+# Script variables sit at *0x3CF0F4 and are saved with the game, so an old save
+# counts. The story is kept as the next mission of each contact, from 1 up:
+#
+#   Portland    +0x3C4 Vincenzo   +0x3D0 Salvatore   +0x3DC JD O'Toole
+#               +0x3E8 Ma Cipriani   +0x3F4 Maria
+#   Staunton    +0x4A0 Salvatore  +0x4AC Ray  +0x4B8 Donald  +0x4C4 Ned
+#   Shoreside   +0x6F8 Salvatore  +0x704 Donald  +0x710 Toshiko
+#
+# (The "done" tables at +0x2400 look better but are cleared when a save loads.)
+# Finished side jobs set a flag:
+#
+#   +0x358 Vigilante  +0x35C Paramedic  +0x360 Firefighter  +0x364 Taxi Driver
+#   +0x450 noodles  +0x6EC pizza  +0x44C Slash TV  +0x414/418/41C Avenging Angels
+#   +0x378/37C/380 the RC races
+#
+# 0x3D9E58 / 0x3D9FA4 are the 100% counter and its total (171). Every rule starts
+# with "the total is 171": before that the game's script is not running yet.
+
+[set]
+name = Grand Theft Auto: Liberty City Stories
+version = 1
+# How often a cheat code was used; saved with the game.
+cheat_flag = 0x003D9CE0
+# The game's milliseconds, saved with it: a jump means a save was loaded.
+clock = 0x003D9B70
+# RecompLauncher's name for the game, and (event, below) for each achievement. The
+# events must stay as they are once released, whatever happens to the titles.
+launcher_id = lcs-recomp-2
+
+# --------------------------------------------------- story (6)
+
+[achievement]
+id = 1
+title = Home Sweet Home
+event = home-sweet-home
+description = Complete "Home Sweet Home".
+category = Story
+points = 10
+trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX3C4>=2
+
+[achievement]
+id = 2
+title = Consider Him Driven
+event = consider-him-driven
+description = Complete "Driving Mr Leone".
+category = Story
+points = 10
+trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX3D0>=9
+
+[achievement]
+id = 3
+title = Strolling Bones
+event = strolling-bones
+description = Complete "A Walk In The Park".
+category = Story
+points = 10
+trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX4A0>=2
+
+[achievement]
+id = 4
+title = Court Adjourned
+event = court-adjourned
+description = Complete "Rough Justice".
+category = Story
+points = 10
+trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX6F8>=2
+
+[achievement]
+id = 5
+title = Urban Renewal
+event = urban-renewal
+description = Complete "Bringing the House Down".
+category = Story
+points = 25
+trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX704>=6
+
+[achievement]
+id = 6
+title = Capo, Finally
+event = capo-finally
+description = Complete "The Sicilian Gambit".
+category = Story
+points = 50
+trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX6F8>=6
+
+# ---------------------------------------- hidden mission challenges (4)
+#
+# Listed as "Hidden challenge" until unlocked, and not needed for the capstone.
+# Followed by the port during the mission (stories_mission_challenges.h, where
+# the limits are) and reported as values 0x2000004 to 0x2000010.
+
+[achievement]
+id = 7
+title = Return to Sender
+event = return-to-sender
+description = Complete "Hot Wheels" in under 3 minutes.
+category = Challenge
+points = 10
+hidden = 1
+trigger = 0xX2000004=1
+
+[achievement]
+id = 8
+title = Actually, 120 Seconds
+event = actually-120-seconds
+description = Complete "Don in 60 Seconds" in under 2 minutes.
+category = Challenge
+points = 10
+hidden = 1
+trigger = 0xX2000008=1
+
+[achievement]
+id = 9
+title = Kickstand Down
+event = kickstand-down
+description = Complete "Biker Heat" before Wayne rides off, or within a minute of it.
+category = Challenge
+points = 10
+hidden = 1
+trigger = 0xX200000C=1
+
+[achievement]
+id = 10
+title = Made Man
+event = made-man
+description = Complete "The Sicilian Gambit" on the first try.
+category = Challenge
+points = 25
+hidden = 1
+trigger = 0xX2000010=1
+
+# ---------------------------------------- side activities (10)
+
+[achievement]
+id = 11
+title = One-Man Precinct
+event = one-man-precinct
+description = Complete Vigilante level 12.
+category = Side
+points = 10
+trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX358=1
+
+[achievement]
+id = 12
+title = House Calls
+event = house-calls
+description = Complete Paramedic level 12.
+category = Side
+points = 10
+trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX35C=1
+
+[achievement]
+id = 13
+title = Hose Before Bros
+event = hose-before-bros
+description = Complete Firefighter level 12.
+category = Side
+points = 10
+trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX360=1
+
+[achievement]
+id = 14
+title = The Meter's Running
+event = the-meters-running
+description = Complete the Taxi Driver mission.
+category = Side
+points = 10
+trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX364=1
+
+[achievement]
+id = 15
+title = Use Your Noodle
+event = use-your-noodle
+description = Complete the Noodle Punk deliveries.
+category = Side
+points = 10
+trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX450=1
+
+[achievement]
+id = 16
+title = Thirty Minutes or Less
+event = thirty-minutes-or-less
+description = Complete the Pizza Boy deliveries.
+category = Side
+points = 10
+trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX6EC=1
+
+[achievement]
+id = 17
+title = Heaven's Devils
+event = heavens-devils
+description = Complete the Avenging Angels missions on all three islands.
+category = Side
+points = 25
+trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX414=1_I:0xX3CF0F4_0xX418=1_I:0xX3CF0F4_0xX41C=1
+
+[achievement]
+id = 18
+title = Live Studio Audience
+event = live-studio-audience
+description = Complete "Slash TV".
+category = Side
+points = 10
+trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX44C=1
+
+[achievement]
+id = 19
+title = Small World Tour
+event = small-world-tour
+description = Win all three RC races.
+category = Side
+points = 10
+trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX378=1_I:0xX3CF0F4_0xX37C=1_I:0xX3CF0F4_0xX380=1
+
+[achievement]
+id = 20
+title = Will Drive for Airtime
+event = will-drive-for-airtime
+description = Find all 16 cars for Love Media.
+category = Side
+points = 25
+trigger = 0xX3D9FA4=1126891520_M:0xX3D9F54>=16
+
+# -------------------------------------------- collectibles (3)
+
+[achievement]
+id = 22
+title = Finders Keepers
+event = finders-keepers
+description = Collect all 100 hidden packages.
+category = Collect
+points = 25
+trigger = 0xX3D9FA4=1126891520_M:0xX408F04>=100
+
+[achievement]
+id = 23
+title = No Runway Required
+event = no-runway-required
+description = Complete all 26 unique stunts.
+category = Collect
+points = 25
+trigger = 0xX3D9FA4=1126891520_M:0xX3D9E78>=26
+
+[achievement]
+id = 24
+title = Twenty Bad Days
+event = twenty-bad-days
+description = Complete all 20 rampages.
+category = Collect
+points = 25
+trigger = 0xX3D9FA4=1126891520_M:0xX3D9EAC>=20
+
+# ----------------------------------------- stat and rating (5)
+
+[achievement]
+id = 25
+title = The Family Fortune
+event = the-family-fortune
+description = Have $1,000,000 at one time.
+category = Stat
+points = 10
+trigger = 0xX3D9FA4=1126891520_0xX408EFC>=1000000_0xX408EFC<2147483648
+
+[achievement]
+id = 26
+title = Made to Measure
+event = made-to-measure
+description = Earn the criminal rating "Hitman".
+category = Stat
+points = 25
+trigger = 0xX3D9FA4=1126891520_0xX2000000>=5000_0xX2000000<2147483648
+
+[achievement]
+id = 27
+title = Friends in Low Places
+event = friends-in-low-places
+description = Reach a six-star wanted level.
+category = Stat
+points = 10
+trigger = 0xX3D9FA4=1126891520_I:0xX408E40_0xX810=6
+
+[achievement]
+id = 28
+title = Turf Accountant
+event = turf-accountant
+description = Waste 100 gang members.
+category = Stat
+points = 10
+trigger = 0xX3D9FA4=1126891520_A:0xX6688C4_A:0xX6688C8_A:0xX6688CC_A:0xX6688D0_A:0xX6688D4_A:0xX6688D8_A:0xX6688DC_A:0xX6688E0_M:0xX6688E4>=100
+
+[achievement]
+id = 29
+title = Property Is Theft
+event = property-is-theft
+description = Destroy $1,000,000 worth of property.
+category = Stat
+points = 10
+trigger = 0xX3D9FA4=1126891520_M:0xX3D9C90>=1000000
+
+# -------------------------------------------------- quirky (3)
+
+[achievement]
+id = 30
+title = Channel Surfer
+event = channel-surfer
+description = Listen to every radio station.
+category = Quirky
+points = 5
+trigger = 0xX3D9FA4=1126891520_A:0xX408BD0_0xX668A48!=0_A:0xX408BD4_0xX668A4C!=0_A:0xX408BD8_0xX668A50!=0_A:0xX408BDC_0xX668A54!=0_A:0xX408BE0_0xX668A58!=0_A:0xX408BE4_0xX668A5C!=0_A:0xX408BE8_0xX668A60!=0_A:0xX408BEC_0xX668A64!=0_A:0xX408BF0_0xX668A68!=0_A:0xX408BF4_0xX668A6C!=0
+
+[achievement]
+id = 31
+title = Look, No Front Wheel
+event = look-no-front-wheel
+description = Hold a wheelie for 30 seconds.
+category = Quirky
+points = 10
+trigger = 0xX3D9FA4=1126891520_M:0xX3D9BB0>=30
+
+[achievement]
+id = 32
+title = Wardrobe Malfunction
+event = wardrobe-malfunction
+description = Change outfits 10 times.
+category = Quirky
+points = 5
+trigger = 0xX3D9FA4=1126891520_M:0xX3D9FA0>=10
+
+# ----------------------------------------------- capstones (2)
+
+[achievement]
+id = 33
+title = Liberty and Justice for Toni
+event = liberty-and-justice-for-toni
+description = Reach 100% completion.
+category = Capstone
+points = 50
+trigger = 0xX3D9FA4=1126891520_0xX3D9E58=1126891520
+
+[achievement]
+id = 34
+title = Nothing Left to Prove
+event = nothing-left-to-prove
+description = Unlock every achievement that is not hidden.
+category = Capstone
+points = 50
+# Granted by the port once every other one is unlocked.

@@ -1251,6 +1251,11 @@ namespace ps2recomp
                 m_codeGenerator->setBootstrapInfo(m_bootstrapInfo);
             }
 
+            if (m_codeGenerator)
+            {
+                m_codeGenerator->setCallSlots(m_functions, m_decodedFunctions, m_externalJumpTableTargets);
+            }
+
             m_generatedStubs.clear();
             for (const auto &function : m_functions)
             {
@@ -1259,7 +1264,7 @@ namespace ps2recomp
                     std::string generatedName = m_codeGenerator->getFunctionName(function.start);
                     std::stringstream stub;
                     stub << "void " << generatedName
-                         << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {\n";
+                         << "(uint8_t* rdram, PS2_GUEST_CTX ctx, PS2Runtime *runtime) {\n";
                     stub << "#ifdef _DEBUG\n";
                     stub << "    PS_LOG_ENTRY(\"" << generatedName << "\");\n";
                     stub << "#endif\n";
@@ -1827,7 +1832,7 @@ namespace ps2recomp
                     continue;
                 }
 
-                ss << "void " << generatedName << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime);\n";
+                ss << "void " << generatedName << "(uint8_t* rdram, PS2_GUEST_CTX ctx, PS2Runtime* runtime);\n";
             }
 
             // ss << "\n} // namespace stubs\n";
@@ -1859,9 +1864,8 @@ namespace ps2recomp
             ss << "#ifndef PS2_RECOMPILED_FUNCTIONS_H\n";
             ss << "#define PS2_RECOMPILED_FUNCTIONS_H\n\n";
 
-            ss << "#include <cstdint>\n\n";
-            ss << "struct R5900Context;\n";
-            ss << "class PS2Runtime;\n\n";
+            ss << "#include <cstdint>\n";
+            ss << "#include \"ps2_runtime.h\"\n\n";
 
             for (const auto &function : m_functions)
             {
@@ -1872,7 +1876,7 @@ namespace ps2recomp
 
                 std::string finalName = m_codeGenerator->getFunctionName(function.start);
 
-                ss << "void " << finalName << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime);\n";
+                ss << "void " << finalName << "(uint8_t* rdram, PS2_GUEST_CTX ctx, PS2Runtime *runtime);\n";
             }
 
             ss << "\n#endif // PS2_RECOMPILED_FUNCTIONS_H\n";
@@ -1897,6 +1901,7 @@ namespace ps2recomp
     void PS2Recompiler::discoverAdditionalEntryPoints()
     {
         m_resumeEntryTargetsByOwner.clear();
+        m_externalJumpTableTargets.clear();
         if (!m_codeGenerator)
         {
             return;
@@ -2029,6 +2034,11 @@ namespace ps2recomp
             ownerTargets.insert(ownerTargets.end(),
                                 analysisResult.indirectFallbackEntryPoints.begin(),
                                 analysisResult.indirectFallbackEntryPoints.end());
+
+            for (const auto &[jump, targets] : analysisResult.externalJumpTableTargets)
+            {
+                m_externalJumpTableTargets.insert(targets.begin(), targets.end());
+            }
 
             for (uint32_t target : analysisResult.externalEntryPoints)
             {

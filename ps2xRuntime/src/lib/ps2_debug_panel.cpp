@@ -1,13 +1,25 @@
+#include "runtime/gs/vk/vk_backend.h"
+#include <atomic>
 #include "ps2_debug_panel.h"
 #include "ps2_runtime.h"
+#include "game_overrides.h"
 #include "ps2_runtime_macros.h"
 #include "ps2_log.h"
+#include "runtime/ps2_cheats.h"
+#include "runtime/ps2_log_capture.h"
+#include "runtime/ps2_radio_wheel.h"
+#include "runtime/ps2_weapon_wheel.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_pad.h"
+#include "runtime/ps2_prompt_art.h"
 #include "runtime/ps2_music_station.h"
 #include "runtime/ps2_platform.h"
 #include "runtime/ps2_mods.h"
+#include "runtime/ps2_menu_style.h"
+#include "runtime/ps2_achievements.h"
+#include "ps2_memory_search.h"
+#include "ps2_smooth_motion_guard.h"
 
 #include <unordered_set>
 #include <utility>
@@ -21,10 +33,15 @@
 #include "rlImGui.h"
 // Our patched rlImGui (see CMakeLists.txt) asks this which controller to read.
 extern int (*g_ps2xImGuiPadSelector)();
+static bool g_padCapture = false; // the Gamepad page waits for a button: it is no menu input
 #include "raylib.h"
 #endif
 
 #include <algorithm>
+#include <bit>
+#include <functional>
+#include <iterator>
+#include <cmath>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -2190,8 +2207,10 @@ void PS2DebugPanel::initialize()
     if (!m_initialized)
     {
         rlImGuiSetup(true);
+        ps2menu::initialize();
         ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad; // menus work with a controller
-        g_ps2xImGuiPadSelector = &ps2ActiveGamepad;                     // ...the one the game uses
+        // ...the one the game uses; none while a button is being chosen.
+        g_ps2xImGuiPadSelector = []() { return g_padCapture ? 99 : ps2ActiveGamepad(); };
         m_initialized = true;
     }
 #endif
@@ -2202,6 +2221,7 @@ void PS2DebugPanel::shutdown()
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
     if (m_initialized)
     {
+        ps2menu::shutdown();
         rlImGuiShutdown();
         m_initialized = false;
     }
@@ -2278,63 +2298,91 @@ namespace
         }
     }
 
-    // The active prompt set's glyph textures in the settings menu: loads
-    // prompts/<set>/manifest.txt ("button=file.png" per line, written by
-    // make_prompt_packs.py) and draws the images with tooltips, instead of a
-    // text-only description.
+    // The pictures of the prompt set in use, drawn like the ones the game gets
+    // (ps2_prompt_art) and made again when the set or a key changes. For a
+    // controller: one per host button; for the keyboard: the keys below.
+    constexpr int kPreviewActions[] = {ps2controls::Sprint, ps2controls::Jump, ps2controls::Fire, ps2controls::Aim,
+                                       ps2controls::Interact, ps2controls::EnterVehicle, ps2controls::Handbrake,
+                                       ps2controls::Pause, ps2controls::MenuAccept, ps2controls::MenuBack};
+    std::vector<Texture2D> g_promptPreview;
+    bool g_promptPreviewIsPad = false;
+
+    void refreshPromptPreview()
+    {
+        static std::string s_made = "-";
+        const std::string set = ps2CurrentPromptSet();
+        const bool keyboard = set == "keyboard";
+        std::string wanted = set;
+        if (keyboard)
+            for (const int action : kPreviewActions)
+                for (const int key : ps2HostSettings().keys[action])
+                    wanted += "," + std::to_string(key);
+        if (wanted == s_made)
+            return;
+        s_made = wanted;
+        for (Texture2D &t : g_promptPreview)
+            UnloadTexture(t);
+        g_promptPreview.clear();
+        g_promptPreviewIsPad = !keyboard;
+        constexpr int kSize = 128;
+        const int count = keyboard ? static_cast<int>(std::size(kPreviewActions)) : static_cast<int>(ps2controls::kHostButtonCount);
+        for (int i = 0; i < count && !set.empty(); ++i)
+        {
+            std::vector<unsigned char> rgba = ps2PromptArtPreview(set, keyboard ? kPreviewActions[i] : i, kSize);
+            if (rgba.size() != static_cast<size_t>(kSize) * kSize * 4u)
+                break;
+            Image img{rgba.data(), kSize, kSize, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+            Texture2D tex = LoadTextureFromImage(img);
+            GenTextureMipmaps(&tex);
+            SetTextureFilter(tex, TEXTURE_FILTER_TRILINEAR);
+            g_promptPreview.push_back(tex);
+        }
+    }
+
+    void promptPreviewImage(int i, float size)
+    {
+        ImGui::Image(static_cast<ImTextureID>(static_cast<uint64_t>(g_promptPreview[i].id)), ImVec2(size, size));
+    }
+
+    // The host buttons that reach `ps2Button`, the first two of them.
+    void padActionButtons(const int (&map)[ps2controls::kHostButtonCount], int ps2Button, int (&bound)[2])
+    {
+        bound[0] = bound[1] = ps2controls::kNone;
+        int found = 0;
+        for (int b = 0; b < ps2controls::kHostButtonCount && found < 2; ++b)
+            if (map[b] == ps2Button)
+                bound[found++] = b;
+    }
+
+    // A controller button by the name on that controller.
+    const char *padButtonLabel(int button)
+    {
+        static const char *kPlayStation[ps2controls::kHostButtonCount] = {
+            "Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2", "L3 (left stick)", "R3 (right stick)",
+            "Create / Share", "Options", "D-pad up", "D-pad down", "D-pad left", "D-pad right"};
+        const InputDeviceKind device = activeInputDevice();
+        const std::string set = ps2CurrentPromptSet();
+        const bool playStation = device == InputDeviceKind::DualSense || device == InputDeviceKind::DualShock || set == "dualsense" ||
+                                 set == "dualshock";
+        return playStation ? kPlayStation[button] : ps2controls::hostButtonName(button);
+    }
+
     void drawPromptSetPreview()
     {
-        const std::string set = ps2CurrentPromptSet();
-        static std::string s_set;
-        static std::vector<Texture2D> s_tex;
-        static std::vector<std::string> s_names;
-        if (set != s_set)
-        {
-            for (Texture2D &t : s_tex)
-                UnloadTexture(t);
-            s_tex.clear();
-            s_names.clear();
-            s_set = set;
-            if (!set.empty())
-            {
-                std::ifstream in(std::filesystem::path(ps2PromptsDirectory()) / set / "manifest.txt");
-                std::string line;
-                while (std::getline(in, line))
-                {
-                    const size_t eq = line.find('=');
-                    if (eq == std::string::npos)
-                        continue;
-                    const std::string name = line.substr(0, eq), file = line.substr(eq + 1);
-                    if (file.empty() || file.find("..") != std::string::npos)
-                        continue;
-                    Texture2D tex = LoadTexture((std::filesystem::path(ps2PromptsDirectory()) / set / file).string().c_str());
-                    if (tex.id != 0)
-                    {
-                        s_tex.push_back(tex);
-                        s_names.push_back(name);
-                    }
-                }
-            }
-        }
-        if (s_tex.empty())
-        {
-            if (!s_set.empty())
-                ImGui::TextDisabled("(no manifest.txt in this set - glyph preview unavailable)");
+        refreshPromptPreview();
+        if (g_promptPreview.empty())
             return;
-        }
-        const float scale = std::max(1.0f, static_cast<float>(GetScreenHeight()) / 720.0f);
+        const float size = std::round(30.0f * std::max(1.0f, static_cast<float>(GetScreenHeight()) / 720.0f));
         ImGui::Spacing();
-        const int shown = std::min<int>(static_cast<int>(s_tex.size()), 10);
+        const int shown = std::min(static_cast<int>(g_promptPreview.size()), static_cast<int>(ps2controls::PadUp));
         for (int i = 0; i < shown; ++i)
         {
-            const float size = 30.0f * scale;
-            ImGui::PushID(i);
-            ImGui::Image(static_cast<ImTextureID>(static_cast<uint64_t>(s_tex[i].id)), ImVec2(size, size));
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", s_names[i].c_str());
-            ImGui::PopID();
-            if (i + 1 < shown)
+            if (i > 0)
                 ImGui::SameLine(0.0f, 6.0f);
+            promptPreviewImage(i, size);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", g_promptPreviewIsPad ? ps2controls::hostButtonName(i)
+                                                             : ps2controls::actionName(kPreviewActions[i]));
         }
         ImGui::Spacing();
     }
@@ -2342,6 +2390,7 @@ namespace
 
 void PS2DebugPanel::draw(PS2Runtime &runtime)
 {
+    ps2LogSetRuntime(&runtime); // for the freeze watchdog and debug reports
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
     if (!m_initialized)
     {
@@ -2353,34 +2402,34 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         toggleVisible();
     }
     static bool s_openAtStart = std::getenv("PS2X_OPEN_SETTINGS") != nullptr; // UI checks
-    // Controller: Select+Start together (not the PS / Guide button, which
-    // belongs to Steam's overlay when the game is added to Steam).
-    bool padToggle = false;
-    if (const int pad = ps2ActiveGamepad(); pad >= 0)
-    {
-        const bool combo = IsGamepadButtonDown(pad, GAMEPAD_BUTTON_MIDDLE_LEFT) && IsGamepadButtonDown(pad, GAMEPAD_BUTTON_MIDDLE_RIGHT);
-        if (combo && !m_padComboLatched)
-            padToggle = true;
-        m_padComboLatched = combo;
-    }
-    if (((IsKeyPressed(KEY_F2) || padToggle) && !g_ps2LaunchMenuPending.load(std::memory_order_relaxed) && m_captureAction < 0) ||
-        std::exchange(s_openAtStart, false))
-    {
-        g_ps2SettingsMenuOpen.store(!g_ps2SettingsMenuOpen.load(std::memory_order_relaxed), std::memory_order_relaxed);
-    }
+    if (std::exchange(s_openAtStart, false))
+        g_ps2SettingsMenuOpen.store(true, std::memory_order_relaxed);
 
-    // "F2: Settings" hint for the first seconds of a run.
-    const bool showHint = GetTime() < 10.0;
+    // Where the settings are, for the first seconds of a run.
+    const bool showHint = ps2HostSettings().startupHint && GetTime() < 10.0;
     const bool settingsOpen = g_ps2SettingsMenuOpen.load(std::memory_order_relaxed);
+    // Typed cheat words, while the game has the keyboard (before ImGui takes
+    // the typed characters for the frame).
+    if (!settingsOpen && !m_visible && ps2HostSettings().typedCheats)
+        ps2CheatsTypedKeys();
     // Music folder station: the track title for a few seconds when it starts.
     double trackStarted = 0.0;
     const std::string track = ps2MusicStationNowPlaying(trackStarted);
     const bool showTrack = !track.empty() && GetTime() - trackStarted < 4.0;
+    if (!settingsOpen)
+        m_menuShown = false; // opens at its first page again
     if (!m_visible && !settingsOpen && !showHint && !showTrack)
     {
         return;
     }
 
+    // The runtime draws the settings menu's cursor.
+    if (settingsOpen)
+        ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    else
+        ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+    if (settingsOpen)
+        ps2menu::feedStick(g_padCapture ? -1 : ps2ActiveGamepad());
     rlImGuiBegin();
     if (settingsOpen)
         drawSettingsMenu(runtime);
@@ -2396,10 +2445,11 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
                          ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
                              ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav))
         {
-            ImGui::SetWindowFontScale(scale);
+            ImGui::PushFont(ps2menu::textFont(), std::round(14.0f * scale));
             ImGui::Text("%s", ps2MusicStationName());
             ImGui::TextDisabled("%s", track.c_str());
             ImGui::TextDisabled("%s", trackSkipPrompt(activeInputDevice()));
+            ImGui::PopFont();
         }
         ImGui::End();
     }
@@ -2513,627 +2563,1282 @@ void PS2DebugPanel::drawSettingsHint()
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav))
     {
-        ImGui::SetWindowFontScale(scale);
-        ImGui::TextUnformatted(ps2ActiveGamepad() >= 0 ? "F2 / Select+Start: Settings" : "F2: Settings");
+        ImGui::PushFont(ps2menu::textFont(), std::round(14.0f * scale));
+        ImGui::TextUnformatted("Settings: pause menu > Display and PC > PC Options");
+        ImGui::PopFont();
     }
     ImGui::End();
 #endif
 }
 
-void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
+// The value search, above the address watcher: search, narrow, then watch the one
+// that is left. This is the half of authoring a condition that the watcher cannot
+// do - the watcher answers "what is at this address", and this answers "where is
+// this value".
+static void drawMemorySearch(const uint8_t *rdram)
 {
+    static MemorySearch search;
+
+    ImGui::TextUnformatted("Memory search");
+    ImGui::TextWrapped("Find a number you can see in the game, then narrow it by what it does - do the thing in the "
+                       "game between presses. Most counters are not on screen at all: search for what you can see, "
+                       "or narrow by Changed after doing the thing.");
+
+    ImGui::SetNextItemWidth(150.0f);
+    ImGui::InputText("value", search.valueText, sizeof search.valueText);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(110.0f);
+    const char *widths[] = {"byte", "16-bit", "32-bit", "float"};
+    ImGui::Combo("as", &search.width, widths, 4);
+    ImGui::SameLine();
+    if (ImGui::Button("Search"))
+        searchFor(rdram, search);
+
+    if (!search.candidates.empty())
+    {
+        ImGui::SameLine();
+        if (ImGui::Button("Changed"))
+            narrow(rdram, search, Narrow::Changed);
+        ImGui::SameLine();
+        if (ImGui::Button("Unchanged"))
+            narrow(rdram, search, Narrow::Unchanged);
+        ImGui::SameLine();
+        if (ImGui::Button("Increased"))
+            narrow(rdram, search, Narrow::Increased);
+        ImGui::SameLine();
+        if (ImGui::Button("Decreased"))
+            narrow(rdram, search, Narrow::Decreased);
+        ImGui::SameLine();
+        if (ImGui::Button("Clear"))
+        {
+            search.candidates.clear();
+            search.previous.clear();
+            search.note.clear();
+        }
+    }
+    if (!search.note.empty())
+        ImGui::TextDisabled("%s", search.note.c_str());
+
+    if (!search.candidates.empty() &&
+        ImGui::BeginTable("search-results", 3,
+                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit |
+                              ImGuiTableFlags_ScrollY,
+                          ImVec2(0.0f, 200.0f)))
+    {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("address");
+        ImGui::TableSetupColumn("now");
+        ImGui::TableSetupColumn("was");
+        ImGui::TableHeadersRow();
+        const size_t shown = search.candidates.size() < 256 ? search.candidates.size() : 256;
+        for (size_t i = 0; i < shown; ++i)
+        {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::Text("0x%08X", search.candidates[i]);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(formatValue(readAs(rdram, search.candidates[i], search.width), search.width).c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(formatValue(search.previous[i], search.width).c_str());
+        }
+        ImGui::EndTable();
+    }
+}
+
+// --------------------------------------------------------------- achievements
+// The list, and the tool used to author the next one. A set is worth nothing
+// until its addresses are right, and watching a candidate address while playing
+// is how a condition gets confirmed - so the watcher lives here rather than in a
+// separate build. See docs/vcs-handoff.md for the set's design and the addresses
+// still to be hunted.
+static void drawAchievementsTab(PS2Runtime &runtime)
+{
+    const std::vector<Ps2AchievementView> view = ps2AchievementsView();
+    const int unlocked = ps2AchievementsUnlocked();
+
+    ImGui::TextWrapped("The port's own achievement set: a file beside the port, no account, and nothing that "
+                       "goes online.");
+    if (ps2AchievementsCheating())
+    {
+        ImGui::TextColored(ImVec4(0.94f, 0.68f, 0.45f, 1.0f), "%s",
+                           "Cheats are on, so nothing will unlock. Turn them off in Mods and earn them properly.");
+    }
+    else if (ps2AchievementsCheatBlocked())
+    {
+        ImGui::TextColored(ImVec4(0.94f, 0.68f, 0.45f, 1.0f), "%s",
+                           "Something was earned while cheating, so it was not counted.");
+    }
+    if (ps2AchievementsLoaded())
+    {
+        ImGui::TextDisabled("%s", ps2AchievementsSetPath().c_str());
+        ImGui::Text("%d of %d unlocked", unlocked, static_cast<int>(view.size()));
+        if (unlocked > 0)
+        {
+            ImGui::SameLine();
+            if (ImGui::Button("Forget them"))
+                ImGui::OpenPopup("forget-achievements");
+        }
+    }
+    else
+    {
+        ImGui::TextDisabled("no set found: put achievements.toml beside the port, or point PS2X_ACHIEVEMENTS at one");
+    }
+    if (ImGui::BeginPopupModal("forget-achievements", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        ImGui::TextUnformatted("Every unlock is forgotten, and the hit counts with them.");
+        if (ImGui::Button("Forget"))
+        {
+            ps2AchievementsReset();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Keep"))
+            ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    ImGui::Separator();
+    for (const Ps2AchievementView &row : view)
+    {
+        const std::string heading = std::string(row.unlocked ? "[x] " : "[ ] ") + row.title;
+        if (row.unlocked)
+            ImGui::TextColored(ImVec4(0.94f, 0.78f, 0.35f, 1.0f), "%s", heading.c_str());
+        else
+            ImGui::TextUnformatted(heading.c_str());
+
+        std::string meta = row.category;
+        if (row.points > 0)
+            meta += (meta.empty() ? "" : "  -  ") + std::to_string(row.points) + " points";
+        if (row.hasProgress)
+            meta += (meta.empty() ? "" : "  -  ") + row.progress;
+        if (!meta.empty())
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", meta.c_str());
+        }
+        if (!row.description.empty())
+            ImGui::TextDisabled("        %s", row.description.c_str());
+    }
+
+    ImGui::Separator();
+    const uint8_t *searchRam = runtime.memory().getRDRAM();
+    if (searchRam != nullptr)
+        drawMemorySearch(searchRam);
+
+    ImGui::Separator();
+    ImGui::TextUnformatted("Address watcher");
+    ImGui::TextWrapped("Guest addresses in hex, separated by anything. Watch them while you play: this is how a "
+                       "condition's address is found and confirmed.");
+    static char addresses[256] = "";
+    static std::vector<uint32_t> watched;
+    if (ImGui::InputText("##watched-addresses", addresses, sizeof addresses))
+    {
+        watched.clear();
+        uint32_t value = 0;
+        bool inNumber = false;
+        for (const char *p = addresses;; ++p)
+        {
+            const char c = *p;
+            const int digit = (c >= '0' && c <= '9')   ? c - '0'
+                              : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+                              : (c >= 'A' && c <= 'F') ? c - 'A' + 10
+                                                       : -1;
+            if (digit >= 0)
+            {
+                value = (value << 4) | static_cast<uint32_t>(digit);
+                inNumber = true;
+            }
+            else
+            {
+                if (inNumber)
+                    watched.push_back(value);
+                value = 0;
+                inNumber = false;
+                if (c == '\0')
+                    break;
+            }
+        }
+    }
+    const uint8_t *rdram = runtime.memory().getRDRAM();
+    if (!watched.empty() && rdram != nullptr &&
+        ImGui::BeginTable("watched", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit))
+    {
+        ImGui::TableSetupColumn("address");
+        ImGui::TableSetupColumn("u8");
+        ImGui::TableSetupColumn("u16");
+        ImGui::TableSetupColumn("u32");
+        ImGui::TableSetupColumn("f32");
+        ImGui::TableHeadersRow();
+        for (const uint32_t address : watched)
+        {
+            const size_t at = address & PS2_RAM_MASK;
+            uint8_t asByte = 0;
+            uint16_t asHalf = 0;
+            uint32_t asWord = 0;
+            float asFloat = 0.0f;
+            std::memcpy(&asByte, rdram + at, 1);
+            std::memcpy(&asHalf, rdram + (at & ~size_t(1)), 2);
+            std::memcpy(&asWord, rdram + (at & ~size_t(3)), 4);
+            std::memcpy(&asFloat, rdram + (at & ~size_t(3)), 4);
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::Text("0x%08X", address);
+            ImGui::TableNextColumn();
+            ImGui::Text("%u", asByte);
+            ImGui::TableNextColumn();
+            ImGui::Text("%u", asHalf);
+            ImGui::TableNextColumn();
+            ImGui::Text("%u", asWord);
+            ImGui::TableNextColumn();
+            ImGui::Text("%.3f", asFloat);
+        }
+        ImGui::EndTable();
+    }
+}
+
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
-    namespace pc = ps2controls;
+// ------------------------------------------------------------ the settings menu
+// The look (rows, tabs, the list at the left) is ps2_menu_style.cpp; here are
+// the settings. Every page returns true when a setting was changed.
+namespace menu = ps2menu;
+
+bool PS2DebugPanel::drawDisplayPage()
+{
     PS2HostSettings &settings = ps2HostSettings();
     bool changed = false;
-    const float scale = std::max(1.0f, static_cast<float>(GetScreenHeight()) / 720.0f);
-    const bool launch = g_ps2LaunchMenuPending.load(std::memory_order_relaxed);
 
-    // Full-window screen: a backdrop (see-through in game) with the
-    // settings in a centred column.
-    const float screenW = static_cast<float>(GetScreenWidth()), screenH = static_cast<float>(GetScreenHeight());
-    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(screenW, screenH), ImGuiCond_Always);
-    ImGui::SetNextWindowBgAlpha(launch ? 1.0f : 0.9f);
-    const float fontSize = ImGui::GetStyle().FontSizeBase * scale;
-    ImGui::PushFont(nullptr, fontSize);
-    bool open = true;
-    if (ImGui::Begin("##settings", nullptr,
-                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                         ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar))
+    static const char *kModes[] = {"Windowed", "Borderless fullscreen", "Fullscreen"};
+    int mode = static_cast<int>(settings.displayMode);
+    if (menu::choice("Display mode", &mode, kModes, IM_ARRAYSIZE(kModes)))
     {
-        const float columnW = std::min(screenW - 32.0f * scale, 860.0f * scale);
-        const float top = 16.0f * scale;
-        ImGui::SetCursorPos(ImVec2(std::max(0.0f, (screenW - columnW) * 0.5f), top));
-        ImGui::BeginChild("column", ImVec2(columnW, screenH - top * 2.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
-        ImGui::PushFont(nullptr, fontSize * 1.8f);
-        ImGui::TextUnformatted("Settings");
-        ImGui::PopFont();
-        if (launch)
-            ImGui::TextDisabled("Set up the game before it starts. Everything here can be changed later with F2.");
-        ImGui::Spacing();
-        const ImGuiStyle &style = ImGui::GetStyle();
-        const float footerH = ImGui::GetFrameHeightWithSpacing() * 2.0f + style.ItemSpacing.y * 2.0f + 4.0f;
-        ImGui::PushItemWidth(columnW * 0.5f);
-        // L1 / R1 switch tabs.
-        constexpr int kSettingsTabs = 3;
-        if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false))
-            m_settingsTabRequest = (m_settingsTab + kSettingsTabs - 1) % kSettingsTabs;
-        else if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false))
-            m_settingsTabRequest = (m_settingsTab + 1) % kSettingsTabs;
-        auto tabFlags = [this](int tab)
-        { return m_settingsTabRequest == tab ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None; };
-        if (ImGui::BeginTabBar("settings-tabs"))
+        settings.displayMode = static_cast<PS2HostSettings::DisplayMode>(mode);
+        ps2HostSettingsRequestWindowApply();
+        changed = true;
+    }
+    if (settings.displayMode == PS2HostSettings::DisplayMode::Windowed)
+    {
+        struct Size
         {
-            if (ImGui::BeginTabItem("Display", nullptr, tabFlags(0)))
+            int w, h;
+        };
+        static const Size kSizes[] = {{640, 480}, {960, 720}, {1280, 960}, {1440, 1080}, {1280, 720},
+                                      {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+        char current[32];
+        std::snprintf(current, sizeof(current), "%d x %d", settings.windowWidth, settings.windowHeight);
+        if (menu::beginList("Window size", current))
+        {
+            const int monitor = GetCurrentMonitor();
+            for (const Size &size : kSizes)
             {
-                m_settingsTab = 0;
-                ImGui::BeginChild("display-scroll", ImVec2(0.0f, -footerH));
-                static const char *kModes[] = {"Windowed", "Borderless fullscreen", "Fullscreen"};
-                int mode = static_cast<int>(settings.displayMode);
-                if (ImGui::Combo("Display mode", &mode, kModes, IM_ARRAYSIZE(kModes)))
+                if (size.w > GetMonitorWidth(monitor) || size.h > GetMonitorHeight(monitor))
+                    continue;
+                char label[32];
+                std::snprintf(label, sizeof(label), "%d x %d", size.w, size.h);
+                if (ImGui::Selectable(label, size.w == settings.windowWidth && size.h == settings.windowHeight))
                 {
-                    settings.displayMode = static_cast<PS2HostSettings::DisplayMode>(mode);
+                    settings.windowWidth = size.w;
+                    settings.windowHeight = size.h;
                     ps2HostSettingsRequestWindowApply();
                     changed = true;
                 }
-
-                if (settings.displayMode == PS2HostSettings::DisplayMode::Windowed)
-                {
-                    struct Size
-                    {
-                        int w, h;
-                    };
-                    static const Size kSizes[] = {{640, 480}, {960, 720}, {1280, 960}, {1440, 1080}, {1280, 720},
-                                                  {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
-                    char current[32];
-                    std::snprintf(current, sizeof(current), "%d x %d", settings.windowWidth, settings.windowHeight);
-                    if (ImGui::BeginCombo("Window size", current))
-                    {
-                        const int monitor = GetCurrentMonitor();
-                        for (const Size &size : kSizes)
-                        {
-                            if (size.w > GetMonitorWidth(monitor) || size.h > GetMonitorHeight(monitor))
-                                continue;
-                            char label[32];
-                            std::snprintf(label, sizeof(label), "%d x %d", size.w, size.h);
-                            const bool selected = size.w == settings.windowWidth && size.h == settings.windowHeight;
-                            if (ImGui::Selectable(label, selected))
-                            {
-                                settings.windowWidth = size.w;
-                                settings.windowHeight = size.h;
-                                ps2HostSettingsRequestWindowApply();
-                                changed = true;
-                            }
-                        }
-                        ImGui::EndCombo();
-                    }
-                }
-
-                int aspect = static_cast<int>(settings.aspect);
-                ImGui::TextUnformatted("Aspect ratio");
-                changed |= ImGui::RadioButton("4:3 (original)", &aspect, 0);
-                ImGui::SameLine();
-                changed |= ImGui::RadioButton("16:9", &aspect, 1);
-                ImGui::SameLine();
-                changed |= ImGui::RadioButton("Stretch", &aspect, 2);
-                settings.aspect = static_cast<PS2HostSettings::Aspect>(aspect);
-                if (settings.aspect == PS2HostSettings::Aspect::Widescreen)
-                    ImGui::TextDisabled("The game's own Widescreen option is switched on automatically.");
-                else
-                    ImGui::TextDisabled("The game's own Widescreen option is switched off automatically.");
-
-                changed |= ImGui::Checkbox("Smooth scaling", &settings.smoothFiltering);
-                changed |= ImGui::Checkbox("FPS overlay", &settings.showFps);
-                ImGui::SameLine();
-                ImGui::TextDisabled("frame rate and frame time over the picture");
-
-                const bool gpu = ps2HostSettingsGpuRenderer();
-                // Which renderer is actually running, and what it got. On
-                // Windows there is no console to print it to, and the CPU
-                // rasterizer silently lacks texture replacement and scaling.
-                if (gpu)
-                    ImGui::TextDisabled("Renderer: GPU (%s)", ps2HostSettingsGpuInfo().c_str());
-                else
-                    ImGui::TextDisabled("Renderer: CPU rasterizer (no texture replacement, no internal resolution).");
-                ImGui::BeginDisabled(!gpu);
-                static const char *kInternal[] = {"Native (640 x 448)", "2x (1280 x 896)", "3x (1920 x 1344)",
-                                                  "4x (2560 x 1792)"};
-                int internal = std::clamp(settings.internalScale, 1, 4) - 1;
-                if (ImGui::Combo("Internal resolution", &internal, kInternal, IM_ARRAYSIZE(kInternal)))
-                {
-                    settings.internalScale = internal + 1;
-                    changed = true;
-                }
-                ImGui::EndDisabled();
-                if (!gpu)
-                    ImGui::TextDisabled("Unavailable: the GPU renderer could not start (see the log).");
-
-                changed |= ImGui::Checkbox("PS2 flicker filter (softer image)", &settings.flickerFilter);
-
-                // VSync: the swap waits for the display. Off, the port only
-                // had SetTargetFPS(60) - a software cap, not a sync - which is
-                // what tore. On is also what a VRR display needs; the
-                // emulation is fixed at 60 VBlanks/s, so nothing above 60 can
-                // drive it yet.
-                changed |= ImGui::Checkbox("VSync (tear-free; needed for VRR)", &settings.vsync);
-
-                // The game runs at a fixed 60 VBlanks/s, so anything above 60 is
-                // interpolated: the display is refreshed faster than the game
-                // produces pictures and the frames in between are synthesized by
-                // warping the last one forward by a fraction of the last camera
-                // motion. The HUD is left alone.
-                static const char *kFrameRate[] = {"60 (native)", "120 (interpolated)", "180 (interpolated)",
-                                                   "240 (interpolated)"};
-                static const PS2HostSettings::FrameRate kFrameRateValue[] = {
-                    PS2HostSettings::FrameRate::Native, PS2HostSettings::FrameRate::Hz120,
-                    PS2HostSettings::FrameRate::Hz180, PS2HostSettings::FrameRate::Hz240};
-                int frameRate = 0;
-                for (int i = 0; i < IM_ARRAYSIZE(kFrameRateValue); ++i)
-                    if (kFrameRateValue[i] == settings.frameRate)
-                        frameRate = i;
-                if (ImGui::Combo("Frame rate", &frameRate, kFrameRate, IM_ARRAYSIZE(kFrameRate)))
-                {
-                    settings.frameRate = kFrameRateValue[frameRate];
-                    changed = true;
-                }
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("The game itself runs at a fixed 60. Above that the frames in\n"
-                                      "between are synthesized from the camera's motion, so the picture\n"
-                                      "is smoother rather than doubled. The HUD stays still.\n"
-                                      "A display that cannot refresh that fast simply blocks at the\n"
-                                      "swap with VSync on, so setting this high is safe.");
-
-                // The game's motion blur: it accumulates previous frames into a
-                // pair of 256x256 buffers and blends them over the display, so
-                // it smears badly on a modern panel. Off skips those draws
-                // entirely, which removes the look and its cost.
-                // Parked: the Modern blur is withdrawn from the menu (it smears
-                // the HUD on frames where the game draws the HUD after the copy
-                // that carries the overlay mask to the display - see the note in
-                // the renderer). The code is still here and PS2X_MODERN_BLUR=1
-                // still drives it for testing; frame interpolation needs the same
-                // mask, so the fix belongs with that work.
-                static const char *kMotionBlur[] = {"PS2 (original)", "Off"};
-                int motionBlur = static_cast<int>(settings.motionBlur);
-                if (ImGui::Combo("Motion blur", &motionBlur, kMotionBlur, IM_ARRAYSIZE(kMotionBlur)))
-                {
-                    settings.motionBlur = static_cast<PS2HostSettings::MotionBlur>(motionBlur);
-                    changed = true;
-                }
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("PS2 is the console's frame-accumulation blur.\n"
-                                      "Off skips it, which also removes its per-frame cost.");
-
-                ImGui::SeparatorText("View");
-                // No FOV slider: the game has its own swappable FOVs (the
-                // in-game options), and overriding them here only fought them.
-                changed |= ImGui::SliderFloat("Draw distance", &settings.drawDistance, 1.0f, 3.0f, "%.1fx");
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Reset##draw"))
-                {
-                    settings.drawDistance = 1.0f;
-                    changed = true;
-                }
-                ImGui::TextDisabled("Keeps buildings and objects detailed farther away. High values make the\n"
-                                    "game stream more of the city than the PS2 was built for.");
-                ImGui::EndChild();
-                ImGui::EndTabItem();
             }
+            menu::endList();
+        }
+    }
 
-            static bool s_controlsFirst = std::getenv("PS2X_SETTINGS_TAB_CONTROLS") != nullptr; // UI checks
-            if (ImGui::BeginTabItem("Controls", nullptr,
-                                    std::exchange(s_controlsFirst, false) ? ImGuiTabItemFlags_SetSelected : tabFlags(1)))
+    static const char *kAspects[] = {"4:3 (original)", "16:9", "Stretch"};
+    int aspect = static_cast<int>(settings.aspect);
+    if (menu::choice("Aspect ratio", &aspect, kAspects, IM_ARRAYSIZE(kAspects)))
+    {
+        settings.aspect = static_cast<PS2HostSettings::Aspect>(aspect);
+        changed = true;
+    }
+    menu::help(settings.aspect == PS2HostSettings::Aspect::Widescreen
+                   ? "The game's own Widescreen option is switched on automatically."
+                   : "The game's own Widescreen option is switched off automatically.");
+    if (settings.aspect != PS2HostSettings::Aspect::Standard)
+    {
+        changed |= menu::toggle("Keep opening videos in 4:3", &settings.videosKeepShape);
+        menu::help("The logos and opening credits were made for 4:3 screens. On: shown in their own shape with black "
+                   "bars at the sides. Off: stretched to fill the picture.");
+    }
+
+    // VSync: the swap waits for the display. Off, the port only had
+    // SetTargetFPS(60) - a software cap, not a sync - which is what tore. On is
+    // also what a VRR display needs.
+    changed |= menu::toggle("VSync", &settings.vsync);
+    menu::help("Waits for the display, so no picture is torn. Needed for FreeSync and G-Sync.");
+    changed |= menu::toggle("Lock to display refresh", &settings.displaySync);
+    menu::help("With VSync on and a 60, 120, 180 or 240 Hz display: the game runs in step with the screen, so every "
+               "picture is shown equally long (no once-a-second judder).");
+    changed |= menu::toggle("Frame pacing (experimental)", &settings.presentPacing);
+    menu::help("Evens out how long each picture stays on screen. Can cause jitter on high refresh rate displays "
+               "(120 Hz and above).");
+
+    menu::section("Motion");
+    extern std::atomic<bool> g_ps2Fps60Available; // game_overrides.cpp
+    if (g_ps2Fps60Available.load(std::memory_order_relaxed))
+    {
+        changed |= menu::toggle("60 FPS (experimental)", &settings.fps60);
+        menu::help("The game draws 60 pictures a second instead of 30. Needs a fast PC: if the game fps drops below 60, "
+                   "the whole game slows down.");
+    }
+    if (ps2HostSettingsGpuRenderer())
+    {
+        changed |= menu::toggle("Smooth motion (experimental)", &settings.smoothMotion);
+        menu::help("Draws extra pictures between the game's own, as many as the display shows (120, 144, 180, 240 Hz). "
+                   "Needs a fast PC and adds a very small delay. On a 60 Hz display it helps only with \"60 FPS\" off: the game "
+                   "draws 30, and this makes 60 of them.");
+        if (settings.smoothMotion)
+        {
+            const int refresh = GetMonitorRefreshRate(GetCurrentMonitor());
+            const auto label = [&](int rate, char *text, size_t size)
             {
-                m_settingsTab = 1;
-                ImGui::BeginChild("controls-scroll", ImVec2(0.0f, -footerH));
-                ImGui::SeparatorText("Gamepad");
+                if (rate == 0 || rate >= refresh)
+                    std::snprintf(text, size, "As the display (%d)", refresh);
+                else
+                    std::snprintf(text, size, "%d%s", rate,
+                                  SmoothMotionPlan::make(refresh, rate, true).cap ? " (FreeSync / G-Sync)" : "");
+            };
+            char text[64];
+            label(settings.smoothMotionRate, text, sizeof(text));
+            if (menu::beginList("Pictures per second", text))
+            {
+                std::vector<int> rates = {200, 180, 165, 144, 120, 100, 90, 75};
+                for (int parts = 2; refresh / parts > 60; ++parts)
+                    rates.push_back(refresh / parts);
+                std::sort(rates.begin(), rates.end(), std::greater<int>());
+                rates.erase(std::unique(rates.begin(), rates.end()), rates.end());
+                rates.insert(rates.begin(), 0);
+                for (const int rate : rates)
                 {
-                    // Which controller to use when several are connected
-                    // (e.g. a DualSense plus Steam's virtual pad for it).
-                    const int activePad = ps2ActiveGamepad();
-                    const std::string current = settings.controllerName.empty()
-                                                    ? std::string("Automatic (last controller used)")
-                                                    : settings.controllerName;
-                    if (ImGui::BeginCombo("Controller", current.c_str()))
+                    if (rate >= refresh)
+                        continue;
+                    label(rate, text, sizeof(text));
+                    if (ImGui::Selectable(text, rate == settings.smoothMotionRate))
                     {
-                        if (ImGui::Selectable("Automatic (last controller used)", settings.controllerName.empty()))
-                        {
-                            settings.controllerName.clear();
-                            changed = true;
-                        }
-                        for (int i = 0; i < 4; ++i)
-                        {
-                            if (!IsGamepadAvailable(i))
-                                continue;
-                            const std::string name = GetGamepadName(i);
-                            ImGui::PushID(i);
-                            const bool real = ps2IsRealGamepad(i);
-                            if (real)
-                            {
-                                if (ImGui::Selectable(name.c_str(), settings.controllerName == name))
-                                {
-                                    settings.controllerName = name;
-                                    changed = true;
-                                }
-                            }
-                            else
-                            {
-                                // A keyboard or mouse posing as a joystick (no
-                                // mapping): selectable to pin, but it cannot
-                                // respond, so say so.
-                                if (ImGui::Selectable((name + "  (not a gamepad)").c_str(),
-                                                      settings.controllerName == name))
-                                {
-                                    settings.controllerName = name;
-                                    changed = true;
-                                }
-                                if (ImGui::IsItemHovered())
-                                    ImGui::SetTooltip("Connected, but GLFW has no gamepad mapping for it, so it\n"
-                                                      "cannot send input. Usually a keyboard or mouse exposing a\n"
-                                                      "phantom joystick node - pick a real controller (or Automatic).");
-                            }
-                            ImGui::PopID();
-                        }
-                        ImGui::EndCombo();
-                    }
-                    if (changed)
-                        ps2SetPreferredGamepad(settings.controllerName);
-                    ImGui::SameLine();
-                    if (activePad >= 0)
-                        ImGui::TextDisabled("using: %s", GetGamepadName(activePad));
-                    else
-                        ImGui::TextDisabled("none connected");
-                }
-                ImGui::SeparatorText("Button prompts");
-                {
-                    static const char *const kPromptSets[] = {"Auto (active controller or keyboard)", "Xbox", "Steam",
-                                                               "Keyboard", "DualSense (PS5)", "DualShock 4", "Switch",
-                                                               "Original (PS2 art / texture packs)"};
-                    int current = static_cast<int>(settings.buttonPrompts);
-                    if (ImGui::Combo("Prompt set", &current, kPromptSets, IM_ARRAYSIZE(kPromptSets)))
-                    {
-                        settings.buttonPrompts = static_cast<PS2HostSettings::ButtonPrompts>(current);
+                        settings.smoothMotionRate = rate;
                         changed = true;
-                        ps2ModsRefresh();
                     }
-                    ImGui::TextDisabled("Prompts follow the connected controller by default; the sets keep every "
-                                        "button icon and button name in sync (including the tutorials' font "
-                                        "symbols). 'Original' restores the game's own art.");
-                    drawPromptSetPreview();
                 }
-                int layout = static_cast<int>(settings.gamepadLayout);
-                bool layoutChanged = ImGui::RadioButton("Classic (PS2)", &layout, 0);
-                ImGui::SameLine();
-                layoutChanged |= ImGui::RadioButton("Modern (triggers to drive and shoot)", &layout, 1);
-                ImGui::SameLine();
-                layoutChanged |= ImGui::RadioButton("Custom", &layout, 2);
-                if (layoutChanged)
+                menu::endList();
+            }
+            menu::help("How many pictures a second smooth motion makes, the game's own included.");
+            if (settings.smoothMotionRate > 0 && settings.smoothMotionRate < refresh && settings.vsync &&
+                SmoothMotionPlan::make(refresh, settings.smoothMotionRate, true).cap)
+                menu::warn("%d does not go evenly into %d Hz: smooth only while FreeSync or G-Sync is working (usually in "
+                           "full screen). Without it, movement will judder.",
+                           settings.smoothMotionRate, refresh);
+        }
+    }
+
+    menu::section("Performance display");
+    changed |= menu::toggle("Performance display", &settings.showFps);
+    menu::help("Lines of numbers in a corner while you play; choose which ones below.");
+    if (settings.showFps)
+    {
+        int chosen = 0;
+        for (const PS2PerfItemInfo &item : kPerfItems)
+            chosen += (settings.perfItems & item.bit) != 0u ? 1 : 0;
+        char preview[48];
+        std::snprintf(preview, sizeof(preview), "%d of %d", chosen, static_cast<int>(std::size(kPerfItems)));
+        if (menu::beginList("Choose stats", preview))
+        {
+            for (const PS2PerfItemInfo &item : kPerfItems)
+            {
+                bool on = (settings.perfItems & item.bit) != 0u;
+                if (ImGui::Checkbox(item.label, &on))
                 {
-                    settings.gamepadLayout = static_cast<pc::GamepadLayout>(layout);
-                    if (settings.gamepadLayout != pc::GamepadLayout::Custom)
-                        pc::presetGamepad(settings.gamepadLayout, settings.gamepadMap);
+                    settings.perfItems ^= item.bit;
                     changed = true;
                 }
-                if (ImGui::TreeNode("Gamepad buttons"))
-                {
-                    if (ImGui::BeginTable("pad-map", 4,
-                                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit,
-                                          ImVec2(ImGui::GetContentRegionAvail().x, 0.0f)))
-                    {
-                        ImGui::TableSetupColumn("Button", ImGuiTableColumnFlags_WidthStretch);
-                        ImGui::TableSetupColumn("On foot", ImGuiTableColumnFlags_WidthFixed, columnW * 0.24f);
-                        ImGui::TableSetupColumn("In a vehicle", ImGuiTableColumnFlags_WidthFixed, columnW * 0.24f);
-                        // The menus keep their own layout (classic by default) so
-                        // gameplay remaps never break menu navigation.
-                        ImGui::TableSetupColumn("In menus", ImGuiTableColumnFlags_WidthFixed, columnW * 0.24f);
-                        ImGui::TableHeadersRow();
-                        for (int b = 0; b < pc::kHostButtonCount; ++b)
-                        {
-                            ImGui::TableNextRow();
-                            ImGui::TableNextColumn();
-                            ImGui::TextUnformatted(pc::hostButtonName(b));
-                            for (int context = 0; context < pc::kContextCount; ++context)
-                            {
-                                ImGui::TableNextColumn();
-                                ImGui::PushID(b * 4 + context);
-                                ImGui::SetNextItemWidth(-FLT_MIN);
-                                int &mapped = settings.gamepadMap[context][b];
-                                if (ImGui::BeginCombo("##ps2", pc::ps2ButtonName(mapped)))
-                                {
-                                    for (int ps2 = pc::kNone; ps2 < pc::kPs2ButtonCount; ++ps2)
-                                        if (ImGui::Selectable(pc::ps2ButtonName(ps2), ps2 == mapped))
-                                        {
-                                            mapped = ps2;
-                                            settings.gamepadLayout = pc::GamepadLayout::Custom;
-                                            changed = true;
-                                        }
-                                    ImGui::EndCombo();
-                                }
-                                ImGui::PopID();
-                            }
-                        }
-                        ImGui::EndTable();
-                    }
-                    ImGui::TreePop();
-                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+                    ImGui::SetTooltip("%s", item.hint);
+            }
+            menu::endList();
+        }
+    }
 
-                ImGui::SeparatorText("Keyboard and mouse");
-                // Waiting for a key / mouse button for a binding.
-                if (m_captureAction >= 0)
+    menu::section("This menu");
+    changed |= menu::toggle("Show this menu every time the game starts", &settings.showAtLaunch);
+    changed |= menu::toggle("Say where this menu is when the game starts", &settings.startupHint);
+    menu::help("The line in the corner during the first ten seconds.");
+    changed |= menu::toggle("Menu sounds", &settings.menuSounds);
+    menu::help("The game's own menu sounds, read from your copy of the game.");
+    if (menu::action("Open the menu art folder"))
+        ps2OpenFolder(menu::artFolder());
+    menu::help("Your own pictures for this menu go in that folder: logo.png (transparent, top left), character.png (transparent, on "
+               "the first page) and background.png. All are optional; a note in the folder says more.");
+    if (menu::action("Look for new menu pictures", menu::hasOwnLogo() && menu::hasCharacter() ? "logo, character"
+                                                   : menu::hasOwnLogo()                       ? "logo"
+                                                   : menu::hasCharacter()                     ? "character"
+                                                                                              : "none yet"))
+        menu::reloadArt();
+    menu::help("Reads the folder again, after you put pictures in or took some out. At the right: what is in use now.");
+    return changed;
+}
+
+bool PS2DebugPanel::drawGraphicsPage()
+{
+    PS2HostSettings &settings = ps2HostSettings();
+    bool changed = false;
+    const bool gpu = ps2HostSettingsGpuRenderer();
+    const bool vulkan = g_gsVulkanActive.load(std::memory_order_relaxed);
+
+    // The renderer is chosen at start (the GS backend is made once), so a change
+    // here waits for the next launch.
+    static const char *kRenderers[] = {"OpenGL", "CPU (exact, slow)", "Vulkan (experimental)"};
+    int renderer = static_cast<int>(settings.renderer);
+    if (menu::choice("Renderer", &renderer, kRenderers, IM_ARRAYSIZE(kRenderers)))
+    {
+        settings.renderer = static_cast<PS2HostSettings::Renderer>(renderer);
+        changed = true;
+    }
+    menu::help("OpenGL draws the game on your graphics card: fast, upscaling, texture packs. CPU draws it on the processor, "
+               "exactly as the PS2 did, but much slower and without upscaling or texture packs. Vulkan (experimental) has no "
+               "smooth motion yet; if it cannot start, OpenGL is used. Applies the next time the game starts.");
+    const PS2HostSettings::Renderer running = vulkan ? PS2HostSettings::Renderer::Vulkan
+                                              : gpu  ? PS2HostSettings::Renderer::OpenGL
+                                                     : PS2HostSettings::Renderer::Cpu;
+    if (settings.renderer != running)
+        menu::warn("Restart the game to switch renderer.");
+    // Which renderer is actually running, and what it got. On Windows there is
+    // no console to print it to, and the CPU rasterizer silently lacks texture
+    // replacement and scaling.
+    if (vulkan)
+        menu::info("Running: Vulkan (%s)", g_gsVulkanInfo);
+    else if (gpu)
+        menu::info("Running: OpenGL (%s)", ps2HostSettingsGpuInfo().c_str());
+    else
+        menu::warn("Running: CPU rasterizer (no texture replacement, no internal resolution). If you did not choose it, the "
+                   "GPU renderer could not start: see the log.");
+
+    ImGui::BeginDisabled(!gpu && !vulkan);
+    {
+        // In display terms: the PS2 draws 448 lines, so each step is a multiple
+        // of that. Auto picks from the window height.
+        char automatic[64];
+        const int scale = ps2HostSettingsEffectiveScale();
+        if (settings.internalScale == 0)
+            std::snprintf(automatic, sizeof(automatic), "Auto (now %dx, %d lines)", scale, 448 * scale);
+        else
+            std::snprintf(automatic, sizeof(automatic), "Auto (match my display)");
+        const char *kInternal[] = {automatic, "1x - PS2, about 480p", "2x - about 900p", "3x - about 1350p", "4x - about 1800p"};
+        int internal = std::clamp(settings.internalScale, 0, 4);
+        if (menu::choice("Internal resolution", &internal, kInternal, IM_ARRAYSIZE(kInternal)))
+        {
+            settings.internalScale = internal;
+            changed = true;
+        }
+        menu::help("Higher looks sharper but needs a faster graphics card. 3x is great for 1080p and 1440p displays, 4x for 4K.");
+    }
+    changed |= menu::toggle("Fix tree transparency (experimental)", &settings.fixTreeTransparency);
+    menu::help("May reduce performance on some hardware.");
+    ImGui::EndDisabled();
+    changed |= menu::toggle("Smooth scaling", &settings.smoothFiltering);
+    menu::help("Softens the picture when it is stretched to the window. Off: hard pixels.");
+
+    menu::section("View");
+    // No FOV slider: the game has its own swappable FOVs (the in-game options),
+    // and overriding them here only fought them.
+    {
+        static const char *kLevels[] = {"Adjustable", "Ultra", "High fidelity"};
+        int level = settings.highFidelity ? 2 : settings.noPopIn ? 1 : 0;
+        if (menu::choice("View distance", &level, kLevels, IM_ARRAYSIZE(kLevels)))
+        {
+            settings.noPopIn = level >= 1;
+            settings.highFidelity = level == 2;
+            changed = true;
+        }
+        // What each was tuned on, for 60 pictures a second at 1440p.
+        static constexpr const char *kAbout[] = {
+            "For any PC: start with a draw distance of 1x and raise it while the game stays smooth.",
+            "Everything is drawn as far away as the game can manage, cars and pedestrians included, with much less popping "
+            "up. Tuned for GeForce RTX 2070 Super class graphics and a fast CPU (1440p, 4x resolution). On less, lower the "
+            "resolution first.",
+            "Liberty City Stories also shows full detail much farther away, most of all where you are heading. Tuned for "
+            "Radeon RX 9070 XT class graphics and a top gaming CPU (1440p, 4x resolution). If it dips, use Ultra.",
+        };
+        menu::help(kAbout[level]);
+    }
+    ImGui::BeginDisabled(settings.noPopIn);
+    changed |= menu::slider("Draw distance", &settings.drawDistance, 1.0f, 6.0f, "%.1fx");
+    menu::help("Keeps buildings and objects detailed farther away. 1.0x is the original; above 3x is experimental and can "
+               "reduce performance. Ultra and High fidelity set it themselves.");
+    ImGui::EndDisabled();
+    {
+        float percent = settings.haze * 100.0f;
+        if (menu::slider("Distance haze", &percent, 0.0f, 100.0f, "%.0f%%"))
+        {
+            settings.haze = percent / 100.0f;
+            changed = true;
+        }
+        menu::help("With a longer draw distance: 100% is as hazy as the original game, 0% nearly clear. The haze hides far "
+                   "parts of the city that the game leaves out.");
+    }
+    changed |= menu::slider("Cars and pedestrians", &settings.trafficDistance, 1.0f, 3.0f, "%.1fx");
+    menu::help("How far away cars and pedestrians appear (Ultra uses at least 2x). At 3x the streets close by are emptier: "
+               "the games allow only so many.");
+    changed |= menu::toggle("Prefer high-detail models", &settings.preferHighDetailModels);
+    menu::help("Draws world objects with their most detailed model at any distance. Can increase CPU and GPU load.");
+
+    menu::section("Effects");
+    // The game's motion blur: the picture before is blended over each new one,
+    // so it smears badly on a modern panel. Off skips that draw; the tint and
+    // the glow have settings of their own.
+    // Parked: the Modern blur is withdrawn from the menu (it smears the HUD on
+    // frames where the game draws the HUD after the copy that carries the
+    // overlay mask to the display - see the note in the renderer). The code is
+    // still here and PS2X_MODERN_BLUR=1 still drives it for testing.
+    static const char *kMotionBlur[] = {"PS2 (original)", "Off"};
+    int motionBlur = std::clamp(static_cast<int>(settings.motionBlur), 0, 1);
+    if (menu::choice("Motion blur", &motionBlur, kMotionBlur, IM_ARRAYSIZE(kMotionBlur)))
+    {
+        settings.motionBlur = static_cast<PS2HostSettings::MotionBlur>(motionBlur);
+        changed = true;
+    }
+    menu::help("PS2 blends the previous picture over each new one, as the console did. Off keeps the picture sharp. Colours "
+               "are not affected.");
+    changed |= menu::toggle("Colour grading", &settings.colourGrading);
+    menu::help("The game's own colour tint, which changes with the time of day and the weather.");
+    changed |= menu::toggle("Glow (Vice City)", &settings.glow);
+    menu::help("Vice City Stories' soft glow around bright areas. Off is a little faster.");
+    changed |= menu::toggle("PS2 flicker filter", &settings.flickerFilter);
+    menu::help("The console's own softening of the picture, made for old televisions.");
+    return changed;
+}
+
+bool PS2DebugPanel::drawGamepadPage()
+{
+    namespace pc = ps2controls;
+    PS2HostSettings &settings = ps2HostSettings();
+    bool changed = false;
+    // Which controller to use when several are connected (e.g. a DualSense plus
+    // Steam's virtual pad for it).
+    const int activePad = ps2ActiveGamepad();
+    const std::string current = settings.controllerName.empty() ? std::string("Automatic") : settings.controllerName;
+    if (menu::beginList("Controller", current.c_str()))
+    {
+        if (ImGui::Selectable("Automatic (last controller used)", settings.controllerName.empty()))
+        {
+            settings.controllerName.clear();
+            changed = true;
+        }
+        for (int i = 0; i < 4; ++i)
+        {
+            if (!IsGamepadAvailable(i))
+                continue;
+            const std::string name = ps2GamepadName(i);
+            // A keyboard or mouse posing as a joystick (no mapping): selectable
+            // to pin, but it cannot respond, so say so.
+            const bool real = ps2IsRealGamepad(i);
+            ImGui::PushID(i);
+            if (ImGui::Selectable(real ? name.c_str() : (name + "  (not a gamepad)").c_str(), settings.controllerName == name))
+            {
+                settings.controllerName = name;
+                changed = true;
+            }
+            if (!real && ImGui::IsItemHovered())
+                ImGui::SetTooltip("Connected, but GLFW has no gamepad mapping for it, so it\n"
+                                  "cannot send input. Usually a keyboard or mouse exposing a\n"
+                                  "phantom joystick node - pick a real controller (or Automatic).");
+            ImGui::PopID();
+        }
+        menu::endList();
+    }
+    {
+        const std::string about = "Automatic takes the controller used last. " +
+                                  (activePad >= 0 ? "In use now: " + std::string(ps2GamepadName(activePad)) + "."
+                                                  : std::string("None is connected now."));
+        menu::help(about.c_str());
+    }
+    if (changed)
+        ps2SetPreferredGamepad(settings.controllerName);
+
+    static const char *const kPromptSets[] = {"Automatic", "Xbox", "Steam", "Keyboard", "DualSense (PS5)", "DualShock 4",
+                                              "Switch", "Original (PS2)"};
+    int prompts = static_cast<int>(settings.buttonPrompts);
+    if (menu::choice("Button prompts", &prompts, kPromptSets, IM_ARRAYSIZE(kPromptSets)))
+    {
+        settings.buttonPrompts = static_cast<PS2HostSettings::ButtonPrompts>(prompts);
+        changed = true;
+        ps2ModsRefresh();
+    }
+    menu::help("Automatic follows the controller or keyboard in use; every button icon and name in the game changes with it, "
+               "the tutorials' too. Original keeps the game's own art and that of texture packs.");
+    menu::beginPlain("prompt-preview");
+    drawPromptSetPreview();
+    menu::endPlain();
+
+    static const char *kLayouts[] = {"Classic (PS2)", "Modern", "Custom"};
+    int layout = static_cast<int>(settings.gamepadLayout);
+    if (menu::choice("Layout", &layout, kLayouts, IM_ARRAYSIZE(kLayouts)))
+    {
+        settings.gamepadLayout = static_cast<pc::GamepadLayout>(layout);
+        if (settings.gamepadLayout != pc::GamepadLayout::Custom)
+            pc::presetGamepad(settings.gamepadLayout, settings.gamepadMap);
+        changed = true;
+    }
+    menu::help("Modern, after GTA 6: the triggers drive and shoot, A / Cross is the handbrake, RB / R1 shoots from vehicles, X and B / Square and Circle look left and right there. Custom: your own, in the lists below.");
+
+    if (ps2GyroSupported())
+    {
+        menu::section("Motion aiming");
+        static const char *const kGyro[] = {"Off", "While aiming", "Always"};
+        int gyro = static_cast<int>(settings.gyro);
+        if (menu::choice("Turn the controller to look", &gyro, kGyro, IM_ARRAYSIZE(kGyro)))
+        {
+            settings.gyro = static_cast<PS2HostSettings::Gyro>(gyro);
+            changed = true;
+        }
+        menu::help("On foot, with a DualSense or DualShock 4: turning the controller itself moves the camera. "
+                   "Lay it down for a second if the camera drifts."
+#if defined(_WIN32)
+                   " On Windows this needs the USB cable."
+#endif
+        );
+        ImGui::BeginDisabled(settings.gyro == PS2HostSettings::Gyro::Off);
+        changed |= menu::slider("Motion sensitivity", &settings.gyroSensitivity, 0.25f, 8.0f, "%.2f", true);
+        menu::help("1.00: the camera turns exactly as far as the controller.");
+        static const char *const kWithStick[] = {"Stick only", "Both together"};
+        int withStick = settings.gyroWithStick ? 1 : 0;
+        if (menu::choice("While the right stick is moved", &withStick, kWithStick, IM_ARRAYSIZE(kWithStick)))
+        {
+            settings.gyroWithStick = withStick != 0;
+            changed = true;
+        }
+        menu::help("Stick only: turning the controller does nothing until you let go of the stick. Both together: the stick "
+                   "turns the camera and the controller's motion is added, for big turns with the stick and fine aim by hand.");
+        changed |= menu::toggle("Invert motion up / down", &settings.gyroInvertY);
+        ImGui::EndDisabled();
+    }
+
+    // Waiting for a controller button for an action.
+    if (m_padCaptureContext >= 0)
+    {
+        uint32_t down = 0u;
+        for (int b = 0; b < pc::kHostButtonCount; ++b)
+            down |= ps2HostButtonDown(b) ? 1u << b : 0u;
+        const uint32_t pressed = down & ~std::exchange(m_padCaptureDown, down);
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+            m_padCaptureContext = -1;
+        else if (pressed != 0u)
+        {
+            int(&map)[pc::kHostButtonCount] = settings.gamepadMap[m_padCaptureContext];
+            int bound[2];
+            padActionButtons(map, m_padCaptureAction, bound);
+            pc::bindPadAction(map, m_padCaptureAction, std::countr_zero(pressed), bound[m_captureSlot]);
+            settings.gamepadLayout = pc::GamepadLayout::Custom;
+            m_padCaptureContext = -1;
+            changed = true;
+        }
+    }
+    menu::section("Buttons");
+    menu::info(activePad >= 0 ? "Choose a button, then press the new one on the controller (Esc: cancel). Two actions that want the "
+                                "same button trade places. A right click clears one."
+                              : "Connect a controller to change its buttons.");
+    ImGui::BeginDisabled(activePad < 0 && std::getenv("PS2X_HOST_BUTTON_TEST") == nullptr);
+    static const char *const kTitles[pc::kContextCount] = {"On foot", "In a vehicle", "In menus"};
+    for (int context = 0; context < pc::kContextCount; ++context)
+    {
+        menu::section(kTitles[context]);
+        changed |= drawPadActions(context);
+    }
+    ImGui::EndDisabled();
+    return changed;
+}
+
+// One row per action the game knows in `context`, with the controller
+// buttons that reach it. The PS2 button in between stays out of sight.
+bool PS2DebugPanel::drawPadActions(int context)
+{
+    namespace pc = ps2controls;
+    PS2HostSettings &settings = ps2HostSettings();
+    // In the order one would look for them, not the PS2 pad's.
+    static constexpr int kOrder[] = {14, 15, 13, 11, 12, 8, 9, 10, 1, 2, 0, 3, 4, 6, 7, 5};
+    bool changed = false;
+    ImGui::PushID(context);
+    if (ImGui::BeginTable("pad-actions", 3, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX))
+    {
+        ImGui::TableSetupColumn("Action", 0, 1.5f);
+        ImGui::TableSetupColumn("Button", 0, 1.0f);
+        ImGui::TableSetupColumn("Alternate", 0, 1.0f);
+        ImGui::TableHeadersRow();
+        for (const int action : kOrder)
+        {
+            const char *name = pc::padActionName(context, action);
+            if (name == nullptr)
+                continue;
+            int bound[2];
+            padActionButtons(settings.gamepadMap[context], action, bound);
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(name);
+            for (int slot = 0; slot < 2; ++slot)
+            {
+                ImGui::TableNextColumn();
+                ImGui::PushID(action * 2 + slot);
+                const bool capturing = m_padCaptureContext == context && m_padCaptureAction == action && m_captureSlot == slot;
+                const int button = bound[slot];
+                const std::string label = capturing ? "Press a button..." : button != pc::kNone ? padButtonLabel(button) : "-";
+                const bool picture = !capturing && button != pc::kNone && g_promptPreviewIsPad &&
+                                     button < static_cast<int>(g_promptPreview.size());
+                const ImVec2 at = ImGui::GetCursorScreenPos();
+                if (ImGui::Button(((picture ? "" : label) + "##b").c_str(), ImVec2(-FLT_MIN, 0.0f)))
                 {
-                    int captured = pc::kNone;
-                    if (const int key = GetKeyPressed(); key != 0)
-                        captured = key;
-                    for (int button = MOUSE_BUTTON_LEFT; button <= MOUSE_BUTTON_EXTRA && captured == pc::kNone; ++button)
-                        if (IsMouseButtonPressed(button) && !ImGui::IsAnyItemHovered())
-                            captured = pc::kMouseBase + button;
-                    if (captured != pc::kNone)
-                    {
-                        settings.keys[m_captureAction][m_captureSlot] = captured;
-                        m_captureAction = -1;
-                        changed = true;
-                    }
+                    m_padCaptureContext = capturing ? -1 : context;
+                    m_padCaptureAction = action;
+                    m_captureSlot = slot;
+                    m_padCaptureDown = ~0u; // a button held now counts once it was let go
+                    ImGui::GetIO().ClearInputKeys(); // the menu does not read the controller meanwhile
                 }
-                ImGui::TextDisabled("Click a binding, then press a key or mouse button. Right-click clears it.");
-                if (ImGui::BeginTable("keys", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit,
-                                      ImVec2(ImGui::GetContentRegionAvail().x, 0.0f)))
+                if (button != pc::kNone && ImGui::IsItemClicked(ImGuiMouseButton_Right))
                 {
-                    ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch);
-                    ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, columnW * 0.3f);
-                    ImGui::TableSetupColumn("Alternate", ImGuiTableColumnFlags_WidthFixed, columnW * 0.3f);
-                    ImGui::TableHeadersRow();
-                    for (int action = 0; action < pc::kActionCount; ++action)
-                    {
-                        const bool menuKey = action >= pc::MenuAccept && action <= pc::SkipCutscene;
-                        if (menuKey)
-                            continue; // the menu keys have their own section
-                        ImGui::TableNextRow();
-                        ImGui::TableNextColumn();
-                        ImGui::TextUnformatted(pc::actionName(action));
-                        for (int slot = 0; slot < 2; ++slot)
-                        {
-                            ImGui::TableNextColumn();
-                            ImGui::PushID(action * 2 + slot);
-                            const bool capturing = m_captureAction == action && m_captureSlot == slot;
-                            const std::string label =
-                                capturing ? std::string("Press a key...") : pc::bindingName(settings.keys[action][slot]);
-                            if (ImGui::Button(label.c_str(), ImVec2(-FLT_MIN, 0.0f)))
-                            {
-                                m_captureAction = capturing ? -1 : action;
-                                m_captureSlot = slot;
-                            }
-                            if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
-                            {
-                                settings.keys[action][slot] = pc::kNone;
-                                m_captureAction = -1;
-                                changed = true;
-                            }
-                            ImGui::PopID();
-                        }
-                    }
-                    ImGui::EndTable();
+                    pc::bindPadAction(settings.gamepadMap[context], action, pc::kNone, button);
+                    settings.gamepadLayout = pc::GamepadLayout::Custom;
+                    m_padCaptureContext = -1;
+                    changed = true;
                 }
-                ImGui::SeparatorText("Menu keys");
-                ImGui::TextDisabled("Used in the game's menus, independent of the gameplay bindings above. "
-                                    "The wheel zooms the map; Backspace sends Triangle (back, and the map legend). "
-                                    "Skip cutscene works during cutscenes too (it sends Cross).");
-                if (ImGui::BeginTable("menu-keys", 3,
-                                      ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit,
-                                      ImVec2(ImGui::GetContentRegionAvail().x, 0.0f)))
+                if (picture)
                 {
-                    ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch);
-                    ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, columnW * 0.3f);
-                    ImGui::TableSetupColumn("Alternate", ImGuiTableColumnFlags_WidthFixed, columnW * 0.3f);
-                    ImGui::TableHeadersRow();
-                    for (int action = pc::MenuAccept; action <= pc::SkipCutscene; ++action)
-                    {
-                        ImGui::TableNextRow();
-                        ImGui::TableNextColumn();
-                        ImGui::TextUnformatted(pc::actionName(action));
-                        for (int slot = 0; slot < 2; ++slot)
-                        {
-                            ImGui::TableNextColumn();
-                            ImGui::PushID(action * 2 + slot);
-                            const bool capturing = m_captureAction == action && m_captureSlot == slot;
-                            const std::string label =
-                                capturing ? std::string("Press a key...") : pc::bindingName(settings.keys[action][slot]);
-                            if (ImGui::Button(label.c_str(), ImVec2(-FLT_MIN, 0.0f)))
-                            {
-                                m_captureAction = capturing ? -1 : action;
-                                m_captureSlot = slot;
-                            }
-                            if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
-                            {
-                                settings.keys[action][slot] = pc::kNone;
-                                m_captureAction = -1;
-                                changed = true;
-                            }
-                            ImGui::PopID();
-                        }
-                    }
-                    ImGui::EndTable();
+                    const ImVec2 size = ImGui::GetItemRectSize(), text = ImGui::CalcTextSize(label.c_str());
+                    const float icon = size.y * 0.9f, gap = size.y * 0.25f;
+                    const float x = at.x + (size.x - icon - gap - text.x) * 0.5f, y = at.y + (size.y - icon) * 0.5f;
+                    ImDrawList *draw = ImGui::GetWindowDrawList();
+                    draw->AddImage(static_cast<ImTextureID>(static_cast<uint64_t>(g_promptPreview[button].id)), ImVec2(x, y),
+                                   ImVec2(x + icon, y + icon));
+                    draw->AddText(ImVec2(x + icon + gap, at.y + (size.y - text.y) * 0.5f), ImGui::GetColorU32(ImGuiCol_Text), label.c_str());
                 }
-                if (ImGui::Button("Reset keys to defaults"))
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndTable();
+    }
+    ImGui::PopID();
+    return changed;
+}
+
+bool PS2DebugPanel::drawKeyboardPage()
+{
+    namespace pc = ps2controls;
+    PS2HostSettings &settings = ps2HostSettings();
+    bool changed = false;
+    menu::section("Mouse");
+    changed |= menu::slider("Sensitivity", &settings.mouseSensitivity, 0.05f, 5.0f, "%.2f", true);
+    changed |= menu::toggle("Invert vertical look", &settings.mouseInvertY);
+    changed |= menu::toggle("Player turns with the camera while moving", &settings.mouseTurnsPlayer);
+    menu::help("On: no skid stop when the mouse turns you while running (pressing back still skids).");
+    menu::info("Drive-bys: look to the side with the mouse and hold fire, or hold the look left / right key. The mouse wheel "
+               "cycles weapons, or radio stations in a vehicle. Left Alt releases the mouse.");
+
+    // Waiting for a key / mouse button for a binding.
+    if (m_captureAction >= 0)
+    {
+        int captured = pc::kNone;
+        if (const int key = GetKeyPressed(); key != 0)
+            captured = key;
+        for (int button = MOUSE_BUTTON_LEFT; button <= MOUSE_BUTTON_EXTRA && captured == pc::kNone; ++button)
+            if (IsMouseButtonPressed(button) && !ImGui::IsAnyItemHovered())
+                captured = pc::kMouseBase + button;
+        if (captured != pc::kNone)
+        {
+            settings.keys[m_captureAction][m_captureSlot] = captured;
+            m_captureAction = -1;
+            changed = true;
+        }
+    }
+    const auto keyTable = [&](const char *id, int first, int last)
+    {
+        if (!ImGui::BeginTable(id, 3, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_PadOuterX))
+            return;
+        ImGui::TableSetupColumn("Action");
+        ImGui::TableSetupColumn("Key");
+        ImGui::TableSetupColumn("Alternate");
+        ImGui::TableHeadersRow();
+        for (int action = first; action <= last; ++action)
+        {
+            if (first == 0 && action >= pc::MenuAccept && action <= pc::SkipCutscene)
+                continue; // the menu keys have their own section
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(pc::actionName(action));
+            for (int slot = 0; slot < 2; ++slot)
+            {
+                ImGui::TableNextColumn();
+                ImGui::PushID(action * 2 + slot);
+                const bool capturing = m_captureAction == action && m_captureSlot == slot;
+                const std::string label = capturing ? std::string("Press a key...") : pc::bindingName(settings.keys[action][slot]);
+                if (ImGui::Button(label.c_str(), ImVec2(-FLT_MIN, 0.0f)))
                 {
-                    pc::defaultKeys(settings.keys);
+                    m_captureAction = capturing ? -1 : action;
+                    m_captureSlot = slot;
+                }
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
+                {
+                    settings.keys[action][slot] = pc::kNone;
                     m_captureAction = -1;
                     changed = true;
                 }
-                ImGui::TextDisabled("Mouse wheel cycles weapons. Left Alt releases the mouse.");
-
-                ImGui::SeparatorText("Mouse");
-                changed |= ImGui::SliderFloat("Sensitivity", &settings.mouseSensitivity, 0.05f, 5.0f, "%.2f",
-                                              ImGuiSliderFlags_Logarithmic);
-                changed |= ImGui::Checkbox("Invert vertical look", &settings.mouseInvertY);
-                changed |= ImGui::Checkbox("Player turns with the camera while moving", &settings.mouseTurnsPlayer);
-                ImGui::TextDisabled("On: no skid stop when the mouse turns you while running (pressing back still skids).");
-                ImGui::EndChild();
-                ImGui::EndTabItem();
+                ImGui::PopID();
             }
-            else
-            {
-                m_captureAction = -1;
-            }
-
-            if (ImGui::BeginTabItem("Mods", nullptr, tabFlags(2)))
-            {
-                m_settingsTab = 2;
-                ImGui::BeginChild("mods-scroll", ImVec2(0.0f, -footerH));
-                ImGui::TextWrapped("Put each mod in its own folder inside the mods folder. PCSX2 texture packs "
-                                   "for SLUS-21590 work as they are.");
-                ImGui::TextDisabled("%s", ps2ModsDirectory().c_str());
-                if (ImGui::Button("Open mods folder"))
-                    ps2ModsOpenFolder();
-                ImGui::SameLine();
-                if (ImGui::Button("Rescan"))
-                    ps2ModsRefresh();
-                if (ImGui::Checkbox("Apply .pnach memory patches", &settings.pnachCheats))
-                    ps2HostSettingsSave();
-                if (!ps2HostSettingsGpuRenderer())
-                    ImGui::TextDisabled("Texture packs need the GPU renderer (PS2X_GS_GPU=1).");
-                ImGui::Spacing();
-                const auto &mods = ps2Mods();
-                if (mods.empty())
-                {
-                    ImGui::TextDisabled("No mods installed.");
-                }
-                else if (ImGui::BeginTable("mods", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit,
-                                           ImVec2(ImGui::GetContentRegionAvail().x, 0.0f)))
-                {
-                    ImGui::TableSetupColumn("On", ImGuiTableColumnFlags_WidthFixed);
-                    ImGui::TableSetupColumn("Mod", ImGuiTableColumnFlags_WidthStretch);
-                    ImGui::TableSetupColumn("Contents", ImGuiTableColumnFlags_WidthFixed, columnW * 0.4f);
-                    ImGui::TableHeadersRow();
-                    std::string toggle;
-                    bool toggleTo = false;
-                    for (const PS2ModInfo &mod : mods)
-                    {
-                        ImGui::TableNextRow();
-                        ImGui::TableNextColumn();
-                        bool enabled = mod.enabled;
-                        ImGui::PushID(mod.name.c_str());
-                        if (ImGui::Checkbox("##on", &enabled))
-                        {
-                            toggle = mod.name;
-                            toggleTo = enabled;
-                        }
-                        ImGui::PopID();
-                        ImGui::TableNextColumn();
-                        ImGui::TextUnformatted(mod.name.c_str());
-                        ImGui::TableNextColumn();
-                        if (mod.textures)
-                            ImGui::Text("%zu replacement textures", mod.textures);
-                        if (mod.patches)
-                            ImGui::Text("%zu memory patches", mod.patches);
-                        if (!mod.textures && !mod.patches)
-                            ImGui::TextDisabled("nothing this version can use");
-                    }
-                    ImGui::EndTable();
-                    if (!toggle.empty())
-                        ps2ModsSetEnabled(toggle, toggleTo); // after drawing: rebuilds the list
-                }
-                if (ps2MusicStationSupported())
-                {
-                    ImGui::SeparatorText("Custom Soundtracks (music folder)");
-                    const InputDeviceKind device = activeInputDevice();
-                    ImGui::TextWrapped("Your own music as a radio station, like the PC versions of GTA III and Vice "
-                                       "City. It plays on the game's leftover \"CUSTOM SOUNDTRACKS\" station slot -- the "
-                                       "unused one past the nine real stations -- while in a vehicle. %s on the %s.",
-                                       trackSkipPrompt(device), inputDeviceName(device));
-                    changed |= ImGui::Checkbox("Play the music folder on the unused station", &settings.musicStation);
-                    float volume = settings.musicStationVolume * 100.0f;
-                    if (ImGui::SliderFloat("Music volume", &volume, 0.0f, 100.0f, "%.0f%%"))
-                    {
-                        settings.musicStationVolume = volume / 100.0f;
-                        changed = true;
-                    }
-                    if (ImGui::Checkbox("Shuffle", &settings.musicShuffle))
-                    {
-                        changed = true;
-                        ps2MusicStationRescan();
-                    }
-                    if (ImGui::Checkbox("Hold D-pad Down / M turns the radio off", &settings.radioOffEnabled))
-                    {
-                        changed = true;
-                        if (!settings.radioOffEnabled)
-                            ps2MusicStationSetRadioOff(false); // don't strand the radio off
-                    }
-                    ImGui::Text("%zu tracks (MP3, OGG, FLAC, WAV)", ps2MusicStationTrackCount());
-                    ImGui::TextDisabled("%s", ps2MusicStationDirectory().c_str());
-                    if (ImGui::Button("Open music folder"))
-                        ps2OpenFolder(ps2MusicStationDirectory());
-                    ImGui::SameLine();
-                    if (ImGui::Button("Rescan"))
-                        ps2MusicStationRescan();
-                }
-                ImGui::EndChild();
-                ImGui::EndTabItem();
-            }
-            ImGui::EndTabBar();
-            m_settingsTabRequest = -1;
         }
-        ImGui::PopItemWidth();
+        ImGui::EndTable();
+    };
+    menu::section("Keys");
+    menu::info("Choose a binding, then press a key or mouse button. A right click clears it.");
+    keyTable("keys", 0, pc::kActionCount - 1);
+    menu::section("Menu keys");
+    menu::info("For the game's own menus, apart from the keys above. The wheel zooms the map; Backspace goes back "
+               "and opens the map legend. Skip cutscene works during cutscenes only.");
+    keyTable("menu-keys", pc::MenuAccept, pc::SkipCutscene);
+    if (menu::action("Restore the default keys"))
+    {
+        pc::defaultKeys(settings.keys);
+        m_captureAction = -1;
+        changed = true;
+    }
+    return changed;
+}
 
-        ImGui::Separator();
-        changed |= ImGui::Checkbox("Show this menu every time the game starts", &settings.showAtLaunch);
+bool PS2DebugPanel::drawGameplayPage()
+{
+    PS2HostSettings &settings = ps2HostSettings();
+    bool changed = false;
+    int defaultTint = 0, defaultAccent = 0; // the game's own colours
+    const bool haveColours = ps2RadioWheelDefaultColours(defaultTint, defaultAccent);
+
+    changed |= menu::toggle("Free aim", &settings.freeAim);
+    menu::help("On foot with a gun, the aim button aims where the camera looks (crosshair) instead of locking on. Keyboard "
+               "and mouse and the Modern/Custom gamepad layouts; the Classic layout keeps the PS2 lock-on. The sniper rifle "
+               "keeps its scope.");
+    changed |= menu::toggle("Mission retry", &settings.missionRetry);
+    menu::help("When a mission fails (also wasted / busted), a screen asks whether to retry it. Confirm takes you back to the "
+               "mission's start marker and the game starts it again from the beginning. It appears once you can move again "
+               "(after a respawn or a tutorial).");
+    changed |= menu::toggle("Autosave after missions", &settings.autosave);
+    menu::help("Saves to slot 1 (\"Autosave\") after the mission ends and you regain control. Existing slot 1 saves are backed "
+               "up and moved to the first free slot. Off: slot 1 is a normal slot again.");
+
+    menu::section("Navigation");
+    changed |= menu::toggle("GPS route", &settings.gpsRoute);
+    menu::help("In a vehicle, the radar shows the road route to the mission marker, and to the marker you place on the pause "
+               "map (Enter, then Space). Where both share a road each takes half its width.");
+    if (haveColours)
+    {
+        changed |= menu::colour("Mission route colour", &settings.gpsColour, defaultAccent);
+        changed |= menu::colour("Map target route colour", &settings.gpsTargetColour, defaultTint);
+        changed |= menu::toggle("Remove the map target when you reach it", &settings.mapTargetAutoClear);
+        changed |= menu::slider("Map scroll speed", &settings.mapScrollSpeed, 1.0f, 8.0f, "%.1fx");
+        menu::help("Pause map, keys and stick (1.0x = the game's). With the mouse captured the map follows the mouse and a left "
+                   "click places the target.");
+    }
+
+    menu::section("Radio wheel");
+    changed |= menu::toggle("Radio wheel", &settings.radioWheel);
+    menu::help("In a vehicle, hold the radio button (L1) to pick a station from a wheel with the right stick or the mouse; "
+               "let go to tune. A tap still changes station.");
+    changed |= menu::slider("Game speed while open", &settings.radioWheelSlowMo, 0.01f, 1.0f, "%.2fx", true);
+    menu::help("1.00x = normal speed. Lower is slower (default 0.02x).");
+    if (haveColours)
+    {
+        changed |= menu::colour("Background tint", &settings.radioWheelTint, defaultTint);
+        menu::help("For both wheels.");
+        changed |= menu::colour("Name and ring colour", &settings.radioWheelAccent, defaultAccent);
+        menu::help("For both wheels.");
+        static const char *fonts[] = {"Modern", "Original"};
+        changed |= menu::choice("Name font", &settings.nameFontStyle, fonts, 2);
+        menu::help("The station and weapon names in the middle of the wheels. Original is the game's own font.");
+    }
+
+    menu::section("Weapon wheel");
+    changed |= menu::toggle("Weapon wheel", &settings.weaponWheel);
+    menu::help("On foot, hold the weapon-cycle button (L2 / R2, or LB / RB with Modern controls) to pick a weapon from a "
+               "wheel; let go to switch. A tap still cycles weapons. Uses the radio wheel's background and colours.");
+    changed |= menu::slider("Game speed while open##weapon", &settings.weaponWheelSlowMo, 0.01f, 1.0f, "%.2fx", true);
+    menu::help("1.00x = normal speed. Lower is slower (default 0.02x).");
+    {
+        int scrollMode = settings.scrollOpensWheel ? 0 : 1;
+        static const char *scrollModes[] = {"Opens the weapon wheel", "Cycles weapons"};
+        if (menu::choice("Mouse wheel", &scrollMode, scrollModes, 2))
+        {
+            settings.scrollOpensWheel = scrollMode == 0;
+            changed = true;
+        }
+        menu::help("On foot. In a vehicle the mouse wheel opens the radio wheel.");
+    }
+    int iconColour = 0, iconHighlight = 0;
+    bool defaultTwoTone = false;
+    if (ps2WeaponWheelDefaultIconColours(iconColour, iconHighlight, defaultTwoTone))
+    {
+        static const char *styles[] = {"Modern", "Original"};
+        changed |= menu::choice("Icon style", &settings.weaponIconStyle, styles, 2);
+        menu::help("Original is the game's own weapon icons.");
+        changed |= menu::colour("Icon colour", &settings.weaponIconColour, iconColour);
+        static const char *gradients[] = {"Default", "Off", "On"};
+        int gradient = settings.weaponIconTwoTone < 0 ? 0 : settings.weaponIconTwoTone + 1;
+        if (menu::choice("Icon gradient", &gradient, gradients, 3))
+        {
+            settings.weaponIconTwoTone = gradient - 1;
+            changed = true;
+        }
+        menu::help("Each icon blends from the icon colour (bottom left) to the second colour (top right).");
+        const bool twoTone = settings.weaponIconTwoTone >= 0 ? settings.weaponIconTwoTone != 0 : defaultTwoTone;
+        ImGui::BeginDisabled(!twoTone);
+        changed |= menu::colour("Second icon colour", &settings.weaponIconHighlight, iconHighlight);
+        ImGui::EndDisabled();
+        if (menu::action("Open my icons folder"))
+            ps2OpenFolder(ps2WeaponWheelPlayerIconFolder());
+        menu::help("Your own icons go in that folder, named after the weapon (Pistol.png, AK-47.png, Brass_Knuckles.png ...): a "
+                   "white or light icon with a dark outline on a transparent background. They replace the style's icon; the "
+                   "wheel recolours them. Restart the game after adding icons.");
+    }
+    return changed;
+}
+
+bool PS2DebugPanel::drawModsPage()
+{
+    PS2HostSettings &settings = ps2HostSettings();
+    menu::info("Put each mod in its own folder inside the mods folder. PCSX2 texture packs for this game work as they are.\n%s",
+               ps2ModsDirectory().c_str());
+    if (!ps2HostSettingsGpuRenderer() && !g_gsVulkanActive.load(std::memory_order_relaxed))
+        menu::warn("Texture packs need the OpenGL or Vulkan renderer.");
+    if (menu::action("Open the mods folder"))
+        ps2ModsOpenFolder();
+    if (menu::action("Look for new mods"))
+        ps2ModsRefresh();
+    if (menu::toggle("Apply .pnach memory patches", &settings.pnachCheats))
+        ps2HostSettingsSave();
+
+    menu::section("Installed");
+    const auto &mods = ps2Mods();
+    if (mods.empty())
+        menu::info("No mods installed.");
+    std::string toggled;
+    bool toggleTo = false;
+    for (const PS2ModInfo &mod : mods)
+    {
+        bool enabled = mod.enabled;
+        ImGui::PushID(mod.name.c_str());
+        if (menu::toggle(mod.name.c_str(), &enabled))
+        {
+            toggled = mod.name;
+            toggleTo = enabled;
+        }
+        ImGui::PopID();
+        std::string contents;
+        if (mod.textures)
+            contents = std::to_string(mod.textures) + " replacement textures. ";
+        if (mod.patches)
+            contents += std::to_string(mod.patches) + " memory patches.";
+        menu::help(contents.empty() ? "Nothing in it that this version can use." : contents.c_str());
+    }
+    if (!toggled.empty())
+        ps2ModsSetEnabled(toggled, toggleTo); // after drawing: rebuilds the list
+    return false;
+}
+
+bool PS2DebugPanel::drawMusicPage()
+{
+    PS2HostSettings &settings = ps2HostSettings();
+    bool changed = false;
+    if (!ps2MusicStationSupported())
+    {
+        menu::info("Custom soundtracks are not available for this game.");
+        return false;
+    }
+    const InputDeviceKind device = activeInputDevice();
+    menu::info("Your own music as a radio station, like the PC versions of GTA III and Vice City. It plays on the game's unused "
+               "\"CUSTOM SOUNDTRACKS\" station while you are in a vehicle. %s on the %s.",
+               trackSkipPrompt(device), inputDeviceName(device));
+    changed |= menu::toggle("Custom soundtracks", &settings.musicStation);
+    menu::help("Plays the music folder on the unused station past the real ones.");
+    float volume = settings.musicStationVolume * 100.0f;
+    if (menu::slider("Music volume", &volume, 0.0f, 100.0f, "%.0f%%"))
+    {
+        settings.musicStationVolume = volume / 100.0f;
+        changed = true;
+    }
+    if (menu::toggle("Shuffle", &settings.musicShuffle))
+    {
+        changed = true;
+        ps2MusicStationRescan();
+    }
+    if (menu::toggle("Radio off button", &settings.radioOffEnabled))
+    {
+        changed = true;
+        if (!settings.radioOffEnabled)
+            ps2MusicStationSetRadioOff(false); // don't strand the radio off
+    }
+    menu::help("Hold D-pad Down, or press M, to turn the radio off.");
+    if (menu::action("Open the music folder"))
+        ps2OpenFolder(ps2MusicStationDirectory());
+    menu::help(ps2MusicStationDirectory().c_str());
+    if (menu::action("Look for new music"))
+        ps2MusicStationRescan();
+    menu::info("%zu tracks (MP3, OGG, FLAC, WAV)", ps2MusicStationTrackCount());
+    return changed;
+}
+
+bool PS2DebugPanel::drawCheatsPage()
+{
+    PS2HostSettings &settings = ps2HostSettings();
+    bool changed = false;
+    if (ps2CheatsBusy())
+        menu::warn("A cheat is waiting: close the menu to enter it.");
+    changed |= menu::toggle("Type cheat words on the keyboard", &settings.typedCheats);
+    menu::help("Type a cheat's word while playing, as on PC.");
+    menu::section("Cheats");
+    if (ps2CheatsCount() == 0)
+        menu::info("No cheats for this game.");
+    for (int i = 0; i < ps2CheatsCount(); ++i)
+    {
+        const Ps2Cheat *cheat = ps2CheatsAt(i);
+        ImGui::PushID(i);
+        if (menu::action(cheat->name, cheat->word))
+            ps2CheatsActivate(i);
+        ImGui::PopID();
+        menu::help("Goes in when you close this menu: the game's own button combo is entered for you, so it works wherever the "
+                   "combo would - during play, not in menus or cutscenes. As on the console, cheats are noted in the game's "
+                   "stats, and some cannot be undone until you reload.");
+    }
+    return changed;
+}
+
+bool PS2DebugPanel::drawReportPage()
+{
+    static std::string s_reportPath, s_reportError;
+    menu::info("If the game freezes, crashes or misbehaves, choose Save a debug report and send the file it makes (in the logs "
+               "folder). After a freeze or crash, restart the game first and also send session-previous.log: it holds the run "
+               "that went wrong.");
+    if (menu::action("Save a debug report"))
+    {
+        const int monitor = GetCurrentMonitor();
+        std::string display = "Window: " + std::to_string(GetScreenWidth()) + "x" + std::to_string(GetScreenHeight()) +
+                              ", monitor " + std::to_string(GetMonitorWidth(monitor)) + "x" +
+                              std::to_string(GetMonitorHeight(monitor)) + " @ " +
+                              std::to_string(GetMonitorRefreshRate(monitor)) + " Hz" +
+                              (IsWindowFullscreen() ? ", fullscreen" : "") + "\n";
+        display += "Controllers:";
+        bool anyPad = false;
+        for (int pad = 0; pad < 4; ++pad)
+            if (IsGamepadAvailable(pad))
+            {
+                display += std::string("\n  ") + std::to_string(pad) + ": " + ps2GamepadName(pad);
+                anyPad = true;
+            }
+        display += anyPad ? "\n" : " none (keyboard and mouse)\n";
+        s_reportError.clear();
+        s_reportPath = ps2WriteDebugReport(display, s_reportError);
+    }
+    if (!s_reportPath.empty())
+        menu::info("Saved: %s", s_reportPath.c_str());
+    if (!s_reportError.empty())
+        menu::warn("%s", s_reportError.c_str());
+    if (menu::action("Open the logs folder"))
+        ps2OpenFolder(ps2LogDirectory().string());
+    if (menu::action("Copy the log to the clipboard"))
+        SetClipboardText(ps2LogCaptureTail(256u * 1024u).c_str());
+    static const std::filesystem::path s_lastCrash = ps2LogLastCrashReport();
+    if (!s_lastCrash.empty())
+        menu::warn("A crash report from an earlier session: %s\nSend it (and the .dmp beside it on Windows) with "
+                   "session-previous.log.",
+                   s_lastCrash.filename().string().c_str());
+
+    menu::section("Slow or uneven?");
+    bool recording = ps2PerfRecordingOn();
+    if (menu::toggle("Record frame timings", &recording))
+        ps2PerfRecordingSet(recording);
+    menu::help("Writes logs/perf-<date>-<time>.txt every 5 s while on: game and host frame rates, frame pacing and audio. Turn "
+               "it on, play the slow part, turn it off, send the file.");
+
+    menu::section("Right now");
+    menu::info("Game: %.0f fps", ps2LogRecentFps());
+    if (ps2LogSecondsSinceFrame() > 2.0)
+        menu::warn("No new frame for %.0f s.", ps2LogSecondsSinceFrame());
+    menu::info("Renderer: %s", g_gsVulkanActive.load(std::memory_order_relaxed) ? "Vulkan (experimental)"
+                               : ps2HostSettingsGpuRenderer()                   ? "GPU"
+                                                                                : "CPU (software)");
+    menu::info("GPU: %s", ps2HostSettingsGpuInfo().c_str());
+    menu::info("This session's log: %s", ps2LogSessionPath().string().c_str());
+
+    menu::section("Developer tools");
+    if (menu::action("Runtime debugger", "F1"))
+        m_visible = true;
+    menu::info("Trace switches are environment variables set before starting the game (for example PS2X_RADIO_TRACE=1); the "
+               "report lists every PS2X_ switch that was set.");
+    return false;
+}
+
+void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
+{
+    const bool launch = g_ps2LaunchMenuPending.load(std::memory_order_relaxed);
+    const bool capturing = m_captureAction >= 0 || m_padCaptureContext >= 0;
+    g_padCapture = m_padCaptureContext >= 0;
+    bool changed = false, open = true;
+
+    struct Page
+    {
+        const char *name;
+        const char *tabs[5];
+        int count;
+    };
+    static const Page kPages[] = {{"Options", {"Display", "Graphics", "Gamepad", "Keyboard", "Gameplay"}, 5},
+                                  {"Extras", {"Mods", "Music", "Cheats", "Achievements"}, 4},
+                                  {"Help", {"Report a problem"}, 1}};
+    constexpr int kPageCount = static_cast<int>(std::size(kPages));
+
+    // Opening: the title page. PS2X_SETTINGS_PAGE=<page>.<tab> for UI checks.
+    if (!m_menuShown)
+    {
+        m_menuShown = true;
+        m_menuPage = -1;
+        static bool s_first = true;
+        if (const char *page = std::exchange(s_first, false) ? std::getenv("PS2X_SETTINGS_PAGE") : nullptr)
+            if (std::sscanf(page, "%d.%d", &m_menuPage, &m_menuTab) >= 1)
+                m_menuPage = std::clamp(m_menuPage, -1, kPageCount - 1);
+        menu::focusList(true);
+        if (!launch)
+            menu::sound(menu::Cue::Open);
+    }
+
+    menu::begin(!capturing);
+
+    // Leaving the game ends the process either way, but where that lands you
+    // depends on who started it: the launcher brings the selection back, while a
+    // game run on its own really does go to the desktop.
+    const bool fromLauncher = ps2HostLaunchedFromLauncher();
+    const char *entries[] = {launch ? "Start game" : "Resume", kPages[0].name, kPages[1].name, kPages[2].name,
+                             fromLauncher ? "Game select" : "Quit"};
+    const char *leaveTitle = fromLauncher ? "Return to game select?" : "Quit to desktop?";
+    bool leave = false;
+    const int chosen = menu::list(entries, IM_ARRAYSIZE(entries), m_menuPage < 0 ? -1 : m_menuPage + 1);
+    if (chosen == 0 || (launch && ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false)))
+    {
         if (launch)
         {
-            if (ImGui::Button("Start game") ||
-                (ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false) && !ImGui::IsKeyDown(ImGuiKey_GamepadBack)))
-            {
-                ps2HostSettingsSave(); // also marks the first launch done
-                g_ps2LaunchMenuPending.store(false, std::memory_order_relaxed);
-                open = false;
-            }
+            ps2HostSettingsSave(); // also marks the first launch done
+            g_ps2LaunchMenuPending.store(false, std::memory_order_relaxed);
         }
-        else
-        {
-            if (ImGui::Button("Close"))
-                open = false;
-            ImGui::SameLine();
-            const char *back = backButtonName(activeInputDevice());
-            if (ps2ActiveGamepad() >= 0)
-                ImGui::TextDisabled("F2 / Select+Start opens and closes this menu; %s goes back", back ? back : "the back button");
-            else
-                ImGui::TextDisabled("F2 opens/closes this menu");
-        }
-        // Leaving the game ends the process either way, but where that lands you
-        // depends on who started it: the launcher brings the selection back, while
-        // a game run on its own really does go to the desktop.
-        const bool fromLauncher = ps2HostLaunchedFromLauncher();
-        const char *leaveLabel = fromLauncher ? "Return to game select" : "Quit to desktop";
-        const char *leaveTitle = fromLauncher ? "Return to game select?" : "Quit to desktop?";
-        ImGui::SameLine(columnW - ImGui::CalcTextSize(leaveLabel).x - style.FramePadding.x * 2.0f);
-        if (ImGui::Button(leaveLabel))
-            ImGui::OpenPopup(leaveTitle);
-        ImGui::SetNextWindowPos(ImVec2(GetScreenWidth() * 0.5f, GetScreenHeight() * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        if (ImGui::BeginPopupModal(leaveTitle, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings))
-        {
-            ImGui::TextUnformatted(launch ? "The game has not started yet."
-                                          : "Progress since your last save will be lost.");
-            ImGui::Spacing();
-            if (ImGui::Button(fromLauncher ? "Return" : "Quit"))
-            {
-                ps2HostSettingsSave();
-                runtime.requestStop();
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape))
-                ImGui::CloseCurrentPopup();
-            ImGui::EndPopup();
-        }
-        ImGui::EndChild();
+        open = false;
     }
-    // Controller: Circle (when not backing out of a list, slider or popup) or
-    // Options closes the menu.
-    if (!launch && m_captureAction < 0 && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
-        ((ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) && !ImGui::IsAnyItemActive()) ||
-         (ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false) && !ImGui::IsKeyDown(ImGuiKey_GamepadBack))))
-        open = false; // (Start with Select held is the open combo itself)
-    ImGui::End();
-    ImGui::PopFont();
+    else if (chosen > 0 && chosen <= kPageCount)
+    {
+        if (m_menuPage != chosen - 1)
+            m_menuTab = 0;
+        m_menuPage = chosen - 1;
+        menu::focusRows();
+    }
+    else if (chosen > kPageCount)
+        leave = true;
+
+    if (m_menuPage >= 0)
+    {
+        const Page &page = kPages[m_menuPage];
+        const int before = m_menuTab;
+        m_menuTab = menu::tabs(page.tabs, page.count, std::clamp(m_menuTab, 0, page.count - 1));
+        // L1 / R1 or Q / E switch tabs.
+        const bool letters = !capturing && !m_menuBusy && !ImGui::GetIO().WantTextInput;
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || (letters && ImGui::IsKeyPressed(ImGuiKey_Q, false)))
+            m_menuTab = (m_menuTab + page.count - 1) % page.count;
+        else if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || (letters && ImGui::IsKeyPressed(ImGuiKey_E, false)))
+            m_menuTab = (m_menuTab + 1) % page.count;
+        if (m_menuTab != before)
+        {
+            menu::sound(menu::Cue::Move);
+            m_captureAction = -1;
+            menu::focusRows();
+        }
+        const int shown = m_menuPage * 10 + m_menuTab;
+        if (shown != 3)
+            m_captureAction = -1;
+        if (shown != 2)
+            m_padCaptureContext = -1;
+        menu::beginRows(page.tabs[m_menuTab]);
+        switch (shown)
+        {
+            case 0: changed = drawDisplayPage(); break;
+            case 1: changed = drawGraphicsPage(); break;
+            case 2: changed = drawGamepadPage(); break;
+            case 3: changed = drawKeyboardPage(); break;
+            case 4: changed = drawGameplayPage(); break;
+            case 10: changed = drawModsPage(); break;
+            case 11: changed = drawMusicPage(); break;
+            case 12: changed = drawCheatsPage(); break;
+            case 13:
+                menu::beginPlain("achievements");
+                drawAchievementsTab(runtime);
+                menu::endPlain();
+                break;
+            default: changed = drawReportPage(); break;
+        }
+        menu::endRows();
+    }
+
+    {
+        const char *back = backButtonName(activeInputDevice());
+        std::string idle;
+        if (launch && m_menuPage < 0)
+            idle = "Later: pause menu > Display and PC > PC Options";
+        else if (m_menuPage >= 0)
+            idle = ps2ActiveGamepad() >= 0 && back != nullptr
+                       ? std::string("Left / right: change.   L1 / R1: other tabs.   ") + back + ": back."
+                       : std::string("Point at a setting to read what it does.   Q / E: other tabs.   Esc: back.");
+        menu::helpStrip(idle.c_str());
+    }
+
+    if (leave)
+        ImGui::OpenPopup(leaveTitle);
+    ImGui::SetNextWindowPos(ImVec2(GetScreenWidth() * 0.5f, GetScreenHeight() * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f * menu::unit(), 16.0f * menu::unit()));
+    if (ImGui::BeginPopupModal(leaveTitle, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar))
+    {
+        ImGui::TextUnformatted(leaveTitle);
+        ImGui::TextDisabled("%s", launch ? "The game has not started yet." : "Progress since your last save will be lost.");
+        ImGui::Spacing();
+        const ImVec2 size(150.0f * menu::unit(), 0.0f);
+        if (ImGui::Button(fromLauncher ? "Return" : "Quit", size))
+        {
+            ps2HostSettingsSave();
+            runtime.requestStop();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", size) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+            ImGui::CloseCurrentPopup();
+        ImGui::SetItemDefaultFocus();
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar();
+
+    // Circle / B or Esc: from a page to the list, from the list to the game.
+    // m_menuBusy: a list or a question was open, which took the button itself.
+    const bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    if (!capturing && !popup && !m_menuBusy && !ImGui::GetIO().WantTextInput)
+    {
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+        {
+            if (m_menuPage >= 0 || !launch)
+                menu::sound(menu::Cue::Back);
+            if (m_menuPage >= 0)
+            {
+                m_menuPage = -1;
+                menu::focusList();
+            }
+            else if (!launch)
+                open = false;
+        }
+        if (!launch && ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false))
+        {
+            menu::sound(menu::Cue::Back);
+            open = false;
+        }
+    }
+    if (m_menuBusy && !popup && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
+        menu::sound(menu::Cue::Back);
+    m_menuBusy = popup;
+    menu::end();
 
     if (changed)
     {
@@ -3143,9 +3848,10 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
     if (!open)
     {
         m_captureAction = -1;
+        m_padCaptureContext = -1;
+        g_padCapture = false;
+        m_menuShown = false; // the game may open it again before the next frame
         g_ps2SettingsMenuOpen.store(false, std::memory_order_relaxed);
     }
-#else
-    (void)runtime;
-#endif
 }
+#endif

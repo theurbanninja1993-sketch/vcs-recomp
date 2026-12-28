@@ -39,7 +39,6 @@ namespace ps2x::iop::detail
         constexpr uint32_t kCallStackLimit = 0x001FFF00u;
         constexpr uint32_t kCallStackSize = 0x2000u;
         constexpr uint32_t kCallStackCapacity = (kCallStackLimit - kCallStackBase) / kCallStackSize;
-        constexpr uint64_t kCdvdCompletionCycles = 128u;
         constexpr int kSpu2DmaIrq[2] = {0x24, 0x28}; // IOP DMA channels 4 and 7
 
         uint32_t physicalAddress(uint32_t address)
@@ -138,6 +137,8 @@ namespace ps2x::iop::detail
             timrman.reset();
             ioman.reset();
             pendingDmaInterrupts.clear();
+            raisedInterrupts.clear();
+            borrowedCycles = 0;
             pendingGuestCallbacks.clear();
             nextModuleId = 1;
             moduleCursor = kModuleLoadBase;
@@ -263,12 +264,23 @@ namespace ps2x::iop::detail
             if (iequals(call.library, "sysmem") && sysmem.dispatchImport(call.ordinal, cpu))
                 return ImportDisposition::Handled;
 
-            if (iequals(call.library, "cdvdman") && cdvd.dispatchImport(call.ordinal, cpu))
+            if (iequals(call.library, "cdvdman"))
             {
+                cdvd.advanceCycles(totalCycles);
+                const uint64_t completion = cdvd.completionCycle();
+                if (call.ordinal == 11u && a0 == 0u && completion > totalCycles)
+                {
+                    if (kernel.hasCurrentThread())
+                        kernel.delayCurrentUntil(completion, cpu);
+                    else
+                        (void)runNestedUntil([this, completion] { return totalCycles >= completion; });
+                }
+                if (!cdvd.dispatchImport(call.ordinal, cpu, totalCycles))
+                    return ImportDisposition::Missing;
                 if (const auto callback = cdvd.takeCompletionCallback())
                 {
                     pendingGuestCallbacks.emplace(
-                        totalCycles + kCdvdCompletionCycles,
+                        callback->deadlineCycle,
                         ScheduledGuestCallback{
                             callback->address,
                             callback->gp,
@@ -421,7 +433,7 @@ namespace ps2x::iop::detail
             {
                 if (!step(cpu))
                     break;
-                if (!servicingDmaInterrupts && !pendingDmaInterrupts.empty())
+                if (!servicingDmaInterrupts && (!pendingDmaInterrupts.empty() || !raisedInterrupts.empty()))
                     servicePendingDmaInterrupts();
                 if (!servicingGuestCallbacks && !pendingGuestCallbacks.empty())
                     servicePendingGuestCallbacks();
@@ -479,6 +491,34 @@ namespace ps2x::iop::detail
             return cpu.gpr[2];
         }
 
+        // One time slice of a thread. Between CpuSuspendIntr and CpuResumeIntr
+        // nothing else may run on the IOP: no interrupt handler, no other
+        // thread and no RPC handler (which arrives between two runCycles
+        // calls). libsd updates the SPU2 core attribute register that way; the
+        // DMA-done handler clearing the transfer bits in the middle had its
+        // change overwritten, and every later sceSdVoiceTrans was refused as
+        // busy (LCS: endless wait for the music stream after a district load).
+        // So a slice that ends inside such a section is extended to its end;
+        // the extra cycles are taken off the next runCycles call.
+        void runThreadSlice(IopThread &thread, uint32_t instructionBudget)
+        {
+            runCpu(thread.cpu, instructionBudget);
+            if (memory.interruptControl() != 0u)
+                return;
+            const uint64_t start = totalInstructions;
+            while (memory.interruptControl() == 0u && !thread.cpu.yielded && !thread.cpu.stopped &&
+                   totalInstructions - start < kMaxMaskedInstructions)
+            {
+                if (runCpu(thread.cpu, 1u) == 0u)
+                    break;
+            }
+            borrowedCycles += totalInstructions - start;
+            // A blocking call or thread exit gives the CPU to other threads,
+            // and those do not inherit the mask.
+            if (thread.cpu.yielded || thread.cpu.stopped)
+                memory.setInterruptControl(1u);
+        }
+
         uint32_t executeGuestFunction(uint32_t address,
                                       uint32_t a0,
                                       uint32_t a1,
@@ -503,12 +543,11 @@ namespace ps2x::iop::detail
         // Not that good to use exception handling for control flow but will do for now
         void servicePendingDmaInterrupts()
         {
-            if (servicingDmaInterrupts || pendingDmaInterrupts.empty())
+            if (servicingDmaInterrupts || (pendingDmaInterrupts.empty() && raisedInterrupts.empty()))
                 return;
 
-            servicingDmaInterrupts = true;
-
-            std::vector<int> completed;
+            // The transfer itself ends on time; only its handler has to wait
+            // while the running code has interrupts suspended.
             for (auto it = pendingDmaInterrupts.begin(); it != pendingDmaInterrupts.end();)
             {
                 if (it->second > totalCycles)
@@ -516,13 +555,19 @@ namespace ps2x::iop::detail
                     ++it;
                     continue;
                 }
-                completed.push_back(it->first);
+                if (std::find(raisedInterrupts.begin(), raisedInterrupts.end(), it->first) == raisedInterrupts.end())
+                    raisedInterrupts.push_back(it->first);
                 if (it->first == kSpu2DmaIrq[0])
                     memory.spu2().dmaCompleted(0u);
                 else if (it->first == kSpu2DmaIrq[1])
                     memory.spu2().dmaCompleted(1u);
                 it = pendingDmaInterrupts.erase(it);
             }
+            if (raisedInterrupts.empty() || memory.interruptControl() == 0u)
+                return;
+
+            servicingDmaInterrupts = true;
+            const std::vector<int> completed = std::exchange(raisedInterrupts, {});
             try
             {
                 for (const int irq : completed)
@@ -543,7 +588,8 @@ namespace ps2x::iop::detail
 
         void servicePendingGuestCallbacks()
         {
-            if (servicingGuestCallbacks || pendingGuestCallbacks.empty())
+            cdvd.advanceCycles(totalCycles);
+            if (servicingGuestCallbacks || pendingGuestCallbacks.empty() || memory.interruptControl() == 0u)
                 return;
 
             std::vector<ScheduledGuestCallback> callbacks;
@@ -584,6 +630,9 @@ namespace ps2x::iop::detail
 
         void runCycles(uint64_t cycles) noexcept
         {
+            const uint64_t repaid = std::min(borrowedCycles, cycles);
+            borrowedCycles -= repaid;
+            cycles -= repaid;
             try
             {
                 const uint64_t target = totalCycles + cycles;
@@ -598,6 +647,8 @@ namespace ps2x::iop::detail
                     if (!next)
                     {
                         uint64_t nextWake = kernel.nextWakeCycle(target);
+                        if (const uint64_t completion = cdvd.completionCycle(); completion > totalCycles)
+                            nextWake = std::min(nextWake, completion);
                         for (const auto &[irq, completionCycle] : pendingDmaInterrupts)
                             nextWake = std::min(nextWake, completionCycle);
                         if (!pendingGuestCallbacks.empty())
@@ -611,7 +662,7 @@ namespace ps2x::iop::detail
                         continue;
                     }
                     const uint64_t before = totalCycles;
-                    runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
+                    runThreadSlice(*next, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
                     kernel.endTimeslice(*next, kThreadReturnSentinel);
                     if (totalCycles == before)
                         ++totalCycles;
@@ -646,6 +697,14 @@ namespace ps2x::iop::detail
         bool runNestedUntil(const std::function<bool()> &done)
         {
             constexpr uint64_t kNestedWaitLimitCycles = 2ull * 36'864'000ull; // two emulated seconds
+            struct InterruptMaskGuard
+            {
+                IopMemory &memory;
+                const uint32_t saved;
+                ~InterruptMaskGuard() { memory.setInterruptControl(saved); }
+            };
+            const InterruptMaskGuard maskGuard{memory, memory.interruptControl()};
+            memory.setInterruptControl(1u);
             const uint64_t limit = totalCycles + kNestedWaitLimitCycles;
             while (!done())
             {
@@ -659,6 +718,8 @@ namespace ps2x::iop::detail
                 if (!next)
                 {
                     uint64_t nextWake = kernel.nextWakeCycle(limit);
+                    if (const uint64_t completion = cdvd.completionCycle(); completion > totalCycles)
+                        nextWake = std::min(nextWake, completion);
                     for (const auto &[irq, completionCycle] : pendingDmaInterrupts)
                         nextWake = std::min(nextWake, completionCycle);
                     if (!pendingGuestCallbacks.empty())
@@ -669,7 +730,7 @@ namespace ps2x::iop::detail
                     continue;
                 }
                 const uint64_t before = totalCycles;
-                runCpu(next->cpu, kDefaultSlice);
+                runThreadSlice(*next, kDefaultSlice);
                 kernel.endTimeslice(*next, kThreadReturnSentinel);
                 if (totalCycles == before)
                     ++totalCycles;
@@ -711,6 +772,7 @@ namespace ps2x::iop::detail
             if (audioBuffer.empty())
                 return;
             host.submitAudio(audioBuffer.data(), static_cast<uint32_t>(audioBuffer.size() / 2u));
+            host.noteAudibleVoices(memory.spu2().audibleVoices(0u), memory.spu2().audibleVoices(1u));
             audioBuffer.clear();
         }
 
@@ -762,6 +824,7 @@ namespace ps2x::iop::detail
             out << "[IOP] loaded IRX id=" << result.moduleId
                 << " entry=0x" << std::hex << modules[result.moduleId].entry
                 << " base=0x" << modules[result.moduleId].base
+                << " size=0x" << modules[result.moduleId].size
                 << " start=" << std::dec << result.startResult;
             log(LogLevel::Info, out.str());
             return result;
@@ -821,7 +884,9 @@ namespace ps2x::iop::detail
         IopImportRegistry imports;
         IopLoadcore loadcore;
         std::map<int, Module> modules;
-        std::map<int, uint64_t> pendingDmaInterrupts;
+        std::map<int, uint64_t> pendingDmaInterrupts; // irq -> cycle its transfer ends
+        std::vector<int> raisedInterrupts;            // ended, handler not run yet
+        uint64_t borrowedCycles = 0;                  // run beyond a slice, see runThreadSlice
         std::multimap<uint64_t, ScheduledGuestCallback> pendingGuestCallbacks;
         uint32_t nextModuleId = 1;
         uint32_t moduleCursor = kModuleLoadBase;

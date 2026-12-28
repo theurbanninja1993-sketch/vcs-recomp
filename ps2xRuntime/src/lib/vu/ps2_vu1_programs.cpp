@@ -77,9 +77,64 @@ struct VU1PluginHost
 // program is compiled.
 extern const VU1CompiledProgram g_ps2Vu1CompiledPrograms[] __attribute__((weak));
 extern const size_t g_ps2Vu1CompiledProgramCount __attribute__((weak));
+extern const VU1CompiledRegion g_ps2Vu1CompiledRegions[] __attribute__((weak));
+extern const size_t g_ps2Vu1CompiledRegionCount __attribute__((weak));
+// The same programs compiled as AVX code (PS2X_VU1_BEGIN in ps2_vu1_jit.h).
+namespace ps2x_vu1_avx
+{
+    extern const VU1CompiledProgram g_ps2Vu1CompiledPrograms[] __attribute__((weak));
+    extern const size_t g_ps2Vu1CompiledProgramCount __attribute__((weak));
+    extern const VU1CompiledRegion g_ps2Vu1CompiledRegions[] __attribute__((weak));
+    extern const size_t g_ps2Vu1CompiledRegionCount __attribute__((weak));
+}
 
 namespace
 {
+    // The AVX copy when it was built and this CPU (and OS) can run it;
+    // PS2X_VU1_AVX=0 keeps the baseline code.
+    bool useAvxPrograms()
+    {
+        static const bool s_avx = []()
+        {
+            if (&ps2x_vu1_avx::g_ps2Vu1CompiledProgramCount == nullptr || &ps2x_vu1_avx::g_ps2Vu1CompiledRegionCount == nullptr)
+                return false;
+            const char *env = std::getenv("PS2X_VU1_AVX");
+            if (env && *env == '0')
+                return false;
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+            __builtin_cpu_init();
+            const bool avx = __builtin_cpu_supports("avx");
+#else
+            const bool avx = false;
+#endif
+            std::cerr << "[vu1] compiled programs: " << (avx ? "AVX" : "baseline") << std::endl;
+            return avx;
+        }();
+        return s_avx;
+    }
+    const VU1CompiledProgram *programTable(size_t &count)
+    {
+        if (useAvxPrograms())
+        {
+            count = ps2x_vu1_avx::g_ps2Vu1CompiledProgramCount;
+            return ps2x_vu1_avx::g_ps2Vu1CompiledPrograms;
+        }
+        const bool present = &g_ps2Vu1CompiledProgramCount != nullptr && &g_ps2Vu1CompiledPrograms != nullptr;
+        count = present ? g_ps2Vu1CompiledProgramCount : 0u;
+        return present ? g_ps2Vu1CompiledPrograms : nullptr;
+    }
+    const VU1CompiledRegion *regionTable(size_t &count)
+    {
+        if (useAvxPrograms())
+        {
+            count = ps2x_vu1_avx::g_ps2Vu1CompiledRegionCount;
+            return ps2x_vu1_avx::g_ps2Vu1CompiledRegions;
+        }
+        const bool present = &g_ps2Vu1CompiledRegionCount != nullptr && &g_ps2Vu1CompiledRegions != nullptr;
+        count = present ? g_ps2Vu1CompiledRegionCount : 0u;
+        return present ? g_ps2Vu1CompiledRegions : nullptr;
+    }
+
     uint32_t loadWord(const uint8_t *code, uint32_t offset)
     {
         uint32_t word = 0;
@@ -92,9 +147,10 @@ namespace
         static const std::unordered_multimap<uint64_t, const VU1CompiledProgram *> s_programs = []()
         {
             std::unordered_multimap<uint64_t, const VU1CompiledProgram *> programs;
-            if (&g_ps2Vu1CompiledProgramCount != nullptr && &g_ps2Vu1CompiledPrograms != nullptr)
-                for (size_t i = 0; i < g_ps2Vu1CompiledProgramCount; ++i)
-                    programs.emplace(g_ps2Vu1CompiledPrograms[i].key, &g_ps2Vu1CompiledPrograms[i]);
+            size_t count = 0;
+            const VU1CompiledProgram *table = programTable(count);
+            for (size_t i = 0; i < count; ++i)
+                programs.emplace(table[i].key, &table[i]);
             size_t pluginCount = 0;
             if (const VU1CompiledProgram *plugin = VU1PluginHost::load(pluginCount))
                 for (size_t i = 0; i < pluginCount; ++i)
@@ -109,6 +165,9 @@ namespace
 
 void (*g_ps2Vu1JumpTraceHook)(uint32_t target) = nullptr;
 std::atomic<uint64_t> g_ps2Vu1CompiledCalls{0}, g_ps2Vu1InterpretedCalls{0};
+// VU0 programs share VU1's registry (vu1_recomp compiles both units); these
+// stay for the perf log's VU0 fields.
+std::atomic<uint64_t> g_ps2Vu0CompiledCalls{0}, g_ps2Vu0InterpretedCalls{0};
 std::atomic<uint64_t> g_ps2Vu1LookupRevalidations{0}, g_ps2Vu1LookupRecomputes{0};
 
 void ps2Vu1ProgramPairs(const uint8_t *code, uint32_t codeSize, uint32_t startPC, std::vector<uint32_t> &normal,
@@ -178,6 +237,113 @@ void ps2Vu1ProgramPairs(const uint8_t *code, uint32_t codeSize, uint32_t startPC
     }
 }
 
+void ps2Vu1RegionSegment(uint32_t pc, uint32_t start, uint32_t end, const uint32_t *cuts, uint32_t cutCount,
+                         uint32_t &from, uint32_t &to)
+{
+    from = start;
+    to = end;
+    for (uint32_t i = 0; i < cutCount; ++i)
+    {
+        if (cuts[i] <= pc && cuts[i] > from)
+            from = cuts[i];
+        if (cuts[i] > pc && cuts[i] < to)
+            to = cuts[i];
+    }
+}
+
+void ps2Vu1RegionEntryPairs(const uint8_t *code, uint32_t codeSize, uint32_t entry, uint32_t start, uint32_t end,
+                            uint32_t delayEnd, std::vector<uint32_t> &pairs, const uint32_t *cuts, uint32_t cutCount)
+{
+    pairs.clear();
+    if (entry < start || entry >= end || delayEnd > codeSize)
+        return;
+    {
+        // Only the entry's segment; its delay slot may lie just past it.
+        uint32_t from = start, to = end;
+        ps2Vu1RegionSegment(entry, start, end, cuts, cutCount, from, to);
+        if (to < end)
+            delayEnd = to + 8u;
+        start = from;
+        end = to;
+    }
+    std::vector<uint8_t> seen((delayEnd - start) / 8u, 0u);
+    std::vector<uint32_t> work = {entry};
+    seen[(entry - start) / 8u] = 1u;
+    auto addNormal = [&](uint32_t pc)
+    {
+        if (pc < start || pc >= end || (pc & 7u))
+            return; // leaves the region: compiled code hands over there
+        uint8_t &mark = seen[(pc - start) / 8u];
+        if (!(mark & 1u))
+        {
+            mark |= 1u;
+            work.push_back(pc);
+        }
+    };
+    auto addDelay = [&](uint32_t pc)
+    {
+        if (pc >= start && pc < delayEnd)
+            seen[(pc - start) / 8u] |= 2u;
+    };
+    while (!work.empty())
+    {
+        const uint32_t pc = work.back();
+        work.pop_back();
+        const uint32_t lower = loadWord(code, pc);
+        const uint32_t upper = loadWord(code, pc + 4u);
+        const bool iBit = (upper & 0x80000000u) != 0u;
+        const bool eBit = (upper & 0x40000000u) != 0u;
+        const uint32_t opHi = iBit ? 0xFFu : (lower >> 25) & 0x7Fu;
+        const bool branch = opHi == 0x20u || opHi == 0x21u || opHi == 0x24u || opHi == 0x25u || opHi == 0x28u ||
+                            opHi == 0x29u || (opHi >= 0x2Cu && opHi <= 0x2Fu);
+        if (eBit)
+        {
+            addDelay(pc + 8u);
+            continue;
+        }
+        if (!branch)
+        {
+            addNormal(pc + 8u);
+            continue;
+        }
+        addDelay(pc + 8u);
+        if (opHi == 0x24u || opHi == 0x25u)
+            continue; // JR/JALR: always hands over (the target's own key is checked)
+        const int32_t imm = static_cast<int32_t>(lower << 21) >> 21;
+        addNormal((pc + 8u + static_cast<uint32_t>(imm * 8)) & (codeSize - 1u));
+        if (opHi != 0x20u)
+            addNormal(pc + 16u); // fall-through or call return point
+    }
+    for (uint32_t i = 0; i < seen.size(); ++i)
+        if (seen[i])
+            pairs.push_back(start + i * 8u);
+}
+
+uint64_t ps2Vu1RegionEntryKey(const uint8_t *code, uint32_t codeSize, uint32_t entry, uint32_t start, uint32_t end,
+                              uint32_t delayEnd, const uint32_t *cuts, uint32_t cutCount)
+{
+    std::vector<uint32_t> pairs;
+    ps2Vu1RegionEntryPairs(code, codeSize, entry, start, end, delayEnd, pairs, cuts, cutCount);
+    uint64_t hash = 1469598103934665603ull;
+    auto mix = [&](uint32_t value)
+    {
+        for (int i = 0; i < 4; ++i)
+        {
+            hash ^= (value >> (8 * i)) & 0xFFu;
+            hash *= 1099511628211ull;
+        }
+    };
+    mix(codeSize);
+    mix(entry);
+    for (uint32_t pc : pairs)
+    {
+        mix(pc);
+        mix(loadWord(code, pc));
+        mix(loadWord(code, pc + 4u));
+    }
+    return hash;
+}
+
 uint64_t ps2Vu1ProgramKey(const uint8_t *code, uint32_t codeSize, uint32_t startPC, const uint32_t *roots,
                           uint32_t rootCount)
 {
@@ -208,8 +374,46 @@ uint64_t ps2Vu1ProgramKey(const uint8_t *code, uint32_t codeSize, uint32_t start
 
 VU1CompiledFn VU1Interpreter::lookupCompiled(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t startPC)
 {
+    // One of these for every program start and every jump out of one, and the
+    // code is the same as the last time for most: an array, not the map.
+    constexpr uint32_t kFound = PS2_VU1_CODE_SIZE / 8u;
+    if (memory == nullptr)
+        return nullptr;
+    const bool vu1 = m_unit == Unit::VU1;
+    const uint64_t generation = vu1 ? memory->getVU1CodeGeneration() : memory->getVU0CodeGeneration();
+    const uint32_t index = startPC / 8u;
+    const bool indexed = (startPC & 7u) == 0u && index < kFound;
+    if (indexed && !m_foundPrograms.empty() && vuCode == m_compiledCode &&
+        vuCode == (vu1 ? memory->getVU1Code() : memory->getVU0Code()))
+    {
+        const FoundProgram &found = m_foundPrograms[index];
+        if (found.generation == generation)
+        {
+            m_lookupGeneration = generation;
+            m_lastLookupRegion = found.region;
+            return found.fn;
+        }
+    }
+    const uint8_t *const codeBefore = m_compiledCode;
+    const VU1CompiledFn fn = findCompiled(vuCode, codeSize, memory, startPC);
+    if (m_compiledCode != codeBefore)
+        m_foundPrograms.clear();
+    if (indexed && vuCode == m_compiledCode)
+    {
+        if (m_foundPrograms.empty())
+            m_foundPrograms.resize(kFound);
+        m_foundPrograms[index] = {generation, fn, m_lastLookupRegion};
+    }
+    return fn;
+}
+
+VU1CompiledFn VU1Interpreter::findCompiled(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t startPC)
+{
     const auto &programs = compiledPrograms();
-    if (programs.empty() || memory == nullptr)
+    static size_t s_regionCount = 0;
+    static const VU1CompiledRegion *const s_regionTable = regionTable(s_regionCount);
+    static const bool s_regions = s_regionTable != nullptr && s_regionCount > 0u && !std::getenv("PS2X_VU_NO_REGIONS");
+    if ((programs.empty() && !s_regions) || memory == nullptr)
         return nullptr;
     // VU0 and VU1 are the same interpreter class and the same generated code;
     // only the code memory (4 KB vs 16 KB) and its generation counter differ.
@@ -220,6 +424,7 @@ VU1CompiledFn VU1Interpreter::lookupCompiled(const uint8_t *vuCode, uint32_t cod
     if (vu1 ? vuCode != memory->getVU1Code() : vuCode != memory->getVU0Code())
         return nullptr;
     const uint64_t generation = vu1 ? memory->getVU1CodeGeneration() : memory->getVU0CodeGeneration();
+    m_lookupGeneration = generation;
     if (vuCode != m_compiledCode)
     {
         m_compiledCode = vuCode;
@@ -227,7 +432,10 @@ VU1CompiledFn VU1Interpreter::lookupCompiled(const uint8_t *vuCode, uint32_t cod
     }
     CompiledCacheEntry &entry = m_compiledCache[startPC];
     if (entry.generation == generation)
+    {
+        m_lastLookupRegion = entry.region;
         return entry.fn;
+    }
     entry.generation = generation;
     for (size_t i = 0; i < entry.layouts.size(); ++i)
     {
@@ -242,6 +450,8 @@ VU1CompiledFn VU1Interpreter::lookupCompiled(const uint8_t *vuCode, uint32_t cod
                 std::rotate(entry.layouts.begin(), entry.layouts.begin() + static_cast<std::ptrdiff_t>(i),
                             entry.layouts.begin() + static_cast<std::ptrdiff_t>(i) + 1);
             entry.fn = entry.layouts[0].fn;
+            entry.region = entry.layouts[0].region;
+            m_lastLookupRegion = entry.region;
             return entry.fn;
         }
     }
@@ -262,6 +472,35 @@ VU1CompiledFn VU1Interpreter::lookupCompiled(const uint8_t *vuCode, uint32_t cod
     }
     if (chosen)
         layout.fn = chosen->run;
+    // No program keyed by its reachable code: a compiled region holding startPC
+    // whose bytes are the ones loaded now. The layout then depends on the whole
+    // region, so its words are what revalidation checks.
+    const VU1CompiledRegion *region = nullptr;
+    if (!chosen && s_regions)
+    {
+        for (size_t i = 0; i < s_regionCount && !region; ++i)
+        {
+            const VU1CompiledRegion &r = s_regionTable[i];
+            if (r.codeSize != codeSize || startPC < r.start || startPC >= r.end)
+                continue;
+            const uint32_t *at = std::lower_bound(r.entries, r.entries + r.entryCount, startPC);
+            if (at == r.entries + r.entryCount || *at != startPC)
+                continue;
+            const bool match = ps2Vu1RegionEntryKey(vuCode, codeSize, startPC, r.start, r.end, r.delayEnd, r.cuts,
+                                                    r.cutCount) == r.entryKeys[at - r.entries];
+            static const bool s_dbg = std::getenv("PS2X_VU_REGION_DEBUG") != nullptr;
+            if (s_dbg)
+                std::cerr << "[vu:region] pc=0x" << std::hex << startPC << " region 0x" << r.start << "-0x" << r.end
+                          << (match ? " match" : " differs") << std::dec << std::endl;
+            if (match)
+                region = &r;
+        }
+        if (region)
+        {
+            layout.fn = region->run;
+            layout.region = true;
+        }
+    }
     // The layout matches only while the code every candidate depends on is
     // unchanged (a change could select a different variant).
     std::vector<uint32_t> covered, normal, delay;
@@ -274,6 +513,15 @@ VU1CompiledFn VU1Interpreter::lookupCompiled(const uint8_t *vuCode, uint32_t cod
         ps2Vu1ProgramPairs(vuCode, codeSize, startPC, normal, delay, program.roots, program.rootCount);
         covered.insert(covered.end(), normal.begin(), normal.end());
         covered.insert(covered.end(), delay.begin(), delay.end());
+    }
+    if (region)
+    {
+        // Only what this entry runs: the rest of the region may be replaced
+        // without affecting it.
+        std::vector<uint32_t> pairs;
+        ps2Vu1RegionEntryPairs(vuCode, codeSize, startPC, region->start, region->end, region->delayEnd, pairs,
+                               region->cuts, region->cutCount);
+        covered.insert(covered.end(), pairs.begin(), pairs.end());
     }
     std::sort(covered.begin(), covered.end());
     covered.erase(std::unique(covered.begin(), covered.end()), covered.end());
@@ -288,6 +536,8 @@ VU1CompiledFn VU1Interpreter::lookupCompiled(const uint8_t *vuCode, uint32_t cod
     if (entry.layouts.size() > kMaxLayouts)
         entry.layouts.pop_back();
     entry.fn = entry.layouts[0].fn;
+    entry.region = entry.layouts[0].region;
+    m_lastLookupRegion = entry.region;
     static const bool s_log = std::getenv("PS2X_VU1_COMPILED_LOG") != nullptr;
     if (s_log)
         std::cerr << "[vu1:compiled] pc=0x" << std::hex << startPC << std::dec << (entry.fn ? " compiled" : " interpreted")

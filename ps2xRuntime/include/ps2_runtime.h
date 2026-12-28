@@ -4,6 +4,7 @@
 #include <cstring>
 #include <chrono>
 #include <cstdint>
+#include <chrono>
 #include <vector>
 #include <string>
 #include <string_view>
@@ -62,6 +63,26 @@ enum PS2Exception
 };
 
 // PS2 CPU context (R5900)
+struct R5900Context;
+
+// How generated functions take the guest context. Nothing else touches a running
+// function's registers: guest RAM and the runtime's own data never overlap them,
+// no callee keeps the pointer, and everything that reads or changes them is handed
+// the pointer (syscalls, calls, VU0). Saying so lets the compiler hold guest
+// registers in host registers and drop the writes nobody reads; otherwise every
+// guest store and every call could read them all. With -DPS2X_PRECISE_GUEST_STATE
+// the block is up to date at every instruction, for PS2X_WATCH_WRITE and the like.
+#if defined(__clang__)
+#define PS2_NOESCAPE __attribute__((noescape))
+#else
+#define PS2_NOESCAPE
+#endif
+#if defined(PS2X_PRECISE_GUEST_STATE)
+#define PS2_GUEST_CTX R5900Context *
+#else
+#define PS2_GUEST_CTX PS2_NOESCAPE R5900Context *__restrict
+#endif
+
 struct alignas(16) R5900Context
 {
     // General Purpose Registers (128-bit)
@@ -245,7 +266,20 @@ inline uint8_t ps2PathWatchExtractByteFromWrite(uint32_t writeAddr, uint32_t wat
 // the game's data range, with the writing PC. Used to pin down game flags
 // (e.g. the display settings the frontend reads back). Debug aid only.
 extern bool g_ps2TraceBoolWrites;
+extern bool g_ps2WatchGuestStores; // this, or PS2X_WATCH_WRITE
 extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
+// Free aim: the host draws a crosshair at the centre of the picture.
+extern std::atomic<bool> g_ps2Crosshair;
+// When set and true, the IOP (and the sound chip it clocks) runs on game time
+// - one VBlank per VBlank - instead of real time. Game-specific: VCS sets it
+// to "a cutscene is playing", where the voices must stay with the animation
+// even if the emulation falls behind (the price is a gap, not drift).
+extern bool (*g_ps2AudioFollowsGameClock)(const uint8_t *rdram);
+
+// PS2X_WATCH_BOOL_WRITES logging (ps2_runtime.cpp). Out of line: with the
+// file and the formatting inline, large generated functions stopped inlining
+// ps2TraceGuestWrite (every guest store calls it) and called a copy instead.
+void ps2LogGuestBoolWrite(uint32_t addr, uint64_t valueLo, const char *op, const R5900Context *ctx);
 
 inline void ps2TraceGuestWrite(uint8_t *rdram,
                                uint32_t guestAddr,
@@ -262,10 +296,7 @@ inline void ps2TraceGuestWrite(uint8_t *rdram,
     const uint32_t addr = guestAddr & PS2_RAM_MASK;
     if (addr < 0x00400000u || addr >= 0x00800000u)
         return; // the game's static data: settings, flags, config
-    static FILE *s_out = std::fopen("boolwrites.log", "a");
-    std::fprintf(s_out != nullptr ? s_out : stderr, "[ww] f=%llu pc=0x%08x %s addr=0x%06x val=%llu\n",
-                 (unsigned long long)g_ps2PresentedFrameCounter.load(std::memory_order_relaxed),
-                 ctx != nullptr ? ctx->pc : 0u, op, addr, (unsigned long long)valueLo);
+    ps2LogGuestBoolWrite(addr, valueLo, op, ctx);
 }
 
 extern uint32_t g_ps2WriteWatchAddr;
@@ -329,6 +360,14 @@ public:
                              void *userData);
 
     using RecompiledFunction = void (*)(uint8_t *, R5900Context *, PS2Runtime *);
+    using GuestFunction = void (*)(uint8_t *, PS2_NOESCAPE R5900Context *, PS2Runtime *);
+    // A function's own pointer (generated, see callGuest); sorted by address.
+    struct GuestCallSlot
+    {
+        uint32_t address;
+        RecompiledFunction *function;
+    };
+    static void setGuestCallSlots(const GuestCallSlot *slots, uint32_t count) noexcept;
 
     enum class GuestBranchKind
     {
@@ -360,7 +399,7 @@ public:
     RecompiledFunction lookupFunction(uint32_t address);
     bool hasFunction(uint32_t address) const;
     bool dispatchGuestBranch(uint8_t *rdram,
-                             R5900Context *ctx,
+                             PS2_NOESCAPE R5900Context *ctx,
                              uint32_t targetPc,
                              uint32_t sourcePc,
                              uint32_t fallthroughPc,
@@ -380,23 +419,31 @@ public:
     static void setIoPaths(const IoPaths &paths);
     static void configureIoPathsFromElf(const std::string &elfPath);
 
-    void SignalException(R5900Context *ctx, PS2Exception exception);
+    void SignalException(PS2_NOESCAPE R5900Context *ctx, PS2Exception exception);
 
-    void executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
-    void vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
+    void executeVU0Microprogram(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t address);
+    void vu0StartMicroProgram(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t address);
+    // For a game's loop over the triangle tests: runs after the call at callPc was
+    // decided without the program ("does not touch"), and may move the loop on.
+    using Vu0MissHook = void (*)(const uint8_t *rdram, R5900Context *ctx, PS2Runtime &runtime);
+    void setVu0MissHook(uint32_t callPc, Vu0MissHook hook)
+    {
+        m_vu0MissPc = callPc;
+        m_vu0MissHook = hook;
+    }
 
 public:
-    void handleSyscall(uint8_t *rdram, R5900Context *ctx);
-    void handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encodedSyscallId);
-    void handleBreak(uint8_t *rdram, R5900Context *ctx);
+    void handleSyscall(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx);
+    void handleSyscall(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t encodedSyscallId);
+    void handleBreak(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx);
 
-    void handleTrap(uint8_t *rdram, R5900Context *ctx);
-    void handleTLBR(uint8_t *rdram, R5900Context *ctx);
-    void handleTLBWI(uint8_t *rdram, R5900Context *ctx);
-    void handleTLBWR(uint8_t *rdram, R5900Context *ctx);
-    void handleTLBP(uint8_t *rdram, R5900Context *ctx);
-    void clearLLBit(R5900Context *ctx);
-    void configureGuestHeap(uint32_t guestBase, uint32_t guestLimit = PS2_RAM_SIZE);
+    void handleTrap(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx);
+    void handleTLBR(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx);
+    void handleTLBWI(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx);
+    void handleTLBWR(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx);
+    void handleTLBP(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx);
+    void clearLLBit(PS2_NOESCAPE R5900Context *ctx);
+    void configureGuestHeap(uint32_t guestBase, uint32_t guestLimit = PS2_GUEST_RAM_SIZE);
     uint32_t guestMalloc(uint32_t size, uint32_t alignment = 16u);
     uint32_t guestCalloc(uint32_t count, uint32_t size, uint32_t alignment = 16u);
     uint32_t guestRealloc(uint32_t guestAddr, uint32_t newSize, uint32_t alignment = 16u);
@@ -421,7 +468,60 @@ public:
     EeScheduler &eeScheduler();
     const EeScheduler &eeScheduler() const;
     void postEeEvent(EeEvent event);
-    bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    // EeScheduler::checkpointDue for generated code, which calls it at every
+    // backward branch: its inline test (charge the cycles, compare with the
+    // scheduler's fast-check limit) without EeScheduler's definition, so the
+    // common case is no call - a call there also made loops spill registers.
+    [[nodiscard]] bool eeCheckpointDue(uint32_t cycles = 8u) noexcept
+    {
+        const uint64_t cycle = *m_eeCheckCycle + (cycles != 0u ? cycles : 1u);
+        if (cycle < m_eeCheckLimit->load(std::memory_order_relaxed)) [[likely]]
+        {
+            *m_eeCheckCycle = cycle;
+            return false;
+        }
+        return eeCheckpointDueSlow(cycles);
+    }
+    bool eeCheckpointDueSlow(uint32_t cycles) noexcept;
+    // Before the eeCheckpointDue of a loop that only waits for an interrupt: the
+    // cycles of the rounds up to the one that is due, which would all be alike.
+    void eeSkipIdleRounds(uint32_t cycles = 8u) noexcept
+    {
+        const uint64_t cycle = *m_eeCheckCycle;
+        const uint64_t limit = m_eeCheckLimit->load(std::memory_order_relaxed);
+        if (limit > cycle)
+            *m_eeCheckCycle = cycle + (limit - cycle - 1u) / cycles * cycles;
+    }
+
+    // A JAL in generated code: dispatchGuestBranch for a call whose target is known,
+    // inline. `target` is the function's own pointer, which replaceFunction keeps up
+    // to date. False: return to the dispatcher (ctx->pc says where to go on).
+    // A stop needs no test here: it makes the next checkpoint due.
+    PS2_ALWAYS_INLINE bool callGuest(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, RecompiledFunction target, uint32_t targetPc,
+                                     uint32_t returnPc)
+    {
+        ctx->pc = targetPc;
+        if (eeCheckpointDue(kGuestCallCycles))
+            return false;
+        s_guestCalls.pcs[s_guestCalls.count++ % s_guestCalls.pcs.size()] = targetPc;
+        uint64_t entrySp;
+        std::memcpy(&entrySp, reinterpret_cast<const unsigned char *>(&ctx->r[29]), sizeof(entrySp));
+        reinterpret_cast<GuestFunction>(target)(rdram, ctx, this);
+        if (ctx->pc == returnPc && !*m_eeUnwindPending) [[likely]]
+            return true;
+        return guestCallReturned(ctx, targetPc, returnPc, static_cast<uint32_t>(entrySp));
+    }
+    // The rest of a call's return: the callee stopped, or left the pc alone.
+    bool guestCallReturned(PS2_NOESCAPE R5900Context *ctx, uint32_t targetPc, uint32_t returnPc, uint32_t entrySp) noexcept;
+    static constexpr uint32_t kGuestCallCycles = 2u;
+
+    // The last guest functions entered, for crash and stall reports.
+    struct GuestCallHistory
+    {
+        std::array<uint32_t, 64> pcs;
+        uint64_t count;
+    };
+    static inline GuestCallHistory s_guestCalls{};
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
 
     struct EeExitHandlerRegistration
@@ -436,17 +536,35 @@ public:
     void setEeSyscallOverride(uint8_t *rdram, uint32_t syscallNumber, uint32_t handler);
     void initializeEeKernelState(uint8_t *rdram);
 
-    uint8_t Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    uint16_t Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    uint32_t Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    uint64_t Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    __m128i Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
+    uint8_t Load8(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr);
+    uint16_t Load16(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr);
+    uint32_t Load32(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr);
+    uint64_t Load64(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr);
+    __m128i Load128(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr);
 
-    void Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value);
-    void Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value);
-    void Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value);
-    void Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value);
-    void Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m128i value);
+    void Store8(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint8_t value);
+    void Store16(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint16_t value);
+    void Store32(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint32_t value);
+    void Store64(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, uint64_t value);
+    void Store128(uint8_t *rdram, PS2_NOESCAPE R5900Context *ctx, uint32_t vaddr, __m128i value);
+
+    // The same for generated code's inline accesses (READ32 and so on): addresses
+    // outside RAM. Without the context (see PS2_GUEST_CTX), and never throwing; an
+    // access no memory answers is reported, reads as 0 and the game goes on, which
+    // is what it always came down to.
+    uint8_t guestLoad8(uint32_t vaddr) noexcept;
+    uint16_t guestLoad16(uint32_t vaddr) noexcept;
+    uint32_t guestLoad32(uint32_t vaddr) noexcept;
+    uint64_t guestLoad64(uint32_t vaddr) noexcept;
+    __m128i guestLoad128(uint32_t vaddr) noexcept;
+    void guestStore8(uint32_t vaddr, uint8_t value) noexcept;
+    void guestStore16(uint32_t vaddr, uint16_t value) noexcept;
+    void guestStore32(uint32_t vaddr, uint32_t value) noexcept;
+    void guestStore64(uint32_t vaddr, uint64_t value) noexcept;
+    void guestStore128(uint32_t vaddr, __m128i value) noexcept;
+    // Every guest store, while PS2X_WATCH_WRITE or PS2X_WATCH_BOOL_WRITES is set.
+    // The registers it logs can be old (see PS2X_PRECISE_GUEST_STATE).
+    void guestStoreWatched(uint32_t addr, uint32_t size, uint64_t valueLo, const char *op) noexcept;
     void kickGifDmaChainFromMMIO(uint8_t *rdram,
                                  R5900Context *ctx,
                                  uint32_t dPcrValue,
@@ -454,7 +572,7 @@ public:
                                  uint32_t tadr,
                                  uint32_t chcr);
 
-    static inline bool isSpecialAddress(uint32_t addr)
+    static PS2_ALWAYS_INLINE bool isSpecialAddress(uint32_t addr)
     {
         return Ps2IsSpecialAddress(addr);
     }
@@ -542,6 +660,21 @@ private:
     VU1Interpreter m_vu1{VU1Interpreter::Unit::VU1};
     R5900Context m_cpuContext;
     std::unique_ptr<EeScheduler> m_eeScheduler;
+    // The scheduler's cycle count and fast-check limit, for eeCheckpointDue
+    // (set with the scheduler; before that a limit of 0 sends every check to
+    // the full path).
+    static inline uint64_t s_noEeCheckCycle = 0u;
+    static inline const std::atomic<uint64_t> s_noEeCheckLimit{0u};
+    static inline const bool s_noEeUnwind = false;
+    const bool *m_eeUnwindPending = &s_noEeUnwind; // EeScheduler::unwindByReturnPending, for callGuest
+    uint32_t m_vu0MissPc = 0u; // setVu0MissHook
+    Vu0MissHook m_vu0MissHook = nullptr;
+    static inline const GuestCallSlot *s_guestCallSlots = nullptr;
+    static inline uint32_t s_guestCallSlotCount = 0u;
+    static RecompiledFunction *guestCallSlot(uint32_t address) noexcept;
+    static void callThroughTable(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+    uint64_t *m_eeCheckCycle = &s_noEeCheckCycle;
+    const std::atomic<uint64_t> *m_eeCheckLimit = &s_noEeCheckLimit;
     mutable std::mutex m_eeKernelStateMutex;
     std::unordered_map<int, std::vector<EeExitHandlerRegistration>> m_eeExitHandlers;
     std::unordered_map<uint32_t, uint32_t> m_eeSyscallOverrides;
@@ -551,12 +684,12 @@ private:
     std::vector<GuestHeapBlock> m_guestHeapBlocks;
     uint32_t m_guestHeapBase = 0x00100000u;
     uint32_t m_guestHeapEnd = 0x00100000u;
-    uint32_t m_guestHeapLimit = PS2_RAM_SIZE;
+    uint32_t m_guestHeapLimit = PS2_GUEST_RAM_SIZE;
     uint32_t m_guestHeapSuggestedBase = 0x00100000u;
     bool m_guestHeapConfigured = false;
     std::map<uint32_t, uint32_t> m_hleArenaBlocks; // addr -> size, guarded by m_guestHeapMutex
     uint32_t m_asyncCallbackStackFloor = 0x01F00000u;
-    uint32_t m_asyncCallbackStackTop = PS2_RAM_SIZE;
+    uint32_t m_asyncCallbackStackTop = PS2_GUEST_RAM_SIZE;
 
     std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
     std::atomic<bool> m_missingFunctionReported{false};

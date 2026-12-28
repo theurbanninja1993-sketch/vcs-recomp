@@ -558,6 +558,10 @@ namespace ps2_stubs
             uint64_t pictureIntervalQ32 = kDefaultPictureIntervalQ32;
             uint64_t nextPictureTickQ32 = std::numeric_limits<uint64_t>::max();
             uint64_t presentationEndTickQ32 = std::numeric_limits<uint64_t>::max();
+            // Guest tick of the last served picture. Lets sceMpegIsEnd tell a
+            // skipped movie (the guest stops pulling; the decoded queue then
+            // never drains) from normal playback, which pulls every interval.
+            uint64_t lastPictureServedTickQ32 = 0u;
             int64_t firstPresentedPts90k = -1;
             uint64_t ptsPresentationBaseTickQ32 = 0u;
         };
@@ -600,6 +604,8 @@ namespace ps2_stubs
         // The presented frame of the last picture served to the guest: a movie
         // is on screen while pictures keep coming (see isMpegMovieActive).
         std::atomic<uint64_t> g_mpegLastPictureFrame{0u};
+        std::atomic<uint64_t> g_mpegClosedFrame{0u}; // when the game closed that movie; 0 = open
+        std::atomic<uint32_t> g_mpegClearHeight{0u}; // see setMpegClearScreenAfterMovie
         constexpr uint32_t kMpegPictureWaitType = 1u;
         MpegStubState g_mpeg_stub_state;
 
@@ -2129,6 +2135,29 @@ namespace ps2_stubs
         return last != 0u && currentFrame < last + 45u;
     }
 
+    void setMpegClearScreenAfterMovie(uint32_t height)
+    {
+        g_mpegClearHeight.store(height, std::memory_order_relaxed);
+    }
+
+    void notifyMpegCdStreamStop(PS2Runtime *runtime)
+    {
+        const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+        const bool shown = isMpegMovieShown(frame);
+        g_mpegClosedFrame.store(frame, std::memory_order_relaxed);
+        const uint32_t height = g_mpegClearHeight.load(std::memory_order_relaxed);
+        if (shown && height != 0u && runtime != nullptr)
+            runtime->gs().clearDisplayedBuffers(height, 0x80000000u);
+    }
+
+    bool isMpegMovieShown(uint64_t currentFrame)
+    {
+        // A few frames until its last picture has left the screen; the game's next one
+        // comes after five or more (measured in LCS and VCS).
+        const uint64_t closed = g_mpegClosedFrame.load(std::memory_order_relaxed);
+        return isMpegMovieActive(currentFrame) && (closed == 0u || currentFrame < closed + 3u);
+    }
+
     bool isMpegStreamFinished(uint32_t mpegAddr, PS2Runtime *runtime)
     {
         // The demuxer reads the whole file well before the movie has been
@@ -2773,10 +2802,12 @@ namespace ps2_stubs
                 height = playback.height;
                 frameCount = playback.picturesServed;
                 playback.picturesServed += 1u;
+                g_mpegClosedFrame.store(0u, std::memory_order_relaxed);
                 g_mpegLastPictureFrame.store(g_ps2PresentedFrameCounter.load(std::memory_order_relaxed),
                                              std::memory_order_relaxed);
                 playback.nextPictureTickQ32 = presentationTargetQ32 + frameIntervalQ32;
                 playback.presentationEndTickQ32 = playback.nextPictureTickQ32;
+                playback.lastPictureServedTickQ32 = currentTickQ32;
                 haveFrame = true;
                 if (g_mpeg_stub_state.pictureTraceCount < 32u)
                 {
@@ -2880,6 +2911,30 @@ namespace ps2_stubs
             presentationEnd == std::numeric_limits<uint64_t>::max() ||
             currentTickQ32 >= presentationEnd;
 
+        // A skipped movie stops pulling pictures, so the decoded queue never
+        // drains and the game spins in its end-wait loop forever (observed hang
+        // when skipping the intro movies). Treat a stream the guest has stopped
+        // consuming for PS2X_MPEG_ABANDON_TICKS guest ticks (default 180 = 3 s)
+        // as drained: the app has abandoned it, and its own teardown clears the
+        // remaining frames. Normal playback pulls every picture interval, so it
+        // never trips this.
+        static const uint64_t s_abandonTicks = []()
+        {
+            const char *env = std::getenv("PS2X_MPEG_ABANDON_TICKS");
+            const unsigned long long value = env ? std::strtoull(env, nullptr, 10) : 0ull;
+            return value != 0ull ? value : 180ull;
+        }();
+        const bool abandoned =
+            !playback.decodedFrames.empty() && playback.lastPictureServedTickQ32 != 0u &&
+            currentTickQ32 > playback.lastPictureServedTickQ32 + (s_abandonTicks << 32u);
+        if (abandoned)
+        {
+            static uint32_t s_abandonLogs = 0u;
+            if (s_abandonLogs++ < 8u)
+                std::cerr << "[mpeg:is-end] treating abandoned stream as ended mpeg=0x" << std::hex << mpegAddr
+                          << std::dec << " queued=" << playback.decodedFrames.size() << "\n";
+        }
+
         if (g_mpeg_stub_state.isEndTraceCount < 16u)
         {
             PS2_IF_AGRESSIVE_LOGS({
@@ -2895,7 +2950,7 @@ namespace ps2_stubs
             ++g_mpeg_stub_state.isEndTraceCount;
         }
 
-        setReturnS32(ctx, (ended && playback.decodedFrames.empty() && presentationComplete) ? 1 : 0);
+        setReturnS32(ctx, (ended && (playback.decodedFrames.empty() || abandoned) && presentationComplete) ? 1 : 0);
     }
 
     void sceMpegIsRefBuffEmpty(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

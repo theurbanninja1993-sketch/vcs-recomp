@@ -15,10 +15,9 @@ namespace ps2x::iop::detail
         explicit IopSysclib(IopMemory &memory) noexcept;
 
         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu);
-
-    private:
         [[nodiscard]] std::string formatGuestString(const std::string &format, const std::function<uint32_t()> &nextArg) const;
 
+    private:
         IopMemory &m_memory;
     };
 }

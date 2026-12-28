@@ -4,6 +4,10 @@
 #include "runtime/ps2_camera.h"
 #include <array>
 #include <cstdint>
+#include <cstring>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <vector>
 
 enum GSPrimType : uint8_t
@@ -117,6 +121,32 @@ struct GSVertex
     uint16_t v = 0;
     uint8_t fog = 0;
 };
+static_assert(sizeof(GSVertex) == 40, "gsCopyVertex and the GS frontend's vertex store assume 40 bytes");
+
+// Copies a vertex as 16 + 16 + 8 bytes at offsets 0, 16 and 32, the pieces the
+// GS frontend writes one with. A plain assignment copies the 37 bytes before
+// the tail padding, the last 8 from offset 29: those loads span pieces of a
+// vertex that was just stored, cannot take their data from the pending stores
+// and wait for them to reach the cache (each primitive's vertices are copied
+// out straight after they are written: ~12% of the GS frontend thread).
+inline void gsCopyVertex(GSVertex &dst, const GSVertex &src) noexcept
+{
+#if defined(__SSE2__)
+    // Spelled out: where GCC takes the place for a rarely used one, its memcpy
+    // of 40 bytes is a `rep movsl`, a string instruction of some thirty cycles.
+    auto *to = reinterpret_cast<unsigned char *>(&dst);
+    const auto *from = reinterpret_cast<const unsigned char *>(&src);
+    const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from));
+    const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from + 16));
+    uint64_t c;
+    std::memcpy(&c, from + 32, sizeof(c));
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(to), a);
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(to + 16), b);
+    std::memcpy(to + 32, &c, sizeof(c));
+#else
+    std::memcpy(static_cast<void *>(&dst), static_cast<const void *>(&src), sizeof(GSVertex));
+#endif
+}
 
 struct GSFrameReg
 {
@@ -124,6 +154,7 @@ struct GSFrameReg
     uint32_t fbw = 0;
     uint8_t psm = 0;
     uint32_t fbmsk = 0;
+    bool operator==(const GSFrameReg &) const = default;
 };
 
 struct GSZbufReg
@@ -131,6 +162,7 @@ struct GSZbufReg
     uint32_t zbp = 0;
     uint8_t psm = 0;
     bool zmask = false;
+    bool operator==(const GSZbufReg &) const = default;
 };
 
 struct GSScissorReg
@@ -139,6 +171,7 @@ struct GSScissorReg
     uint16_t x1 = 0;
     uint16_t y0 = 0;
     uint16_t y1 = 0;
+    bool operator==(const GSScissorReg &) const = default;
 };
 
 struct GSTex0Reg
@@ -155,12 +188,14 @@ struct GSTex0Reg
     uint8_t csm = 0;
     uint8_t csa = 0;
     uint8_t cld = 0;
+    bool operator==(const GSTex0Reg &) const = default;
 };
 
 struct GSXYOffsetReg
 {
     uint16_t ofx = 0;
     uint16_t ofy = 0;
+    bool operator==(const GSXYOffsetReg &) const = default;
 };
 
 struct GSTexaReg
@@ -168,6 +203,7 @@ struct GSTexaReg
     uint8_t ta0 = 0;
     bool aem = false;
     uint8_t ta1 = 0;
+    bool operator==(const GSTexaReg &) const = default;
 };
 
 struct GSTexClutReg
@@ -175,6 +211,7 @@ struct GSTexClutReg
     uint8_t cbw = 0;
     uint8_t cou = 0;
     uint16_t cov = 0;
+    bool operator==(const GSTexClutReg &) const = default;
 };
 
 struct GSContext
@@ -191,6 +228,7 @@ struct GSContext
     uint64_t alpha = 0;
     uint64_t test = 0;
     uint64_t fba = 0;
+    bool operator==(const GSContext &) const = default;
 };
 
 struct GSPrimReg
@@ -204,6 +242,7 @@ struct GSPrimReg
     bool fst = false;
     bool ctxt = false;
     bool fix = false;
+    bool operator==(const GSPrimReg &) const = default;
 };
 
 struct GSBitBltBuf
@@ -248,6 +287,9 @@ struct GSDrawState
     uint16_t textureWidth = 1;
     uint16_t textureHeight = 1;
     bool linearFilter = false;
+
+    // Member-wise: these structs have padding, so memcmp is not a comparison.
+    bool operator==(const GSDrawState &) const = default;
 };
 
 struct GSPrimitiveBatch
@@ -298,8 +340,43 @@ struct GSPresentationRequest
     bool hasCamera = false;
 };
 
+// Presentation pixel buffers are megabytes at a high internal scale; a fresh
+// one per frame meant an mmap and ~a thousand page faults on the render
+// thread and an munmap on the game thread. Spent buffers come back here and
+// are reused (any thread).
+void gsRecycleFrameBuffer(std::vector<uint8_t> &&buffer);
+std::vector<uint8_t> gsTakeFrameBuffer();
+
 // Set by the runtime: reads the game's current camera (game thread).
 extern bool (*g_gsCameraSampler)(Ps2CameraState &out);
+
+// Pictures in between: how far each is from the last picture (0) to the one it
+// is drawn with (1), and the VBlank in which the game sent that one.
+struct GSLayerTimes
+{
+    float at[3] = {};
+    uint64_t tick = 0;
+};
+
+// What the host knows about the latched picture, for frame interpolation.
+struct HostPicture
+{
+    uint32_t glTexture = 0, glWidth = 0, glHeight = 0;
+    uint32_t glDepth = 0; // the scene's depth beside glTexture (0: none)
+    uint32_t glMask = 0;  // overlay (HUD) mask beside glTexture, R8 (0: none)
+    uint32_t glScene = 0, glFull = 0; // world before the HUD / finished buffer
+    uint32_t width = 0, height = 0;
+    void *glFence = nullptr;
+    uint64_t vsyncTick = 0;
+    uint64_t frameId = 0;
+    bool hasCamera = false;
+    Ps2CameraState camera{};
+    // The pictures between the last one and this one, in the same
+    // place of textures of glTexture's size (glFence is for them too).
+    uint32_t between = 0, glBetween[3] = {};
+    GSLayerTimes betweenTimes;
+    bool fresh = true; // not the picture before again
+};
 
 struct PresentationFrame
 {
@@ -314,8 +391,26 @@ struct PresentationFrame
     // composed display over as a GL texture instead of CPU pixels, and the
     // host draws that directly (no readback, no upload).
     uint32_t glTexture = 0;
+    uint32_t glDepth = 0; // frame interpolation: the scene's depth, same size
+    uint32_t glMask = 0;  // and the overlay (HUD) mask, R8
+    uint32_t glScene = 0; // the world before the HUD (RGBA8), and
+    uint32_t glFull = 0;  // the same buffer finished (world + HUD)
     uint32_t glWidth = 0;
     uint32_t glHeight = 0;
+    // Nothing newer than the frame the caller already has (an asynchronous
+    // backend hands each finished frame over once): keep showing that one.
+    bool unchanged = false;
+    // Host-side frame interpolation (ps2_host_interp.cpp): the fence the host
+    // context waits on before sampling glTexture (the renderer writes it from
+    // its own context, and a flush alone does not order the two), the VBlank
+    // the picture was requested at, and the camera it was drawn with.
+    void *glFence = nullptr;
+    uint64_t vsyncTick = 0;
+    bool hasCamera = false;
+    Ps2CameraState camera{};
+    uint32_t between = 0, glBetween[3] = {}; // see HostPicture
+    GSLayerTimes betweenTimes;
+    bool fresh = true;
 
     explicit operator bool() const
     {

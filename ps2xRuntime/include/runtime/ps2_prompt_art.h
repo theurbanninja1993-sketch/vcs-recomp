@@ -1,7 +1,45 @@
 #ifndef PS2_PROMPT_ART_H
 #define PS2_PROMPT_ART_H
 
+#include <cstddef>
 #include <string>
+#include <vector>
+
+// Which game's art the prompt tables describe. Each PS2 title uploads its own
+// textures, so the replacement keys differ per game and the tables live where
+// the game's identity is known (game_overrides.cpp), not here.
+struct Ps2PromptTextureArt
+{
+    const char *fileName; // <tex0hash>-<cluthash>-<tex0bits>.png as the dump names it
+    int ps2Button;
+};
+
+struct Ps2PromptSheetCell
+{
+    int x, y, w, h;
+    int ps2Button;
+};
+
+// One font atlas whose cells hold button glyphs (the HUD tutorial prompts).
+struct Ps2PromptSheetArt
+{
+    const char *fileName;
+    const Ps2PromptSheetCell *cells;
+    size_t cellCount;
+};
+
+struct Ps2PromptArtTables
+{
+    const Ps2PromptTextureArt *textures;
+    size_t textureCount;
+    const Ps2PromptSheetArt *sheets;
+    size_t sheetCount;
+};
+
+// Selects the tables for the running game. Called once from the game override
+// that matches the disc (Vice City's are the built-in default, so only the
+// other titles need to call this). Passing null restores the default.
+void ps2PromptArtSetTables(const Ps2PromptArtTables *tables);
 
 // Runtime-generated prompt art.
 //
@@ -17,6 +55,12 @@
 // prompts/<set>/ files (last wins). Rewrites are debounced while bindings
 // and the pad context settle.
 std::string ps2PromptArtDirectory();
+
+// One prompt picture of `set` as RGBA, `size` pixels square, for the settings
+// menu: a controller button (ps2controls::PadA...), or for the keyboard set the
+// key bound to an action (ps2controls::ActionId). Empty for an unknown set.
+// Main thread, with the window open.
+std::vector<unsigned char> ps2PromptArtPreview(const std::string &set, int buttonOrAction, int size);
 
 // Regenerates the runtime art when the drawn result would change. Returns
 // true when files were (re)written and the replacement index needs a refresh.

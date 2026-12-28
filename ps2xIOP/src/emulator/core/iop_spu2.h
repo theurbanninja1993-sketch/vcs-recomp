@@ -48,6 +48,7 @@ namespace ps2x::iop::detail
 
         // Cores whose AutoDMA transfer finished since the last call (bit per core).
         [[nodiscard]] uint32_t takeDmaIrqMask();
+        [[nodiscard]] uint32_t audibleVoices(uint32_t core) const;
         // True if the SPU2 interrupt (IRQA hit) was raised since the last call.
         [[nodiscard]] bool takeSpuIrq();
 

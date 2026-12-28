@@ -3,8 +3,9 @@
 #
 #   ./build.sh --image <disc|image|folder> [--game <dir>] [options]
 #
-#     --image PATH   the source: an optical drive (/dev/sr0, E:), an .iso/.bin,
-#                    or an already-extracted folder (skips the extraction).
+#     --image PATH   the source: an optical drive (/dev/sr0, E:), an .iso, a raw
+#                    .bin, a .cue sheet naming one of those, a .chd, or an
+#                    already-extracted folder (skips the extraction).
 #     --game DIR     the game's manifest folder (default: the only games/*/ that
 #                    has a game.toml, so a single-game checkout needs no flag).
 #     --out DIR      where the finished game folder goes (default: $PWD/dist)
@@ -15,6 +16,11 @@
 #                    Linux-hosted toolchain, which is fetched once if missing)
 #     --toolchain D  use this llvm-mingw instead of fetching one
 #     --dry-run      print what each stage would do, and change nothing
+#     --optimize     compile the VU programs the game recorded while being played
+#                    (<game folder>/<platform>/config/vu_learn, or the user config
+#                    folder) into the vu1_programs plugin next to the game; needs
+#                    a finished build (same --out/--work), not the disc
+#     --learned DIR  another folder of recordings for --optimize
 #
 # Stages:
 #   0 check      is this the right disc? (manifest hash vs the disc's boot file)
@@ -39,6 +45,8 @@ TO=99
 DRY_RUN=0
 WINDOWS=0
 TOOLCHAIN=""
+OPTIMIZE=0
+LEARNED=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -51,7 +59,9 @@ while [ $# -gt 0 ]; do
         --windows) WINDOWS=1 ;;
         --toolchain) TOOLCHAIN="$2"; shift ;;
         --dry-run) DRY_RUN=1 ;;
-        -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+        --optimize) OPTIMIZE=1 ;;
+        --learned) LEARNED="$2"; shift ;;
+        -h|--help) sed -n '2,37p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 1 ;;
     esac
     shift
@@ -157,6 +167,73 @@ stage_start=0
 stage_begin() { stage_start=$(date +%s); say "$*"; }
 stage_end()   { [ "$DRY_RUN" -eq 1 ] || note "took $(( $(date +%s) - stage_start ))s"; }
 
+# ---------------------------------------------------------------- optimize
+# --optimize: compile the VU programs the game recorded while it was played.
+# A program the build never saw runs interpreted (about ten times slower), so the
+# runtime records each one it meets (<config>/vu_learn/vu<unit>_learn_*.bin plus
+# a PENDING marker; see ps2VuLearnFile in ps2_runtime.cpp). This turns every
+# recording made while playing (all sessions so far) into the vu1_programs.so /
+# .dll plugin next to the game, which it loads at startup: no relink, a minute
+# or so. The played recordings are kept in $WORK/vu_played, so
+# a later full rebuild (stage 5) includes them too.
+if [ "$OPTIMIZE" -eq 1 ]; then
+    say "optimizing: compiling the VU programs recorded while playing"
+    played="$WORK/vu_played"
+    sources=()
+    [ -n "$LEARNED" ] && sources+=("$LEARNED")
+    sources+=("$OUT/linux/config/vu_learn" "$OUT/windows/config/vu_learn" "$OUT/config/vu_learn"
+              "${XDG_CONFIG_HOME:-$HOME/.config}/ps2recomp/vu_learn")
+    new=0
+    for dir in "${sources[@]}"; do
+        [ -d "$dir" ] || continue
+        while IFS= read -r file; do
+            note "recorded: $file"
+            if [ "$DRY_RUN" -eq 0 ]; then
+                mkdir -p "$played"
+                # The file names carry a timestamp, so recordings from different
+                # sessions or folders do not collide.
+                mv "$file" "$played/$(basename "$file")"
+            fi
+            new=$((new + 1))
+        done < <(find "$dir" -maxdepth 1 -name 'vu[01]_learn_*.bin' -size +0 | sort)
+        [ "$DRY_RUN" -eq 1 ] || find "$dir" -maxdepth 1 \( -name PENDING -o -name 'vu[01]_learn_*.bin' \) -delete
+    done
+    if [ "$new" -eq 0 ]; then
+        note "nothing new was recorded: every program the game has run is compiled"
+        exit 0
+    fi
+    if [ ! -x "$vu1_recomp" ]; then
+        run cmake -S "$PS2RECOMP" -B "$PS2RECOMP/build" -DCMAKE_BUILD_TYPE=Release
+        run cmake --build "$PS2RECOMP/build" --target vu1_recomp -j "$(nproc)"
+    fi
+    plugin_dir="$WORK/vu1_plugin"
+    # Only what was recorded while playing: those are exactly the programs the
+    # linked build lacks, so the plugin never shadows a linked program (the
+    # plugin's calls go through an API table and are slower than linked ones).
+    mapfile -t recordings < <(find "$played" -name 'vu[01]_learn_*.bin' -size +0 2>/dev/null | sort)
+    note "${#recordings[@]} recording(s), $new of them new"
+    if [ "$DRY_RUN" -eq 0 ]; then
+        rm -rf "$plugin_dir"; mkdir -p "$plugin_dir"
+        "$vu1_recomp" "$plugin_dir" "${recordings[@]}" || die "vu1_recomp failed"
+        [ -f "$plugin_dir/vu1_programs.cpp" ] || die "vu1_recomp wrote no registry"
+        note "$(ls "$plugin_dir"/vu1p_*.cpp 2>/dev/null | wc -l) program file(s)"
+    fi
+    run cmake -S "$PS2RECOMP" -B "$PS2RECOMP/build" -DPS2X_VU1_PLUGIN_PROGRAMS="$plugin_dir"
+    run cmake --build "$PS2RECOMP/build" --target ps2_vu1_plugin -j "$(nproc)"
+    if [ -d "$OUT/linux" ]; then
+        run cp "$PS2RECOMP/build/ps2xRuntime/vu1_programs.so" "$OUT/linux/"
+        note "installed $OUT/linux/vu1_programs.so"
+    fi
+    if [ -f "$PS2RECOMP/build-win/CMakeCache.txt" ] && [ -d "$OUT/windows" ]; then
+        run cmake -S "$PS2RECOMP" -B "$PS2RECOMP/build-win" -DPS2X_VU1_PLUGIN_PROGRAMS="$plugin_dir"
+        run cmake --build "$PS2RECOMP/build-win" --target ps2_vu1_plugin -j "$(nproc)"
+        run cp "$PS2RECOMP/build-win/ps2xRuntime/vu1_programs.dll" "$OUT/windows/"
+        note "installed $OUT/windows/vu1_programs.dll"
+    fi
+    printf '\n\033[32mOptimize complete: restart the game to use the new programs.\033[0m\n'
+    exit 0
+fi
+
 say "GTA PS2 build pipeline"
 note "game  : $game_name (${game_boot_file})"
 note "from  : ${IMAGE:-<none>}"
@@ -246,6 +323,28 @@ if [ "$WINDOWS" -eq 1 ]; then
         fi
     done
 fi
+# ---------------------------------------------------------------- stage 0
+# Before the Windows configure, which takes minutes: a wrong disc is the one failure
+# that needs only ps2x_iso, which the tools stage has just built.
+if [ "$FROM" -le 0 ] && [ "$TO" -ge 0 ]; then
+    stage_begin "0. checking the disc"
+    if [ -d "$IMAGE" ]; then
+        [ -f "$IMAGE/$game_boot_file" ] || die "no $game_boot_file in $IMAGE"
+        need_tool "$ps2_iso"
+        hash=$("$ps2_iso" hashfile "$IMAGE/$game_boot_file" | cut -d' ' -f1)
+        note "extracted folder; boot $game_boot_file"
+    else
+        need_tool "$ps2_iso"
+        info=$("$ps2_iso" check "$IMAGE" --boot "$game_boot_file" 2>&1) || die "can't read $IMAGE"
+        printf '%s\n' "$info" | sed 's/^/    /'
+        hash=$(printf '%s\n' "$info" | sed -n 's/.*boot hash: \([0-9a-f]*\).*/\1/p')
+        [ -n "$hash" ] || die "could not read this disc (the reason is above)"
+    fi
+    [ "$hash" = "$game_boot_hash_xxh3_128" ] || die "this disc is not $game_name (boot hash $hash)"
+    note "recognised: $game_name"
+    stage_end
+fi
+
 if [ "$WINDOWS" -eq 1 ] && [ "$wants_windows" -eq 0 ]; then
     note "--windows given but no stage that uses it is in range; nothing to do"
 fi
@@ -257,25 +356,6 @@ if [ "$wants_windows" -eq 1 ]; then
     run cmake -S "$PS2RECOMP" -B "$PS2RECOMP/build-win" -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$PS2RECOMP/cmake/toolchains/llvm-mingw-x86_64.cmake" \
         -DLLVM_MINGW_ROOT="$TOOLCHAIN"
-    stage_end
-fi
-
-# ---------------------------------------------------------------- stage 0
-if [ "$FROM" -le 0 ] && [ "$TO" -ge 0 ]; then
-    stage_begin "0. checking the disc"
-    if [ -d "$IMAGE" ]; then
-        [ -f "$IMAGE/$game_boot_file" ] || die "no $game_boot_file in $IMAGE"
-        need_tool "$ps2_iso"
-        hash=$("$ps2_iso" hashfile "$IMAGE/$game_boot_file" | cut -d' ' -f1)
-        note "extracted folder; boot $game_boot_file"
-    else
-        need_tool "$ps2_iso"
-        info=$("$ps2_iso" check "$IMAGE" 2>&1) || die "can't read $IMAGE"
-        printf '%s\n' "$info" | sed 's/^/    /'
-        hash=$(printf '%s\n' "$info" | sed -n 's/.*boot hash: \([0-9a-f]*\).*/\1/p')
-    fi
-    [ "$hash" = "$game_boot_hash_xxh3_128" ] || die "this disc is not $game_name (boot hash $hash)"
-    note "recognised: $game_name"
     stage_end
 fi
 
@@ -400,17 +480,30 @@ if [ "$FROM" -le 5 ] && [ "$TO" -ge 5 ]; then
         uncompiled=""
         [ "$pass" -eq 1 ] && uncompiled="PS2X_VU1_NO_COMPILED=1"   # pass 1 must start from nothing
         if [ "$DRY_RUN" -eq 0 ]; then
+            # VU0 programs are recorded too (PS2X_VU0_CAPTURE): without them every
+            # VU0 call is interpreted on the game thread. Pass 1 runs everything
+            # interpreted, so it is slow - hence the long timeout.
             ( cd "$learn" && env $uncompiled PS2X_HIDDEN_WINDOW=1 PS2X_NO_LAUNCH_MENU=1 \
-                  PS2X_VU1_LEARN="$learn" PS2X_PAD_SCRIPT="$vu1_learn_pad_script" \
+                  PS2X_VU1_LEARN="$learn" PS2X_VU0_CAPTURE="$learn/vu0_learn_pass$pass.bin" \
+                  PS2X_PAD_SCRIPT="$vu1_learn_pad_script" \
                   ${vu1_learn_frames:+PS2X_EXIT_AFTER_FRAME="$vu1_learn_frames"} \
-                  timeout 400 "$runner" "$disc_dir/$game_boot_file" >"$learn/pass$pass.log" 2>&1 ) || \
+                  timeout 900 "$runner" "$disc_dir/$game_boot_file" >"$learn/pass$pass.log" 2>&1 ) || \
                 note "pass $pass ended early (fine if it recorded something)"
             note "  $(find "$learn" -name 'vu1_learn_*.bin' | wc -l) capture(s) total"
             rm -rf "$vu1_dir"; mkdir -p "$vu1_dir"
             # vu1_recomp takes an OUTPUT DIRECTORY - the usage comment in its
             # source says <out.cpp> and is stale - and writes vu1p_<key>.cpp per
             # program plus the registry vu1_programs.cpp.
-            "$vu1_recomp" "$vu1_dir" "$learn"/vu1_learn_*.bin || die "vu1_recomp failed"
+            # Every recording so far (a later pass only adds what is still
+            # missing); empty files are passes that found nothing new.
+            # Plus anything recorded while playing and compiled by --optimize.
+            # Plus $WORK/vu_pinned: full-playthrough captures that must always be in
+            # the set. A scripted learn route only reaches the intro, so without them
+            # a rebuild quietly drops back to ~21 programs and everything else runs
+            # interpreted (about ten times slower). Symlinks are fine there.
+            mapfile -t recordings < <({ find "$learn" "$WORK/vu_played" -name 'vu[01]_learn_*.bin' -size +0 2>/dev/null
+                                        find -L "$WORK/vu_pinned" -name '*.bin' -size +0 2>/dev/null; } | sort)
+            "$vu1_recomp" "$vu1_dir" "${recordings[@]}" || die "vu1_recomp failed"
             [ -f "$vu1_dir/vu1_programs.cpp" ] || die "vu1_recomp wrote no registry"
             note "  $(ls "$vu1_dir"/vu1p_*.cpp 2>/dev/null | wc -l) program file(s)"
             # Re-configure as well as build: the CMake only adds the VU1 sources
@@ -451,7 +544,52 @@ if [ "$FROM" -le 6 ] && [ "$TO" -ge 6 ]; then
     if [ -f "$PS2RECOMP/build-win/ps2xRuntime/ps2EntryRunner.exe" ]; then
         make_platforms="--linux --windows"
     fi
-    run "$make_portable" $make_platforms --out "$OUT" --game "$disc_dir"
+    # The game's Custom Soundtracks logo (radio wheel), beside the runner like
+    # the achievement set; make_portable_build copies it on from there.
+    # The weapon wheel's icons (games/<id>/weapon_icons), beside the runner too.
+    if [ -d "$GAME_DIR/weapon_icons" ]; then
+        run rm -rf "$PS2RECOMP/build/ps2xRuntime/weapon_icons"
+        run cp -r "$GAME_DIR/weapon_icons" "$PS2RECOMP/build/ps2xRuntime/weapon_icons"
+        if [ -d "$PS2RECOMP/build-win/ps2xRuntime" ]; then
+            run rm -rf "$PS2RECOMP/build-win/ps2xRuntime/weapon_icons"
+            run cp -r "$GAME_DIR/weapon_icons" "$PS2RECOMP/build-win/ps2xRuntime/weapon_icons"
+        fi
+    fi
+    # The mission retry screen's art (games/<id>/retry), beside the runner too.
+    if [ -d "$GAME_DIR/retry" ]; then
+        run rm -rf "$PS2RECOMP/build/ps2xRuntime/retry"
+        run cp -r "$GAME_DIR/retry" "$PS2RECOMP/build/ps2xRuntime/retry"
+        if [ -d "$PS2RECOMP/build-win/ps2xRuntime" ]; then
+            run rm -rf "$PS2RECOMP/build-win/ps2xRuntime/retry"
+            run cp -r "$GAME_DIR/retry" "$PS2RECOMP/build-win/ps2xRuntime/retry"
+        fi
+    fi
+    # The settings menu's background and colours (games/<id>/menu), beside the runner too.
+    if [ -d "$GAME_DIR/menu" ]; then
+        run rm -rf "$PS2RECOMP/build/ps2xRuntime/menu"
+        run cp -r "$GAME_DIR/menu" "$PS2RECOMP/build/ps2xRuntime/menu"
+        if [ -d "$PS2RECOMP/build-win/ps2xRuntime" ]; then
+            run rm -rf "$PS2RECOMP/build-win/ps2xRuntime/menu"
+            run cp -r "$GAME_DIR/menu" "$PS2RECOMP/build-win/ps2xRuntime/menu"
+        fi
+    fi
+    # The wheels' name font (games/<id>/name_font.png + .txt), beside the runner.
+    for f in name_font.png name_font.txt; do
+        if [ -f "$GAME_DIR/$f" ]; then
+            run cp "$GAME_DIR/$f" "$PS2RECOMP/build/ps2xRuntime/$f"
+            [ -d "$PS2RECOMP/build-win/ps2xRuntime" ] && run cp "$GAME_DIR/$f" "$PS2RECOMP/build-win/ps2xRuntime/$f"
+        fi
+    done
+    if [ -f "$GAME_DIR/custom_logo.png" ]; then
+        run cp "$GAME_DIR/custom_logo.png" "$PS2RECOMP/build/ps2xRuntime/custom_logo.png"
+        if [ -d "$PS2RECOMP/build-win/ps2xRuntime" ]; then
+            run cp "$GAME_DIR/custom_logo.png" "$PS2RECOMP/build-win/ps2xRuntime/custom_logo.png"
+        fi
+    fi
+    run "$make_portable" $make_platforms --out "$OUT" --game "$disc_dir" \
+        --achievements "$GAME_DIR/achievements.toml"
+    # The development runner reads the set from beside itself, like a portable one.
+    run cp "$GAME_DIR/achievements.toml" "$PS2RECOMP/build/ps2xRuntime/achievements.toml"
     [ "$DRY_RUN" -eq 1 ] || note "game folder: $OUT"
     stage_end
 fi
