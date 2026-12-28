@@ -10,8 +10,8 @@ Start here
 3. Choose your disc image, then Build. It usually takes 5 to 20 minutes.
 4. Choose Play. Next time, open the same program and choose Play.
 
-To update, unzip the new download over the old folder and open it again. Saves
-and settings stay.
+To update, unzip the new download next to the old folder and open the program in
+it. It finds the older version and offers to bring your saves and settings here.
 
 On Linux, if a double click does nothing, right-click the file and choose "Run
 as a program". The window also finds out which tools are missing and can install

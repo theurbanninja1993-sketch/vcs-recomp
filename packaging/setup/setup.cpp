@@ -120,6 +120,92 @@ namespace
         return {};
     }
 
+    // ------------------------------------------------------------ an older version
+
+    fs::path gameFolder(const fs::path &home) { return home / "src" / "build" / "ps2xRuntime"; }
+
+    bool hasFiles(const fs::path &folder)
+    {
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(folder, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec))
+            if (std::error_code file; it->is_regular_file(file))
+                return true;
+        return false;
+    }
+
+    // A new download unzips into a folder of its own. The last one of this game
+    // beside it that was played, so that its saves can come along.
+    fs::path findOlder(const fs::path &home, const Game &game)
+    {
+        std::error_code ec;
+        fs::path found;
+        fs::file_time_type latest{};
+        // Unzipping often makes a folder in a folder, so one level more on both sides.
+        std::vector<fs::path> candidates;
+        const auto add = [&](const fs::path &folder, bool deeper, const auto &self) -> void
+        {
+            std::error_code e;
+            for (fs::directory_iterator it(folder, fs::directory_options::skip_permission_denied, e), end; !e && it != end; it.increment(e))
+            {
+                std::error_code file;
+                if (!it->is_directory(file) || it->is_symlink(file))
+                    continue;
+                if (fs::exists(it->path() / "recomplauncher.json", file))
+                    candidates.push_back(it->path());
+                else if (deeper)
+                    self(it->path(), false, self);
+            }
+        };
+        add(home.parent_path(), true, add);
+        if (const fs::path above = home.parent_path().parent_path(); home.parent_path().filename() == home.filename())
+            add(above, true, add);
+        for (const fs::path &folder : candidates)
+        {
+            if (fs::equivalent(folder, home, ec) || !fs::exists(folder / "src" / "build" / "disc" / game.file, ec) || !hasFiles(gameFolder(folder) / "mc0"))
+                continue;
+            const fs::file_time_type when = fs::last_write_time(gameFolder(folder) / "mc0", ec);
+            if (found.empty() || when > latest)
+                found = folder, latest = when;
+        }
+        return found;
+    }
+
+    // Copies, never moves, and never over anything that is here already.
+    bool bringOver(const fs::path &from, const fs::path &to)
+    {
+        std::error_code ec;
+        for (const char *name : {"mc0", "mc1", "config", "mods", "music"})
+        {
+            const fs::path source = gameFolder(from) / name;
+            if (!fs::is_directory(source, ec))
+                continue;
+            for (fs::recursive_directory_iterator it(source, ec), end; !ec && it != end; it.increment(ec))
+            {
+                const fs::path part = it->path().lexically_relative(source);
+                const std::string first = host::utf8(*part.begin());
+                if (std::string(name) == "config" && (first == "logs" || first == "vu_learn"))
+                {
+                    if (it->is_directory(ec))
+                        it.disable_recursion_pending();
+                    continue;
+                }
+                const fs::path target = gameFolder(to) / name / part;
+                if (it->is_directory(ec))
+                    fs::create_directories(target, ec);
+                else
+                {
+                    fs::create_directories(target.parent_path(), ec);
+                    fs::copy_file(it->path(), target, fs::copy_options::skip_existing, ec);
+                }
+                if (ec)
+                    return false;
+            }
+            if (ec)
+                return false;
+        }
+        return true;
+    }
+
     // ----------------------------------------------------------------- the build
 
     // The engine's steps by its own names (builder::stepName), for people; `weight` is
@@ -158,6 +244,7 @@ namespace
         fs::path image;
         DiscCheck disc;
         bool built = false, update = false;
+        fs::path older; // an older version's folder with saves, while there are none here
 
         host::Process process;
         Work work = Work::None;
@@ -452,6 +539,20 @@ namespace
         else if (app.disc.result != Disc::None)
             info("%s", app.disc.text.c_str());
 
+        if (!app.older.empty())
+        {
+            section("Your older version");
+            if (action("Bring its saves and settings here", host::utf8(app.older.filename()).c_str()))
+            {
+                if (bringOver(app.older, app.home))
+                    announce(app, "Done", "Saves and settings are here", "The older folder stays as it was.");
+                else
+                    app.problem = "Not everything could be copied from " + host::utf8(app.older) + ".";
+                app.older.clear();
+            }
+            help("Copies the memory card, settings, achievements and mods. The older folder stays as it was; you can delete it later.");
+        }
+
         section("This PC");
         if (!app.writable)
             warn("Files cannot be written in this folder. Move it, for example into your Documents or Games folder.");
@@ -535,7 +636,7 @@ namespace
         info("2. Choose Build. The game is compiled on this PC. No game files come with the download.");
         info("3. Choose Play. Next time, open this program and choose Play.");
         section("Updates");
-        info("Unzip the new download over this folder and open this program again. Saves and settings stay.");
+        info("Unzip the new download next to this folder and open the program in it. It offers to bring your saves and settings along.");
         section("Good to know");
         info("The game's settings are in its pause menu: Display and PC > PC Options.");
         info("You can stop a build and go on later. It keeps what is done.");
@@ -674,6 +775,8 @@ namespace
             app.writable = static_cast<bool>(test << "test" << std::flush);
         }
         fs::remove(stopFile(app), ec);
+        if (!hasFiles(gameFolder(app.home) / "mc0"))
+            app.older = findOlder(app.home, *app.game);
         app.drives = host::discDrives();
         chooseDisc(app, findDisc({app.home, app.home.parent_path(), host::downloadsFolder()}, *app.game));
     }
