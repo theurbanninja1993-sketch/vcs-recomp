@@ -85,6 +85,12 @@ else
         -o "$DIR/src/build/ps2xRuntime/ps2EntryRunner"
 fi
 
+# The game looks for its art beside itself, and ps2x_build brings only the button
+# prompts there. The build leaves these alone.
+for ART in menu retry weapon_icons custom_logo.png name_font.png name_font.txt; do
+    cp -r "$DIR/src/games/$GAME/$ART" "$DIR/src/build/ps2xRuntime/"
+done
+
 cp "$REPO/packaging/recomplauncher/$GAME.json" "$DIR/recomplauncher.json"
 sed "s/@GAME@/$NAME/g; s/@ID@/$GAME/g" "$REPO/packaging/recomplauncher/README.release.txt" > "$DIR/README.txt"
 
