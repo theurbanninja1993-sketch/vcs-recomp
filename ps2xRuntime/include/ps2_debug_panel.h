@@ -28,6 +28,7 @@ private:
     bool drawModsPage();
     bool drawMusicPage();
     bool drawCheatsPage();
+    bool drawAchievementsPage(PS2Runtime &runtime);
     bool drawReportPage();
 
     // Key rebinding in progress (Keyboard tab): action and slot, -1 = none.

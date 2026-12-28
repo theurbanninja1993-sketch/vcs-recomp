@@ -65,10 +65,10 @@ namespace
         bool hidden = false; // listed without its name until it is unlocked
     };
 
-    // One unlock banner, with the time it appeared so it can fade.
+    // One unlock pop-up, with the time it appeared so it can go again.
     struct Toast
     {
-        std::string title;
+        std::string title, description, picture;
         int points = 0;
         double at = 0.0;
     };
@@ -324,8 +324,10 @@ namespace
         s_unlocked.push_back(achievement.id);
         std::fprintf(stderr, "[achievements] unlocked: %s\n", achievement.title.c_str());
         ps2LauncherEvent(achievement.event, GetTime() - s_loadedAt < 10.0);
-        if (!ps2LauncherShowsUnlocks())
-            s_toasts.push_back({achievement.title, achievement.points, GetTime()});
+        // Their format asks a game to leave the pop-up to RecompLauncher; the player may not.
+        const int popups = ps2HostSettings().achievementPopups;
+        if (popups == 1 || (popups == 0 && !ps2LauncherShowsUnlocks()))
+            s_toasts.push_back({achievement.title, achievement.description, achievement.event, achievement.points, GetTime()});
     }
 
     // "0.1.16" of a source revision like "stories-v0.1.16-3-g1234567"; empty for others.
@@ -722,11 +724,14 @@ std::vector<Ps2AchievementView> ps2AchievementsView()
         row.title = achievement.title;
         row.description = achievement.description;
         row.category = achievement.category;
+        row.picture = achievement.event;
         row.points = achievement.points;
         row.unlocked = isUnlocked(achievement.id);
         if (achievement.hidden && !row.unlocked)
         {
             row.title = "Hidden challenge";
+            row.hidden = true;
+            row.picture = "hidden";
             row.description = "Unlock it to see what it was.";
             view.push_back(std::move(row));
             continue;
@@ -800,41 +805,53 @@ static void drawNotice()
              Color{236, 240, 248, static_cast<unsigned char>(255 * alpha)});
 }
 
+static bool s_panelDrawsPopups = false;
+void ps2AchievementsPanelDrawsPopups() { s_panelDrawsPopups = true; }
+
+std::vector<Ps2AchievementPopup> ps2AchievementsPopups()
+{
+    const double now = GetTime();
+    std::erase_if(s_toasts, [&](const Toast &toast) { return now - toast.at > kPs2AchievementPopupSeconds; });
+    std::vector<Ps2AchievementPopup> popups;
+    for (const Toast &toast : s_toasts)
+        popups.push_back({toast.title, toast.description, toast.picture, toast.points, now - toast.at});
+    return popups;
+}
+
+void ps2AchievementsShowExample()
+{
+    static size_t s_next = 0;
+    for (size_t i = 0; i < s_achievements.size(); ++i)
+    {
+        const Achievement &one = s_achievements[s_next++ % s_achievements.size()];
+        if (one.hidden)
+            continue;
+        s_toasts.push_back({one.title, one.description, one.event, one.points, GetTime()});
+        break;
+    }
+    while (s_toasts.size() > 3)
+        s_toasts.erase(s_toasts.begin());
+}
+
+bool ps2AchievementsLauncherShows() { return ps2LauncherShowsUnlocks(); }
+
 void ps2AchievementsDrawOverlay()
 {
     drawNotice();
-    if (s_toasts.empty())
+    // The debug UI is only known to the runner's own files, not to the library.
+    if (s_panelDrawsPopups)
         return;
-
-    const double now = GetTime();
-    constexpr double kShown = 6.0;
-    while (!s_toasts.empty() && now - s_toasts.front().at > kShown)
-        s_toasts.erase(s_toasts.begin());
-    if (s_toasts.empty())
-        return;
-
-    const int width = GetScreenWidth();
     int y = 64; // clear of the port's own fps overlay, which sits at 10,10
-    for (const Toast &toast : s_toasts)
+    for (const Ps2AchievementPopup &popup : ps2AchievementsPopups())
     {
-        const double age = now - toast.at;
-        if (std::getenv("PS2X_ACHIEVEMENTS_DEBUG") != nullptr && age < 0.1)
-            std::fprintf(stderr, "[achievements] banner: %s (%.0f points)\n", toast.title.c_str(),
-                         static_cast<double>(toast.points));
-        const float alpha = static_cast<float>(std::min(1.0, std::max(0.0, (kShown - age) / 1.0)));
+        const float alpha = static_cast<float>(std::min(1.0, std::max(0.0, kPs2AchievementPopupSeconds - popup.age)));
         const std::string heading = "ACHIEVEMENT UNLOCKED";
-        const std::string body = toast.points > 0 ? toast.title + "   (" + std::to_string(toast.points) + ")"
-                                                  : toast.title;
-        const int headingWidth = MeasureText(heading.c_str(), 18);
-        const int bodyWidth = MeasureText(body.c_str(), 24);
-        const int boxWidth = std::max(headingWidth, bodyWidth) + 48;
-        const int x = (width - boxWidth) / 2;
-
-        DrawRectangleRounded(Rectangle{static_cast<float>(x), static_cast<float>(y), static_cast<float>(boxWidth), 78.0f},
-                             0.18f, 6, Color{12, 14, 20, static_cast<unsigned char>(225 * alpha)});
+        const int headingWidth = MeasureText(heading.c_str(), 18), bodyWidth = MeasureText(popup.title.c_str(), 24);
+        const int boxWidth = std::max(headingWidth, bodyWidth) + 48, x = (GetScreenWidth() - boxWidth) / 2;
+        DrawRectangle(x, y, boxWidth, 78, Color{12, 14, 20, static_cast<unsigned char>(225 * alpha)});
         DrawText(heading.c_str(), x + (boxWidth - headingWidth) / 2, y + 12, 18,
                  Color{240, 200, 90, static_cast<unsigned char>(255 * alpha)});
-        DrawText(body.c_str(), x + (boxWidth - bodyWidth) / 2, y + 38, 24,
+        DrawText(popup.title.c_str(), x + (boxWidth - bodyWidth) / 2, y + 38, 24,
                  Color{236, 240, 248, static_cast<unsigned char>(255 * alpha)});
         y += 92;
     }

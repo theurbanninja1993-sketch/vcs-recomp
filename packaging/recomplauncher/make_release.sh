@@ -87,7 +87,7 @@ fi
 
 # The game looks for its achievements and art beside itself, and ps2x_build brings only
 # the button prompts there. The build leaves these alone.
-for FILE in achievements.toml menu retry weapon_icons custom_logo.png name_font.png name_font.txt; do
+for FILE in achievements.toml achievements menu retry weapon_icons custom_logo.png name_font.png name_font.txt; do
     cp -r "$DIR/src/games/$GAME/$FILE" "$DIR/src/build/ps2xRuntime/"
 done
 

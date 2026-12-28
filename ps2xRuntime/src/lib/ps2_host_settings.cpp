@@ -491,6 +491,12 @@ void ps2HostSettingsLoad()
             s.radioWheelSlowMo = std::clamp(static_cast<float>(std::atof(v)), 0.01f, 1.0f);
         else if (key == "startup_hint")
             s.startupHint = std::atoi(v) != 0;
+        else if (key == "achievement_popups")
+            s.achievementPopups = std::clamp(std::atoi(v), 0, 2);
+        else if (key == "achievement_popup_corner")
+            s.achievementPopupCorner = std::clamp(std::atoi(v), 0, 3);
+        else if (key == "achievement_sound")
+            s.achievementSound = std::atoi(v) != 0;
         else if (key == "menu_sounds")
             s.menuSounds = std::atoi(v) != 0;
         else if (key == "typed_cheats")
@@ -932,6 +938,9 @@ void ps2HostSettingsSave()
         << "radio_wheel_tint=" << hexColour(s.radioWheelTint) << "\n"
         << "radio_wheel_accent=" << hexColour(s.radioWheelAccent) << "\n"
         << "startup_hint=" << (s.startupHint ? 1 : 0) << "\n"
+        << "achievement_popups=" << s.achievementPopups << "\n"
+        << "achievement_popup_corner=" << s.achievementPopupCorner << "\n"
+        << "achievement_sound=" << (s.achievementSound ? 1 : 0) << "\n"
         << "menu_sounds=" << (s.menuSounds ? 1 : 0) << "\n"
         << "typed_cheats=" << (s.typedCheats ? 1 : 0) << "\n"
         << "weapon_wheel=" << (s.weaponWheel ? 1 : 0) << "\n"

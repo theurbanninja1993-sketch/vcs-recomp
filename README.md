@@ -24,7 +24,8 @@ generated with Google Gemini, then cut out and resized. The weapon wheel can sho
 own icons instead (PC Options > Gameplay Enhancements > Weapons > Icon style), and any
 of this art can be replaced with your own: see *Customising the art* below.
 The settings menu's backgrounds and heading letters (`games/*/menu/`,
-`tools/menu_art/`) were drawn by scripts that Claude wrote.
+`tools/menu_art/`) were drawn by scripts that Claude wrote. The achievement pictures
+(`games/*/achievements/`) were generated with OpenAI's Codex.
 
 This is here, near the top, on purpose: some people would rather not use
 software made this way, and that is a fair position to hold. If it is yours, no
@@ -95,6 +96,7 @@ survive updates.
 | Custom Soundtracks logo (radio wheel) | `custom_logo.png` beside the runner | square, 256 x 256 or larger | full colour, transparent background; drawn as it is (darkened until pointed at) |
 | Radio station logos | `config/radio_icons/<game>/station_N.png` | square, 64 x 64 or larger | full colour, transparent background; drawn as they are |
 | Weapon icons | `config/weapon_icons/<Weapon>.png` | square, 256 x 256 recommended | **white or light grey art with a dark outline**, transparent background; the wheel recolours it (see below) |
+| Achievement pictures | `config/achievements/<game>/<name>.png` (names as in `games/<game>/achievements/`) | square, 256 x 256 | full colour; shown in grey until earned |
 | Name font (both wheels) | `config/name_font.png` + `config/name_font.txt` | any; letters about 100 px tall | **white letters on a transparent background** (tinted when drawn); the `.txt` lists each letter's box (see below) |
 
 **Settings menu.** Its look comes from `menu/` beside the runner
