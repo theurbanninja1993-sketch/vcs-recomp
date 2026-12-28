@@ -31,7 +31,9 @@
 // on. A block with no trigger is listed but never unlocks - which is how the set
 // keeps its shape while an address is still being hunted.
 
+#include <mutex>
 #include "runtime/ps2_achievements.h"
+#include "runtime/ps2_recomp_launcher.h"
 
 #include "runtime/ps2_platform.h"
 #include "runtime/ps2_memory.h" // PS2_RAM_MASK: the guest's own wrap
@@ -58,7 +60,9 @@ namespace
     {
         uint32_t id = 0;
         std::string title, description, category, trigger;
+        std::string event; // what RecompLauncher knows it by; never changes once released
         int points = 0;
+        bool hidden = false; // listed without its name until it is unlocked
     };
 
     // One unlock banner, with the time it appeared so it can fade.
@@ -78,7 +82,14 @@ namespace
     uint8_t *s_rdram = nullptr;
     rc_runtime_t s_runtime{};
     double s_savedAt = 0.0;
-    uint32_t s_cheatFlag = 0; // a guest address the set names, or 0 for none
+    uint32_t s_cheatFlag = 0; // a 32-bit guest word the set names, or 0 for none
+    unsigned s_setVersion = 1;
+    uint32_t s_clock = 0;     // the game's milliseconds, saved with the game: a jump is a load
+    double s_loadedAt = 0.0;  // when a save was last loaded
+    std::string s_launcherId; // the game's name at RecompLauncher
+    std::vector<uint32_t> s_recheck; // unlocks older sets may have given wrongly
+    std::vector<uint32_t> s_refused; // met while cheating: armed again afterwards
+    Ps2AchievementValueFn s_valueFn = nullptr; // values the game hook works out
     long s_peeks = 0;   // how many times the evaluator has read the guest's memory
     long s_events = 0;  // how many events the evaluator has raised
     bool s_cheatBlocked = false; // an unlock was refused because of a cheat
@@ -146,9 +157,11 @@ namespace
     // even if the evaluator's own state is lost), and rcheevos' progress blob
     // (theirs, which is where hit counts live so a "100 of them" condition can
     // survive a session).
+    const Achievement *findAchievement(uint32_t id);
+
     void saveState()
     {
-        std::string text;
+        std::string text = "#" + std::to_string(s_setVersion) + "\n"; // the set these were earned with
         for (const uint32_t id : s_unlocked)
             text += std::to_string(id) + "\n";
         writeFile(unlockedPath(), text);
@@ -174,11 +187,25 @@ namespace
     {
         std::istringstream in(readFile(unlockedPath()));
         std::string line;
+        unsigned earnedWith = 1;
         while (std::getline(in, line))
         {
             const std::string text = trim(line);
-            if (!text.empty())
+            if (!text.empty() && text[0] == '#')
+                earnedWith = static_cast<unsigned>(std::strtoul(text.c_str() + 1, nullptr, 10));
+            else if (!text.empty())
                 s_unlocked.push_back(static_cast<uint32_t>(std::strtoul(text.c_str(), nullptr, 10)));
+        }
+        if (earnedWith < s_setVersion)
+        {
+            // The capstone goes too: it stood on the ones that are looked at again.
+            std::erase_if(s_unlocked, [](uint32_t id) {
+                const Achievement *a = findAchievement(id);
+                return std::find(s_recheck.begin(), s_recheck.end(), id) != s_recheck.end() ||
+                       (!s_recheck.empty() && a != nullptr && a->trigger.empty());
+            });
+            saveState();
+            return; // the old progress belongs to the old conditions
         }
         if (!s_ready)
             return;
@@ -233,6 +260,18 @@ namespace
                     s_setName = value;
                 else if (key == "cheat_flag")
                     s_cheatFlag = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 0));
+                else if (key == "clock")
+                    s_clock = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 0));
+                else if (key == "launcher_id")
+                    s_launcherId = value;
+                else if (key == "version")
+                    s_setVersion = static_cast<unsigned>(std::strtoul(value.c_str(), nullptr, 10));
+                else if (key == "recheck")
+                {
+                    std::istringstream ids(value);
+                    for (std::string id; std::getline(ids, id, ',');)
+                        s_recheck.push_back(static_cast<uint32_t>(std::strtoul(id.c_str(), nullptr, 10)));
+                }
                 continue;
             }
             if (key == "id")
@@ -247,6 +286,10 @@ namespace
                 current.points = std::atoi(value.c_str());
             else if (key == "trigger")
                 current.trigger = value;
+            else if (key == "event")
+                current.event = value;
+            else if (key == "hidden")
+                current.hidden = std::atoi(value.c_str()) != 0;
         }
         flush();
     }
@@ -261,9 +304,56 @@ namespace
         if (rdram == nullptr || buffer == nullptr || numBytes == 0)
             return 0;
         ++s_peeks;
+        if (address >= kPs2AchievementValueBase)
+        {
+            const uint32_t value =
+                s_valueFn != nullptr ? s_valueFn(rdram, (address - kPs2AchievementValueBase) / 4u) : 0u;
+            for (uint32_t i = 0; i < numBytes; ++i)
+                buffer[i] = static_cast<uint8_t>(value >> (8u * ((address + i) & 3u)));
+            return numBytes;
+        }
         for (uint32_t i = 0; i < numBytes; ++i)
             buffer[i] = rdram[(address + i) & PS2_RAM_MASK];
         return numBytes;
+    }
+
+    // Earned: remembered, shown (unless RecompLauncher does that) and passed on. What a
+    // save brings along the moment it is loaded was earned before this session.
+    void unlock(const Achievement &achievement)
+    {
+        s_unlocked.push_back(achievement.id);
+        std::fprintf(stderr, "[achievements] unlocked: %s\n", achievement.title.c_str());
+        ps2LauncherEvent(achievement.event, GetTime() - s_loadedAt < 10.0);
+        if (!ps2LauncherShowsUnlocks())
+            s_toasts.push_back({achievement.title, achievement.points, GetTime()});
+    }
+
+    // "0.1.16" of a source revision like "stories-v0.1.16-3-g1234567"; empty for others.
+    std::string releaseVersion()
+    {
+#ifdef PS2X_SOURCE_REVISION
+        unsigned major = 0, minor = 0, patch = 0;
+        for (const char *at = PS2X_SOURCE_REVISION; (at = std::strchr(at, 'v')) != nullptr; ++at)
+            if (std::sscanf(at, "v%u.%u.%u", &major, &minor, &patch) == 3)
+                return std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
+#endif
+        return {};
+    }
+
+    // The clock comes back with a save: backwards, or far ahead.
+    void watchForLoad()
+    {
+        static uint32_t s_last = 0;
+        if (s_clock == 0)
+            return;
+        uint32_t clock = 0;
+        std::memcpy(&clock, s_rdram + (s_clock & PS2_RAM_MASK & ~3u), sizeof clock);
+        if (clock < s_last || clock - s_last > 5000u)
+        {
+            s_loadedAt = GetTime();
+            ps2LauncherSaveLoaded();
+        }
+        s_last = clock;
     }
 
     bool cheating();       // defined below, and used by the unlock handler
@@ -288,18 +378,17 @@ namespace
             // still shows it, which is how a player finds out why nothing is
             // unlocking rather than wondering whether the set is broken.
             s_cheatBlocked = true;
+            if (!isUnlocked(event->id))
+                s_refused.push_back(event->id);
             return;
         }
         if (isUnlocked(event->id))
             return;
-        s_unlocked.push_back(event->id);
-        for (const Achievement &achievement : s_achievements)
-            if (achievement.id == event->id)
-            {
-                s_toasts.push_back({achievement.title, achievement.points, GetTime()});
-                std::fprintf(stderr, "[achievements] unlocked: %s\n", achievement.title.c_str());
-                break;
-            }
+        const auto earned = std::find_if(s_achievements.begin(), s_achievements.end(),
+                                         [event](const Achievement &a) { return a.id == event->id; });
+        if (earned == s_achievements.end())
+            return;
+        unlock(*earned);
         // Three at once is already a lot on screen; the oldest goes.
         while (s_toasts.size() > 3)
             s_toasts.erase(s_toasts.begin());
@@ -325,7 +414,11 @@ namespace
                 if (mod.enabled && mod.patches > 0)
                     return true;
         if (s_cheatFlag != 0 && s_rdram != nullptr)
-            return s_rdram[s_cheatFlag & PS2_RAM_MASK] != 0;
+        {
+            uint32_t flag = 0;
+            std::memcpy(&flag, s_rdram + (s_cheatFlag & PS2_RAM_MASK & ~3u), sizeof flag);
+            return flag != 0;
+        }
         return false;
     }
 
@@ -354,7 +447,9 @@ namespace
         bool allUnlocked = true;
         for (const Achievement &achievement : s_achievements)
         {
-            if (achievement.category == "Capstone")
+            // Hidden ones are extras: a player who does not know of them, or whose
+            // save is past their mission, can still finish the set.
+            if (achievement.category == "Capstone" || achievement.hidden)
                 continue;
             anyToEarn = true;
             if (!isUnlocked(achievement.id))
@@ -364,17 +459,14 @@ namespace
             return;
         for (const Achievement &achievement : s_achievements)
             if (achievement.trigger.empty() && achievement.category == "Capstone" && !isUnlocked(achievement.id))
-            {
-                s_unlocked.push_back(achievement.id);
-                s_toasts.push_back({achievement.title, achievement.points, GetTime()});
-                std::fprintf(stderr, "[achievements] unlocked: %s\n", achievement.title.c_str());
-            }
+                unlock(achievement);
     }
 }
 
 const std::string &ps2AchievementsSetPath() { return s_setPath; }
 const std::string &ps2AchievementsSetName() { return s_setName; }
 bool ps2AchievementsLoaded() { return s_loaded; }
+void ps2AchievementsSetValues(Ps2AchievementValueFn fn) { s_valueFn = fn; }
 int ps2AchievementsTotal() { return static_cast<int>(s_achievements.size()); }
 int ps2AchievementsUnlocked() { return static_cast<int>(s_unlocked.size()); }
 
@@ -432,6 +524,11 @@ void ps2AchievementsInit(uint8_t *rdram)
     }
     s_ready = true;
     loadState();
+    // RecompLauncher may not know yet what was earned without it.
+    ps2LauncherStart(s_launcherId, releaseVersion());
+    for (const Achievement &achievement : s_achievements)
+        if (isUnlocked(achievement.id))
+            ps2LauncherEvent(achievement.event, true);
     // Validation comes last, and is what makes a trigger evaluable at all: done
     // before the restore, a blob's memref state can leave every trigger sitting
     // there being read and never tested - which looks exactly like a set whose
@@ -505,6 +602,37 @@ static void traceWatchedAddresses(const uint8_t *rdram)
     }
 }
 
+// PS2X_ACH_POKE=<seconds>:<hex address>=<value>;... (scripted tests) writes a 32-bit
+// word once, that long after the first frame; *<pointer>+<offset> follows a pointer.
+static void pokeForTests(uint8_t *rdram, const char *spec)
+{
+    static const double s_start = GetTime();
+    static size_t s_done = 0;
+    std::istringstream in(spec);
+    std::string item;
+    for (size_t i = 0; std::getline(in, item, ';'); ++i)
+    {
+        const size_t colon = item.find(':'), equals = item.find('=');
+        if (i < s_done || colon == std::string::npos || equals == std::string::npos)
+            continue;
+        if (GetTime() - s_start < std::atof(item.c_str()))
+            return;
+        s_done = i + 1;
+        const bool pointer = item[colon + 1] == '*';
+        const char *at = item.c_str() + colon + (pointer ? 2 : 1);
+        char *end = nullptr;
+        uint32_t address = static_cast<uint32_t>(std::strtoul(at, &end, 16)) & PS2_RAM_MASK & ~3u;
+        if (pointer)
+        {
+            std::memcpy(&address, rdram + address, sizeof address);
+            address = (address + static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 16))) & PS2_RAM_MASK & ~3u;
+        }
+        const uint32_t value = static_cast<uint32_t>(std::strtoul(item.c_str() + equals + 1, nullptr, 0));
+        std::memcpy(rdram + address, &value, sizeof value);
+        std::fprintf(stderr, "[ach-poke] 0x%08X = %u\n", address, value);
+    }
+}
+
 void ps2AchievementsFrame(uint8_t *rdram)
 {
     if (!s_ready || rdram == nullptr)
@@ -512,7 +640,31 @@ void ps2AchievementsFrame(uint8_t *rdram)
     s_rdram = rdram;
     if (std::getenv("PS2X_ACH_TRACE") != nullptr)
         traceWatchedAddresses(rdram);
+    if (static const char *const poke = std::getenv("PS2X_ACH_POKE"); poke != nullptr)
+        pokeForTests(rdram, poke);
+    // A condition fires once. One that was met while cheating gets another chance
+    // when the cheats are gone - but it has to be unmet first, as it is while a
+    // clean save loads. Turning a patch off does not hand out what it brought.
+    if (!s_refused.empty() && !cheating())
+    {
+        for (const uint32_t id : s_refused)
+            if (const Achievement *achievement = findAchievement(id))
+            {
+                rc_runtime_deactivate_achievement(&s_runtime, id);
+                rc_runtime_activate_achievement(&s_runtime, id, achievement->trigger.c_str(), nullptr, 0);
+            }
+        rc_runtime_validate_addresses(&s_runtime, onRuntimeEvent, everyAddressIsReadable);
+        s_refused.clear();
+        s_cheatBlocked = false;
+    }
+    watchForLoad();
+    if (static bool s_told = false; !s_told && cheating())
+    {
+        s_told = true; // for the rest of the session, as the launcher counts it
+        ps2LauncherCasual("cheats");
+    }
     rc_runtime_do_frame(&s_runtime, onRuntimeEvent, readGuestMemory, rdram, nullptr);
+    ps2LauncherFrame();
 
     // A set that never fires is either a set whose addresses are wrong or an engine
     // that is not evaluating at all, and the difference is worth being able to see:
@@ -572,6 +724,13 @@ std::vector<Ps2AchievementView> ps2AchievementsView()
         row.category = achievement.category;
         row.points = achievement.points;
         row.unlocked = isUnlocked(achievement.id);
+        if (achievement.hidden && !row.unlocked)
+        {
+            row.title = "Hidden challenge";
+            row.description = "Unlock it to see what it was.";
+            view.push_back(std::move(row));
+            continue;
+        }
         if (s_ready && !achievement.trigger.empty())
         {
             char buffer[64] = {};
@@ -587,8 +746,63 @@ std::vector<Ps2AchievementView> ps2AchievementsView()
     return view;
 }
 
+namespace
+{
+    std::mutex g_noticeMutex;
+    std::string g_noticeHeading, g_noticeBody;
+    double g_noticeUntil = 0.0, g_noticeSeconds = 0.0;
+    bool g_noticeNew = false, g_noticeBottomRight = false;
+}
+
+void ps2ShowNotice(const std::string &heading, const std::string &body, double seconds, bool bottomRight)
+{
+    std::lock_guard<std::mutex> lock(g_noticeMutex);
+    g_noticeHeading = heading;
+    g_noticeBody = body;
+    g_noticeSeconds = seconds;
+    g_noticeBottomRight = bottomRight;
+    g_noticeNew = true; // timed from its first draw (GetTime is the window thread's)
+}
+
+static void drawNotice()
+{
+    std::string heading, body;
+    double until = 0.0, seconds = 0.0;
+    bool bottomRight = false;
+    {
+        std::lock_guard<std::mutex> lock(g_noticeMutex);
+        if (g_noticeNew)
+        {
+            g_noticeNew = false;
+            g_noticeUntil = GetTime() + g_noticeSeconds;
+        }
+        heading = g_noticeHeading;
+        body = g_noticeBody;
+        until = g_noticeUntil;
+        seconds = g_noticeSeconds;
+        bottomRight = g_noticeBottomRight;
+    }
+    const double left = until - GetTime();
+    if (left <= 0.0 || body.empty())
+        return;
+    const float alpha = static_cast<float>(std::min(1.0, std::min(left, seconds - left + 0.25) / 0.5));
+    const int headingWidth = MeasureText(heading.c_str(), 18);
+    const int bodyWidth = MeasureText(body.c_str(), 24);
+    const int boxWidth = std::max(headingWidth, bodyWidth) + 48;
+    constexpr int margin = 16;
+    const int x = bottomRight ? std::max(0, GetScreenWidth() - boxWidth - margin) : (GetScreenWidth() - boxWidth) / 2;
+    const int y = bottomRight ? GetScreenHeight() - 78 - margin : GetScreenHeight() / 2 - 39;
+    DrawRectangleRounded(Rectangle{static_cast<float>(x), static_cast<float>(y), static_cast<float>(boxWidth), 78.0f},
+                         0.18f, 6, Color{12, 14, 20, static_cast<unsigned char>(230 * alpha)});
+    DrawText(heading.c_str(), x + (boxWidth - headingWidth) / 2, y + 12, 18,
+             Color{240, 200, 90, static_cast<unsigned char>(255 * alpha)});
+    DrawText(body.c_str(), x + (boxWidth - bodyWidth) / 2, y + 38, 24,
+             Color{236, 240, 248, static_cast<unsigned char>(255 * alpha)});
+}
+
 void ps2AchievementsDrawOverlay()
 {
+    drawNotice();
     if (s_toasts.empty())
         return;
 

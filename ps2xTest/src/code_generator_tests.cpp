@@ -1683,6 +1683,92 @@ void register_code_generator_tests()
                      "backward internal branch should still re-enter the in-function label when it keeps the current slice");
         });
 
+        tc.Run("loops that only wait for an interrupt go to the next checkpoint", [](TestCase &t) {
+            const auto generate = [](const std::vector<Instruction> &body, int16_t offset, bool enterInside = false) {
+                Function func;
+                func.name = "wait";
+                func.start = 0x1100;
+                func.isRecompiled = true;
+                func.isStub = false;
+                std::vector<Instruction> instructions = body;
+                Instruction br = makeBranch(0x1100u + static_cast<uint32_t>(body.size()) * 4u, 0);
+                br.rs = 2;
+                br.rt = 0;
+                br.simmediate = static_cast<uint32_t>(static_cast<int32_t>(offset));
+                instructions.push_back(br);
+                instructions.push_back(makeNop(br.address + 4u));
+                if (enterInside)
+                {
+                    Instruction second = makeBranch(br.address + 8u, 0);
+                    second.simmediate = static_cast<uint32_t>(static_cast<int32_t>(offset) - 1);
+                    instructions.push_back(second);
+                    instructions.push_back(makeNop(second.address + 4u));
+                }
+                func.end = instructions.back().address + 4u;
+                CodeGenerator gen({}, {});
+                const std::string code = gen.generateFunction(func, instructions, false);
+                const size_t at = code.find("runtime->eeSkipIdleRounds();");
+                if (at == std::string::npos)
+                    return std::string();
+                const size_t line = code.rfind('\n', at) + 1u;
+                const size_t text = code.find_first_not_of(' ', line);
+                return code.substr(text, code.find('\n', at) - text);
+            };
+            const std::string skips = "runtime->eeSkipIdleRounds();";
+            t.IsTrue(generate({makeLui(0x1100, 2, 0x3E), makeLw(0x1104, 2, 2, 0x9A44), makeNop(0x1108)}, -4) == skips,
+                     "a flag in main memory");
+            t.IsTrue(generate({makeLui(0x1100, 2, 0x1000), makeLw(0x1104, 2, 2, 0x3C00), makeNop(0x1108)}, -4).empty(),
+                     "not a hardware register");
+            t.IsTrue(generate({makeLw(0x1100, 2, 4, 0x10), makeNop(0x1104), makeNop(0x1108)}, -4) ==
+                         "if (ADD32(GPR_U32(ctx, 4), 16) < PS2_RAM_SIZE) " + skips,
+                     "an address from before the loop, if it is in main memory");
+            t.IsTrue(generate({makeLw(0x1100, 2, 4, 0), makeLw(0x1104, 4, 4, 4), makeNop(0x1108)}, -4).empty(),
+                     "not a list being walked");
+            t.IsTrue(generate({makeAddiu(0x1100, 2, 2, 0xFFFF), makeNop(0x1104), makeNop(0x1108)}, -4).empty(),
+                     "not a count");
+            t.IsTrue(generate({makeLui(0x1100, 3, 0x3E), makeLw(0x1104, 2, 3, 0), makeSw(0x1108, 2, 3, 4)}, -4).empty(),
+                     "not with a store");
+            t.IsTrue(generate({makeLui(0x1100, 3, 0x3E), makeLw(0x1104, 2, 3, 0), makeNop(0x1108)}, -4, true).empty(),
+                     "not when entered in the middle");
+        });
+
+        tc.Run("code that leaves for another function goes there, not to the dispatcher", [](TestCase &t) {
+            const auto part = [](const char *name, uint32_t start, uint32_t end) {
+                Function func;
+                func.name = name;
+                func.start = start;
+                func.end = end;
+                func.isRecompiled = true;
+                func.isStub = false;
+                return func;
+            };
+            const std::vector<Function> functions = {part("first", 0x1100u, 0x1110u), part("rest", 0x1110u, 0x1120u)};
+            Instruction out = makeBranch(0x1100u, 0);
+            out.rs = 2;
+            out.rt = 0;
+            out.simmediate = 5; // to 0x1118, inside the other
+            Instruction back = makeBranch(0x1110u, 0);
+            back.rs = 2;
+            back.rt = 0;
+            back.simmediate = static_cast<uint32_t>(-3); // to 0x1108
+            const std::vector<Instruction> first = {out, makeNop(0x1104), makeNop(0x1108), makeNop(0x110C)};
+            const std::vector<Instruction> rest = {back, makeNop(0x1114), makeNop(0x1118), makeNop(0x111C)};
+
+            CodeGenerator gen({}, {});
+            gen.setRenamedFunctions({{0x1100u, "first"}, {0x1110u, "rest"}});
+            gen.setResumeEntryTargets({{0x1100u, {0x1108u}}, {0x1110u, {0x1118u, 0x111Cu}}});
+            gen.setCallSlots(functions, {{0x1100u, first}, {0x1110u, rest}});
+            t.IsTrue(gen.hasCallSlot(0x1118u) && gen.hasCallSlot(0x1108u) && !gen.hasCallSlot(0x111Cu),
+                     "places other functions go to have a pointer, others do not");
+
+            const std::string code = gen.generateFunction(functions[0], first, false);
+            t.IsTrue(code.find("PS2_GUEST_CONTINUE(ps2_call_1118, 0x1118u, 0x1100u);") != std::string::npos, "a branch out");
+            t.IsTrue(code.find("PS2_GUEST_CONTINUE(ps2_call_1110, 0x1110u, 0x110Cu);") != std::string::npos, "running on");
+            const std::string code2 = gen.generateFunction(functions[1], rest, false);
+            t.IsTrue(code2.find("PS2_GUEST_CONTINUE(ps2_call_1108, 0x1108u, 0x1110u);") != std::string::npos, "a branch back");
+            t.IsTrue(code2.find("ctx->pc = 0x1120u;") != std::string::npos, "no function there: the dispatcher reports it");
+        });
+
         tc.Run("branch-likely places delay slot only in taken path", [](TestCase &t) {
             Function func;
             func.name = "branch_likely";

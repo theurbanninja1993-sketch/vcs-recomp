@@ -11,6 +11,8 @@
 // own audio (including its real radio stations). Our own music folder is separate
 // and is paused by the music-station module.
 void ps2AudioSetOutputMuted(bool muted);
+// A short silence over a game override's scene change (faded ~30 ms each way).
+void ps2AudioSetTransitionMute(bool muted);
 bool ps2AudioOutputMuted();
 
 class PS2AudioBackend

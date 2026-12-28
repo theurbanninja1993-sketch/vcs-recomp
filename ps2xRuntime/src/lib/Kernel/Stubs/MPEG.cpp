@@ -604,6 +604,8 @@ namespace ps2_stubs
         // The presented frame of the last picture served to the guest: a movie
         // is on screen while pictures keep coming (see isMpegMovieActive).
         std::atomic<uint64_t> g_mpegLastPictureFrame{0u};
+        std::atomic<uint64_t> g_mpegClosedFrame{0u}; // when the game closed that movie; 0 = open
+        std::atomic<uint32_t> g_mpegClearHeight{0u}; // see setMpegClearScreenAfterMovie
         constexpr uint32_t kMpegPictureWaitType = 1u;
         MpegStubState g_mpeg_stub_state;
 
@@ -2133,6 +2135,29 @@ namespace ps2_stubs
         return last != 0u && currentFrame < last + 45u;
     }
 
+    void setMpegClearScreenAfterMovie(uint32_t height)
+    {
+        g_mpegClearHeight.store(height, std::memory_order_relaxed);
+    }
+
+    void notifyMpegCdStreamStop(PS2Runtime *runtime)
+    {
+        const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+        const bool shown = isMpegMovieShown(frame);
+        g_mpegClosedFrame.store(frame, std::memory_order_relaxed);
+        const uint32_t height = g_mpegClearHeight.load(std::memory_order_relaxed);
+        if (shown && height != 0u && runtime != nullptr)
+            runtime->gs().clearDisplayedBuffers(height, 0x80000000u);
+    }
+
+    bool isMpegMovieShown(uint64_t currentFrame)
+    {
+        // A few frames until its last picture has left the screen; the game's next one
+        // comes after five or more (measured in LCS and VCS).
+        const uint64_t closed = g_mpegClosedFrame.load(std::memory_order_relaxed);
+        return isMpegMovieActive(currentFrame) && (closed == 0u || currentFrame < closed + 3u);
+    }
+
     bool isMpegStreamFinished(uint32_t mpegAddr, PS2Runtime *runtime)
     {
         // The demuxer reads the whole file well before the movie has been
@@ -2777,6 +2802,7 @@ namespace ps2_stubs
                 height = playback.height;
                 frameCount = playback.picturesServed;
                 playback.picturesServed += 1u;
+                g_mpegClosedFrame.store(0u, std::memory_order_relaxed);
                 g_mpegLastPictureFrame.store(g_ps2PresentedFrameCounter.load(std::memory_order_relaxed),
                                              std::memory_order_relaxed);
                 playback.nextPictureTickQ32 = presentationTargetQ32 + frameIntervalQ32;

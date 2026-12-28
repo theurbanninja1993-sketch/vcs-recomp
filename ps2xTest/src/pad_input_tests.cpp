@@ -1,11 +1,20 @@
+#include "runtime/ps2_pad.h"
+#include "runtime/ps2_pad_motion_report.h"
+#include "runtime/ps2_host_settings.h"
 #include "MiniTest.h"
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "Stubs/Pad.h"
 
+#include <cmath>
 #include <vector>
 #include <cstdint>
 #include <string>
+
+namespace ps2_game_overrides::detail
+{
+    std::string lcsHelpButtonText(const std::string &entry, const std::string &original, const std::string &set, int context);
+}
 
 
 namespace
@@ -68,6 +77,256 @@ void register_pad_input_tests()
 {
     MiniTest::Case("PadInput", [](TestCase &tc)
                    {
+        tc.Run("videos keep 4:3 on a wider picture unless switched off", [](TestCase &t)
+        {
+            const auto is = [](float a, float b) { return a > b - 0.001f && a < b + 0.001f; };
+            PS2HostSettings s;
+            t.IsTrue(s.videosKeepShape, "on by default");
+            t.IsTrue(is(s.displayAspect(1920, 1080, true), 4.0f / 3.0f) && is(s.displayAspect(1920, 1080, false), 4.0f / 3.0f), "4:3 is always 4:3");
+            for (const auto aspect : {PS2HostSettings::Aspect::Widescreen, PS2HostSettings::Aspect::Stretch})
+            {
+                s.aspect = aspect;
+                s.videosKeepShape = true;
+                const float play = aspect == PS2HostSettings::Aspect::Widescreen ? 16.0f / 9.0f : 21.0f / 9.0f;
+                t.IsTrue(is(s.displayAspect(2520, 1080, true), 4.0f / 3.0f), "a video keeps its shape");
+                t.IsTrue(is(s.displayAspect(2520, 1080, false), play), "play does not change");
+                s.videosKeepShape = false;
+                t.IsTrue(is(s.displayAspect(2520, 1080, true), play), "switched off: as before");
+            }
+        });
+
+        tc.Run("Circle / B goes back in the menus and is shown for it, in both layouts", [](TestCase &t)
+        {
+            namespace pc = ps2controls;
+            constexpr int kTriangle = 12, kCircle = 13;
+            for (const pc::GamepadLayout layout : {pc::GamepadLayout::Classic, pc::GamepadLayout::Modern})
+            {
+                int map[pc::kContextCount][pc::kHostButtonCount];
+                pc::presetGamepad(layout, map);
+                t.Equals(map[pc::Menus][pc::PadB], kTriangle, "the games' menus read Triangle as back");
+                t.Equals(map[pc::Menus][pc::PadY], pc::kNone, "Triangle does nothing there");
+            }
+            int classic[pc::kContextCount][pc::kHostButtonCount];
+            pc::presetGamepad(pc::GamepadLayout::Classic, classic);
+            t.Equals(classic[pc::OnFoot][pc::PadB], kCircle, "play is unchanged");
+        });
+
+        tc.Run("the Modern layout drives with the triggers only, Cross / A is the handbrake", [](TestCase &t)
+        {
+            namespace pc = ps2controls;
+            constexpr int kL2 = 8, kR2 = 9, kR1 = 11, kCircle = 13, kCross = 14, kSquare = 15;
+            int map[pc::kContextCount][pc::kHostButtonCount];
+            pc::presetGamepad(pc::GamepadLayout::Modern, map);
+            const int *car = map[pc::InVehicle];
+            for (int b = 0; b < pc::kHostButtonCount; ++b)
+            {
+                t.Equals(car[b] == kCross, b == pc::PadRT, "only the right trigger accelerates");
+                t.Equals(car[b] == kSquare, b == pc::PadLT, "only the left trigger brakes");
+            }
+            t.Equals(car[pc::PadA], kR1, "handbrake");
+            t.Equals(car[pc::PadRB], kCircle, "shoot");
+            t.Equals(car[pc::PadX], kL2, "look left");
+            t.Equals(car[pc::PadB], kR2, "look right");
+        });
+
+        tc.Run("a mouse drive-by takes the side looked at when fire is pressed, until it is released", [](TestCase &t)
+               {
+            auto next = PSPadBackend::nextSideFire;
+            t.Equals(next(0, true, false, true, 0.2f), 0, "looking forward: fire as before");
+            t.Equals(next(0, true, false, true, -1.4f), -1, "left");
+            t.Equals(next(0, true, false, true, 1.4f), 1, "right");
+            t.Equals(next(0, true, false, true, 3.0f), 0, "behind is no side");
+            t.Equals(next(-1, true, true, true, 0.0f), -1, "kept while fire is held");
+            t.Equals(next(0, true, true, true, 1.4f), 0, "turning while firing forward changes nothing");
+            t.Equals(next(-1, false, true, true, -1.4f), 0, "ends with the release");
+            t.Equals(next(0, true, false, false, -1.4f), 0, "not in helicopters");
+            t.Equals(next(-1, true, true, false, -1.4f), 0, "nor after getting out");
+        });
+
+        tc.Run("a held button fires once, and never when the press began in a menu", [](TestCase &t)
+               {
+            Ps2HoldButton hold;
+            t.IsFalse(hold.update(true, false, 10.0, 0.75), "just pressed");
+            t.IsTrue(hold.update(true, false, 10.8, 0.75), "held long enough");
+            t.IsFalse(hold.update(true, false, 12.0, 0.75), "once per press");
+            hold.update(false, false, 12.1, 0.75);
+            t.IsFalse(hold.update(true, true, 13.0, 0.75), "scrolling a menu");
+            t.IsFalse(hold.update(true, true, 15.0, 0.75), "however long");
+            t.IsFalse(hold.update(true, false, 16.0, 0.75), "nor once the menu has closed");
+            hold.update(false, false, 16.1, 0.75);
+            hold.update(true, false, 17.0, 0.75);
+            t.IsTrue(hold.update(true, false, 17.8, 0.75), "a new press counts again");
+            Ps2HoldButton key;
+            t.IsTrue(key.update(true, false, 1.0, 0.0), "a tap fires at once");
+        });
+
+        tc.Run("binding a controller button by action: two actions trade places", [](TestCase &t)
+               {
+            namespace pc = ps2controls;
+            int map[pc::kContextCount][pc::kHostButtonCount];
+            pc::presetGamepad(pc::GamepadLayout::Modern, map);
+            int *car = map[pc::InVehicle];
+            // Accelerate (Cross, 14) from RT to A, which was the handbrake (R1, 11).
+            pc::bindPadAction(car, 14, pc::PadA, pc::PadRT);
+            t.Equals(car[pc::PadA], 14, "A accelerates");
+            t.Equals(car[pc::PadRT], 11, "RT took the handbrake");
+            pc::bindPadAction(car, 14, pc::PadLS, pc::kNone);
+            t.Equals(car[pc::PadLS], 14, "an alternate is added");
+            t.Equals(car[pc::PadA], 14, "and the first stays");
+            pc::bindPadAction(car, 14, pc::PadA, pc::PadLS);
+            t.Equals(car[pc::PadLS], pc::kNone, "the same action twice on one button: the other is free");
+            pc::bindPadAction(car, 14, pc::kNone, pc::PadA);
+            t.Equals(car[pc::PadA], pc::kNone, "cleared");
+            for (int b = 0; b < pc::kPs2ButtonCount; ++b)
+            {
+                t.IsTrue(pc::padActionName(pc::OnFoot, b) != nullptr, "every button has an action on foot");
+                t.IsTrue(pc::padActionName(pc::InVehicle, b) != nullptr, "and in vehicles");
+            }
+        });
+
+        tc.Run("LCS help texts name the player's own keys and buttons", [](TestCase &t)
+               {
+            namespace pc = ps2controls;
+            using ps2_game_overrides::detail::lcsHelpButtonText;
+            PS2HostSettings &settings = ps2HostSettings();
+            const PS2HostSettings before = settings;
+            pc::defaultKeys(settings.keys);
+            pc::presetGamepad(pc::GamepadLayout::Modern, settings.gamepadMap);
+            t.Equals(lcsHelpButtonText("C0VELL", "L2 button", "keyboard", pc::OnFoot), std::string("Q"), "look left");
+            t.Equals(lcsHelpButtonText("C0VEHN", "L3 button", "keyboard", pc::OnFoot), std::string("H"), "horn");
+            t.Equals(lcsHelpButtonText("C0VELB", "L2 button + R2 button", "keyboard", pc::InVehicle), std::string("C"), "behind");
+            t.Equals(lcsHelpButtonText("C0VESTR", "left analog stick", "keyboard", pc::InVehicle), std::string("A and D"), "steer");
+            t.Equals(lcsHelpButtonText("C0VEWEP", "~O~", "keyboard", pc::InVehicle), std::string("~O~"), "symbols stay");
+            t.Equals(lcsHelpButtonText("C0VELL", "L2 button", "", pc::InVehicle), std::string("L2 button"), "original prompts");
+            t.Equals(lcsHelpButtonText("C0VELL", "L2 button", "xbox", pc::OnFoot), std::string("X button"), "Modern, in vehicles");
+            t.Equals(lcsHelpButtonText("C0PDCWE", "L2 and R2 buttons", "xbox", pc::InVehicle), std::string("LB and RB buttons"), "on foot");
+            settings.keys[pc::Horn][0] = settings.keys[pc::Horn][1] = pc::kNone;
+            t.Equals(lcsHelpButtonText("C0VEHN", "L3 button", "keyboard", pc::OnFoot), std::string("L3 button"), "no key: as it was");
+            settings = before;
+        });
+
+        tc.Run("keys saved before look left / right: F alone enters, the horn leaves Q", [](TestCase &t)
+               {
+            namespace pc = ps2controls;
+            int keys[pc::kActionCount][2];
+            pc::defaultKeys(keys);
+            t.Equals(keys[pc::EnterVehicle][0], 70, "F by default");
+            t.Equals(keys[pc::EnterVehicle][1], pc::kNone, "and nothing else");
+            keys[pc::EnterVehicle][0] = 69, keys[pc::EnterVehicle][1] = 70;
+            keys[pc::Horn][0] = 81;
+            pc::migrateKeys(keys);
+            t.Equals(keys[pc::EnterVehicle][0], 70, "E goes");
+            t.Equals(keys[pc::EnterVehicle][1], pc::kNone, "F moves up");
+            t.Equals(keys[pc::Horn][0], 72, "H");
+            keys[pc::EnterVehicle][0] = 69;
+            pc::migrateKeys(keys);
+            t.Equals(keys[pc::EnterVehicle][0], 70, "never without a key");
+        });
+
+        tc.Run("the right stick counts as held past its rest offset", [](TestCase &t)
+        {
+            t.IsFalse(ps2StickHeld(0.05f, -0.06f), "a worn stick at rest");
+            // A DualSense (1) and Steam's copy of it (3).
+            Ps2PadUse pads[4];
+            pads[1].usable = pads[3].usable = pads[3].copy = true;
+            t.Equals(ps2ChooseGamepad(pads, -1, 99.0), 1, "nothing used yet: the real pad");
+            pads[3].used = pads[3].touched = true;
+            t.Equals(ps2ChooseGamepad(pads, 1, 0.1), 1, "the copy lets go a little later");
+            t.Equals(ps2ChooseGamepad(pads, 1, 2.0), 3, "only the virtual pad is used: a pad Steam alone can read");
+            pads[1].used = pads[1].touched = true;
+            t.Equals(ps2ChooseGamepad(pads, 3, 0.0), 1, "the real pad takes over at once");
+            pads[1] = Ps2PadUse{};
+            t.Equals(ps2ChooseGamepad(pads, 1, 0.1), 3, "unplugged: what is left");
+            // The menus' cursor: the mouse shows it, a controller hides it.
+            {
+                Ps2PointerUse use;
+                t.IsTrue(use.update(1.0, false, false, 0.0f, false), "shown before anything is used");
+                t.IsFalse(use.update(2.0, true, false, 0.0f, false), "a controller hides it");
+                t.IsFalse(use.update(2.1, false, true, 50.0f, false), "Steam's mouse from the controller does not count");
+                t.IsFalse(use.update(3.0, false, false, 400.0f, true), "the jump as a menu opens does not count");
+                t.IsFalse(use.update(4.0, false, false, 2.0f, false), "a shaken desk does not count");
+                t.IsFalse(use.update(5.0, false, false, 2.0f, false), "nor another time");
+                t.IsFalse(use.update(5.1, false, false, 2.0f, false), "slow motion...");
+                t.IsTrue(use.update(5.2, false, false, 2.0f, false), "...shows it");
+                use.update(6.0, true, false, 0.0f, false);
+                t.IsTrue(use.update(7.0, false, true, 0.0f, false), "a click shows it");
+            }
+            t.IsTrue(ps2StickHeld(0.0f, 0.3f) && ps2StickHeld(-0.2f, 0.0f), "pushed");
+        });
+
+        tc.Run("motion aiming: directions, tilt, drift", [](TestCase &t)
+        {
+            constexpr float kStep = 0.004f, kDegrees = 57.29578f;
+            const auto turn = [&](Ps2GyroFilter &f, float x, float y, float z, float upY, float upZ, int samples, float &right, float &up)
+            {
+                const float gyro[3] = {x, y, z}, accel[3] = {0.0f, upY, upZ};
+                for (int i = 0; i < samples; ++i)
+                    f.sample(gyro, accel, kStep);
+                f.take(right, up);
+                right *= kDegrees, up *= kDegrees;
+            };
+            const auto near = [](float a, float b) { return std::fabs(a - b) < 0.5f; };
+            float right = 0.0f, up = 0.0f;
+            Ps2GyroFilter flat;
+            turn(flat, 0.0f, -90.0f, 0.0f, 1.0f, 0.0f, 125, right, up); // half a second, clockwise from above
+            t.IsTrue(near(right, 45.0f) && near(up, 0.0f), "flat: a turn to the right");
+            turn(flat, 60.0f, 0.0f, 0.0f, 1.0f, 0.0f, 125, right, up);
+            t.IsTrue(near(right, 0.0f) && near(up, 30.0f), "the front lifted looks up");
+            // Held at 45 degrees, the same turn about the vertical is in two axes.
+            Ps2GyroFilter tilted;
+            turn(tilted, 0.0f, -63.64f, -63.64f, 0.7071f, 0.7071f, 125, right, up);
+            t.IsTrue(near(right, 45.0f), "tilted: as far as when flat");
+            // A sensor at rest that reads 1 degree a second is not a turn.
+            Ps2GyroFilter drifting;
+            turn(drifting, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 300, right, up);
+            turn(drifting, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 2500, right, up);
+            t.IsTrue(std::fabs(right) < 0.05f && std::fabs(up) < 0.05f, "drift is learnt while the pad lies still");
+        });
+
+        tc.Run("motion sensors in the USB reports of PlayStation pads", [](TestCase &t)
+        {
+            const auto put = [](uint8_t *p, int v) { p[0] = static_cast<uint8_t>(v), p[1] = static_cast<uint8_t>(v >> 8); };
+            const auto near = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
+            for (const bool dualSense : {true, false})
+            {
+                Ps2MotionReport pad;
+                t.IsTrue(pad.setPad(0x054cu, dualSense ? 0x0ce6u : 0x09ccu), "a pad it knows");
+                uint8_t calibration[41] = {pad.calibrationReport()};
+                // 540 degrees a second is 8640, 9000 and 8000 units; 1 g is 8192, off by 100 on the third axis.
+                const int range[3] = {8640, 9000, 8000};
+                for (int i = 0; i < 3; ++i)
+                {
+                    put(calibration + (dualSense ? 7 + i * 4 : 7 + i * 2), range[i]);
+                    put(calibration + (dualSense ? 9 + i * 4 : 13 + i * 2), -range[i]);
+                    put(calibration + 23 + i * 4, 8192 + (i == 2 ? 100 : 0));
+                    put(calibration + 25 + i * 4, -8192 + (i == 2 ? 100 : 0));
+                }
+                put(calibration + 19, 540), put(calibration + 21, 540);
+                t.IsTrue(pad.calibrate(calibration, sizeof calibration), "calibration");
+                uint8_t report[64] = {0x01};
+                const int at = dualSense ? 16 : 13;
+                put(report + at, 864), put(report + at + 2, -900), put(report + at + 4, 800);
+                put(report + at + 6, 0), put(report + at + 8, 8192), put(report + at + 10, 100);
+                float gyro[3], accel[3], seconds = 1.0f;
+                put(report + (dualSense ? 28 : 10), 0xfff0); // about to run over
+                t.IsTrue(pad.read(report, sizeof report, gyro, accel, seconds) && seconds == 0.0f, "the first has no time");
+                t.IsTrue(near(gyro[0], 54.0f) && near(gyro[1], -54.0f) && near(gyro[2], 54.0f), "degrees a second");
+                t.IsTrue(near(accel[0], 0.0f) && near(accel[1], 1.0f) && near(accel[2], 0.0f), "g");
+                // 4 ms later: 12000 thirds of a microsecond, or 750 times 16/3.
+                const int later = 0xfff0 + (dualSense ? 12000 : 750);
+                put(report + (dualSense ? 28 : 10), later);
+                if (dualSense)
+                    report[30] = 1;
+                t.IsTrue(pad.read(report, sizeof report, gyro, accel, seconds) && std::fabs(seconds - 0.004f) < 1.0e-6f, "its clock");
+                report[0] = 0x31;
+                t.IsFalse(pad.read(report, sizeof report, gyro, accel, seconds), "another report");
+                calibration[7] = calibration[8] = 0;
+                t.IsTrue(pad.setPad(0x054cu, 0x0ce6u) && !pad.calibrate(calibration, 10), "too short");
+            }
+            Ps2MotionReport other;
+            t.IsFalse(other.setPad(0x045eu, 0x0ce6u) || other.setPad(0x054cu, 0x0268u), "other pads");
+        });
+
         tc.Run("scePadRead uses override state", [](TestCase &t)
                {
             std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0);

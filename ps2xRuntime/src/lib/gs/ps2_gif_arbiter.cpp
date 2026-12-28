@@ -1,4 +1,5 @@
 #include "runtime/gs/ps2_gif_arbiter.h"
+int g_gifCurrentPath = -1;
 #include <algorithm>
 #include <cstring>
 
@@ -32,6 +33,14 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
     m_queue.push_back(std::move(pkt));
 }
 
+void GifArbiter::submitAndDrainEmpty(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes)
+{
+    if (!data || sizeBytes < 16 || !m_processFn)
+        return;
+    g_gifCurrentPath = static_cast<int>(pathId); // research logs ([gsline])
+    m_processFn(data, sizeBytes);
+}
+
 void GifArbiter::drain()
 {
     if (!m_processFn)
@@ -56,6 +65,7 @@ void GifArbiter::drain()
         auto &pkt = m_queue[i];
         if (!pkt.data.empty())
         {
+            g_gifCurrentPath = static_cast<int>(pkt.pathId); // research logs ([gsline])
             m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
         }
     }

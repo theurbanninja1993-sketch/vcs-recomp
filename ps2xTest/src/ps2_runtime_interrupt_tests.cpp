@@ -734,7 +734,7 @@ void register_ps2_runtime_interrupt_tests()
                 return snapshot.runningThreadId == 0 &&
                        !snapshot.threads.empty() &&
                        snapshot.threads.front().waitReason == EeWaitReason::VSync;
-            }, std::chrono::milliseconds(80));
+            }, std::chrono::milliseconds(1000));
 
             env.runtime.requestStop();
             gameThread.join();

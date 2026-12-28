@@ -9,6 +9,14 @@ namespace ps2_stubs
     void notifyMpegCdStreamStart(PS2Runtime *runtime = nullptr);
     void notifyMpegCdStreamDataProduced(uint32_t byteCount, bool endOfStream);
     void notifyMpegCdStreamEof(PS2Runtime *runtime = nullptr);
+    // The game stopped the disc stream. LCS and VCS do so when a movie has ended and
+    // when it is skipped (sceMpegReset: only when skipped; sceMpegDelete: never).
+    void notifyMpegCdStreamStop(PS2Runtime *runtime);
+    // Black out this many rows of the displayed buffer when a movie is over (0 = off).
+    // LCS and VCS show movies half as high, stretched by the display; they set the
+    // display back to full height some frames before they draw their next screen, and
+    // a skipped movie's last picture was squashed into the top half meanwhile.
+    void setMpegClearScreenAfterMovie(uint32_t height);
     // True once the stream feeding this MPEG has hit producer EOF and its end code
     // and every decoded picture and audio packet has been delivered (or stalled).
     bool isMpegStreamFinished(uint32_t mpegAddr, PS2Runtime *runtime);
@@ -16,6 +24,9 @@ namespace ps2_stubs
     // movie frame and gameplay serves none, so a recent serve means a movie
     // (the opening logos / credits) is on screen.
     bool isMpegMovieActive(uint64_t currentFrame);
+    // The same, but over soon after the game has closed the movie, so that what
+    // follows (a loading screen) is not taken for a part of it.
+    bool isMpegMovieShown(uint64_t currentFrame);
     // Offers the next queued audio packet to the game (normally done by demux
     // calls, which stop once the whole movie file has been read).
     // Pace demuxing by the audio the game has taken (0 = off; see MPEG.cpp).

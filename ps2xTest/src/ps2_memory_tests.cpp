@@ -7,6 +7,11 @@
 #include "Stubs/DMA.h"
 #include "Stubs/GS.h"
 
+#include "runtime/ps2_spinlock.h"
+#include <thread>
+#include <mutex>
+#include <chrono>
+#include <atomic>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -648,6 +653,132 @@ void register_ps2_memory_tests()
             t.Equals(y, 0xAAAAB002u, "mask=1 should write row register for Y field");
             t.Equals(z, 0x11110001u, "mask=2 should write C0 on first write cycle");
             t.Equals(w, preservedW, "mask=3 should write-protect destination field");
+        });
+
+        tc.Run("Ps2LightMutex keeps threads apart and wakes every one that waits", [](TestCase &t)
+        {
+            Ps2LightMutex mutex;
+            uint64_t counter = 0u; // not atomic: only the lock protects it
+            std::atomic<uint32_t> inside{0u}, together{0u};
+            constexpr uint32_t kThreads = 6u, kRounds = 20000u;
+            std::vector<std::thread> threads;
+            for (uint32_t id = 0u; id < kThreads; ++id)
+                threads.emplace_back([&, id]
+                                     {
+                                         for (uint32_t i = 0u; i < kRounds; ++i)
+                                         {
+                                             std::lock_guard<Ps2LightMutex> lock(mutex);
+                                             if (inside.fetch_add(1u) != 0u)
+                                                 together.fetch_add(1u);
+                                             ++counter;
+                                             if (id == 0u && i % 1000u == 0u) // long enough for all others to sleep
+                                                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                                             inside.fetch_sub(1u);
+                                         } });
+            for (std::thread &thread : threads)
+                thread.join(); // a lost wake-up hangs here
+            t.Equals(together.load(), 0u, "never two at once");
+            t.IsTrue(counter == static_cast<uint64_t>(kThreads) * kRounds, "every round counted");
+            t.IsTrue(mutex.try_lock(), "free at the end");
+            t.IsTrue(!mutex.try_lock(), "and not recursive");
+            mutex.unlock();
+        });
+
+        tc.Run("VIF UNPACK agrees with a plain reference in every format, mask and mode", [](TestCase &t)
+        {
+            // The runtime has several loops for this; the reference is one field at a time.
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            uint32_t random = 12345u;
+            const auto next = [&random]()
+            {
+                random = random * 1664525u + 1013904223u;
+                return random >> 8;
+            };
+            constexpr uint32_t kVectors = PS2_VU1_DATA_SIZE / 16u;
+            std::vector<uint32_t> expected(kVectors * 4u);
+            size_t cases = 0, wrong = 0;
+            for (uint32_t round = 0; round < 6000u; ++round)
+            {
+                const uint32_t vn = next() & 3u;
+                const uint32_t vl = vn == 3u ? next() & 3u : next() % 3u;
+                const bool masked = (next() & 1u) != 0u, zeroExtend = (next() & 1u) != 0u;
+                const uint32_t mode = next() % 3u == 0u ? next() & 3u : 0u;
+                const uint32_t cycle = next() % 3u == 0u ? 1u + next() % 5u : 1u; // CL == WL
+                const uint32_t num = next() & 0xFFu, count = num == 0u ? 256u : num % (1u + next() % 255u) + 1u;
+                const uint32_t address = next() & 0x3FFu;
+                const uint32_t mask = next() % 4u == 0u ? (next() & 0xFFu) * 0x01010101u : next() ^ next() << 12;
+                uint32_t row[4], col[4];
+                for (uint32_t f = 0; f < 4u; ++f)
+                    row[f] = next(), col[f] = next();
+                for (uint32_t &w : expected)
+                    w = next();
+                std::memcpy(mem.getVU1Data(), expected.data(), PS2_VU1_DATA_SIZE);
+
+                std::vector<uint8_t> packet;
+                appendU32(packet, makeVifCmd(0x01u, 0u, static_cast<uint16_t>(cycle << 8 | cycle))); // STCYCL
+                appendU32(packet, makeVifCmd(0x05u, 0u, static_cast<uint16_t>(mode)));               // STMOD
+                appendU32(packet, makeVifCmd(0x20u, 0u, 0u));                                        // STMASK
+                appendU32(packet, mask);
+                appendU32(packet, makeVifCmd(0x30u, 0u, 0u)); // STROW
+                for (const uint32_t w : row)
+                    appendU32(packet, w);
+                appendU32(packet, makeVifCmd(0x31u, 0u, 0u)); // STCOL
+                for (const uint32_t w : col)
+                    appendU32(packet, w);
+                appendU32(packet, makeVifCmd(static_cast<uint8_t>(0x60u | (masked ? 0x10u : 0u) | vn << 2 | vl), static_cast<uint8_t>(count),
+                                             static_cast<uint16_t>((zeroExtend ? 0x4000u : 0u) | address)));
+                const uint32_t fieldBytes = vl == 0u ? 4u : vl == 1u ? 2u : 1u;
+                const uint32_t vectorBytes = vl == 3u ? 2u : (vn + 1u) * fieldBytes;
+                const size_t payload = packet.size();
+                for (uint32_t k = 0; k < (count * vectorBytes + 3u) / 4u; ++k)
+                    appendU32(packet, next() ^ next() << 16);
+                packet.shrink_to_fit(); // (so that a read past the end is one for a memory checker)
+
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    uint32_t *const dest = &expected[((address + i) % kVectors) * 4u];
+                    const uint8_t *const src = packet.data() + payload + i * vectorBytes;
+                    const uint32_t maskRow = std::min(i % cycle, 3u);
+                    for (uint32_t f = 0; f < 4u; ++f)
+                    {
+                        const uint32_t selector = masked ? (mask >> ((maskRow * 4u + f) * 2u)) & 3u : 0u;
+                        if (selector == 1u)
+                            dest[f] = row[f];
+                        else if (selector == 2u)
+                            dest[f] = col[maskRow];
+                        if (selector != 0u)
+                            continue;
+                        uint32_t value = dest[f]; // a field the format does not have
+                        if (vl == 3u)
+                        {
+                            const uint32_t packed = src[0] | src[1] << 8;
+                            value = f < 3u ? ((packed >> (5u * f)) & 31u) << 3 : (packed >> 15) << 7;
+                        }
+                        else if (vn == 0u || f <= vn)
+                        {
+                            const uint8_t *const at = src + (vn == 0u ? 0u : f * fieldBytes);
+                            value = 0u;
+                            std::memcpy(&value, at, fieldBytes);
+                            if (!zeroExtend && fieldBytes < 4u && (value >> (fieldBytes * 8u - 1u)) != 0u)
+                                value |= ~0u << (fieldBytes * 8u);
+                        }
+                        if (vl != 3u && (mode == 1u || mode == 2u))
+                            value += row[f];
+                        if (vl != 3u && mode == 2u)
+                            row[f] = value;
+                        dest[f] = value;
+                    }
+                }
+                mem.processVIF1Data(packet.data(), static_cast<uint32_t>(packet.size()));
+                ++cases;
+                if (std::memcmp(mem.getVU1Data(), expected.data(), PS2_VU1_DATA_SIZE) != 0 && ++wrong == 1u)
+                    t.Fail("V" + std::to_string(vn + 1u) + "-" + std::to_string(32u >> vl) + " mask " + std::to_string(masked) + " mode " +
+                           std::to_string(mode) + " cycle " + std::to_string(cycle) + " count " + std::to_string(count) + " address " +
+                           std::to_string(address) + " differs");
+            }
+            t.Equals(wrong, size_t{0}, "UNPACKs unlike the reference");
+            t.Equals(cases, size_t{6000}, "cases");
         });
 
         tc.Run("VIF STMOD offset and difference modes apply to UNPACK data", [](TestCase &t)

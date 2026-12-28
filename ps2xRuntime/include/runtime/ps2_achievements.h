@@ -34,6 +34,13 @@ struct Ps2AchievementView
 // which is where every condition reads from. Safe to call more than once.
 void ps2AchievementsInit(uint8_t *rdram);
 
+// Values a condition can test that are not in the guest's memory because the game
+// works them out on the spot: value n is read at kPs2AchievementValueBase + 4 * n.
+// The game's hook names the function; without one they read as 0.
+constexpr uint32_t kPs2AchievementValueBase = 0x02000000u;
+using Ps2AchievementValueFn = uint32_t (*)(const uint8_t *rdram, uint32_t index);
+void ps2AchievementsSetValues(Ps2AchievementValueFn fn);
+
 // Evaluates every achievement against the guest's memory. Called once per
 // presented frame, so it must stay cheap: thirty conditions are a few hundred
 // reads, which is nothing beside a frame of emulation.
@@ -41,6 +48,10 @@ void ps2AchievementsFrame(uint8_t *rdram);
 
 // The unlock banner, drawn over the game. Does nothing when nothing is showing.
 void ps2AchievementsDrawOverlay();
+// Any thread: a short notice banner (heading + one line), in the achievement
+// banner's style, for the port's own messages to the player (drawn by
+// ps2AchievementsDrawOverlay for `seconds`).
+void ps2ShowNotice(const std::string &heading, const std::string &body, double seconds = 5.0, bool bottomRight = false);
 
 // The set, for the panel to list. Cheap enough to call every frame the panel is
 // open, and it is the only thing the panel needs from here.

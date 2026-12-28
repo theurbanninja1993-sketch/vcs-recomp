@@ -544,6 +544,48 @@ if [ "$FROM" -le 6 ] && [ "$TO" -ge 6 ]; then
     if [ -f "$PS2RECOMP/build-win/ps2xRuntime/ps2EntryRunner.exe" ]; then
         make_platforms="--linux --windows"
     fi
+    # The game's Custom Soundtracks logo (radio wheel), beside the runner like
+    # the achievement set; make_portable_build copies it on from there.
+    # The weapon wheel's icons (games/<id>/weapon_icons), beside the runner too.
+    if [ -d "$GAME_DIR/weapon_icons" ]; then
+        run rm -rf "$PS2RECOMP/build/ps2xRuntime/weapon_icons"
+        run cp -r "$GAME_DIR/weapon_icons" "$PS2RECOMP/build/ps2xRuntime/weapon_icons"
+        if [ -d "$PS2RECOMP/build-win/ps2xRuntime" ]; then
+            run rm -rf "$PS2RECOMP/build-win/ps2xRuntime/weapon_icons"
+            run cp -r "$GAME_DIR/weapon_icons" "$PS2RECOMP/build-win/ps2xRuntime/weapon_icons"
+        fi
+    fi
+    # The mission retry screen's art (games/<id>/retry), beside the runner too.
+    if [ -d "$GAME_DIR/retry" ]; then
+        run rm -rf "$PS2RECOMP/build/ps2xRuntime/retry"
+        run cp -r "$GAME_DIR/retry" "$PS2RECOMP/build/ps2xRuntime/retry"
+        if [ -d "$PS2RECOMP/build-win/ps2xRuntime" ]; then
+            run rm -rf "$PS2RECOMP/build-win/ps2xRuntime/retry"
+            run cp -r "$GAME_DIR/retry" "$PS2RECOMP/build-win/ps2xRuntime/retry"
+        fi
+    fi
+    # The settings menu's background and colours (games/<id>/menu), beside the runner too.
+    if [ -d "$GAME_DIR/menu" ]; then
+        run rm -rf "$PS2RECOMP/build/ps2xRuntime/menu"
+        run cp -r "$GAME_DIR/menu" "$PS2RECOMP/build/ps2xRuntime/menu"
+        if [ -d "$PS2RECOMP/build-win/ps2xRuntime" ]; then
+            run rm -rf "$PS2RECOMP/build-win/ps2xRuntime/menu"
+            run cp -r "$GAME_DIR/menu" "$PS2RECOMP/build-win/ps2xRuntime/menu"
+        fi
+    fi
+    # The wheels' name font (games/<id>/name_font.png + .txt), beside the runner.
+    for f in name_font.png name_font.txt; do
+        if [ -f "$GAME_DIR/$f" ]; then
+            run cp "$GAME_DIR/$f" "$PS2RECOMP/build/ps2xRuntime/$f"
+            [ -d "$PS2RECOMP/build-win/ps2xRuntime" ] && run cp "$GAME_DIR/$f" "$PS2RECOMP/build-win/ps2xRuntime/$f"
+        fi
+    done
+    if [ -f "$GAME_DIR/custom_logo.png" ]; then
+        run cp "$GAME_DIR/custom_logo.png" "$PS2RECOMP/build/ps2xRuntime/custom_logo.png"
+        if [ -d "$PS2RECOMP/build-win/ps2xRuntime" ]; then
+            run cp "$GAME_DIR/custom_logo.png" "$PS2RECOMP/build-win/ps2xRuntime/custom_logo.png"
+        fi
+    fi
     run "$make_portable" $make_platforms --out "$OUT" --game "$disc_dir" \
         --achievements "$GAME_DIR/achievements.toml"
     # The development runner reads the set from beside itself, like a portable one.

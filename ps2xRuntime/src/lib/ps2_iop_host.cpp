@@ -9,6 +9,8 @@
 #include "Kernel/Syscalls/Common.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -346,12 +348,22 @@ bool PS2IopHostAdapter::hostFileSize(uint64_t handle, uint64_t &size) const
     return true;
 }
 
+std::atomic<uint64_t> g_ps2IopFileReads{0};
+std::atomic<uint32_t> g_ps2AudibleVoices[2]{};
+
+void PS2IopHostAdapter::noteAudibleVoices(uint32_t core0, uint32_t core1)
+{
+    g_ps2AudibleVoices[0].store(core0, std::memory_order_relaxed);
+    g_ps2AudibleVoices[1].store(core1, std::memory_order_relaxed);
+}
+
 bool PS2IopHostAdapter::readHostFile(uint64_t handle,
                                      uint64_t offset,
                                      void *destination,
                                      size_t size,
                                      size_t &bytesRead)
 {
+    g_ps2IopFileReads.fetch_add(1u, std::memory_order_relaxed);
     bytesRead = 0u;
     if (!destination && size != 0u)
     {
@@ -535,6 +547,19 @@ void PS2IopHostAdapter::log(ps2x::iop::LogLevel level, std::string_view message)
 bool PS2IopHostAdapter::readCdSectors(uint32_t lsn, uint32_t sectors, void *destination)
 {
     return ps2_stubs::readRegisteredCdSectors(lsn, sectors, static_cast<uint8_t *>(destination));
+}
+
+// Set by the games' overrides. PS2X_DISC_SPEED=<n> overrides it (1: a PS2's).
+std::atomic<uint32_t> g_ps2DiscSpeed{1u};
+
+uint32_t PS2IopHostAdapter::discSpeed() const
+{
+    static const int s_env = []()
+    {
+        const char *env = std::getenv("PS2X_DISC_SPEED");
+        return env ? std::max(1, std::atoi(env)) : 0;
+    }();
+    return s_env != 0 ? static_cast<uint32_t>(s_env) : g_ps2DiscSpeed.load(std::memory_order_relaxed);
 }
 
 void PS2IopHostAdapter::submitAudio(const int16_t *stereoFrames, uint32_t frameCount)

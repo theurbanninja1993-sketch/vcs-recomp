@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -260,7 +262,15 @@ namespace ps2x::iop::detail
                     constexpr uint64_t sectorsPerSecond = 2700u;
                     const uint64_t transfer = (static_cast<uint64_t>(a1) * kIopClockHz + sectorsPerSecond - 1u) / sectorsPerSecond;
                     const uint64_t seek = nextReadLsn && *nextReadLsn == a0 ? 0u : kIopClockHz / 20u;
-                    readDeadline = currentCycle + seek + std::max<uint64_t>(128u, transfer);
+                    // A host may ask for a faster drive - but not for a read
+                    // that was asked for a moment ago. LCS (0x18F794) starts a
+                    // load (one or more reads), waits 1 ms and asks again until
+                    // it is refused because the drive is busy; on a drive that
+                    // is always done by then it never stops. The IOP gets its
+                    // time in bursts of up to two VBlanks, so only the full
+                    // 50 ms seek is sure to be seen as busy.
+                    const uint64_t speed = readRecently(a0, a1, currentCycle) ? 1u : std::max(1u, host.discSpeed());
+                    readDeadline = currentCycle + std::max<uint64_t>(128u, (seek + transfer) / speed);
                     nextReadLsn = a0 + a1;
                     if (interruptEventFlagId != 0)
                     {
@@ -408,6 +418,18 @@ namespace ps2x::iop::detail
         }
 
     private:
+        // Whether the same sectors were asked for within the last 100 ms; notes
+        // this request.
+        bool readRecently(uint32_t lsn, uint32_t sectors, uint64_t currentCycle)
+        {
+            bool found = false;
+            for (const RecentRead &read : recentReads)
+                found = found || (read.lsn == lsn && read.sectors == sectors && currentCycle - read.cycle < kIopClockHz / 10u);
+            recentReads[nextRecentRead] = {lsn, sectors, currentCycle};
+            nextRecentRead = (nextRecentRead + 1u) % recentReads.size();
+            return found;
+        }
+
         int ensureInterruptEventFlag()
         {
             if (interruptEventFlagId == 0)
@@ -744,6 +766,13 @@ namespace ps2x::iop::detail
 
             if (!read && buildVirtualIso())
             {
+                // PS2X_CD_READ_TRACE=1: reads served from the virtual ISO, as
+                // file + offset (the EE-side registry logs its own).
+                static const bool s_readTrace = std::getenv("PS2X_CD_READ_TRACE") != nullptr;
+                if (s_readTrace)
+                    if (IsoNode *node = fileForSector(lsn))
+                        std::fprintf(stderr, "[cd:read:iop] %s +0x%llx 0x%x sectors\n", node->hostPath.string().c_str(),
+                                     static_cast<unsigned long long>(lsn - node->lsn) * kSectorSize, sectors);
                 read = true;
                 for (uint32_t sector = 0u; sector < sectors; ++sector)
                 {
@@ -776,6 +805,13 @@ namespace ps2x::iop::detail
         uint32_t streamFlag = 0u;
         uint32_t lastReadTimeout = 0u;
         uint64_t readDeadline = 0u;
+        struct RecentRead
+        {
+            uint32_t lsn = 0u, sectors = 0u;
+            uint64_t cycle = 0u;
+        };
+        std::array<RecentRead, 256> recentReads{}; // a ring
+        size_t nextRecentRead = 0u;
         std::optional<uint32_t> nextReadLsn;
         int interruptEventFlagId = 0;
         uint64_t imageHandle = 0u;

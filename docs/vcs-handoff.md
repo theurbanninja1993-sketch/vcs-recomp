@@ -4,6 +4,8 @@ State as of 2026-10-18 (`vcs-bringup` is the tip the `release` branch players bu
 from was cut at, tagged `stories-v0.1.6`; the launcher is its own repo at `4fb059a` =
 `v0.1.21`). Read this before changing anything. A reviewer will check work against it.
 
+**LCS Windows performance work (2026-10/11): see `docs/lcs-windows-perf-handoff.md`** - current state, the owner's test loop, and what to do next.
+
 ## 2026-10-18 night (Claude): making the Windows build actually run - five bugs
 
 The owner worked through the Windows build story with me, one report at a time. Every
@@ -182,6 +184,63 @@ apart.
 does the work is in `v0.1.10` - so this one is a manual download. Every one after
 it is a click.
 
+## 2026-12-27 (Claude): eight hidden mission challenges
+
+Owner chose them ("yes, build these eight as they are"): ids 7-10 in both sets, so
+VCS has 35 achievements and LCS 33, 560 points each.
+
+- **Code**: `ps2xRuntime/src/lib/stories_mission_challenges.h` follows a mission from
+  its flag, the mission text table's name (CText +0x23) and the passed-mission key and
+  count, and holds every limit in two tables. It only reads memory. It reports as
+  values 0x2000004-0x2000010, for one second after a pass that met the challenge.
+- `hidden = 1` in the toml: listed as "Hidden challenge" until unlocked, and not
+  needed for the capstone (a save can be past the mission).
+- **Clock**: the game's own milliseconds, so the menu does not count, nor (LCS) the
+  time without control. "First try" = no failure since a save was loaded; a load is
+  seen as that clock jumping. Cheats at any time during the mission void it.
+- **Changed from what was proposed**: Cholo Victory always ends with a stop at the Pay
+  'n' Spray, so "never needing a repair" cannot be done. It is "never catches fire"
+  (health under 250) only.
+- **Chosen here, for the owner to settle in play**: Hot Wheels 3:00, Don in 60 Seconds
+  2:00, Biker Heat 1:00 from Wayne reaching his bike; health 50; helicopter 625 of 1000
+  (half of its bar).
+- Every start, failure and pass of these missions prints a `[challenge]` line with the
+  time, the lowest health and whether it was met.
+- **Tested**: 30 offline cases (`/mnt/2TBSSD/tmp/claude-vcs/ach/chtest.cpp`), and both
+  games live with the mission's start and pass written into memory (all eight; LCS's
+  final mission failed first and was refused). **Not seen yet: any of the eight missions
+  really played**, so the truck, helicopter and Wayne variables are from the script only.
+
+## 2026-12-27 (Claude): both games have a finished achievement set
+
+Supersedes "every trigger is still to be authored" and "that address is not found
+yet" below. `games/vcs/achievements.toml` (31, version 2) and
+`games/lcs/achievements.toml` (29, new) have a condition for every achievement but
+the last, which the port grants. (Ids 7-10, the hidden challenges, came after: above.)
+
+- **The released VCS set was wrong for the story**: it read 0x4CD18C, the 100%
+  counter, as a story counter. `recheck` in `[set]` lists the ids whose old unlocks
+  are dropped once when the file's version goes up; a save that earned them gives
+  them back.
+- **How the addresses were found**: from the game's code. The Stats page pairs every
+  label with its counter, and both main.scm files were decoded (tools and output in
+  `/mnt/2TBSSD/tmp/claude-vcs/ach`, derived from game files: not for git).
+- **LCS trap**: the "mission done" tables at script +0x2400 are cleared on every load.
+  The per-contact "next mission" counters are saved; the set uses those.
+- **Engine**: `cheat_flag` is a 32-bit word now (the count goes up in steps of 1000,
+  whose low byte can be 0). A condition met while cheating may fire later without the
+  cheats. Addresses from 0x2000000 up ask the game hook for a value (0 = the criminal
+  rating, which neither game stores).
+- `PS2X_ACH_POKE=<s>:<hex>=<v>;...` (or `*<ptr>+<off>`) writes a word during a scripted
+  run, to see an unlock without playing for hours.
+- **Not seen in play yet**: a real wheelie, and most of the long ones; those were tested
+  by setting the counter.
+- **RecompLauncher** (docs/recomplauncher.md has the packaging): its "Recomp
+  Achievements" take a list from the developer and events from the game over a local
+  pipe (`RL_SESSION`). Our ids fit its "events" source and our points its 5/10/25/50.
+  Wired up since (docs/recomplauncher.md, "Achievements"); sending anything to them
+  needs the owner's OK.
+
 ## 2026-10-18 (Claude): the local achievement set is built
 
 Owner: *"do you think you can build it?"* - it is built, and verified end to end.
@@ -277,7 +336,7 @@ unlock, and says if something was earned while cheating and not counted. The
 condition is still evaluated, so the list keeps showing progress - which is how a
 player tells a cheat block from a broken set.
 
-**One thing left for the set to be complete:** the four hidden mission challenges
+**Done 2026-12-27 (top entry).** One thing left for the set to be complete: the four hidden mission challenges
 (ids 7-10) are held back on purpose, to be chosen against the missions once the
 playthrough has been done. That makes the set **31 defined and 4 to come** - the
 "35" in the design table below is the finished size, not what is in the file.
@@ -2513,6 +2572,62 @@ disables the wall stop; `PS2X_CARLOOK_DEBUG=<file>` logs the whole path
         (OBS at 180), or an in-memory ring of host frames written out
         afterwards (PNG writes during capture slow the host 6x, so
         `PS2X_HOST_CAPTURE` is not representative).
+
+      **2026-11-22 (Claude): the symptoms reproduced and measured.** New
+      instrument: `PS2X_HOST_RING=<frames>,<file>[,<startHostFrame>]` records a
+      band of every *presented* frame (back buffer before the swap, PBO readback
+      4 frames late, no host slowdown), and `tools/host_ring_analyze.py` measures
+      the picture shift between consecutive shown frames (phase correlation,
+      left 40% of the band, away from the centred player). Drive a steady turn
+      with `PS2X_MOUSE_FAKE=0.02,0,<fromPicture>`. LCS apartment, 180 Hz,
+      600 frames each:
+      - native 30, no interp: steps -8.5,0,-8.5,0 (even 2-frame holds);
+      - **old interp, 60 fps patch**: should be an even -3.0 per refresh; got
+        repeats, -11.8/-17.7 jumps and **83 of 599 steps backwards** (+11.8 px):
+        the jitter/"tearing" the owner saw;
+      - **old interp, native 30**: should be ~-1.4 per refresh; the warp creeps
+        0.1-0.4 px then snaps -2.2 at each picture: the smear/judder.
+      - On LCS the interpolation never ran before today: `isInCutscene()` read
+        VCS's flag address in LCS memory (nonzero in gameplay). Fixed: LCS uses
+        its own flag 0x003D70CC.
+      Engineering faults found in the chain (each enough for the symptoms):
+      (1) the synthesized and shared present textures cross from the render
+      thread's context to the host's with only `glFlush` - no fence, so the host
+      can sample a texture still being written (a tear line VSync cannot stop);
+      (2) only two shared present textures at 120-180 Hz; (3) the host draws the
+      *latest finished* synthesis, which was requested for an earlier refresh
+      and queues behind ~1000 GS batches per picture, so the shown phase lags by
+      a varying number of refreshes (judder, backward steps when it catches up);
+      (4) the phase runs on compose-finish time, not the game's VBlank clock.
+      Plan: interpolate on the host thread at draw time - the renderer
+      publishes each picture (ring of >=4 textures, a fence each, camera, the
+      VBlank it belongs to), the host picks the pair around its display time on
+      the game clock and draws the warp itself. Target on the ring metric: an
+      even step per refresh, zero backward steps.
+
+      **2026-11-22 (Claude), later: host-side interpolation is the default.**
+      `ps2_host_interp.cpp`. The renderer publishes each picture in a ring of 8
+      shared textures with a fence each, its request VBlank and its stream
+      camera (LCS now pushes cameras too, after 0x287020); with interpolation
+      on, the shared path is used at any scale. The host keeps the last 8
+      distinct-camera pictures, places "now" on the VBlank clock
+      (`g_ps2VBlankHostNs/Tick`), shows the game an eased latency behind (the
+      longest recent gap + 1 VBlank) and draws a GLSL 330 warp (two-way blend,
+      HUD = pixels bit-identical in place, < 0.006). Fallbacks draw from the
+      history, never the latest latch. Ring metric, LCS, steady turn, 180 Hz:
+      native 30: steps 1.23 px, sd 0.23, 0 repeats, 0 backward (old: never ran
+      on LCS; with the gate bypassed it crept and snapped). 60 fps patch:
+      sd 1.35, 0 backward, 47 holds where the patched game stalled (old:
+      sd 5.72, 83 backward). What fixed what: the empty latch (async backend)
+      must not clear the history; the readback path had to give way to shared
+      textures; 4 ring slots let the renderer overwrite a pair mid-sweep; a
+      latency tied to the last gap lurched; the LCS FOV was 27% narrow
+      (0.7 -> 0.889, measured); the renderer's 2% static-pixel rule froze dark
+      rooms and was the "ghosting" blamed on the two-way blend.
+      **Open:** the player (fixed on screen while the camera orbits) doubles
+      slightly in the blend - camera-only warp at one depth; next is a
+      depth-aware warp or a player mask. VCS, Windows and the menu option are
+      untested/unexposed: test with `PS2X_FRAME_RATE=120/180`.
 
       **Attribution:** `aa6ede8` ("handoff: bring it up to date...") also
       contains Claude's first interpolation change (game frames, renderer-owned

@@ -462,9 +462,7 @@ namespace
 GSCpuBackend::GSCpuBackend()
 {
     using namespace GSMem;
-    static std::once_flag lookupTablesOnce;
-    std::call_once(lookupTablesOnce, []()
-                   { InitLookupTables(); });
+    EnsureLookupTables();
     for (size_t i = 0; i < kPsmHandlerCount; ++i)
     {
         switch (i)
@@ -568,41 +566,48 @@ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
     DrawPrimitive(batch);
 }
 
+bool GSCpuBackend::clutLoadWanted(const GSTex0Reg &tex0)
+{
+    switch (tex0.cld)
+    {
+    case 1u:
+        return true;
+    case 2u:
+        m_clutCbp[0] = tex0.cbp;
+        return true;
+    case 3u:
+        m_clutCbp[1] = tex0.cbp;
+        return true;
+    case 4u:
+        if (m_clutCbp[0] == tex0.cbp)
+            return false;
+        m_clutCbp[0] = tex0.cbp;
+        return true;
+    case 5u:
+        if (m_clutCbp[1] == tex0.cbp)
+            return false;
+        m_clutCbp[1] = tex0.cbp;
+        return true;
+    default: // 0, 6, 7
+        return false;
+    }
+}
+
 void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
         return;
+    if (clutLoadWanted(tex0))
+        LoadClutUnlocked(tex0, texclut);
+}
 
-    switch (tex0.cld)
-    {
-    case 0u:
-    case 6u:
-    case 7u:
+void GSCpuBackend::ApplyClutRegisters(const GSTex0Reg &tex0)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
         return;
-    case 1u:
-        break;
-    case 2u:
-        m_clutCbp[0] = tex0.cbp;
-        break;
-    case 3u:
-        m_clutCbp[1] = tex0.cbp;
-        break;
-    case 4u:
-        if (m_clutCbp[0] == tex0.cbp)
-            return;
-        m_clutCbp[0] = tex0.cbp;
-        break;
-    case 5u:
-        if (m_clutCbp[1] == tex0.cbp)
-            return;
-        m_clutCbp[1] = tex0.cbp;
-        break;
-    default:
-        return;
-    }
-
-    LoadClutUnlocked(tex0, texclut);
+    (void)clutLoadWanted(tex0);
 }
 
 void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
@@ -1637,6 +1642,51 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
         PerformLocalToHostTransfer();
 }
 
+void GSCpuBackend::CompleteUploadUnchanged()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_transferState.direction != 0u)
+        return;
+    m_transferState.copiedPixels = m_transferState.totalPixels;
+    m_transferState.direction = 3u;
+    m_transferState.totalPixels = 0u;
+}
+
+// Whole images go block by block (256-byte GS blocks): a texture's or palette's
+// pixels one by one walked page, block and column for each, thousands of images
+// a frame while a texture pack is active (the CPU copy textures are hashed from).
+bool GSCpuBackend::WriteWholeImage(const GSTransferCommand &transfer, const uint8_t *data, uint32_t sizeBytes)
+{
+    if (!m_vram)
+        return false;
+    const uint32_t dbp = transfer.bitbltbuf.dbp, dbw = std::max<uint32_t>(transfer.bitbltbuf.dbw, 1u);
+    const uint8_t dpsm = transfer.bitbltbuf.dpsm;
+    const uint32_t x = transfer.trxpos.dsax, y = transfer.trxpos.dsay;
+    const uint32_t w = transfer.trxreg.rrw, h = transfer.trxreg.rrh;
+    uint32_t bits = 0u;
+    switch (dpsm & 0x3Fu)
+    {
+    case GS_PSM_CT32: bits = 32u; break;
+    case GS_PSM_CT16:
+    case GS_PSM_CT16S: bits = 16u; break;
+    case GS_PSM_T8: bits = 8u; break;
+    case GS_PSM_T4: bits = 4u; break;
+    default: return false;
+    }
+    if (sizeBytes < (static_cast<uint64_t>(w) * h * bits + 7u) / 8u)
+        return false;
+    // On 32x16 tile boundaries, as all of VCS's T4 textures are.
+    if (bits == 4u && (x & 31u) == 0u && (y & 15u) == 0u && (w & 31u) == 0u && (h & 15u) == 0u)
+    {
+        GSMem::WriteT4Tiles(m_vram, dbp, dbw, x, y, w, h, data);
+        return true;
+    }
+    // The other formats on block boundaries, then any rectangle with fixed
+    // in-block offsets (small textures, 8x2 palettes, partial blocks).
+    return (bits != 4u && GSMem::WriteBlocks(dpsm, m_vram, dbp, dbw, x, y, w, h, data, w * bits / 8u)) ||
+           GSMem::WriteRect(dpsm, m_vram, dbp, dbw, x, y, w, h, data);
+}
+
 void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -1651,23 +1701,9 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     const uint32_t dsax = m_transfer.trxpos.dsax;
     const uint32_t xEnd = dsax + m_transfer.trxreg.rrw;
     const uint32_t total = m_transferState.totalPixels;
-    const uint32_t rrw = m_transfer.trxreg.rrw;
-    const uint32_t rrh = m_transfer.trxreg.rrh;
     const bool writes = m_uploadWrites;
-    // Whole-image 4-bit (T4) uploads that land on 32x16 tile boundaries - all
-    // of VCS's T4 texture uploads do - are mirrored tile by tile (256-byte GS
-    // blocks) instead of pixel by pixel: ~3x faster, and this is the mirror
-    // path that costs the most while a texture pack is active. The fallback
-    // below handles every other shape, unchanged.
-    if (writes && (dpsm & 0x3Fu) == GS_PSM_T4 && m_transferState.copiedPixels == 0u && sizeBytes >= (total + 1u) / 2u &&
-        (dsax & 31u) == 0u && (m_transfer.trxpos.dsay & 15u) == 0u && (rrw & 31u) == 0u && (rrh & 15u) == 0u)
+    if (writes && m_transferState.copiedPixels == 0u && WriteWholeImage(m_transfer, data, sizeBytes))
     {
-        const uint32_t srcRowBytes = rrw / 2u;
-        const GSMem::T4TileTables tables = GSMem::BuildT4TileTables(srcRowBytes);
-        for (uint32_t tileY = 0; tileY < rrh; tileY += 16u)
-            for (uint32_t tileX = 0; tileX < rrw; tileX += 32u)
-                GSMem::WriteT4Tile(m_vram, dbp, dbw, dsax + tileX, m_transfer.trxpos.dsay + tileY,
-                                   data + tileY * srcRowBytes + tileX / 2u, tables);
         m_transferState.copiedPixels = total;
         m_transferState.direction = 3u;
         m_transferState.totalPixels = 0u;

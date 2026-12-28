@@ -123,7 +123,7 @@ namespace
         search.candidates.clear();
         search.previous.clear();
         search.full = false;
-        for (size_t at = 0; at + step <= PS2_RAM_SIZE; ++at)
+        for (size_t at = 0; at + step <= PS2_GUEST_RAM_SIZE; ++at)
         {
             uint32_t value = 0;
             std::memcpy(&value, rdram + at, step);

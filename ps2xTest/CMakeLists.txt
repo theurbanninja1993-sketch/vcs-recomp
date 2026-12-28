@@ -30,6 +30,7 @@ add_library(ps2_test_lib STATIC
     src/ps2_runtime_interrupt_tests.cpp
     src/ps2_memory_tests.cpp
     src/ps2_vu1_tests.cpp
+    src/ps2_in_between_tests.cpp
     src/ps2_vu_tests.cpp
     src/ps2_gs_tests.cpp
     src/ps2_iop_tests.cpp
@@ -91,7 +92,7 @@ target_link_libraries(ps2x_tests PRIVATE
 if(MSVC)
     target_link_options(ps2x_tests PRIVATE "/STACK:8388608")
 elseif(MINGW)
-    target_link_options(ps2x_tests PRIVATE "--stack,8388608")
+    target_link_options(ps2x_tests PRIVATE "-Wl,--stack,8388608")
 endif()
 
 if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)

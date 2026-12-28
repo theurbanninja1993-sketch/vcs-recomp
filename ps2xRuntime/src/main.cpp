@@ -2,8 +2,10 @@
 #include <sys/prctl.h>
 #endif
 #include <cstdlib>
+#include "runtime/ps2_log_capture.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_platform.h"
+#include "runtime/ps2_disc_prepare.h"
 #include "games_database.h"
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
 #include "ps2_debug_panel.h"
@@ -13,6 +15,7 @@
 #include "ps2_log.h"
 #endif
 
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <filesystem>
@@ -202,6 +205,15 @@ extern "C" void __llvm_profile_write_file(void) __attribute__((weak));
 
 int main(int argc, char *argv[])
 {
+    // RecompLauncher's setup step runs this same executable before any start
+    // (see docs/recomplauncher.md): unpack the player's own disc image, print
+    // progress, exit. It must not open a window, so it runs before anything else.
+#if !defined(__ANDROID__) && !defined(PLATFORM_VITA)
+    for (int i = 1; i < argc; ++i)
+        if (argv[i] != nullptr && std::strcmp(argv[i], "--prepare") == 0)
+            return ps2xPrepareDisc(argc, argv);
+#endif
+    ps2UseLargePages(); // before any thread starts
 #if defined(__linux__)
     // PS2X_ALLOW_PTRACE: let a non-parent profiler (eu-stack, gdb -p) attach.
     if (std::getenv("PS2X_ALLOW_PTRACE"))
@@ -210,6 +222,9 @@ int main(int argc, char *argv[])
 #if defined(__ANDROID__)
     redirectStdioToLogcat();
 #endif
+    // Everything printed from here on also goes to <config>/logs (the
+    // Windows build has no console); see ps2_log_capture.h.
+    ps2LogCaptureStart(argc, argv);
     setupTerminateLogger();
 
 #if defined(__linux__)

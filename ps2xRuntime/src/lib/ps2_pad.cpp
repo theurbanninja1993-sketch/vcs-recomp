@@ -1,4 +1,6 @@
 #include <GLFW/glfw3.h>
+#include "runtime/ps2_retry_screen.h"
+#include "runtime/ps2_cheats.h"
 #include "runtime/ps2_pad.h"
 #include "runtime/ps2_platform.h"
 #include "runtime/ps2_mods.h"
@@ -7,12 +9,15 @@
 extern std::atomic<bool> g_ps2DumpRamRequest; // ps2_runtime.cpp
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_music_station.h"
+#include "runtime/ps2_radio_wheel.h"
+#include "runtime/ps2_weapon_wheel.h"
 #include "runtime/ps2_audio.h"
 #include "ps2_host_backend.h"
 #include <atomic>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <utility>
 
 extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 #include <algorithm>
@@ -22,6 +27,7 @@ extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 #if defined(__linux__)
 // Reading a device's capabilities to derive a gamepad mapping (ps2BuildEvdevMapping).
@@ -30,6 +36,19 @@ extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 #include <linux/input.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+// <linux/input.h> defines the kernel's own KEY_* scancodes as macros. They
+// shadow raylib's KeyboardKey enum for the rest of this file, silently: KEY_M
+// became 50 (raylib's KEY_TWO), so the "M" radio toggle listened for "2", and
+// KEY_MINUS/KEY_EQUAL/KEY_F7-F9 were wrong the same way. Keep the kernel names
+// for the evdev code below, but not over raylib's.
+#undef KEY_M
+#undef KEY_MINUS
+#undef KEY_EQUAL
+#undef KEY_F7
+#undef KEY_F8
+#undef KEY_F9
+#undef KEY_Y
+#undef KEY_N
 #endif
 
 // GLFW's gamepad mappings (from SDL's database, generated into mappings.h at
@@ -40,63 +59,79 @@ extern std::atomic<uint64_t> g_ps2PresentedFrameCounter;
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
+// Mouse motion while the radio wheel is open (it points at a station then,
+// instead of turning the camera); read by readState.
+static std::atomic<float> g_radioWheelMouseX{0.0f}, g_radioWheelMouseY{0.0f};
+// A game override's pause-map mouse handler (ps2_pad.h): motion in the game's
+// 640x448 screen units and left clicks; true = it took the mouse this frame.
+std::atomic<int> g_ps2PadMarks{0};
+int ps2PadTakeMarks() { return g_ps2PadMarks.exchange(0); }
+Ps2MapMouseHook g_ps2MapMouseHook = nullptr;
+bool (*g_ps2MapWantsCapture)() = nullptr;
+void ps2SetMapMouseHook(Ps2MapMouseHook hook, bool (*wantsCapture)())
+{
+    g_ps2MapMouseHook = hook;
+    g_ps2MapWantsCapture = wantsCapture;
+}
+void ps2SetMapMouseHook(Ps2MapMouseHook hook) { ps2SetMapMouseHook(hook, nullptr); }
+static std::atomic<int> g_mapTargetPulse{0};
+// Presses a game override asks for (ps2PadInjectPress): frames left per PS2
+// button bit (Select .. Square), sent while the game's menus are up.
+static std::atomic<int> g_injectFrames[16];
+static std::atomic<int> g_gameInjectFrames[16]; // presses during play (game overrides)
+void ps2PadInjectPress(int ps2ButtonBit, int frames)
+{
+    if (ps2ButtonBit >= 0 && ps2ButtonBit < 16)
+        g_injectFrames[ps2ButtonBit].store(frames, std::memory_order_relaxed);
+}
+void ps2PadInjectGamePress(int ps2ButtonBit, int frames)
+{
+    if (ps2ButtonBit >= 0 && ps2ButtonBit < 16)
+        g_gameInjectFrames[ps2ButtonBit].store(frames, std::memory_order_relaxed);
+}
+static std::atomic<bool> g_menuCursorShown{false};
+static std::atomic<float> g_menuCursorX{0.0f}, g_menuCursorY{0.0f};
+static std::atomic<double> g_menuCursorAt{0.0};
+void ps2PadSetMenuCursor(bool shown, float x, float y)
+{
+    g_menuCursorAt.store(GetTime(), std::memory_order_relaxed);
+    g_menuCursorX.store(x, std::memory_order_relaxed);
+    g_menuCursorY.store(y, std::memory_order_relaxed);
+    g_menuCursorShown.store(shown, std::memory_order_relaxed);
+}
+bool ps2PadMenuCursor(float &x, float &y)
+{
+    x = g_menuCursorX.load(std::memory_order_relaxed);
+    y = g_menuCursorY.load(std::memory_order_relaxed);
+    // Only while the hook keeps it up to date (it stops when the menu closes
+    // or the mouse is released).
+    return g_menuCursorShown.load(std::memory_order_relaxed) && GetTime() - g_menuCursorAt.load() < 0.25;
+}
+void ps2DrawMenuCursor(float x, float y, float u)
+{
+    const Vector2 a{x, y}, b{x, y + 16.0f * u}, c{x + 11.0f * u, y + 11.0f * u};
+    DrawTriangle(Vector2{a.x - 1.5f * u, a.y - 2.5f * u}, Vector2{b.x - 1.5f * u, b.y + 2.0f * u},
+                 Vector2{c.x + 2.5f * u, c.y + 1.0f * u}, Color{0, 0, 0, 220});
+    DrawTriangle(a, b, c, Color{255, 255, 255, 245});
+}
+static bool g_mouseInUse = true, g_mouseCapturedNow = false; // host thread
+bool ps2MouseInUse() { return g_mouseInUse; }
+bool ps2MouseCaptured() { return g_mouseCapturedNow; }
+static std::atomic<bool> g_padDirectionHeld{false};
+static std::atomic<uint16_t> g_padButtons{0xFFFFu};
+uint16_t ps2PadButtons() { return g_padButtons.load(std::memory_order_relaxed); }
+static std::atomic<int> g_padYesNo{0};
+int ps2PadTakeYesNo() { return g_padYesNo.exchange(0); }
+bool ps2PadDirectionHeld() { return g_padDirectionHeld.load(std::memory_order_relaxed); } // frames of the map's "target" button (Square) to send
+static std::atomic<float> g_weaponWheelMouseX{0.0f}, g_weaponWheelMouseY{0.0f};
+    // Mouse-wheel notches for the wheels (+ clockwise), from the keyboard path.
+    std::atomic<int> g_wheelScrollPending{0};
+
 namespace
 {
     constexpr uint8_t kPadAnalogMarker = 0x73;
     constexpr uint8_t kPadStickCenter = 0x80;
 
-}
-
-namespace
-{
-    // Select+Start together opens the settings menu, so neither reaches the
-    // game as part of the combo: a lone Select / Start is passed on once it
-    // has been held 50 ms (a shorter tap is replayed for 100 ms on release).
-    void filterMenuCombo(bool &select, bool &start)
-    {
-        struct Held
-        {
-            double since = -1.0;    // pressed at (not yet passed on)
-            bool passed = false;    // passed on to the game
-            double pulseUntil = -1.0;
-        };
-        static Held s_held[2];
-        static bool s_combo = false;
-        const double now = GetTime();
-        bool *buttons[2] = {&select, &start};
-        if (select && start)
-            s_combo = true;
-        if (s_combo)
-        {
-            if (!select && !start)
-                s_combo = false;
-            for (Held &held : s_held)
-                held = {};
-            select = start = false;
-            return;
-        }
-        constexpr double kGrace = 0.05, kPulse = 0.1;
-        for (int i = 0; i < 2; ++i)
-        {
-            Held &held = s_held[i];
-            bool &down = *buttons[i];
-            if (down)
-            {
-                if (held.since < 0.0)
-                    held.since = now;
-                held.passed = held.passed || now - held.since >= kGrace;
-                down = held.passed;
-            }
-            else
-            {
-                if (held.since >= 0.0 && !held.passed)
-                    held.pulseUntil = now + kPulse; // a quick tap
-                held.since = -1.0;
-                held.passed = false;
-                down = now < held.pulseUntil;
-            }
-        }
-    }
 }
 
 namespace
@@ -186,12 +221,20 @@ void ps2ApplyGamepadMappings()
     }
 }
 
+// The device's own name. raylib's copy (GetGamepadName) has no end when the name
+// is 64 letters or longer and then runs on into the next slot's.
+const char *ps2GamepadName(int pad)
+{
+    const char *name = pad >= 0 && pad < 4 ? glfwGetJoystickName(pad) : nullptr;
+    return name != nullptr ? name : "";
+}
+
 // What the four joystick slots hold, refreshed at most a few times a second.
 struct PadSnapshot
 {
     bool present[4]{};
     bool mapped[4]{}; // GLFW recognises it as a gamepad
-    std::string name[4];        // the raw device name (raylib's GetGamepadName)
+    std::string name[4];        // the raw device name (ps2GamepadName)
     std::string gamepadName[4]; // GLFW's database name, when mapped (semantic:
                                 // a DualShock 4's raw name is just "Wireless
                                 // Controller", its database name is "PS4 Controller")
@@ -219,12 +262,14 @@ static PadSnapshot padSnapshot()
             const bool present = IsGamepadAvailable(i);
             s_snapshot.present[i] = present;
             s_snapshot.mapped[i] = present && glfwJoystickIsGamepad(i) != 0;
-            const char *name = present ? GetGamepadName(i) : nullptr;
+            const char *name = present ? ps2GamepadName(i) : nullptr;
             s_snapshot.name[i] = name != nullptr ? name : "";
             const char *gamepadName = present ? glfwGetGamepadName(i) : nullptr;
             s_snapshot.gamepadName[i] = gamepadName != nullptr ? gamepadName : "";
             const char *guid = present ? glfwGetJoystickGUID(i) : nullptr;
             s_snapshot.guid[i] = guid != nullptr ? guid : "";
+            // Unplugged between these calls: not a pad to read any more.
+            s_snapshot.mapped[i] = s_snapshot.mapped[i] && s_snapshot.guid[i].size() == 32;
         }
     }
     return s_snapshot;
@@ -313,7 +358,14 @@ static bool ps2BuildEvdevMapping(const char *guid, const std::string &name, std:
         }
 
         const bool triggerAxes = has(absBits, ABS_GAS) || has(absBits, ABS_BRAKE);
-        const bool rightStickZr = has(absBits, ABS_Z) || has(absBits, ABS_RZ);
+        // With both pairs and no pedals (the PlayStation pads), Z/RZ are the
+        // triggers and RX/RY the right stick.
+        const bool triggersZr = !triggerAxes && has(absBits, ABS_Z) && has(absBits, ABS_RZ) &&
+                                has(absBits, ABS_RX) && has(absBits, ABS_RY);
+        const bool rightStickZr = !triggersZr && (has(absBits, ABS_Z) || has(absBits, ABS_RZ));
+        // BTN_NORTH is the top button on Sony's and Nintendo's pads, but the
+        // left one (X) in the Xbox drivers, which shares its number.
+        const bool northOnTop = vendor == 0x054c || vendor == 0x057e;
 
         std::string map = std::string(guid) + "," + name + ",";
         int index = 0;
@@ -326,13 +378,13 @@ static bool ps2BuildEvdevMapping(const char *guid, const std::string &name, std:
             {
                 case BTN_SOUTH: element = "a"; break;
                 case BTN_EAST: element = "b"; break;
-                case BTN_NORTH: element = "x"; break;
-                case BTN_WEST: element = "y"; break;
+                case BTN_NORTH: element = northOnTop ? "y" : "x"; break;
+                case BTN_WEST: element = northOnTop ? "x" : "y"; break;
                 case BTN_TL: element = "leftshoulder"; break;
                 case BTN_TR: element = "rightshoulder"; break;
                 // The triggers as buttons, only when there are no trigger axes.
-                case BTN_TL2: element = triggerAxes ? nullptr : "lefttrigger"; break;
-                case BTN_TR2: element = triggerAxes ? nullptr : "righttrigger"; break;
+                case BTN_TL2: element = triggerAxes || triggersZr ? nullptr : "lefttrigger"; break;
+                case BTN_TR2: element = triggerAxes || triggersZr ? nullptr : "righttrigger"; break;
                 case BTN_SELECT: element = "back"; break;
                 case BTN_START: element = "start"; break;
                 case BTN_MODE: element = "guide"; break;
@@ -369,8 +421,8 @@ static bool ps2BuildEvdevMapping(const char *guid, const std::string &name, std:
             {
                 case ABS_X: element = "leftx"; break;
                 case ABS_Y: element = "lefty"; break;
-                case ABS_Z: element = "rightx"; break;
-                case ABS_RZ: element = "righty"; break;
+                case ABS_Z: element = triggersZr ? "lefttrigger" : "rightx"; break;
+                case ABS_RZ: element = triggersZr ? "righttrigger" : "righty"; break;
                 case ABS_RX: element = rightStickZr ? nullptr : "rightx"; break;
                 case ABS_RY: element = rightStickZr ? nullptr : "righty"; break;
                 case ABS_GAS: element = "righttrigger"; break;
@@ -429,7 +481,15 @@ static void ps2MapUnrecognisedPads()
             bool family = false;
             for (const char *needle : kFamilies)
                 family = family || lower.find(needle) != std::string::npos;
-            if (!family)
+            // A PlayStation pad's motion sensors and touchpad are devices of
+            // their own with the pad's GUID. They are no gamepads, and a
+            // mapping made for one replaces the pad's own, which is right.
+            if (!family || lower.find("motion sensors") != std::string::npos || lower.find("touchpad") != std::string::npos)
+                continue;
+            bool sameAsMapped = false;
+            for (int j = 0; j < 4; ++j)
+                sameAsMapped = sameAsMapped || (snapshot.mapped[j] && snapshot.guid[j] == snapshot.guid[i]);
+            if (sameAsMapped)
                 continue;
             const char *guid = glfwGetJoystickGUID(i);
             if (guid == nullptr || s_attempted.count(guid) != 0u)
@@ -445,6 +505,69 @@ static void ps2MapUnrecognisedPads()
     if (glfwUpdateGamepadMappings(generated.c_str()))
         std::fprintf(stderr, "[pad] derived mapping(s) from the device:\n%s", generated.c_str());
 #endif
+}
+
+// Host buttons (ps2controls::HostButton) as raylib numbers them.
+static const int kRaylibButton[ps2controls::kHostButtonCount] = {
+    GAMEPAD_BUTTON_RIGHT_FACE_DOWN, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, GAMEPAD_BUTTON_RIGHT_FACE_LEFT,
+    GAMEPAD_BUTTON_RIGHT_FACE_UP, GAMEPAD_BUTTON_LEFT_TRIGGER_1, GAMEPAD_BUTTON_RIGHT_TRIGGER_1,
+    GAMEPAD_BUTTON_LEFT_TRIGGER_2, GAMEPAD_BUTTON_RIGHT_TRIGGER_2, GAMEPAD_BUTTON_LEFT_THUMB,
+    GAMEPAD_BUTTON_RIGHT_THUMB, GAMEPAD_BUTTON_MIDDLE_LEFT, GAMEPAD_BUTTON_MIDDLE_RIGHT,
+    GAMEPAD_BUTTON_LEFT_FACE_UP, GAMEPAD_BUTTON_LEFT_FACE_DOWN, GAMEPAD_BUTTON_LEFT_FACE_LEFT,
+    GAMEPAD_BUTTON_LEFT_FACE_RIGHT};
+
+bool ps2HostButtonDown(int hostButton)
+{
+    if (hostButton < 0 || hostButton >= ps2controls::kHostButtonCount)
+        return false;
+    // PS2X_HOST_BUTTON_TEST=<seconds>:<host button> (scripted tests): that
+    // button for half a second.
+    static const std::pair<double, int> s_test = []()
+    {
+        double at = -1.0;
+        int button = -1;
+        if (const char *env = std::getenv("PS2X_HOST_BUTTON_TEST"))
+            std::sscanf(env, "%lf:%d", &at, &button);
+        return std::make_pair(at, button);
+    }();
+    if (hostButton == s_test.second && GetTime() >= s_test.first && GetTime() < s_test.first + 0.5)
+        return true;
+    const int pad = ps2ActiveGamepad();
+    if (pad < 0)
+        return false;
+    if (IsGamepadButtonDown(pad, kRaylibButton[hostButton]))
+        return true;
+    if (hostButton == ps2controls::PadLT || hostButton == ps2controls::PadRT)
+        return GetGamepadAxisMovement(pad, hostButton == ps2controls::PadLT ? GAMEPAD_AXIS_LEFT_TRIGGER
+                                                                            : GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.3f;
+    return false;
+}
+
+int ps2ChooseGamepad(const Ps2PadUse (&pads)[4], int current, double realIdle)
+{
+    if (current < 0 || current >= 4 || !pads[current].usable)
+        current = -1;
+    const auto usedPad = [&](bool copy)
+    {
+        if (current >= 0 && pads[current].copy == copy && pads[current].used)
+            return current;
+        for (int i = 0; i < 4; ++i)
+            if (pads[i].usable && pads[i].copy == copy && pads[i].used)
+                return i;
+        return -1;
+    };
+    if (const int real = usedPad(false); real >= 0)
+        return real;
+    if (realIdle >= 1.0)
+        if (const int copy = usedPad(true); copy >= 0)
+            return copy;
+    if (current >= 0)
+        return current;
+    for (const bool copy : {false, true})
+        for (int i = 0; i < 4; ++i)
+            if (pads[i].usable && pads[i].copy == copy)
+                return i;
+    return -1;
 }
 
 int ps2ActiveGamepad()
@@ -502,8 +625,24 @@ int ps2ActiveGamepad()
         // seen (some devices rest at -1).
         static float s_rest[4][4];
         static bool s_restKnown[4]{};
-        auto used = [](int pad)
+        bool sonyPad = false;
+        for (int i = 0; i < 4; ++i)
+            sonyPad = sonyPad || (snapshot.mapped[i] && snapshot.guid[i].compare(8, 4, "4c05") == 0);
+        const auto look = [&](int pad)
         {
+            Ps2PadUse use;
+            use.usable = snapshot.mapped[pad];
+            if (!use.usable)
+            {
+                s_restKnown[pad] = false;
+                return use;
+            }
+            // Steam's virtual gamepad: vendor 28de, product 11ff. On Windows it
+            // (and DS4Windows') is an XInput pad like any other; beside a
+            // PlayStation pad, which never is one, it counts as its copy. A
+            // real Xbox pad there still works: a copy waits for a second only.
+            use.copy = (snapshot.guid[pad].compare(8, 4, "de28") == 0 && snapshot.guid[pad].compare(16, 4, "ff11") == 0) ||
+                       (sonyPad && snapshot.guid[pad].compare(0, 12, "78696e707574") == 0); // "xinput"
             if (!s_restKnown[pad])
             {
                 for (int axis = 0; axis < 4; ++axis)
@@ -511,26 +650,25 @@ int ps2ActiveGamepad()
                 s_restKnown[pad] = true;
             }
             for (int button = GAMEPAD_BUTTON_LEFT_FACE_UP; button <= GAMEPAD_BUTTON_RIGHT_THUMB; ++button)
-                if (IsGamepadButtonDown(pad, button))
-                    return true;
+                use.used = use.used || IsGamepadButtonDown(pad, button);
+            use.touched = use.used;
             for (int axis = 0; axis < 4; ++axis)
-                if (std::fabs(GetGamepadAxisMovement(pad, axis) - s_rest[pad][axis]) > 0.5f)
-                    return true;
-            return false;
+            {
+                const float off = std::fabs(GetGamepadAxisMovement(pad, axis) - s_rest[pad][axis]);
+                use.used = use.used || off > 0.5f;
+                use.touched = use.touched || off > 0.15f;
+            }
+            return use;
         };
-        int current = s_auto.load(std::memory_order_relaxed);
-        if (current < 0 || !snapshot.mapped[current] || !used(current))
-            for (int i = 0; i < 4; ++i)
-                if (i != current && snapshot.mapped[i] && used(i))
-                {
-                    current = i;
-                    break;
-                }
-        if (current >= 0 && !snapshot.mapped[current])
-            current = -1;
-        for (int i = 0; i < 4 && current < 0; ++i)
-            if (snapshot.mapped[i])
-                current = i;
+        static double s_realTouched = -10.0;
+        Ps2PadUse pads[4];
+        for (int i = 0; i < 4; ++i)
+        {
+            pads[i] = look(i);
+            if (pads[i].touched && !pads[i].copy)
+                s_realTouched = GetTime();
+        }
+        const int current = ps2ChooseGamepad(pads, s_auto.load(std::memory_order_relaxed), GetTime() - s_realTouched);
         s_auto.store(current, std::memory_order_relaxed);
         active = current;
     }
@@ -648,6 +786,113 @@ PS2InputDevice ps2InputDeviceKind()
     return gamepadDeviceKind(ps2ActiveGamepad());
 }
 
+namespace
+{
+    // "First time in a car" hint: once per save. The save is identified by the
+    // card's save folder (BASLUS-...), which stays the same when the game writes
+    // to it, so re-saving does not bring the hint back.
+    std::string radioHintSaveKey()
+    {
+        std::error_code ec;
+        std::filesystem::path root;
+        if (const char *env = std::getenv("PS2X_MC_ROOT"); env != nullptr && *env != '\0')
+            root = env;
+        else
+            root = ps2ExecutableDirectory() / "mc0";
+        std::string key;
+        for (const auto &entry : std::filesystem::directory_iterator(root, ec))
+        {
+            if (ec)
+                break;
+            if (!entry.is_directory(ec))
+                continue;
+            if (!key.empty())
+                key += "+";
+            key += entry.path().filename().string();
+        }
+        if (key.empty())
+            key = "default";
+        return key;
+    }
+
+    std::filesystem::path radioHintSeenFile()
+    {
+        return std::filesystem::path(ps2ConfigDirectory()) / "radio_hint_seen.txt";
+    }
+
+    bool radioHintAlreadySeen(const std::string &key)
+    {
+        std::ifstream in(radioHintSeenFile());
+        std::string line;
+        while (std::getline(in, line))
+            if (line == key)
+                return true;
+        return false;
+    }
+
+    void radioHintRemember(const std::string &key)
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(radioHintSeenFile().parent_path(), ec);
+        std::ofstream out(radioHintSeenFile(), std::ios::app);
+        if (out)
+            out << key << "\n";
+    }
+
+    double g_radioHintUntil = 0.0;
+    std::string g_radioHintText;
+
+    void radioHintForce()
+    {
+        const bool keyboard = ps2InputDeviceKind() == PS2InputDevice::Keyboard;
+        g_radioHintText = keyboard ? "Hold M to turn the radio off" : "Hold D-pad Down to turn the radio off";
+        g_radioHintUntil = GetTime() + 7.0;
+    }
+
+    void radioHintVehicleEntered()
+    {
+        static const bool s_off = std::getenv("PS2X_NO_RADIO_HINT") != nullptr;
+        if (s_off)
+            return;
+        const std::string key = radioHintSaveKey();
+        if (radioHintAlreadySeen(key))
+            return;
+        radioHintRemember(key);
+        // Same choice the button prompts make: the last device actually used.
+        const bool keyboard = ps2InputDeviceKind() == PS2InputDevice::Keyboard;
+        g_radioHintText = keyboard ? "Hold M to turn the radio off"
+                                   : "Hold D-pad down to turn the radio off";
+        g_radioHintUntil = GetTime() + 7.0;
+        std::fprintf(stderr, "[radio] hint for save '%s'\n", key.c_str());
+    }
+}
+
+bool ps2RadioHintText(char *out, size_t size)
+{
+    if (out == nullptr || size == 0u || g_radioHintUntil == 0.0)
+        return false;
+    if (GetTime() > g_radioHintUntil)
+    {
+        g_radioHintUntil = 0.0;
+        return false;
+    }
+    std::snprintf(out, size, "%s", g_radioHintText.c_str());
+    return true;
+}
+
+static bool padButtonOrStickUsed(int pad)
+{
+    if (pad < 0)
+        return false;
+    for (int b = GAMEPAD_BUTTON_LEFT_FACE_UP; b <= GAMEPAD_BUTTON_LEFT_THUMB; ++b)
+        if (IsGamepadButtonPressed(pad, static_cast<GamepadButton>(b)))
+            return true;
+    for (int a = GAMEPAD_AXIS_LEFT_X; a <= GAMEPAD_AXIS_RIGHT_Y; ++a)
+        if (std::fabs(GetGamepadAxisMovement(pad, static_cast<GamepadAxis>(a))) > 0.5f)
+            return true;
+    return false;
+}
+
 bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
 {
     if (!data || size < 32)
@@ -659,14 +904,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     {
         const PS2HostSettings &settings = ps2HostSettings();
         const int pad = ps2ActiveGamepad();
-        bool padUsed = false;
-        if (pad >= 0)
-        {
-            for (int b = GAMEPAD_BUTTON_LEFT_FACE_UP; b <= GAMEPAD_BUTTON_LEFT_THUMB && !padUsed; ++b)
-                padUsed = IsGamepadButtonPressed(pad, static_cast<GamepadButton>(b));
-            for (int a = GAMEPAD_AXIS_LEFT_X; a <= GAMEPAD_AXIS_RIGHT_Y && !padUsed; ++a)
-                padUsed = std::fabs(GetGamepadAxisMovement(pad, static_cast<GamepadAxis>(a))) > 0.5f;
-        }
+        const bool padUsed = padButtonOrStickUsed(pad);
         bool keyboardUsed = false;
         int keyboardTrigger = -1; // action index*2+slot, or -2 for the mouse wheel
         for (int a = 0; a < ps2controls::kActionCount && !keyboardUsed; ++a)
@@ -719,47 +957,51 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     data[2] = 0xFF;
     data[3] = 0xFF;
     data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
-    // Radio on/off: hold D-pad Down on the controller or "M" on the keyboard for
-    // 0.75 s (the Mods settings toggle can disable it). Track skip: a single
-    // press of D-pad Right / Left skips the music folder track (the keyboard
-    // uses F10 for next). The D-pad is unmapped in-game, so neither ever
-    // reaches the game.
+    // Radio on/off: hold D-pad Down on the controller for 0.75 s, or press "M" on
+    // the keyboard. The Mods settings toggle can disable both. Track skip: a
+    // single press of D-pad Right / Left skips the music folder track (the
+    // keyboard uses F10 for next). Only while driving and outside every menu:
+    // the same D-pad scrolls the menus (and walks, in the Classic layout), and a
+    // long scroll used to switch the radio off unnoticed.
     {
         const PS2HostSettings &settings = ps2HostSettings();
-        static double s_offSince = 0.0;
-        static bool s_offFired = false;
+        static Ps2HoldButton s_padHold, s_keyHold;
         static bool s_dpadPrev[2] = {};
+        static int s_lastStation = -1;    // tuned before the radio went off
+        static double s_restoredAt = -10.0;
         const int pad = ps2ActiveGamepad();
-        const bool heldOff =
-            settings.radioOffEnabled &&
-            ((pad >= 0 && IsGamepadButtonDown(pad, GAMEPAD_BUTTON_LEFT_FACE_DOWN)) || IsKeyDown(KEY_M));
-        if (heldOff)
+        const double now = GetTime();
+        const bool blocked = g_ps2SettingsMenuOpen.load(std::memory_order_relaxed) || ps2RetryScreenIsOpen() ||
+                             (m_menuProbe && m_menuRdram && m_menuProbe(m_menuRdram)) ||
+                             !(m_vehicleProbe && m_rdram && m_vehicleProbe(m_rdram));
+        const int station = ps2RadioWheelCurrent();
+        if (!blocked && !ps2MusicStationRadioOff() && now - s_restoredAt > 3.0 && station >= 0 &&
+            (station != kRadioWheelCustom || ps2MusicStationTrackCount() != 0u))
+            s_lastStation = station;
+        const bool key = s_keyHold.update(IsKeyDown(KEY_M), blocked, now, 0.0);
+        const bool held = s_padHold.update(pad >= 0 && IsGamepadButtonDown(pad, GAMEPAD_BUTTON_LEFT_FACE_DOWN),
+                                           blocked, now, 0.75);
+        if (settings.radioOffEnabled && (key || held))
         {
-            const double now = GetTime();
-            if (s_offSince == 0.0)
-                s_offSince = now;
-            else if (!s_offFired && now - s_offSince >= 0.75)
+            const bool off = !ps2MusicStationRadioOff();
+            // Off re-tunes the game to its silent slot (see game_overrides.cpp),
+            // so on has to tune the station from before again.
+            if (!off && station == kRadioWheelOff && s_lastStation >= 0)
             {
-                s_offFired = true;
-                const bool off = !ps2MusicStationRadioOff();
-                ps2MusicStationSetRadioOff(off);
-                // The game is re-tuned to its silent slot by vcsFrameUpdate once,
-                // on the first frame of the off state (see game_overrides.cpp).
-                std::fprintf(stderr, "[pad] radio %s\n", off ? "off" : "on");
+                ps2RadioWheelChoose(s_lastStation);
+                s_restoredAt = now;
             }
-        }
-        else
-        {
-            s_offSince = 0.0;
-            s_offFired = false;
+            else
+                ps2MusicStationSetRadioOff(off);
+            std::fprintf(stderr, "[pad] radio %s (%s) at %.1f s\n", off ? "off" : "on", key ? "M" : "D-pad", now);
         }
         if (pad >= 0)
         {
             const bool dpadNext = IsGamepadButtonDown(pad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT);
             const bool dpadPrev = IsGamepadButtonDown(pad, GAMEPAD_BUTTON_LEFT_FACE_LEFT);
-            if (dpadNext && !s_dpadPrev[0])
+            if (dpadNext && !s_dpadPrev[0] && !blocked)
                 ps2MusicStationNextTrack();
-            if (dpadPrev && !s_dpadPrev[1])
+            if (dpadPrev && !s_dpadPrev[1] && !blocked)
                 ps2MusicStationPrevTrack();
             s_dpadPrev[0] = dpadNext;
             s_dpadPrev[1] = dpadPrev;
@@ -770,12 +1012,12 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         }
     }
 
-    // Controller buttons still held when the menu closes (Circle / Options
-    // closing it) stay with the menu until released.
-    static bool s_padHeldByMenu = false;
+    // Controller buttons and keys still held when the menu closes (Circle /
+    // Options closing it, Enter on Resume) stay with the menu until released.
+    static bool s_padHeldByMenu = false, s_keysHeldByMenu = false;
     if (g_ps2SettingsMenuOpen.load(std::memory_order_relaxed))
     {
-        s_padHeldByMenu = true;
+        s_padHeldByMenu = s_keysHeldByMenu = true;
         return true; // the settings menu has the keyboard, mouse and controller
     }
 
@@ -803,6 +1045,25 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     };
 
     const bool driving = m_vehicleProbe && m_rdram && m_vehicleProbe(m_rdram);
+    {
+        static bool s_lastDrivingForHint = false;
+        static bool s_testDone = false;
+        static const bool s_hintTest = std::getenv("PS2X_RADIO_HINT_TEST") != nullptr;
+        if (s_hintTest && !s_testDone)
+        {
+            s_testDone = true;
+            // =1: show it without a car (screenshot test). Anything else: run the
+            // real path, including the once-per-save bookkeeping.
+            g_radioHintUntil = 0.0;
+            if (std::strcmp(std::getenv("PS2X_RADIO_HINT_TEST"), "1") == 0)
+                radioHintForce();
+            else
+                radioHintVehicleEntered();
+        }
+        else if (driving && !s_lastDrivingForHint)
+            radioHintVehicleEntered();
+        s_lastDrivingForHint = driving;
+    }
     const bool inMenu = m_menuProbe && m_menuRdram && m_menuProbe(m_menuRdram);
     static const bool s_debug = std::getenv("PS2X_PAD_DEBUG") != nullptr;
     static bool s_lastDriving = false, s_lastMenu = false;
@@ -851,13 +1112,6 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     const int kGamepad = ps2ActiveGamepad();
     if (kGamepad >= 0)
     {
-        static const int kRaylibButton[ps2controls::kHostButtonCount] = {
-            GAMEPAD_BUTTON_RIGHT_FACE_DOWN, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, GAMEPAD_BUTTON_RIGHT_FACE_LEFT,
-            GAMEPAD_BUTTON_RIGHT_FACE_UP, GAMEPAD_BUTTON_LEFT_TRIGGER_1, GAMEPAD_BUTTON_RIGHT_TRIGGER_1,
-            GAMEPAD_BUTTON_LEFT_TRIGGER_2, GAMEPAD_BUTTON_RIGHT_TRIGGER_2, GAMEPAD_BUTTON_LEFT_THUMB,
-            GAMEPAD_BUTTON_RIGHT_THUMB, GAMEPAD_BUTTON_MIDDLE_LEFT, GAMEPAD_BUTTON_MIDDLE_RIGHT,
-            GAMEPAD_BUTTON_LEFT_FACE_UP, GAMEPAD_BUTTON_LEFT_FACE_DOWN, GAMEPAD_BUTTON_LEFT_FACE_LEFT,
-            GAMEPAD_BUTTON_LEFT_FACE_RIGHT};
         bool hostDown[ps2controls::kHostButtonCount]{};
         // How far each host button is pulled, for the analog triggers. The
         // DualShock 2's face buttons were pressure-sensitive and the game reads
@@ -895,7 +1149,29 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             hostDown[b] = down;
             anyDown = anyDown || down;
         }
-        filterMenuCombo(hostDown[ps2controls::PadBack], hostDown[ps2controls::PadStart]);
+        // Cheat combos by the buttons' Classic positions when the layout
+        // remaps them (in Classic the game reads the combos itself).
+        {
+            static int s_classic[ps2controls::kContextCount][ps2controls::kHostButtonCount];
+            static bool s_classicReady = false;
+            if (!s_classicReady)
+            {
+                ps2controls::presetGamepad(ps2controls::GamepadLayout::Classic, s_classic);
+                s_classicReady = true;
+            }
+            const auto &map = ps2HostSettings().gamepadMap;
+            if (std::memcmp(map[ps2controls::OnFoot], s_classic[ps2controls::OnFoot], sizeof(s_classic[0])) != 0)
+            {
+                static const uint32_t kClassicBit[ps2controls::kHostButtonCount] = {
+                    0x4000, 0x2000, 0x8000, 0x1000, 0x0400, 0x0800, 0x0100, 0x0200, 0, 0, 0, 0,
+                    0x0010, 0x0040, 0x0080, 0x0020};
+                uint32_t classic = 0u;
+                for (int b = 0; b < ps2controls::kHostButtonCount; ++b)
+                    if (hostDown[b])
+                        classic |= kClassicBit[b];
+                ps2CheatsHostButtons(classic);
+            }
+        }
         if (s_padHeldByMenu && !anyDown)
             s_padHeldByMenu = false;
         if (!s_padHeldByMenu)
@@ -943,13 +1219,19 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     {
         namespace pc = ps2controls;
         const bool captured = m_mouseCaptured.load(std::memory_order_relaxed);
+        if (s_keysHeldByMenu)
+        {
+            s_keysHeldByMenu = false;
+            for (int key = KEY_SPACE; key <= KEY_KB_MENU && !s_keysHeldByMenu; ++key)
+                s_keysHeldByMenu = IsKeyDown(key);
+        }
         auto bindingDown = [captured](int binding)
         {
             if (binding == pc::kNone)
                 return false;
             if (binding >= pc::kMouseBase)
                 return captured && IsMouseButtonDown(binding - pc::kMouseBase); // a click first captures the mouse
-            return IsKeyDown(binding);
+            return !s_keysHeldByMenu && IsKeyDown(binding);
         };
         auto held = [&](int action)
         { return bindingDown(settings.keys[action][0]) || bindingDown(settings.keys[action][1]); };
@@ -962,6 +1244,22 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         // only (their own row of bindings), and the gameplay bindings do not
         // leak into the menus.
         const bool inMenu = context == ps2controls::Menus;
+        // Consume held Pause and Back bindings when the context changes.
+        // A single press must not become a different command after opening
+        // or closing the menu, even when both actions share a binding.
+        auto heldInContext = [&](int action, bool &wasDown, bool &allowed, bool contextChanged)
+        {
+            const bool down = held(action);
+            allowed = down && (!wasDown || (allowed && !contextChanged));
+            wasDown = down;
+            return allowed;
+        };
+        static bool s_pauseDown = false, s_backDown = false;
+        static bool s_pauseAllowed = false, s_backAllowed = false, s_previousMenu = false;
+        const bool contextChanged = inMenu != s_previousMenu;
+        s_previousMenu = inMenu;
+        const bool pause = heldInContext(pc::Pause, s_pauseDown, s_pauseAllowed, contextChanged);
+        const bool back = heldInContext(pc::MenuBack, s_backDown, s_backAllowed, contextChanged);
         if (inMenu)
         {
             if (held(pc::MenuUp))
@@ -974,13 +1272,15 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                 press(Right);
             if (held(pc::MenuAccept))
                 press(Cross);
-            if (held(pc::MenuBack))
+            if (back)
                 press(Triangle);
             if (held(pc::MapTarget))
                 press(Square); // the map's Target On/Off
         }
-        if (held(pc::Pause))
-            press(Start);
+        // Esc: in the game's menus it is Back (out of a page, then out of the
+        // menu), elsewhere it opens the pause menu.
+        if (pause)
+            press(inMenu ? Triangle : Start);
         // Cutscene skip: Cross, but only while a cutscene plays (when the
         // probe is wired), so it cannot fire during normal gameplay.
         const bool cutscene =
@@ -1000,19 +1300,63 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             if (held(pc::CameraMode))
                 press(Select);
             if (held(pc::LookBehind))
+            {
+                // On foot R3; in vehicles both look buttons (R3 starts the
+                // side missions there).
+                if (driving)
+                    press(L2), press(R2);
+                else
+                    press(R3);
+            }
+            if (held(pc::SideMission))
                 press(R3);
             if (held(pc::Fire))
                 press(Circle);
+        }
+        {
+            static bool s_fireDown = false;
+            const bool fire = !inMenu && driving && held(pc::Fire);
+            const int side = nextSideFire(m_sideFire.load(std::memory_order_relaxed), fire, s_fireDown,
+                                          sideFireAllowed(),
+                                          m_vehicleYaw.load(std::memory_order_relaxed));
+            s_fireDown = fire;
+            m_sideFire.store(side, std::memory_order_relaxed);
+            if (side != 0)
+                press(side < 0 ? L2 : R2);
         }
 
         // Left stick: WASD; in vehicles forward / back are the pedals. In the
         // game's menus the wheel zooms the map (R1 in, L1 out); navigation is
         // the menu keys above (arrows plus WASD).
         float moveX = 0.0f, moveY = 0.0f;
+        if (inMenu && g_mapTargetPulse.load(std::memory_order_relaxed) > 0)
+        {
+            g_mapTargetPulse.fetch_sub(1, std::memory_order_relaxed);
+            press(Square); // the map's "target" (place / remove the marker)
+        }
+        if (inMenu)
+            for (int bit = 0; bit < 16; ++bit)
+                if (g_injectFrames[bit].load(std::memory_order_relaxed) > 0)
+                {
+                    g_injectFrames[bit].fetch_sub(1, std::memory_order_relaxed);
+                    press(bit);
+                }
+        for (int bit = 0; bit < 16; ++bit)
+            if (g_gameInjectFrames[bit].load(std::memory_order_relaxed) > 0)
+            {
+                g_gameInjectFrames[bit].fetch_sub(1, std::memory_order_relaxed);
+                press(bit);
+            }
         if (inMenu)
         {
+            const bool mapOwnsWheel = g_ps2MapWantsCapture && g_ps2MapWantsCapture();
             int zoom = m_wheelSteps.exchange(0, std::memory_order_relaxed);
-            if (zoom == 0)
+            if (mapOwnsWheel)
+            {
+                zoom = 0;
+                m_menuZoomPulse = 0;
+            }
+            if (zoom == 0 && !mapOwnsWheel)
             {
                 // The wheel is also read by the mouse-look path when the mouse
                 // is captured; either source gives at most one step per frame.
@@ -1047,7 +1391,13 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                 if (held(pc::Handbrake))
                     press(R1);
                 if (held(pc::Horn))
+                    press(L3);
+                if (held(pc::Radio))
                     press(L1);
+                if (held(pc::LookLeft))
+                    press(L2);
+                if (held(pc::LookRight))
+                    press(R2);
                 // Bikes: the keyboard has no analog stick, so this pulls the
                 // left stick back (hold accelerate for a wheelie) or forward
                 // for a stoppie.
@@ -1089,7 +1439,12 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         if (!inMenu)
         {
             const int steps = m_wheelSteps.exchange(0, std::memory_order_relaxed);
-            if (m_weaponPulse == 0 && steps != 0)
+            // Scroll wheel: opens the weapon wheel on foot and the radio wheel
+            // in a vehicle (down = clockwise), or cycles weapons as before
+            // (F2 > Gameplay Enhancements > Scroll wheel).
+            if (steps != 0 && (driving || settings.scrollOpensWheel))
+                g_wheelScrollPending.fetch_add(-steps, std::memory_order_relaxed);
+            else if (m_weaponPulse == 0 && steps != 0)
                 m_weaponPulse = steps < 0 ? 4 : -4;
             auto pressedNow = [](int binding)
             {
@@ -1097,8 +1452,17 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                     return binding >= pc::kMouseBase && IsMouseButtonPressed(binding - pc::kMouseBase);
                 return IsKeyPressed(binding);
             };
-            if (m_weaponPulse == 0 && (pressedNow(settings.keys[pc::NextWeapon][0]) || pressedNow(settings.keys[pc::NextWeapon][1])))
-                m_weaponPulse = 4;
+            // The Next weapon key holds R2 for as long as it is held: a tap
+            // still cycles, a hold opens the weapon wheel (ps2_weapon_wheel).
+            auto heldNow = [](int binding)
+            {
+                if (binding == pc::kNone)
+                    return false;
+                return binding >= pc::kMouseBase ? IsMouseButtonDown(binding - pc::kMouseBase) : IsKeyDown(binding);
+            };
+            if (!driving && (heldNow(settings.keys[pc::NextWeapon][0]) || heldNow(settings.keys[pc::NextWeapon][1])))
+                press(R2);
+            (void)pressedNow;
             if (!driving && m_weaponPulse > 0)
                 press(R2);
             if (!driving && m_weaponPulse < 0)
@@ -1121,8 +1485,94 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         if (freeAimAllowed && frame >= s_test.first && frame < s_test.second)
             freeAimHeld = true;
     }
+    // Radio wheel (Gameplay Enhancements): in a vehicle the game's L1 is the
+    // radio button; a hold opens the wheel, so the press is held back until
+    // it is known to be a tap (see ps2_radio_wheel.cpp). While the wheel is
+    // open the right stick points at a station, not the camera.
+    {
+        constexpr int kPs2L1 = 10;
+        const bool l1 = (btns & (1u << kPs2L1)) == 0u;
+        const float sx = (static_cast<float>(data[4]) - 128.0f) / 127.0f;
+        const float sy = (static_cast<float>(data[5]) - 128.0f) / 127.0f;
+        const float mdx = g_radioWheelMouseX.exchange(0.0f, std::memory_order_relaxed);
+        const float mdy = g_radioWheelMouseY.exchange(0.0f, std::memory_order_relaxed);
+        int scroll = g_wheelScrollPending.exchange(0, std::memory_order_relaxed);
+        // PS2X_WHEEL_SCROLL_TEST=<seconds>:<notches>[,...] (scripted tests):
+        // mouse-wheel notches at those times (+ = down, clockwise).
+        {
+            static const char *s_test = std::getenv("PS2X_WHEEL_SCROLL_TEST");
+            static size_t s_at = 0;
+            if (s_test != nullptr && s_test[s_at] != '\0')
+            {
+                const std::string t = s_test + s_at;
+                const size_t colon = t.find(':'), comma = t.find(',');
+                if (colon != std::string::npos && GetTime() >= std::atof(t.c_str()))
+                {
+                    scroll += std::atoi(t.c_str() + colon + 1);
+                    std::fprintf(stderr, "[pad] scroll test %d\n", std::atoi(t.c_str() + colon + 1));
+                    s_at = comma == std::string::npos ? std::strlen(s_test) : s_at + comma + 1;
+                }
+            }
+        }
+        if (scroll != 0 && context == ps2controls::InVehicle)
+            ps2RadioWheelScroll(scroll, true);
+        else if (scroll != 0 && context == ps2controls::OnFoot)
+            ps2WeaponWheelScroll(scroll, true);
+        const bool l1ToGame = ps2RadioWheelFilterL1(l1, context == ps2controls::InVehicle, sx, sy, mdx, mdy);
+        if (l1ToGame)
+            btns &= static_cast<uint16_t>(~(1u << kPs2L1));
+        else
+        {
+            btns |= static_cast<uint16_t>(1u << kPs2L1);
+            pressure[kPs2L1] = 0u;
+        }
+        if (ps2RadioWheelOpen())
+            data[4] = data[5] = kPadStickCenter;
+    }
+    // Weapon wheel (Gameplay Enhancements): on foot, a hold of the game's
+    // weapon-cycle button (L2 / R2, wherever the layout puts it) opens the
+    // wheel; a tap still cycles (held back until it is known to be a tap).
+    {
+        constexpr int kPs2L2 = 8, kPs2R2 = 9;
+        const bool l2 = (btns & (1u << kPs2L2)) == 0u, r2 = (btns & (1u << kPs2R2)) == 0u;
+        const float sx = (static_cast<float>(data[4]) - 128.0f) / 127.0f;
+        const float sy = (static_cast<float>(data[5]) - 128.0f) / 127.0f;
+        const float mdx = g_weaponWheelMouseX.exchange(0.0f, std::memory_order_relaxed);
+        const float mdy = g_weaponWheelMouseY.exchange(0.0f, std::memory_order_relaxed);
+        const unsigned toGame = ps2WeaponWheelFilter(l2, r2, context == ps2controls::OnFoot, sx, sy, mdx, mdy);
+        for (int k = 0; k < 2; ++k)
+        {
+            const int bit = k == 0 ? kPs2L2 : kPs2R2;
+            if (toGame & (1u << k))
+                btns &= static_cast<uint16_t>(~(1u << bit));
+            else
+            {
+                btns |= static_cast<uint16_t>(1u << bit);
+                pressure[bit] = 0u;
+            }
+        }
+        if (ps2WeaponWheelOpen())
+            data[4] = data[5] = kPadStickCenter;
+    }
     m_freeAimHeld.store(freeAimHeld, std::memory_order_relaxed);
+    m_onFoot.store(context == ps2controls::OnFoot, std::memory_order_relaxed);
+    m_aimHeld.store(context == ps2controls::OnFoot && (freeAimHeld || (btns & (1u << kPs2R1)) == 0u), std::memory_order_relaxed);
     m_movingInput.store(moving, std::memory_order_relaxed);
+    {
+        // Whether the player is scrolling with the D-pad / left stick (bits 4-7
+        // pressed are active-low; sticks off centre), for the map speed-up.
+        const bool dpad = (btns & 0x00F0u) != 0x00F0u;
+        const bool stick = std::abs(static_cast<int>(data[6]) - 128) > 40 || std::abs(static_cast<int>(data[7]) - 128) > 40;
+        g_padDirectionHeld.store(dpad || stick, std::memory_order_relaxed);
+        g_padButtons.store(btns, std::memory_order_relaxed);
+    }
+    if (ps2RetryScreenIsOpen())
+    {
+        // The retry screen has the pad (it reads g_padButtons): the game sees
+        // nothing pressed and the sticks centred.
+        btns = 0xFFFFu;
+        data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
+    }
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);
     // Analog pressure, by PS2 button bit, for readPadPortData to pick up.
@@ -1144,7 +1594,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             {
                 if (!IsGamepadAvailable(i))
                     continue;
-                const char *nm = GetGamepadName(i);
+                const char *nm = ps2GamepadName(i);
                 unsigned mask = 0;
                 for (int b = GAMEPAD_BUTTON_LEFT_FACE_UP; b <= GAMEPAD_BUTTON_RIGHT_THUMB; ++b)
                     if (IsGamepadButtonDown(i, static_cast<GamepadButton>(b)))
@@ -1158,7 +1608,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                          "(mapped=" + (glfwJoystickIsGamepad(i) ? "1" : "0") + ",btn=" + std::to_string(mask) +
                          ",ax=" + axes + ")";
             }
-            const char *name = pad >= 0 ? GetGamepadName(pad) : nullptr;
+            const char *name = pad >= 0 ? ps2GamepadName(pad) : nullptr;
             std::string pressureText;
             for (int bit = 0; bit < 16; ++bit)
                 if (pressure[bit] != 0)
@@ -1193,10 +1643,90 @@ bool PSPadBackend::applyFakeMouse(float &yaw, float &pitch)
     return true;
 }
 
+void PSPadBackend::updateGyro()
+{
+    const PS2HostSettings &settings = ps2HostSettings();
+    float right = 0.0f, up = 0.0f;
+    bool active = false;
+    if (settings.gyro != PS2HostSettings::Gyro::Off)
+    {
+        // Read even while it is not used, so that nothing piles up and the
+        // sensors' rest value stays known.
+        active = ps2GyroRead(ps2ActiveGamepad(), right, up);
+        // PS2X_GYRO_FAKE=<right>,<up> in degrees a second, for scripted tests.
+        static const char *const s_fake = std::getenv("PS2X_GYRO_FAKE");
+        float fakeRight = 0.0f, fakeUp = 0.0f;
+        if (s_fake != nullptr && std::sscanf(s_fake, "%f,%f", &fakeRight, &fakeUp) == 2)
+        {
+            const float step = GetFrameTime() * 0.01745329f;
+            right = fakeRight * step, up = fakeUp * step;
+            active = true;
+        }
+        active = active && m_onFoot.load(std::memory_order_relaxed) &&
+                 (settings.gyro == PS2HostSettings::Gyro::Always || m_aimHeld.load(std::memory_order_relaxed)) &&
+                 !g_ps2SettingsMenuOpen.load(std::memory_order_relaxed) && !ps2RetryScreenIsOpen() &&
+                 !ps2WeaponWheelOpen() && !ps2RadioWheelOpen();
+        // The right stick comes first, unless both are wanted together (the
+        // hooks then leave its speed alone). The camera hooks replace the game's own
+        // turning speed, which the stick works through, while there is motion
+        // to add - and a held controller is never quite still.
+        const int pad = ps2ActiveGamepad();
+        if (active && pad >= 0 && !settings.gyroWithStick &&
+            ps2StickHeld(GetGamepadAxisMovement(pad, GAMEPAD_AXIS_RIGHT_X), GetGamepadAxisMovement(pad, GAMEPAD_AXIS_RIGHT_Y)))
+        {
+            active = false;
+            m_lookYaw.store(0.0f, std::memory_order_relaxed);
+            m_lookPitch.store(0.0f, std::memory_order_relaxed);
+        }
+        if (ps2PadDebugEnabled())
+        {
+            static float s_right = 0.0f, s_up = 0.0f;
+            static double s_next = 0.0;
+            s_right += right, s_up += up;
+            if (GetTime() >= s_next)
+            {
+                std::fprintf(stderr, "[gyro] active=%d turned right %.2f, up %.2f degrees in all\n", active ? 1 : 0,
+                             s_right * 57.29578f, s_up * 57.29578f);
+                s_next = GetTime() + 1.0;
+            }
+        }
+    }
+    m_gyroActive.store(active, std::memory_order_relaxed);
+    if (!active || (right == 0.0f && up == 0.0f))
+        return;
+    m_lookYaw.store(m_lookYaw.load(std::memory_order_relaxed) + right * settings.gyroSensitivity, std::memory_order_relaxed);
+    m_lookPitch.store(m_lookPitch.load(std::memory_order_relaxed) + up * settings.gyroSensitivity * (settings.gyroInvertY ? -1.0f : 1.0f),
+                      std::memory_order_relaxed);
+}
+
+// Host thread, once per frame: which of mouse and controller was used last.
+static void updateMouseInUse(bool captured)
+{
+    static Ps2PointerUse s_use;
+    static int s_state = -1;
+    const int state = (captured ? 1 : 0) | (g_ps2SettingsMenuOpen.load(std::memory_order_relaxed) ? 2 : 0) |
+                      (ps2RetryScreenIsOpen() ? 4 : 0) | (IsWindowFocused() ? 8 : 0);
+    const bool warped = std::exchange(s_state, state) != state;
+    g_mouseCapturedNow = captured;
+    const Vector2 delta = GetMouseDelta();
+    bool padUsed = padButtonOrStickUsed(ps2ActiveGamepad());
+    // PS2X_FAKE_PAD_USED=<seconds>: a controller is used then (scripted tests).
+    static const char *const s_fake = std::getenv("PS2X_FAKE_PAD_USED");
+    static bool s_faked = false;
+    if (s_fake != nullptr && !s_faked && GetTime() >= std::atof(s_fake))
+        padUsed = s_faked = true;
+    g_mouseInUse = s_use.update(GetTime(), padUsed,
+                                IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) ||
+                                    GetMouseWheelMove() != 0.0f,
+                                std::fabs(delta.x) + std::fabs(delta.y), warped);
+}
+
 void PSPadBackend::updateHostInput()
 {
+    updateMouseInUse(m_mouseCaptured.load(std::memory_order_relaxed));
     ps2SetHostThread();
     ps2MapUnrecognisedPads();
+    updateGyro();
     // Before the early returns below: the game's rumble must keep reaching the
     // controller while the settings menu is open or the mouse is released.
     ps2PadRumbleTick();
@@ -1205,8 +1735,13 @@ void PSPadBackend::updateHostInput()
     // e.g. finding the radio station variable).
     if (IsKeyPressed(KEY_F8) || IsKeyPressed(KEY_F9))
         g_ps2DumpRamRequest.store(true, std::memory_order_relaxed);
+    if (IsKeyPressed(KEY_Y))
+        g_padYesNo.store(1);
+    if (IsKeyPressed(KEY_N))
+        g_padYesNo.store(-1);
     if (IsKeyPressed(KEY_F7))
     {
+        g_ps2PadMarks.fetch_add(1);
         std::fprintf(stderr, "[mark] frame=%llu\n", static_cast<unsigned long long>(g_ps2PresentedFrameCounter.load()));
         if (FILE *f = std::fopen("boolwrites.log", "a"))
         {
@@ -1241,11 +1776,33 @@ void PSPadBackend::updateHostInput()
     // so a close is noticed even though the menu-open branch returns.
     static bool s_settingsWasOpen = false;
     static bool s_wantCapture = false;
-    const bool settingsOpenNow = g_ps2SettingsMenuOpen.load(std::memory_order_relaxed);
+    // The mission retry screen frees the cursor like the settings menu (it is
+    // clicked with the real cursor), and the capture comes back after.
+    const bool settingsOpenNow = g_ps2SettingsMenuOpen.load(std::memory_order_relaxed) || ps2RetryScreenIsOpen();
     const bool settingsJustClosed = s_settingsWasOpen && !settingsOpenNow;
     s_settingsWasOpen = settingsOpenNow;
     const bool mouseLookMode =
         ps2HostSettings().displayMode != PS2HostSettings::DisplayMode::Windowed;
+    static bool s_mapOwnsCapture = false;
+    static bool s_mapCaptureReleased = false;
+    static bool s_recaptureAfterMap = false;
+    const bool mapWantsCapture = !settingsOpenNow && g_ps2MapWantsCapture && g_ps2MapWantsCapture();
+    const bool inGameMenu = m_menuProbe && m_menuRdram && m_menuProbe(m_menuRdram);
+    if (mapWantsCapture)
+        s_recaptureAfterMap = true;
+    const bool resumeCapture = s_recaptureAfterMap && !inGameMenu && !settingsOpenNow;
+    if (resumeCapture && captured)
+        s_recaptureAfterMap = false;
+    if (!mapWantsCapture)
+    {
+        if (s_mapOwnsCapture && captured && !resumeCapture)
+        {
+            EnableCursor();
+            captured = false;
+        }
+        s_mapOwnsCapture = false;
+        s_mapCaptureReleased = false;
+    }
 
     if (settingsOpenNow)
     {
@@ -1269,20 +1826,28 @@ void PSPadBackend::updateHostInput()
     if (settingsJustClosed)
         s_wantCapture = true;
 
+    const bool clickToCapture = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
     if (!captured && IsWindowFocused() &&
-        (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || (s_wantCapture && mouseLookMode)))
+        (clickToCapture || resumeCapture || (s_wantCapture && mouseLookMode) ||
+         (mapWantsCapture && !s_mapCaptureReleased)))
     {
         DisableCursor();
         GetMouseDelta(); // swallow motion made while the cursor was free
         captured = true;
+        s_mapOwnsCapture = mapWantsCapture;
+        if (resumeCapture)
+            s_recaptureAfterMap = false;
         s_wantCapture = false;
     }
     else if (captured && (releaseMousePressed() || !IsWindowFocused()))
     {
         EnableCursor();
         captured = false;
+        s_mapOwnsCapture = false;
+        s_mapCaptureReleased = mapWantsCapture && IsWindowFocused();
         s_wantCapture = false;
-    }    m_mouseCaptured.store(captured, std::memory_order_relaxed);
+    }
+    m_mouseCaptured.store(captured, std::memory_order_relaxed);
     if (!captured)
         return;
     // raylib's DisableCursor() also re-centres the cursor on every call, which
@@ -1304,7 +1869,27 @@ void PSPadBackend::updateHostInput()
     const float radiansPerPixel = 0.001f * settings.mouseSensitivity;
     const float pitchSign = settings.mouseInvertY ? -1.0f : 1.0f;
     const Vector2 delta = GetMouseDelta();
-    if (delta.x != 0.0f || delta.y != 0.0f)
+    // The pause map (a game override says when it is open) takes the mouse:
+    // the map follows it and a left click places the map target.
+    if (g_ps2MapMouseHook != nullptr)
+    {
+        const float toGame = 448.0f / static_cast<float>(std::max(1, GetScreenHeight()));
+        const bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+        if (g_ps2MapMouseHook(delta.x * toGame, delta.y * toGame, click))
+            return; // the hook presses what a click means (ps2PadInjectPress)
+    }
+    // The wheels take the mouse while open (the camera holds).
+    if (ps2WeaponWheelOpen())
+    {
+        g_weaponWheelMouseX.store(g_weaponWheelMouseX.load(std::memory_order_relaxed) + delta.x, std::memory_order_relaxed);
+        g_weaponWheelMouseY.store(g_weaponWheelMouseY.load(std::memory_order_relaxed) + delta.y, std::memory_order_relaxed);
+    }
+    else if (ps2RadioWheelOpen())
+    {
+        g_radioWheelMouseX.store(g_radioWheelMouseX.load(std::memory_order_relaxed) + delta.x, std::memory_order_relaxed);
+        g_radioWheelMouseY.store(g_radioWheelMouseY.load(std::memory_order_relaxed) + delta.y, std::memory_order_relaxed);
+    }
+    else if (delta.x != 0.0f || delta.y != 0.0f)
     {
         m_lookYaw.store(m_lookYaw.load(std::memory_order_relaxed) + delta.x * radiansPerPixel, std::memory_order_relaxed);
         m_lookPitch.store(m_lookPitch.load(std::memory_order_relaxed) - delta.y * radiansPerPixel * pitchSign,
@@ -1314,6 +1899,12 @@ void PSPadBackend::updateHostInput()
             std::fprintf(stderr, "[pad] mouse d=(%.1f,%.1f)\n", delta.x, delta.y);
     }
     const float wheel = GetMouseWheelMove();
-    if (wheel != 0.0f)
+    // While a wheel is open the mouse wheel moves its choice: down
+    // clockwise, up anticlockwise; otherwise it cycles weapons / zooms.
+    if (wheel != 0.0f && ps2WeaponWheelOpen())
+        ps2WeaponWheelScroll(wheel < 0.0f ? 1 : -1);
+    else if (wheel != 0.0f && ps2RadioWheelOpen())
+        ps2RadioWheelScroll(wheel < 0.0f ? 1 : -1);
+    else if (wheel != 0.0f)
         m_wheelSteps.fetch_add(wheel > 0.0f ? 1 : -1, std::memory_order_relaxed);
 }

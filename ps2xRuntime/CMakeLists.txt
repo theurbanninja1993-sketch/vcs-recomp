@@ -138,6 +138,9 @@ else()
         string(REPLACE "IsGamepadButtonPressed(0, " "IsGamepadButtonPressed(ps2xImGuiPad(), " PS2X_RLIMGUI_CPP "${PS2X_RLIMGUI_CPP}")
         string(REPLACE "IsGamepadButtonReleased(0, " "IsGamepadButtonReleased(ps2xImGuiPad(), " PS2X_RLIMGUI_CPP "${PS2X_RLIMGUI_CPP}")
         string(REPLACE "GetGamepadAxisMovement(0, " "GetGamepadAxisMovement(ps2xImGuiPad(), " PS2X_RLIMGUI_CPP "${PS2X_RLIMGUI_CPP}")
+        # The left stick moves the menu's cursor (ps2_menu_style.cpp); the right one scrolls.
+        string(REPLACE "GAMEPAD_AXIS_LEFT_X, ImGuiKey_GamepadLStick" "GAMEPAD_AXIS_RIGHT_X, ImGuiKey_GamepadLStick" PS2X_RLIMGUI_CPP "${PS2X_RLIMGUI_CPP}")
+        string(REPLACE "GAMEPAD_AXIS_LEFT_Y, ImGuiKey_GamepadLStick" "GAMEPAD_AXIS_RIGHT_Y, ImGuiKey_GamepadLStick" PS2X_RLIMGUI_CPP "${PS2X_RLIMGUI_CPP}")
         string(REPLACE "#include \"rlImGui.h\"" "#include \"rlImGui.h\"\nint (*g_ps2xImGuiPadSelector)() = nullptr;\nstatic int ps2xImGuiPad() { if (g_ps2xImGuiPadSelector) { const int pad = g_ps2xImGuiPadSelector(); return pad < 0 ? 0 : pad; } for (int i = 0; i < 4; ++i) if (IsGamepadAvailable(i)) return i; return 0; }"
                PS2X_RLIMGUI_CPP "${PS2X_RLIMGUI_CPP}")
         set(PS2X_RLIMGUI_PATCHED "${CMAKE_CURRENT_BINARY_DIR}/rlImGui_patched.cpp")
@@ -454,38 +457,80 @@ endif()
 add_library(ps2_runtime STATIC
     src/lib/ps2_platform.cpp
     src/lib/ps2_music_station.cpp
+    src/lib/ps2_radio_wheel.cpp
+    src/lib/ps2_weapon_wheel.cpp
+    src/lib/ps2_stories_xtx.cpp
+    src/lib/stories_tiles.cpp
+    src/lib/ps2_log_capture.cpp
+    src/lib/ps2_cheats.cpp
     src/lib/game_overrides.cpp
     src/lib/gs/ps2_gif_arbiter.cpp
     src/lib/ps2_audio.cpp
     src/lib/ps2_audio_vag.cpp
     src/lib/gs/ps2_gs_memory.cpp
     src/lib/gs/gs_frontend.cpp
+    src/lib/gs/gs_default_backend.cpp
     src/lib/gs/gs_cpu_backend.cpp
     src/lib/gs/gs_threaded_backend.cpp
     src/lib/gs/gs_gpu_backend.cpp
+    src/lib/gs/gs_thread_sampler.cpp
     src/lib/gs/gpu/gl_context.cpp
+    src/lib/gs/vk/vk_context.cpp
+    src/lib/gs/vk/vk_gs.cpp
+    src/lib/gs/vk/vk_tests.cpp
+    src/lib/gs/vk/vk_backend.cpp
+    src/lib/gs/gs_swizzle_tables.cpp
     src/lib/gs/gpu/gs_gpu_renderer.cpp
     src/lib/gs/gs_texture_replacements.cpp
+    src/lib/gs/gs_texture_matcher.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_iop_worker.cpp
     src/lib/ps2_memory.cpp
     src/lib/ps2_host_settings.cpp
+    src/lib/ps2_host_ring.cpp
+    src/lib/ps2_host_interp.cpp
+    src/lib/ps2_perf_overlay.cpp
     src/lib/ps2_camera.cpp
     src/lib/ps2_mods.cpp
     src/lib/ps2_pad.cpp
     src/lib/ps2_pad_rumble.cpp
+    src/lib/ps2_pad_gyro.cpp
     src/lib/ps2_prompt_art.cpp
     src/lib/ps2_rom_device.cpp
     src/lib/ps2_vfs.cpp
     src/lib/ps2_runtime.cpp
     src/lib/ps2_vif1_interpreter.cpp
+    src/lib/ps2_vif1_inbetween.cpp
+    src/lib/ps2_vif1_parallel.cpp
     src/lib/vu/ps2_vu1_core.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
     src/lib/vu/ps2_vu1_programs.cpp
     src/lib/games_database.cpp
     src/lib/ps2_achievements.cpp
+    src/lib/ps2_recomp_launcher.cpp
+    src/lib/ps2_retry_screen.cpp
 )
+
+# The source revision for debug reports (F2 > Debug): the git commit when the
+# build was configured; in a release bundle (no .git), the SOURCE_REVISION
+# file make_release.sh writes; else "unknown".
+set(PS2X_SOURCE_REVISION "unknown")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../SOURCE_REVISION")
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../SOURCE_REVISION" PS2X_SOURCE_REVISION LIMIT_COUNT 1)
+endif()
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" describe --always --dirty --tags
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE PS2X_GIT_DESCRIBE OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET
+        RESULT_VARIABLE PS2X_GIT_RESULT)
+    if(PS2X_GIT_RESULT EQUAL 0 AND PS2X_GIT_DESCRIBE)
+        set(PS2X_SOURCE_REVISION "${PS2X_GIT_DESCRIBE}")
+    endif()
+endif()
+set_source_files_properties(src/lib/ps2_log_capture.cpp src/lib/ps2_achievements.cpp PROPERTIES
+    COMPILE_DEFINITIONS "PS2X_SOURCE_REVISION=\"${PS2X_SOURCE_REVISION}\"")
 
 # Host-CPU code generation for the runtime/IOP libraries (VU1 interpreter, GS
 # rasterizer, SPU2). FP contraction stays off so FMA can't change emulated
@@ -498,8 +543,9 @@ if(PS2X_NATIVE_ARCH AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     endif()
 endif()
 
-# Profile-guided optimisation for the runtime/IOP libraries only (the
-# generated game TUs are too large to instrument usefully).
+# Profile-guided optimisation of the runtime and IOP libraries, the generated game
+# code and the compiled VU1 programs (applied at the end of this file, when all of
+# those targets exist).
 #   PS2X_PGO=generate -> run tools/vu1_replay + a gameplay session, then
 #   PS2X_PGO=use      -> rebuild with the collected profile in PS2X_PGO_DIR.
 set(PS2X_PGO "off" CACHE STRING "Runtime PGO mode: off, generate or use")
@@ -532,23 +578,26 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     # llvm-profdata merge, same default.profdata.
     set(PS2X_PGO_GENERATE_FLAGS -fprofile-generate)
     set(PS2X_PGO_GENERATE_LINK_FLAGS -fprofile-generate)
-    set(PS2X_PGO_USE_FLAGS -fprofile-use=${PS2X_PGO_DIR}/default.profdata -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled)
-endif()
-if(NOT PS2X_PGO STREQUAL "off" AND DEFINED PS2X_PGO_GENERATE_FLAGS)
-    foreach(PS2X_PGO_TARGET ps2_runtime ps2_iop)
-        if(TARGET ${PS2X_PGO_TARGET})
-            # Compiler caches don't hash profile data; always compile these.
-            set_target_properties(${PS2X_PGO_TARGET} PROPERTIES CXX_COMPILER_LAUNCHER "" C_COMPILER_LAUNCHER "")
-            if(PS2X_PGO STREQUAL "generate")
-                target_compile_options(${PS2X_PGO_TARGET} PRIVATE ${PS2X_PGO_GENERATE_FLAGS})
-                target_link_options(${PS2X_PGO_TARGET} INTERFACE ${PS2X_PGO_GENERATE_LINK_FLAGS})
-            elseif(PS2X_PGO STREQUAL "use")
-                target_compile_options(${PS2X_PGO_TARGET} PRIVATE ${PS2X_PGO_USE_FLAGS})
-            endif()
+    set(PS2X_PGO_PROFILE "${PS2X_PGO_DIR}/default.profdata")
+    # A Windows release carries a profile recorded for its game. Only the compiler
+    # generation that recorded it hashes functions the same way.
+    option(PS2X_RELEASE_PROFILE "Use the profile a release carries (profile/windows-x64.profdata)" ON)
+    set(PS2X_RELEASE_PROFILE_FILE "${CMAKE_SOURCE_DIR}/profile/windows-x64.profdata")
+    if(PS2X_RELEASE_PROFILE AND PS2X_PGO STREQUAL "off" AND WIN32 AND EXISTS "${PS2X_RELEASE_PROFILE_FILE}")
+        if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 19 AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 20)
+            set(PS2X_PGO "use")
+            set(PS2X_PGO_PROFILE "${PS2X_RELEASE_PROFILE_FILE}")
+            message(STATUS "Speed profile: ${PS2X_PGO_PROFILE}")
+        else()
+            message(STATUS "Speed profile not used: it is for clang 19, this is ${CMAKE_CXX_COMPILER_VERSION}")
         endif()
-    endforeach()
+    endif()
+    # Static functions are named with their source file. Without its folder, or a
+    # profile fits only builds in the folder it was recorded from.
+    set(PS2X_PGO_NAME_FLAGS "SHELL:-mllvm -static-func-full-module-prefix=false")
+    list(APPEND PS2X_PGO_GENERATE_FLAGS ${PS2X_PGO_NAME_FLAGS})
+    set(PS2X_PGO_USE_FLAGS "-fprofile-use=${PS2X_PGO_PROFILE}" ${PS2X_PGO_NAME_FLAGS} -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled)
 endif()
-
 if(PS2X_ENABLE_RUNTIME_LOGS)
     target_compile_definitions(ps2_runtime PUBLIC
         PS2_RUNTIME_LOGS=1
@@ -619,6 +668,23 @@ else()
     add_executable(ps2EntryRunner
         ${RUNNER_SRC_FILES}
     )
+
+    # RecompLauncher's setup step (`--prepare`): unpack the player's own disc
+    # image into game/ before the first start. Reuses the builder's ISO9660
+    # reader, so an .iso, .bin/.cue or (when built with it) .chd both work.
+    target_sources(ps2EntryRunner PRIVATE
+        src/lib/ps2_disc_prepare.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xBuilder/src/ps2x_iso9660.cpp
+    )
+    target_include_directories(ps2EntryRunner PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xBuilder/include
+    )
+    # The ISO reader pulls in windows.h on Windows, whose wingdi Rectangle
+    # collides with raylib's when a unity build puts them in one translation unit.
+    set_source_files_properties(
+        src/lib/ps2_disc_prepare.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xBuilder/src/ps2x_iso9660.cpp
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 endif()
 
 if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
@@ -687,6 +753,59 @@ if(NOT xxhash_POPULATED)
 endif()
 target_include_directories(ps2_runtime PRIVATE "${xxhash_SOURCE_DIR}")
 
+# bcdec (MIT / Unlicense, single header): texture-pack DDS images decoded to
+# RGBA on the CPU for the wheels' icons (gsrepl::decodeRgba).
+FetchContent_Declare(
+    bcdec
+    URL https://github.com/iOrange/bcdec/archive/80859ed3b7afb1c527a2a99d70c61457bea72d0c.tar.gz
+    URL_HASH SHA256=c54b589fd1db768994c8bb4bbe9dbd658fb9401ce56cb7a1c544cb1ca2c0a033
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_GetProperties(bcdec)
+if(NOT bcdec_POPULATED)
+    FetchContent_Populate(bcdec)
+endif()
+target_include_directories(ps2_runtime PRIVATE "${bcdec_SOURCE_DIR}")
+
+# Vulkan GS renderer (docs/vulkan-renderer-plan.md). Headers and the volk
+# loader are fetched (pinned), so no Vulkan SDK is needed to build; Vulkan is
+# loaded at run time, so a machine without a driver still runs (OpenGL).
+option(PS2X_VULKAN "Build the Vulkan GS renderer code" ON)
+if(PS2X_VULKAN AND NOT PS2X_IS_ANDROID AND NOT PLATFORM_VITA)
+    FetchContent_Declare(
+        vulkan_headers
+        URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.304.tar.gz
+        URL_HASH SHA256=5e1a06b3f27e7581b55d1dea176fd97ee0a2f299406db2f437c1d2f297ceba5b
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_Declare(
+        volk
+        URL https://github.com/zeux/volk/archive/refs/tags/1.4.304.tar.gz
+        URL_HASH SHA256=ab3d4a8ccaeb32652259cdd008399504a41792675b0421d90b67729ee274746f
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_GetProperties(vulkan_headers)
+    if(NOT vulkan_headers_POPULATED)
+        FetchContent_Populate(vulkan_headers)
+    endif()
+    FetchContent_GetProperties(volk)
+    if(NOT volk_POPULATED)
+        FetchContent_Populate(volk)
+    endif()
+    add_library(ps2x_volk STATIC "${volk_SOURCE_DIR}/volk.c")
+    target_include_directories(ps2x_volk PUBLIC "${volk_SOURCE_DIR}" "${vulkan_headers_SOURCE_DIR}/include")
+    target_compile_definitions(ps2x_volk PUBLIC VK_NO_PROTOTYPES)
+    if(WIN32)
+        target_compile_definitions(ps2x_volk PUBLIC VK_USE_PLATFORM_WIN32_KHR)
+    endif()
+    set_target_properties(ps2x_volk PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(UNIX)
+        target_link_libraries(ps2x_volk PUBLIC ${CMAKE_DL_LIBS})
+    endif()
+    target_link_libraries(ps2_runtime PUBLIC ps2x_volk)
+    target_compile_definitions(ps2_runtime PUBLIC PS2X_HAS_VULKAN=1)
+endif()
+
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
 if(PS2X_ACHIEVEMENTS)
     target_link_libraries(ps2_runtime PUBLIC ps2x_rcheevos)
@@ -698,7 +817,7 @@ endif()
 if(UNIX AND NOT APPLE AND NOT PS2X_IS_ANDROID)
     target_link_libraries(ps2_runtime PUBLIC EGL X11 GLX)
 elseif(WIN32)
-    target_link_libraries(ps2_runtime PUBLIC opengl32 gdi32)
+    target_link_libraries(ps2_runtime PUBLIC opengl32 gdi32 setupapi hid)
 endif()
 target_include_directories(ps2_runtime PUBLIC "${PS2X_GENERATED_DIR}")
 # raylib first on Windows: its CloseWindow and ShowCursor share names with USER32's,
@@ -715,6 +834,7 @@ target_link_libraries(ps2EntryRunner
 if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
     target_sources(ps2EntryRunner PRIVATE
         src/lib/ps2_debug_panel.cpp
+        src/lib/ps2_menu_style.cpp
     )
     target_link_libraries(ps2EntryRunner PRIVATE rlImGui imgui)
     target_compile_definitions(ps2EntryRunner PRIVATE PS2X_ENABLE_DEBUG_UI=1)
@@ -813,12 +933,17 @@ install(DIRECTORY include/
 if(NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA)
     add_executable(vu1_replay EXCLUDE_FROM_ALL tools/vu1_replay.cpp)
     target_link_libraries(vu1_replay PRIVATE ps2_runtime)
+    add_executable(vif1_replay EXCLUDE_FROM_ALL tools/vif1_replay.cpp)
+    target_link_libraries(vif1_replay PRIVATE ps2_runtime)
 
     # VU1 microprogram recompiler (tools/vu1_recomp.cpp): generates C++ for
     # the programs in VU1 captures. PS2X_VU1_PROGRAMS names the generated
     # file to link into the runner and vu1_replay.
     add_executable(vu1_recomp EXCLUDE_FROM_ALL tools/vu1_recomp.cpp)
     target_link_libraries(vu1_recomp PRIVATE ps2_runtime)
+    # A first install runs it before the game, which brings the DLLs, is built.
+    # Without them it cannot start, and the setup falls back to the slow learn passes.
+    ps2x_stage_ffmpeg_runtime_dlls(vu1_recomp)
     set(PS2X_VU1_PROGRAMS "" CACHE PATH "Directory of generated VU1 programs (vu1_recomp output)")
     if(PS2X_VU1_PROGRAMS AND EXISTS "${PS2X_VU1_PROGRAMS}/vu1_programs.cpp")
         file(GLOB PS2X_VU1_PROGRAM_SOURCES CONFIGURE_DEPENDS "${PS2X_VU1_PROGRAMS}/*.cpp")
@@ -828,8 +953,26 @@ if(NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA)
         # Same float semantics as the interpreter (FE_TOWARDZERO at run time).
         target_compile_options(ps2_vu1_programs PRIVATE -ffp-contract=off -frounding-math -O2)
         target_link_libraries(vu1_replay PRIVATE ps2_vu1_programs)
+        target_link_libraries(vif1_replay PRIVATE ps2_vu1_programs)
         if(TARGET ps2EntryRunner)
             target_link_libraries(ps2EntryRunner PRIVATE ps2_vu1_programs)
+        endif()
+        # The same programs again as AVX code in their own namespace, used when the
+        # CPU has AVX (see PS2X_VU1_BEGIN in ps2_vu1_jit.h). Only for generated
+        # files that carry the markers: older ones would define every symbol twice.
+        file(STRINGS "${PS2X_VU1_PROGRAMS}/vu1_programs.cpp" PS2X_VU1_MARKED REGEX "^PS2X_VU1_BEGIN" LIMIT_COUNT 1)
+        if(PS2X_VU1_MARKED AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64" AND
+           CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            add_library(ps2_vu1_programs_avx OBJECT ${PS2X_VU1_PROGRAM_SOURCES})
+            target_include_directories(ps2_vu1_programs_avx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu)
+            target_link_libraries(ps2_vu1_programs_avx PRIVATE ps2_runtime)
+            target_compile_definitions(ps2_vu1_programs_avx PRIVATE PS2X_VU1_AVX)
+            target_compile_options(ps2_vu1_programs_avx PRIVATE -ffp-contract=off -frounding-math -O2)
+            target_link_libraries(vu1_replay PRIVATE ps2_vu1_programs_avx)
+            target_link_libraries(vif1_replay PRIVATE ps2_vu1_programs_avx)
+            if(TARGET ps2EntryRunner)
+                target_link_libraries(ps2EntryRunner PRIVATE ps2_vu1_programs_avx)
+            endif()
         endif()
     endif()
 
@@ -859,4 +1002,21 @@ endif()
 if(NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA)
     add_executable(gs_replay EXCLUDE_FROM_ALL tools/gs_replay.cpp)
     target_link_libraries(gs_replay PRIVATE ps2_runtime)
+endif()
+
+# PS2X_PGO (see above). The generated game code has no hot spots, thousands of
+# functions share its time, so it gains the most from knowing which paths run.
+if(NOT PS2X_PGO STREQUAL "off" AND DEFINED PS2X_PGO_GENERATE_FLAGS)
+    foreach(PS2X_PGO_TARGET ps2_runtime ps2_iop ps2EntryRunner ps2_vu1_programs ps2_vu1_programs_avx)
+        if(TARGET ${PS2X_PGO_TARGET})
+            # Compiler caches don't hash profile data; always compile these.
+            set_target_properties(${PS2X_PGO_TARGET} PROPERTIES CXX_COMPILER_LAUNCHER "" C_COMPILER_LAUNCHER "")
+            if(PS2X_PGO STREQUAL "generate")
+                target_compile_options(${PS2X_PGO_TARGET} PRIVATE ${PS2X_PGO_GENERATE_FLAGS})
+                target_link_options(${PS2X_PGO_TARGET} INTERFACE ${PS2X_PGO_GENERATE_LINK_FLAGS})
+            elseif(PS2X_PGO STREQUAL "use")
+                target_compile_options(${PS2X_PGO_TARGET} PRIVATE ${PS2X_PGO_USE_FLAGS})
+            endif()
+        endif()
+    endforeach()
 endif()

@@ -2,6 +2,7 @@
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
+#include "Kernel/Stubs/MemoryCard.h"
 
 #include <filesystem>
 #include <fstream>
@@ -581,6 +582,133 @@ void register_ps2_runtime_io_tests()
                      "sceMcGetDir should report the host file size");
             t.IsTrue((entries[2].attrFile & 0x0080u) != 0u,
                      "sceMcGetDir file entries should carry the closed-file attribute");
+        });
+
+        tc.Run("a memory card copied from Windows lists and opens its saves", [](TestCase &t)
+        {
+            TestContext test;
+            const std::filesystem::path dir = test.paths.mcRoot / "SAVEDATA";
+            std::filesystem::create_directories(dir);
+            const auto write = [&](const std::string &name, const std::string &text)
+            { std::ofstream(dir / name, std::ios::binary) << text; };
+            write("1%3A Autosave", "windows");
+            write("2%3A Home", "old copy");
+#ifndef _WIN32
+            write("2: Home", "here"); // there twice: the plain name counts
+            write("50% off", "x");    // not a name we would have written
+#endif
+
+            const uint32_t pathAddr = GUEST_STRING_AREA_START + 0x700;
+            const auto list = [&]
+            {
+                writeGuestString(test.rdram.data(), pathAddr, "/SAVEDATA/*");
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 6, pathAddr);
+                setRegU32(test.ctx, 8, 16u);
+                setRegU32(test.ctx, 9, GUEST_MC_TABLE_ADDR);
+                ps2_stubs::sceMcGetDir(test.rdram.data(), &test.ctx, nullptr);
+                int32_t cmd = 0;
+                const int32_t count = syncMc(test.rdram, &cmd);
+                const auto *entries = reinterpret_cast<const SceMcTblGetDir *>(test.rdram.data() + GUEST_MC_TABLE_ADDR);
+                std::string names;
+                for (int32_t i = 2; i < count; ++i)
+                    names += std::string(entries[i].entryName) + "|";
+                return names;
+            };
+#ifdef _WIN32
+            t.Equals(list(), std::string("1: Autosave|2: Home|"), "the names on the card");
+#else
+            t.Equals(list(), std::string("1: Autosave|2: Home|50% off|"), "the names on the card, each once");
+#endif
+
+            const auto open = [&](const char *path, uint32_t flags)
+            {
+                writeGuestString(test.rdram.data(), pathAddr, path);
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 6, pathAddr);
+                setRegU32(test.ctx, 7, flags);
+                ps2_stubs::sceMcOpen(test.rdram.data(), &test.ctx, nullptr);
+                int32_t cmd = 0;
+                const int32_t fd = syncMc(test.rdram, &cmd);
+                if (fd > 0)
+                {
+                    clearContext(test.ctx);
+                    setRegU32(test.ctx, 4, static_cast<uint32_t>(fd));
+                    ps2_stubs::sceMcClose(test.rdram.data(), &test.ctx, nullptr);
+                    syncMc(test.rdram, &cmd);
+                }
+                return fd > 0;
+            };
+            t.IsTrue(open("/SAVEDATA/1: Autosave", PS2_FIO_O_RDONLY), "the save opens under its own name");
+            t.IsTrue(!open("/SAVEDATA/3: None", PS2_FIO_O_RDONLY), "a save that is not there does not");
+            // Writing it again must not leave the old file beside a new one.
+            t.IsTrue(open("/SAVEDATA/1: Autosave", PS2_FIO_O_RDWR | PS2_FIO_O_CREAT | PS2_FIO_O_TRUNC), "it can be overwritten");
+            t.Equals(static_cast<uint32_t>(std::filesystem::file_size(dir / "1%3A Autosave")), 0u, "the same file was used");
+#ifndef _WIN32
+            t.IsTrue(!std::filesystem::exists(dir / "1: Autosave"), "and no second one made");
+#endif
+        });
+
+        tc.Run("saves that older Windows versions hid in file streams are carried over", [](TestCase &t)
+        {
+            TestContext test;
+            namespace fs = std::filesystem;
+            const fs::path dir = test.paths.mcRoot / "SAVEDATA";
+            const fs::path backup = test.paths.mcRoot.parent_path() / (test.paths.mcRoot.filename().string() + "-old-saves") / "SAVEDATA";
+            const fs::path away = test.paths.mcRoot / "streams";
+            std::error_code ec;
+            fs::remove_all(backup, ec);
+            fs::create_directories(dir);
+            fs::create_directories(away);
+            const auto write = [](const fs::path &path, const std::string &text)
+            { std::ofstream(path, std::ios::binary) << text; };
+            const auto read = [](const fs::path &path)
+            { std::ifstream in(path, std::ios::binary); return std::string(std::istreambuf_iterator<char>(in), {}); };
+
+            // The rule, with ordinary files in place of the streams.
+            write(dir / "3", "");
+            write(away / "a", "the third save");
+            write(away / "z", "[ZoneTransfer]ZoneId=3 and more");
+            const std::vector<Ps2FileStream> streams = {{"Zone.Identifier", 31u, away / "z"}, {" Big \"Sting\"", 14u, away / "a"}};
+            t.IsTrue(ps2_stubs::memoryCardRescueStreams(dir / "3", streams, backup), "the empty file leaves the card");
+            t.Equals(read(dir / "3%3A Big %22Sting%22"), std::string("the third save"), "the save has its name of today");
+            t.IsTrue(!fs::exists(dir / "3") && fs::exists(backup / "3"), "the original is kept beside the card");
+            write(dir / "3", "");
+            write(away / "a", "an older third");
+            t.IsTrue(ps2_stubs::memoryCardRescueStreams(dir / "3", streams, backup), "again, with the number taken");
+            t.Equals(read(dir / "3%3A Big %22Sting%22"), std::string("the third save"), "a newer save stays");
+            t.IsTrue(fs::exists(backup / "3-2"), "and the second original is kept, too");
+            write(dir / "4", "");
+            t.IsTrue(!ps2_stubs::memoryCardRescueStreams(dir / "4", {{"Zone.Identifier", 31u, away / "z"}}, backup), "no save in it");
+            t.IsTrue(!ps2_stubs::memoryCardRescueStreams(dir / "4", {{" Gone", 5u, away / "none"}}, backup), "a save that cannot be read");
+            t.IsTrue(fs::exists(dir / "4") && !fs::exists(dir / "4%3A Gone"), "changes nothing");
+
+#ifdef _WIN32
+            // For real, where the drive has streams (Wine's have not).
+            const fs::path hidden = fs::path((dir / "5").wstring() + L": Home Sweet Home");
+            write(hidden, "saved long ago");
+            if (read(hidden) == "saved long ago" && fs::exists(dir / "5"))
+            {
+                const uint32_t pathAddr = GUEST_STRING_AREA_START + 0x700;
+                writeGuestString(test.rdram.data(), pathAddr, "/SAVEDATA/5*");
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 6, pathAddr);
+                setRegU32(test.ctx, 8, 16u);
+                setRegU32(test.ctx, 9, GUEST_MC_TABLE_ADDR);
+                ps2_stubs::sceMcGetDir(test.rdram.data(), &test.ctx, nullptr);
+                int32_t cmd = 0;
+                t.Equals(syncMc(test.rdram, &cmd), 1, "one save in the listing");
+                const auto *entries = reinterpret_cast<const SceMcTblGetDir *>(test.rdram.data() + GUEST_MC_TABLE_ADDR);
+                t.Equals(std::string(entries[0].entryName), std::string("5: Home Sweet Home"), "under its name");
+                t.Equals(entries[0].fileSizeByte, 14u, "with its size");
+                t.Equals(read(dir / "5%3A Home Sweet Home"), std::string("saved long ago"), "and its content");
+                t.Equals(read(fs::path((backup / "5").wstring() + L": Home Sweet Home")), std::string("saved long ago"),
+                         "the original is still whole");
+            }
+            else
+                std::cout << "  (no file streams on this drive: that part was not tested)" << std::endl;
+#endif
+            fs::remove_all(backup.parent_path(), ec);
         });
 
         tc.Run("sceMcGetInfo reports formatted and unformatted states", [](TestCase &t)

@@ -54,6 +54,15 @@ namespace ps2recomp
         void setConfiguredJumpTables(const std::vector<JumpTable> &jumpTables);
         void setResumeEntryTargets(const std::unordered_map<uint32_t, std::vector<uint32_t>> &resumeTargetsByOwner);
         void setEmitInstructionComments(bool emitInstructionComments);
+        // Functions called through their own pointer (PS2Runtime::callGuest) where a
+        // JAL names them, instead of through the function table. With the decoded
+        // code also the places inside functions that others jump or branch to, and
+        // those of `externalTargets` (from jump tables); setResumeEntryTargets
+        // comes first and has to know them.
+        void setCallSlots(const std::vector<Function> &functions,
+                          const std::unordered_map<uint32_t, std::vector<Instruction>> &decodedFunctions = {},
+                          const std::unordered_set<uint32_t> &externalTargets = {});
+        [[nodiscard]] bool hasCallSlot(uint32_t address) const { return m_callSlots.contains(address); }
         void setReporter(RecompilerReporter *reporter);
 
         AnalysisResult collectInternalBranchTargets(const Function &function,
@@ -68,6 +77,7 @@ namespace ps2recomp
         std::unordered_map<uint32_t, std::vector<uint32_t>> m_resumeEntryTargetsByOwner;
         const std::vector<Section>& m_sections;
         BootstrapInfo m_bootstrapInfo;
+        std::unordered_set<uint32_t> m_callSlots;
         bool m_emitInstructionComments = true;
         RecompilerReporter *m_reporter = nullptr;
         std::string m_currentFunctionName;
