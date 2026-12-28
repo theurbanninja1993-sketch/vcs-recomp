@@ -1716,3 +1716,8 @@ pad_input_tests.cpp, README. Bluetooth is left out on purpose: its motion report
   later checks reused build folders that had the DLLs. An update of an existing install was not affected.
 2026-12-27 Claude — FIXED for v0.1.16, present in the public v0.1.15: ps2x_build copies only prompts/ beside the runner, so an installed game had no menu background, retry art, Modern weapon icons,
   custom logo or Modern font (rel0115-tested has none of them). make_release.sh now puts them in src/build/ps2xRuntime. The desktop launcher (ps2x-launcher) still misses them.
+2026-12-27 Claude — v0.1.16 "Performance Update" PREPARED, NOT PUBLISHED, NOT PUSHED (needs the owner's OK). Local tag stories-v0.1.16; downloads, notes-{lcs,vcs}.md and SHA256SUMS.txt in /mnt/2TBSSD/tmp/claude-vcs/rel0116-dist
+  (13-16 MB each; no game files). Checked: all four built from the disc image as a player would (rel0116-prep.sh; Windows under Wine, clang 19 with the profile, no learn passes) and played a new game for 75 s at full speed (rel0116-run.sh);
+  settings menu with its art from the installed folder (Linux); an installed v0.1.15 LCS (Linux) updated in its own folder, settings kept. NOT checked: these builds on a real Windows PC (r8p had the same game code, another profile).
+  Processor time, one run each, same scene, four cores, 60 fps, 2x, plain settings, Linux: LCS 288% -> 122% of one core, VCS 110% -> 41%.
+  To publish: push stories + tag to the vcs remote, wait for the checks, then gh release create v0.1.16 in lcs-recomp and vcs-recomp with notes and assets. CLAIM released.
