@@ -79,7 +79,11 @@ namespace
     uint8_t *s_rdram = nullptr;
     rc_runtime_t s_runtime{};
     double s_savedAt = 0.0;
-    uint32_t s_cheatFlag = 0; // a guest address the set names, or 0 for none
+    uint32_t s_cheatFlag = 0; // a 32-bit guest word the set names, or 0 for none
+    unsigned s_setVersion = 1;
+    std::vector<uint32_t> s_recheck; // unlocks older sets may have given wrongly
+    std::vector<uint32_t> s_refused; // met while cheating: armed again afterwards
+    Ps2AchievementValueFn s_valueFn = nullptr; // values the game hook works out
     long s_peeks = 0;   // how many times the evaluator has read the guest's memory
     long s_events = 0;  // how many events the evaluator has raised
     bool s_cheatBlocked = false; // an unlock was refused because of a cheat
@@ -147,9 +151,11 @@ namespace
     // even if the evaluator's own state is lost), and rcheevos' progress blob
     // (theirs, which is where hit counts live so a "100 of them" condition can
     // survive a session).
+    const Achievement *findAchievement(uint32_t id);
+
     void saveState()
     {
-        std::string text;
+        std::string text = "#" + std::to_string(s_setVersion) + "\n"; // the set these were earned with
         for (const uint32_t id : s_unlocked)
             text += std::to_string(id) + "\n";
         writeFile(unlockedPath(), text);
@@ -175,11 +181,25 @@ namespace
     {
         std::istringstream in(readFile(unlockedPath()));
         std::string line;
+        unsigned earnedWith = 1;
         while (std::getline(in, line))
         {
             const std::string text = trim(line);
-            if (!text.empty())
+            if (!text.empty() && text[0] == '#')
+                earnedWith = static_cast<unsigned>(std::strtoul(text.c_str() + 1, nullptr, 10));
+            else if (!text.empty())
                 s_unlocked.push_back(static_cast<uint32_t>(std::strtoul(text.c_str(), nullptr, 10)));
+        }
+        if (earnedWith < s_setVersion)
+        {
+            // The capstone goes too: it stood on the ones that are looked at again.
+            std::erase_if(s_unlocked, [](uint32_t id) {
+                const Achievement *a = findAchievement(id);
+                return std::find(s_recheck.begin(), s_recheck.end(), id) != s_recheck.end() ||
+                       (!s_recheck.empty() && a != nullptr && a->trigger.empty());
+            });
+            saveState();
+            return; // the old progress belongs to the old conditions
         }
         if (!s_ready)
             return;
@@ -234,6 +254,14 @@ namespace
                     s_setName = value;
                 else if (key == "cheat_flag")
                     s_cheatFlag = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 0));
+                else if (key == "version")
+                    s_setVersion = static_cast<unsigned>(std::strtoul(value.c_str(), nullptr, 10));
+                else if (key == "recheck")
+                {
+                    std::istringstream ids(value);
+                    for (std::string id; std::getline(ids, id, ',');)
+                        s_recheck.push_back(static_cast<uint32_t>(std::strtoul(id.c_str(), nullptr, 10)));
+                }
                 continue;
             }
             if (key == "id")
@@ -262,6 +290,14 @@ namespace
         if (rdram == nullptr || buffer == nullptr || numBytes == 0)
             return 0;
         ++s_peeks;
+        if (address >= kPs2AchievementValueBase)
+        {
+            const uint32_t value =
+                s_valueFn != nullptr ? s_valueFn(rdram, (address - kPs2AchievementValueBase) / 4u) : 0u;
+            for (uint32_t i = 0; i < numBytes; ++i)
+                buffer[i] = static_cast<uint8_t>(value >> (8u * ((address + i) & 3u)));
+            return numBytes;
+        }
         for (uint32_t i = 0; i < numBytes; ++i)
             buffer[i] = rdram[(address + i) & PS2_RAM_MASK];
         return numBytes;
@@ -289,6 +325,8 @@ namespace
             // still shows it, which is how a player finds out why nothing is
             // unlocking rather than wondering whether the set is broken.
             s_cheatBlocked = true;
+            if (!isUnlocked(event->id))
+                s_refused.push_back(event->id);
             return;
         }
         if (isUnlocked(event->id))
@@ -326,7 +364,11 @@ namespace
                 if (mod.enabled && mod.patches > 0)
                     return true;
         if (s_cheatFlag != 0 && s_rdram != nullptr)
-            return s_rdram[s_cheatFlag & PS2_RAM_MASK] != 0;
+        {
+            uint32_t flag = 0;
+            std::memcpy(&flag, s_rdram + (s_cheatFlag & PS2_RAM_MASK & ~3u), sizeof flag);
+            return flag != 0;
+        }
         return false;
     }
 
@@ -376,6 +418,7 @@ namespace
 const std::string &ps2AchievementsSetPath() { return s_setPath; }
 const std::string &ps2AchievementsSetName() { return s_setName; }
 bool ps2AchievementsLoaded() { return s_loaded; }
+void ps2AchievementsSetValues(Ps2AchievementValueFn fn) { s_valueFn = fn; }
 int ps2AchievementsTotal() { return static_cast<int>(s_achievements.size()); }
 int ps2AchievementsUnlocked() { return static_cast<int>(s_unlocked.size()); }
 
@@ -506,6 +549,37 @@ static void traceWatchedAddresses(const uint8_t *rdram)
     }
 }
 
+// PS2X_ACH_POKE=<seconds>:<hex address>=<value>;... (scripted tests) writes a 32-bit
+// word once, that long after the first frame; *<pointer>+<offset> follows a pointer.
+static void pokeForTests(uint8_t *rdram, const char *spec)
+{
+    static const double s_start = GetTime();
+    static size_t s_done = 0;
+    std::istringstream in(spec);
+    std::string item;
+    for (size_t i = 0; std::getline(in, item, ';'); ++i)
+    {
+        const size_t colon = item.find(':'), equals = item.find('=');
+        if (i < s_done || colon == std::string::npos || equals == std::string::npos)
+            continue;
+        if (GetTime() - s_start < std::atof(item.c_str()))
+            return;
+        s_done = i + 1;
+        const bool pointer = item[colon + 1] == '*';
+        const char *at = item.c_str() + colon + (pointer ? 2 : 1);
+        char *end = nullptr;
+        uint32_t address = static_cast<uint32_t>(std::strtoul(at, &end, 16)) & PS2_RAM_MASK & ~3u;
+        if (pointer)
+        {
+            std::memcpy(&address, rdram + address, sizeof address);
+            address = (address + static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 16))) & PS2_RAM_MASK & ~3u;
+        }
+        const uint32_t value = static_cast<uint32_t>(std::strtoul(item.c_str() + equals + 1, nullptr, 0));
+        std::memcpy(rdram + address, &value, sizeof value);
+        std::fprintf(stderr, "[ach-poke] 0x%08X = %u\n", address, value);
+    }
+}
+
 void ps2AchievementsFrame(uint8_t *rdram)
 {
     if (!s_ready || rdram == nullptr)
@@ -513,6 +587,23 @@ void ps2AchievementsFrame(uint8_t *rdram)
     s_rdram = rdram;
     if (std::getenv("PS2X_ACH_TRACE") != nullptr)
         traceWatchedAddresses(rdram);
+    if (static const char *const poke = std::getenv("PS2X_ACH_POKE"); poke != nullptr)
+        pokeForTests(rdram, poke);
+    // A condition fires once. One that was met while cheating gets another chance
+    // when the cheats are gone - but it has to be unmet first, as it is while a
+    // clean save loads. Turning a patch off does not hand out what it brought.
+    if (!s_refused.empty() && !cheating())
+    {
+        for (const uint32_t id : s_refused)
+            if (const Achievement *achievement = findAchievement(id))
+            {
+                rc_runtime_deactivate_achievement(&s_runtime, id);
+                rc_runtime_activate_achievement(&s_runtime, id, achievement->trigger.c_str(), nullptr, 0);
+            }
+        rc_runtime_validate_addresses(&s_runtime, onRuntimeEvent, everyAddressIsReadable);
+        s_refused.clear();
+        s_cheatBlocked = false;
+    }
     rc_runtime_do_frame(&s_runtime, onRuntimeEvent, readGuestMemory, rdram, nullptr);
 
     // A set that never fires is either a set whose addresses are wrong or an engine

@@ -3845,8 +3845,32 @@ namespace
     void gpsInstallHooks(PS2Runtime &runtime, bool vcs); // GPS route (defined with the LCS overrides)
     void vcsInstallRoadSearch(PS2Runtime &runtime);      // likewise
 
+    // The criminal rating, the way the game adds it up for the Stats page
+    // (0x28B0D0); it is not kept anywhere, so the achievement set asks for it here.
+    uint32_t vcsAchievementValue(const uint8_t *rdram, uint32_t index)
+    {
+        if (index != 0u)
+            return 0u;
+        const auto word = [rdram](uint32_t at) { return static_cast<int32_t>(vcsRead32(rdram, at)); };
+        const auto real = [rdram](uint32_t at) {
+            float v = 0.0f;
+            std::memcpy(&v, rdram + at, sizeof(v));
+            return v;
+        };
+        const int64_t money = word(0x004E4910u + rdram[0x004CD128u] * 0x190u + 0xBCu);
+        int64_t rating = int64_t(word(0x004CD4C0u)) - 3 * int64_t(word(0x004CD398u)) - 3 * int64_t(word(0x004CD394u)) +
+                         30 * int64_t(word(0x004CD464u)) + word(0x004CD484u) + word(0x004CD488u) + word(0x004CD494u) +
+                         word(0x004CD48Cu) + word(0x004CD498u) + money / 5000;
+        if (const int32_t fired = word(0x004CD460u); fired > 100)
+            rating += int64_t(float(word(0x004CD474u)) / float(fired) * 500.0f);
+        if (const float total = real(0x004CD190u); total > 0.0f)
+            rating += int64_t(real(0x004CD18Cu) / total * 1000.0f);
+        return static_cast<uint32_t>(std::clamp<int64_t>(rating, 0, 0x7FFFFFFF)); // cheats never get here
+    }
+
     void applyGtaVcsUs(PS2Runtime &runtime)
     {
+        ps2AchievementsSetValues(&vcsAchievementValue);
         g_gsStoriesPostPasses.store(true, std::memory_order_relaxed);
         g_ps2DiscSpeed.store(100u, std::memory_order_relaxed); // districts load in one go, with the game stopped
         gpsInstallHooks(runtime, true);

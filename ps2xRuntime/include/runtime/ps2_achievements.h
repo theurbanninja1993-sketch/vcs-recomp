@@ -34,6 +34,13 @@ struct Ps2AchievementView
 // which is where every condition reads from. Safe to call more than once.
 void ps2AchievementsInit(uint8_t *rdram);
 
+// Values a condition can test that are not in the guest's memory because the game
+// works them out on the spot: value n is read at kPs2AchievementValueBase + 4 * n.
+// The game's hook names the function; without one they read as 0.
+constexpr uint32_t kPs2AchievementValueBase = 0x02000000u;
+using Ps2AchievementValueFn = uint32_t (*)(const uint8_t *rdram, uint32_t index);
+void ps2AchievementsSetValues(Ps2AchievementValueFn fn);
+
 // Evaluates every achievement against the guest's memory. Called once per
 // presented frame, so it must stay cheap: thirty conditions are a few hundred
 // reads, which is nothing beside a frame of emulation.
