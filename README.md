@@ -144,6 +144,10 @@ horn, R the radio, T starts taxi, vigilante and other side missions, F gets in a
 The menu plays the game's own menu sounds, read from your copy of the game (none
 are included); *Menu sounds* on the same page turns them off.
 
+Achievement pop-ups have a sound of their own, made for this project. To hear another,
+choose PC Options > Extras > Achievements > *Open the folder for your own sound* and put
+an `unlock.wav`, `.ogg` or `.mp3` there.
+
 PC Options > Options > Display > *Open the menu art folder* opens the right folder;
 *Look for new menu pictures* reads it again without a restart. Without a logo
 the game's name is written in the menu's own letters, and without a character

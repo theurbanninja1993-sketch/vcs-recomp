@@ -3596,7 +3596,11 @@ bool PS2DebugPanel::drawAchievementsPage(PS2Runtime &runtime)
     ImGui::EndDisabled();
     if (menu::action("Show an example"))
         ps2AchievementsShowExample();
-    menu::help("Shows what a pop-up looks like. Nothing is unlocked.");
+    menu::help("Shows what a pop-up looks and sounds like. Nothing is unlocked.");
+    if (menu::action("Open the folder for your own sound"))
+        ps2OpenFolder(menu::achievementFolder());
+    menu::help("Put a sound named unlock.wav, unlock.ogg or unlock.mp3 there and pop-ups play it instead. Your own pictures go there too; a "
+               "note in the folder says more.");
 
     // By kind, in the order the set has them.
     std::vector<std::string> kinds;
