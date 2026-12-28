@@ -23,6 +23,7 @@ void ps2InterpEvent(char event); // gs_frontend.cpp
 #include "Kernel/Stubs/MPEG.h"
 #include "Kernel/Stubs/MemoryCard.h"
 #include "runtime/ps2_achievements.h"
+#include "stories_mission_challenges.h"
 #include "runtime/ps2_log_capture.h"
 #include "ps2_syscalls.h"
 #include "ps2_log.h"
@@ -3130,6 +3131,9 @@ namespace
         return storiesDrawDistance();
     }
 
+    // The hidden mission challenges, followed once per game frame.
+    stories::ChallengeTracker g_vcsChallenges{stories::kVcsChallenges}, g_lcsChallenges{stories::kLcsChallenges};
+
     void vcsMissionRetryFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // below (shared retry)
     void vcsAutosaveTail(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void vcsInstallAutosave(PS2Runtime &runtime);
@@ -3144,6 +3148,7 @@ namespace
             {
                 s_lastTick = tick;
                 vcsMissionRetryFrame(rdram, ctx, runtime);
+                g_vcsChallenges.frame(rdram, ps2AchievementsCheating());
             }
         }
         const uint32_t camera = getRegU32(ctx, 4);
@@ -3879,14 +3884,15 @@ namespace
         return static_cast<uint32_t>(std::clamp<int64_t>(rating, 0, 0x7FFFFFFF));
     }
 
-    // Value 0 of the achievement sets (0x2000000 in a condition).
+    // The achievement sets' values: 0 (0x2000000 in a condition) is the criminal
+    // rating, 1 to 4 (0x2000004...) the hidden mission challenges, in their table's order.
     uint32_t vcsAchievementValue(const uint8_t *rdram, uint32_t index)
     {
-        return index == 0u ? criminalRating(rdram, kVcsRating) : 0u;
+        return index == 0u ? criminalRating(rdram, kVcsRating) : g_vcsChallenges.value(index - 1u);
     }
     uint32_t lcsAchievementValue(const uint8_t *rdram, uint32_t index)
     {
-        return index == 0u ? criminalRating(rdram, kLcsRating) : 0u;
+        return index == 0u ? criminalRating(rdram, kLcsRating) : g_lcsChallenges.value(index - 1u);
     }
 
     void applyGtaVcsUs(PS2Runtime &runtime)
@@ -10264,6 +10270,7 @@ namespace
         }
         testTeleport(rdram, runtime, lcsPlayerPed(rdram));
         missionRetryFrame(rdram, ctx, runtime, kLcsRetry);
+        g_lcsChallenges.frame(rdram, ps2AchievementsCheating());
         // A mission pass: the game records the passed mission's name key at
         // 0x3D9F18 (the save files are named after it). Loading a save sets it
         // too, but a load also makes a new player ped - so a change with the

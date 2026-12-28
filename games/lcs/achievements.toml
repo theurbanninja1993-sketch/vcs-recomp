@@ -78,7 +78,47 @@ category = Story
 points = 50
 trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX6F8>=6
 
-# ids 7-10 are kept for four hidden mission challenges, still to be chosen.
+# ---------------------------------------- hidden mission challenges (4)
+#
+# Listed as "Hidden challenge" until unlocked, and not needed for the capstone.
+# Followed by the port during the mission (stories_mission_challenges.h, where
+# the limits are) and reported as values 0x2000004 to 0x2000010.
+
+[achievement]
+id = 7
+title = Return to Sender
+description = Complete "Hot Wheels" in under 3 minutes.
+category = Challenge
+points = 10
+hidden = 1
+trigger = 0xX2000004=1
+
+[achievement]
+id = 8
+title = Actually, 120 Seconds
+description = Complete "Don in 60 Seconds" in under 2 minutes.
+category = Challenge
+points = 10
+hidden = 1
+trigger = 0xX2000008=1
+
+[achievement]
+id = 9
+title = Kickstand Down
+description = Complete "Biker Heat" before Wayne rides off, or within a minute of it.
+category = Challenge
+points = 10
+hidden = 1
+trigger = 0xX200000C=1
+
+[achievement]
+id = 10
+title = Made Man
+description = Complete "The Sicilian Gambit" on the first try.
+category = Challenge
+points = 25
+hidden = 1
+trigger = 0xX2000010=1
 
 # ---------------------------------------- side activities (10)
 
@@ -269,7 +309,7 @@ trigger = 0xX3D9FA4=1126891520_0xX3D9E58=1126891520
 [achievement]
 id = 34
 title = Nothing Left to Prove
-description = Unlock every other achievement.
+description = Unlock every achievement that is not hidden.
 category = Capstone
 points = 50
 # Granted by the port once every other one is unlocked.

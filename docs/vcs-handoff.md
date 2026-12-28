@@ -184,13 +184,39 @@ apart.
 does the work is in `v0.1.10` - so this one is a manual download. Every one after
 it is a click.
 
+## 2026-12-27 (Claude): eight hidden mission challenges
+
+Owner chose them ("yes, build these eight as they are"): ids 7-10 in both sets, so
+VCS has 35 achievements and LCS 33, 560 points each.
+
+- **Code**: `ps2xRuntime/src/lib/stories_mission_challenges.h` follows a mission from
+  its flag, the mission text table's name (CText +0x23) and the passed-mission key and
+  count, and holds every limit in two tables. It only reads memory. It reports as
+  values 0x2000004-0x2000010, for one second after a pass that met the challenge.
+- `hidden = 1` in the toml: listed as "Hidden challenge" until unlocked, and not
+  needed for the capstone (a save can be past the mission).
+- **Clock**: the game's own milliseconds, so the menu does not count, nor (LCS) the
+  time without control. "First try" = no failure since a save was loaded; a load is
+  seen as that clock jumping. Cheats at any time during the mission void it.
+- **Changed from what was proposed**: Cholo Victory always ends with a stop at the Pay
+  'n' Spray, so "never needing a repair" cannot be done. It is "never catches fire"
+  (health under 250) only.
+- **Chosen here, for the owner to settle in play**: Hot Wheels 3:00, Don in 60 Seconds
+  2:00, Biker Heat 1:00 from Wayne reaching his bike; health 50; helicopter 625 of 1000
+  (half of its bar).
+- Every start, failure and pass of these missions prints a `[challenge]` line with the
+  time, the lowest health and whether it was met.
+- **Tested**: 30 offline cases (`/mnt/2TBSSD/tmp/claude-vcs/ach/chtest.cpp`), and both
+  games live with the mission's start and pass written into memory (all eight; LCS's
+  final mission failed first and was refused). **Not seen yet: any of the eight missions
+  really played**, so the truck, helicopter and Wayne variables are from the script only.
+
 ## 2026-12-27 (Claude): both games have a finished achievement set
 
 Supersedes "every trigger is still to be authored" and "that address is not found
 yet" below. `games/vcs/achievements.toml` (31, version 2) and
 `games/lcs/achievements.toml` (29, new) have a condition for every achievement but
-the last, which the port grants. Held back: ids 7-10 in both, four hidden mission
-challenges the owner still has to choose.
+the last, which the port grants. (Ids 7-10, the hidden challenges, came after: above.)
 
 - **The released VCS set was wrong for the story**: it read 0x4CD18C, the 100%
   counter, as a story counter. `recheck` in `[set]` lists the ids whose old unlocks
@@ -309,7 +335,7 @@ unlock, and says if something was earned while cheating and not counted. The
 condition is still evaluated, so the list keeps showing progress - which is how a
 player tells a cheat block from a broken set.
 
-**One thing left for the set to be complete:** the four hidden mission challenges
+**Done 2026-12-27 (top entry).** One thing left for the set to be complete: the four hidden mission challenges
 (ids 7-10) are held back on purpose, to be chosen against the missions once the
 playthrough has been done. That makes the set **31 defined and 4 to come** - the
 "35" in the design table below is the finished size, not what is in the file.

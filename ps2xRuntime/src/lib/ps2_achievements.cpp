@@ -60,6 +60,7 @@ namespace
         uint32_t id = 0;
         std::string title, description, category, trigger;
         int points = 0;
+        bool hidden = false; // listed without its name until it is unlocked
     };
 
     // One unlock banner, with the time it appeared so it can fade.
@@ -276,6 +277,8 @@ namespace
                 current.points = std::atoi(value.c_str());
             else if (key == "trigger")
                 current.trigger = value;
+            else if (key == "hidden")
+                current.hidden = std::atoi(value.c_str()) != 0;
         }
         flush();
     }
@@ -397,7 +400,9 @@ namespace
         bool allUnlocked = true;
         for (const Achievement &achievement : s_achievements)
         {
-            if (achievement.category == "Capstone")
+            // Hidden ones are extras: a player who does not know of them, or whose
+            // save is past their mission, can still finish the set.
+            if (achievement.category == "Capstone" || achievement.hidden)
                 continue;
             anyToEarn = true;
             if (!isUnlocked(achievement.id))
@@ -664,6 +669,13 @@ std::vector<Ps2AchievementView> ps2AchievementsView()
         row.category = achievement.category;
         row.points = achievement.points;
         row.unlocked = isUnlocked(achievement.id);
+        if (achievement.hidden && !row.unlocked)
+        {
+            row.title = "Hidden challenge";
+            row.description = "Unlock it to see what it was.";
+            view.push_back(std::move(row));
+            continue;
+        }
         if (s_ready && !achievement.trigger.empty())
         {
             char buffer[64] = {};

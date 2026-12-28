@@ -94,7 +94,47 @@ category = Story
 points = 50
 trigger = 0xX4CD190=1131413504_I:0xX48741C_0xXA58=1
 
-# ids 7-10 are kept for four hidden mission challenges, still to be chosen.
+# ---------------------------------------- hidden mission challenges (4)
+#
+# Listed as "Hidden challenge" until unlocked, and not needed for the capstone.
+# Followed by the port during the mission (stories_mission_challenges.h, where
+# the limits are) and reported as values 0x2000004 to 0x2000010.
+
+[achievement]
+id = 7
+title = Designated Driver
+description = Complete "Cholo Victory" without Phil's truck ever catching fire.
+category = Challenge
+points = 10
+hidden = 1
+trigger = 0xX2000004=1
+
+[achievement]
+id = 8
+title = One More Lance Vance Chance
+description = Complete "Jive Drive" without your health dropping below 50.
+category = Challenge
+points = 10
+hidden = 1
+trigger = 0xX2000008=1
+
+[achievement]
+id = 9
+title = Level Headed
+description = Complete "Taking the Fall" with the helicopter never below half health.
+category = Challenge
+points = 10
+hidden = 1
+trigger = 0xX200000C=1
+
+[achievement]
+id = 10
+title = Nobody's Soldier
+description = Complete "Last Stand" on the first try.
+category = Challenge
+points = 25
+hidden = 1
+trigger = 0xX2000010=1
 
 # ---------------------------------------- side activities (10)
 
@@ -303,7 +343,7 @@ trigger = 0xX4CD190=1131413504_0xX4CD18C=1131413504
 [achievement]
 id = 35
 title = King of Vice City
-description = Unlock every achievement.
+description = Unlock every achievement that is not hidden.
 category = Capstone
 points = 50
 # Granted by the port once every other one is unlocked.
