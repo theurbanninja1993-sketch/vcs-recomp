@@ -1,13 +1,26 @@
 Grand Theft Auto: @GAME@ Stories - recompiled for PC
 
 This folder is the port and its build tools. It contains no game data: the game
-is compiled on your machine, from your own disc, by the setup step
-RecompLauncher runs ("Building the game from your disc", a few minutes).
+is compiled on your machine, from your own disc image.
 
-The program Play starts is a placeholder until that step has run; it says so if
-you start it early.
+Start here
+----------
+1. Unzip the whole download into a folder of its own.
+2. Open "@TITLE@" (on Windows: @TITLE@.exe).
+3. Choose your disc image, then Build. It usually takes 5 to 20 minutes.
+4. Choose Play. Next time, open the same program and choose Play.
 
-By hand, the same step is:
+To update, unzip the new download over the old folder and open it again. Saves
+and settings stay.
+
+On Linux, if a double click does nothing, right-click the file and choose "Run
+as a program". The window also finds out which tools are missing and can install
+them.
+
+RecompLauncher does the same by itself: add this folder there as a game.
+
+From a command line
+-------------------
 
     ps2x_build --prepare --game "path/to/your/disc.iso" --id @ID@
 
@@ -31,7 +44,7 @@ install them and the OpenGL / X11 development files first:
     Arch:             sudo pacman -S base-devel cmake ninja git mesa glu libx11 \
                         libxrandr libxinerama libxcursor libxi alsa-lib libpulse ffmpeg
 
-Start the game with Play in RecompLauncher, or by hand with
+Start the game with
 
     ps2x_build --play -- src/build/disc/SLUS_*
 

@@ -73,7 +73,7 @@ namespace ps2menu
     // not), in the corner the player chose; `slot` counts from that corner's edge.
     // Its sound comes with its first draw.
     void achievementPopup(int slot, const char *title, const char *description, const char *picture, int points,
-                          double age, double seconds);
+                          double age, double seconds, const char *heading = "Achievement unlocked");
     // A section's name with something at its right.
     void section(const char *name, const char *note);
     // Lines of their own among the rows.

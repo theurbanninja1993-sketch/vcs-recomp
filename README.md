@@ -34,6 +34,15 @@ rather than after it.
 
 For everyone else, the licence is unchanged: GPL-3.0, inherited from PS2Recomp.
 
+## Playing it
+
+The easiest way is a download from the releases of
+[lcs-recomp](https://github.com/theurbanninja1993-sketch/lcs-recomp/releases) or
+[vcs-recomp](https://github.com/theurbanninja1993-sketch/vcs-recomp/releases): unzip it,
+open the program named after the game, choose your disc image, then Build and Play.
+[The Stories Collection launcher](https://github.com/theurbanninja1993-sketch/thestoriescollection-launcher)
+and RecompLauncher do the same for you.
+
 ## Building it
 
 You need a PlayStation 2 copy of the game — the disc itself, or an image you made

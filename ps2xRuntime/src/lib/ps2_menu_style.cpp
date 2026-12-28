@@ -1016,7 +1016,7 @@ namespace ps2menu
     }
 
     void achievementPopup(int slot, const char *title, const char *description, const char *name, int points, double age,
-                          double seconds)
+                          double seconds, const char *label)
     {
         measureWindow();
         loadTheme();
@@ -1088,8 +1088,8 @@ namespace ps2menu
             right -= wide + 14.0f * u;
         }
         const float room = right - left;
-        const float label = letters(14.0f), large = fitting(g_text, letters(19.0f), room, title);
-        draw->AddText(g_heading, label, ImVec2(left, std::floor(a.y + 10.0f * u)), shade(g_theme.accent), "Achievement unlocked");
+        const float above = letters(14.0f), large = fitting(g_text, letters(19.0f), room, title);
+        draw->AddText(g_heading, above, ImVec2(left, std::floor(a.y + 10.0f * u)), shade(g_theme.accent), label);
         draw->AddText(g_text, large, ImVec2(left, std::floor(a.y + 26.0f * u)), shade(g_theme.text), title);
         // Two lines at most: smaller letters rather than a third.
         float about = letters(12.0f);
