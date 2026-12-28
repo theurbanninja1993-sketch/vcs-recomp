@@ -184,6 +184,36 @@ apart.
 does the work is in `v0.1.10` - so this one is a manual download. Every one after
 it is a click.
 
+## 2026-12-27 (Claude): both games have a finished achievement set
+
+Supersedes "every trigger is still to be authored" and "that address is not found
+yet" below. `games/vcs/achievements.toml` (31, version 2) and
+`games/lcs/achievements.toml` (29, new) have a condition for every achievement but
+the last, which the port grants. Held back: ids 7-10 in both, four hidden mission
+challenges the owner still has to choose.
+
+- **The released VCS set was wrong for the story**: it read 0x4CD18C, the 100%
+  counter, as a story counter. `recheck` in `[set]` lists the ids whose old unlocks
+  are dropped once when the file's version goes up; a save that earned them gives
+  them back.
+- **How the addresses were found**: from the game's code. The Stats page pairs every
+  label with its counter, and both main.scm files were decoded (tools and output in
+  `/mnt/2TBSSD/tmp/claude-vcs/ach`, derived from game files: not for git).
+- **LCS trap**: the "mission done" tables at script +0x2400 are cleared on every load.
+  The per-contact "next mission" counters are saved; the set uses those.
+- **Engine**: `cheat_flag` is a 32-bit word now (the count goes up in steps of 1000,
+  whose low byte can be 0). A condition met while cheating may fire later without the
+  cheats. Addresses from 0x2000000 up ask the game hook for a value (0 = the criminal
+  rating, which neither game stores).
+- `PS2X_ACH_POKE=<s>:<hex>=<v>;...` (or `*<ptr>+<off>`) writes a word during a scripted
+  run, to see an unlock without playing for hours.
+- **Not seen in play yet**: a real wheelie, and most of the long ones; those were tested
+  by setting the counter.
+- **RecompLauncher** (docs/recomplauncher.md has the packaging): its "Recomp
+  Achievements" take a list from the developer and events from the game over a local
+  pipe (`RL_SESSION`). Our ids fit its "events" source and our points its 5/10/25/50.
+  Not wired up; sending anything to them needs the owner's OK.
+
 ## 2026-10-18 (Claude): the local achievement set is built
 
 Owner: *"do you think you can build it?"* - it is built, and verified end to end.

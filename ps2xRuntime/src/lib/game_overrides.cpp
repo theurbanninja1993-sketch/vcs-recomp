@@ -3845,27 +3845,48 @@ namespace
     void gpsInstallHooks(PS2Runtime &runtime, bool vcs); // GPS route (defined with the LCS overrides)
     void vcsInstallRoadSearch(PS2Runtime &runtime);      // likewise
 
-    // The criminal rating, the way the game adds it up for the Stats page
-    // (0x28B0D0); it is not kept anywhere, so the achievement set asks for it here.
-    uint32_t vcsAchievementValue(const uint8_t *rdram, uint32_t index)
+    // The criminal rating, the way both games add it up for their Stats page (VCS
+    // 0x28B0D0, LCS 0x231970); neither keeps it anywhere, so the achievement set asks
+    // for it here. The games also take the cheat count off it, but with cheats
+    // nothing unlocks anyway.
+    struct RatingAt
     {
-        if (index != 0u)
-            return 0u;
-        const auto word = [rdram](uint32_t at) { return static_cast<int32_t>(vcsRead32(rdram, at)); };
-        const auto real = [rdram](uint32_t at) {
+        uint32_t base, busted, wasted, aircraft, points[5], fired, hit, made, total, player, money;
+    };
+    constexpr RatingAt kVcsRating{0x004CD4C0u, 0x004CD398u, 0x004CD394u, 0x004CD464u,
+                                  {0x004CD484u, 0x004CD488u, 0x004CD494u, 0x004CD48Cu, 0x004CD498u},
+                                  0x004CD460u, 0x004CD474u, 0x004CD18Cu, 0x004CD190u, 0x004CD128u, 0x004E49CCu};
+    constexpr RatingAt kLcsRating{0x003D9F10u, 0x003D9BE8u, 0x003D9BE4u, 0x003D9E54u,
+                                  {0x003D9E90u, 0x003D9E98u, 0x003D9E9Cu, 0x003D9EA0u, 0x003D9EA4u},
+                                  0x003D9E50u, 0x003D9E5Cu, 0x003D9E58u, 0x003D9FA4u, 0x003D9BC8u, 0x00408EFCu};
+
+    uint32_t criminalRating(const uint8_t *rdram, const RatingAt &at)
+    {
+        const auto word = [rdram](uint32_t a) { return int64_t(static_cast<int32_t>(vcsRead32(rdram, a))); };
+        const auto real = [rdram](uint32_t a) {
             float v = 0.0f;
-            std::memcpy(&v, rdram + at, sizeof(v));
+            std::memcpy(&v, rdram + a, sizeof(v));
             return v;
         };
-        const int64_t money = word(0x004E4910u + rdram[0x004CD128u] * 0x190u + 0xBCu);
-        int64_t rating = int64_t(word(0x004CD4C0u)) - 3 * int64_t(word(0x004CD398u)) - 3 * int64_t(word(0x004CD394u)) +
-                         30 * int64_t(word(0x004CD464u)) + word(0x004CD484u) + word(0x004CD488u) + word(0x004CD494u) +
-                         word(0x004CD48Cu) + word(0x004CD498u) + money / 5000;
-        if (const int32_t fired = word(0x004CD460u); fired > 100)
-            rating += int64_t(float(word(0x004CD474u)) / float(fired) * 500.0f);
-        if (const float total = real(0x004CD190u); total > 0.0f)
-            rating += int64_t(real(0x004CD18Cu) / total * 1000.0f);
-        return static_cast<uint32_t>(std::clamp<int64_t>(rating, 0, 0x7FFFFFFF)); // cheats never get here
+        int64_t rating = word(at.base) - 3 * word(at.busted) - 3 * word(at.wasted) + 30 * word(at.aircraft) +
+                         word(at.money + rdram[at.player] * 0x190u) / 5000;
+        for (const uint32_t points : at.points)
+            rating += word(points);
+        if (const int64_t fired = word(at.fired); fired > 100)
+            rating += int64_t(float(word(at.hit)) / float(fired) * 500.0f);
+        if (const float total = real(at.total); total > 0.0f)
+            rating += int64_t(real(at.made) / total * 1000.0f);
+        return static_cast<uint32_t>(std::clamp<int64_t>(rating, 0, 0x7FFFFFFF));
+    }
+
+    // Value 0 of the achievement sets (0x2000000 in a condition).
+    uint32_t vcsAchievementValue(const uint8_t *rdram, uint32_t index)
+    {
+        return index == 0u ? criminalRating(rdram, kVcsRating) : 0u;
+    }
+    uint32_t lcsAchievementValue(const uint8_t *rdram, uint32_t index)
+    {
+        return index == 0u ? criminalRating(rdram, kLcsRating) : 0u;
     }
 
     void applyGtaVcsUs(PS2Runtime &runtime)
@@ -10884,6 +10905,7 @@ namespace
 
     void applyGtaLcsUs(PS2Runtime &runtime)
     {
+        ps2AchievementsSetValues(&lcsAchievementValue);
         // The runtime's defaults are VCS's. LCS's movie player keeps one queued
         // audio packet ahead (its logo and cutscene audio was tuned to that).
         ps2_stubs::setMpegAudioThrottle(1u);
