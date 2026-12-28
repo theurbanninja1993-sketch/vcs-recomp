@@ -27,12 +27,18 @@ name = Grand Theft Auto: Liberty City Stories
 version = 1
 # How often a cheat code was used; saved with the game.
 cheat_flag = 0x003D9CE0
+# The game's milliseconds, saved with it: a jump means a save was loaded.
+clock = 0x003D9B70
+# RecompLauncher's name for the game, and (event, below) for each achievement. The
+# events must stay as they are once released, whatever happens to the titles.
+launcher_id = lcs-recomp
 
 # --------------------------------------------------- story (6)
 
 [achievement]
 id = 1
 title = Home Sweet Home
+event = home-sweet-home
 description = Complete "Home Sweet Home".
 category = Story
 points = 10
@@ -41,6 +47,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX3C4>=2
 [achievement]
 id = 2
 title = Consider Him Driven
+event = consider-him-driven
 description = Complete "Driving Mr Leone".
 category = Story
 points = 10
@@ -49,6 +56,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX3D0>=9
 [achievement]
 id = 3
 title = Strolling Bones
+event = strolling-bones
 description = Complete "A Walk In The Park".
 category = Story
 points = 10
@@ -57,6 +65,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX4A0>=2
 [achievement]
 id = 4
 title = Court Adjourned
+event = court-adjourned
 description = Complete "Rough Justice".
 category = Story
 points = 10
@@ -65,6 +74,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX6F8>=2
 [achievement]
 id = 5
 title = Urban Renewal
+event = urban-renewal
 description = Complete "Bringing the House Down".
 category = Story
 points = 25
@@ -73,6 +83,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX704>=6
 [achievement]
 id = 6
 title = Capo, Finally
+event = capo-finally
 description = Complete "The Sicilian Gambit".
 category = Story
 points = 50
@@ -87,6 +98,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX6F8>=6
 [achievement]
 id = 7
 title = Return to Sender
+event = return-to-sender
 description = Complete "Hot Wheels" in under 3 minutes.
 category = Challenge
 points = 10
@@ -96,6 +108,7 @@ trigger = 0xX2000004=1
 [achievement]
 id = 8
 title = Actually, 120 Seconds
+event = actually-120-seconds
 description = Complete "Don in 60 Seconds" in under 2 minutes.
 category = Challenge
 points = 10
@@ -105,6 +118,7 @@ trigger = 0xX2000008=1
 [achievement]
 id = 9
 title = Kickstand Down
+event = kickstand-down
 description = Complete "Biker Heat" before Wayne rides off, or within a minute of it.
 category = Challenge
 points = 10
@@ -114,6 +128,7 @@ trigger = 0xX200000C=1
 [achievement]
 id = 10
 title = Made Man
+event = made-man
 description = Complete "The Sicilian Gambit" on the first try.
 category = Challenge
 points = 25
@@ -125,6 +140,7 @@ trigger = 0xX2000010=1
 [achievement]
 id = 11
 title = One-Man Precinct
+event = one-man-precinct
 description = Complete Vigilante level 12.
 category = Side
 points = 10
@@ -133,6 +149,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX358=1
 [achievement]
 id = 12
 title = House Calls
+event = house-calls
 description = Complete Paramedic level 12.
 category = Side
 points = 10
@@ -141,6 +158,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX35C=1
 [achievement]
 id = 13
 title = Hose Before Bros
+event = hose-before-bros
 description = Complete Firefighter level 12.
 category = Side
 points = 10
@@ -149,6 +167,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX360=1
 [achievement]
 id = 14
 title = The Meter's Running
+event = the-meters-running
 description = Complete the Taxi Driver mission.
 category = Side
 points = 10
@@ -157,6 +176,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX364=1
 [achievement]
 id = 15
 title = Use Your Noodle
+event = use-your-noodle
 description = Complete the Noodle Punk deliveries.
 category = Side
 points = 10
@@ -165,6 +185,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX450=1
 [achievement]
 id = 16
 title = Thirty Minutes or Less
+event = thirty-minutes-or-less
 description = Complete the Pizza Boy deliveries.
 category = Side
 points = 10
@@ -173,6 +194,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX6EC=1
 [achievement]
 id = 17
 title = Heaven's Devils
+event = heavens-devils
 description = Complete the Avenging Angels missions on all three islands.
 category = Side
 points = 25
@@ -181,6 +203,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX414=1_I:0xX3CF0F4_0xX418=1_I:0xX3C
 [achievement]
 id = 18
 title = Live Studio Audience
+event = live-studio-audience
 description = Complete "Slash TV".
 category = Side
 points = 10
@@ -189,6 +212,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX44C=1
 [achievement]
 id = 19
 title = Small World Tour
+event = small-world-tour
 description = Win all three RC races.
 category = Side
 points = 10
@@ -197,6 +221,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX3CF0F4_0xX378=1_I:0xX3CF0F4_0xX37C=1_I:0xX3C
 [achievement]
 id = 20
 title = Will Drive for Airtime
+event = will-drive-for-airtime
 description = Find all 16 cars for Love Media.
 category = Side
 points = 25
@@ -207,6 +232,7 @@ trigger = 0xX3D9FA4=1126891520_M:0xX3D9F54>=16
 [achievement]
 id = 22
 title = Finders Keepers
+event = finders-keepers
 description = Collect all 100 hidden packages.
 category = Collect
 points = 25
@@ -215,6 +241,7 @@ trigger = 0xX3D9FA4=1126891520_M:0xX408F04>=100
 [achievement]
 id = 23
 title = No Runway Required
+event = no-runway-required
 description = Complete all 26 unique stunts.
 category = Collect
 points = 25
@@ -223,6 +250,7 @@ trigger = 0xX3D9FA4=1126891520_M:0xX3D9E78>=26
 [achievement]
 id = 24
 title = Twenty Bad Days
+event = twenty-bad-days
 description = Complete all 20 rampages.
 category = Collect
 points = 25
@@ -233,6 +261,7 @@ trigger = 0xX3D9FA4=1126891520_M:0xX3D9EAC>=20
 [achievement]
 id = 25
 title = The Family Fortune
+event = the-family-fortune
 description = Have $1,000,000 at one time.
 category = Stat
 points = 10
@@ -241,6 +270,7 @@ trigger = 0xX3D9FA4=1126891520_0xX408EFC>=1000000_0xX408EFC<2147483648
 [achievement]
 id = 26
 title = Made to Measure
+event = made-to-measure
 description = Earn the criminal rating "Hitman".
 category = Stat
 points = 25
@@ -249,6 +279,7 @@ trigger = 0xX3D9FA4=1126891520_0xX2000000>=5000_0xX2000000<2147483648
 [achievement]
 id = 27
 title = Friends in Low Places
+event = friends-in-low-places
 description = Reach a six-star wanted level.
 category = Stat
 points = 10
@@ -257,6 +288,7 @@ trigger = 0xX3D9FA4=1126891520_I:0xX408E40_0xX810=6
 [achievement]
 id = 28
 title = Turf Accountant
+event = turf-accountant
 description = Waste 100 gang members.
 category = Stat
 points = 10
@@ -265,6 +297,7 @@ trigger = 0xX3D9FA4=1126891520_A:0xX6688C4_A:0xX6688C8_A:0xX6688CC_A:0xX6688D0_A
 [achievement]
 id = 29
 title = Property Is Theft
+event = property-is-theft
 description = Destroy $1,000,000 worth of property.
 category = Stat
 points = 10
@@ -275,6 +308,7 @@ trigger = 0xX3D9FA4=1126891520_M:0xX3D9C90>=1000000
 [achievement]
 id = 30
 title = Channel Surfer
+event = channel-surfer
 description = Listen to every radio station.
 category = Quirky
 points = 5
@@ -283,6 +317,7 @@ trigger = 0xX3D9FA4=1126891520_A:0xX408BD0_0xX668A48!=0_A:0xX408BD4_0xX668A4C!=0
 [achievement]
 id = 31
 title = Look, No Front Wheel
+event = look-no-front-wheel
 description = Hold a wheelie for 30 seconds.
 category = Quirky
 points = 10
@@ -291,6 +326,7 @@ trigger = 0xX3D9FA4=1126891520_M:0xX3D9BB0>=30
 [achievement]
 id = 32
 title = Wardrobe Malfunction
+event = wardrobe-malfunction
 description = Change outfits 10 times.
 category = Quirky
 points = 5
@@ -301,6 +337,7 @@ trigger = 0xX3D9FA4=1126891520_M:0xX3D9FA0>=10
 [achievement]
 id = 33
 title = Liberty and Justice for Toni
+event = liberty-and-justice-for-toni
 description = Reach 100% completion.
 category = Capstone
 points = 50
@@ -309,6 +346,7 @@ trigger = 0xX3D9FA4=1126891520_0xX3D9E58=1126891520
 [achievement]
 id = 34
 title = Nothing Left to Prove
+event = nothing-left-to-prove
 description = Unlock every achievement that is not hidden.
 category = Capstone
 points = 50

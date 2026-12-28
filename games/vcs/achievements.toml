@@ -40,6 +40,11 @@ version = 2
 # How often a cheat code was used (the criminal rating's own penalty). It is saved
 # with the game, so a save that was cheated in stays without unlocks.
 cheat_flag = 0x004CD43C
+# The game's milliseconds, saved with it: a jump means a save was loaded.
+clock = 0x004CD104
+# RecompLauncher's name for the game, and (event, below) for each achievement. The
+# events must stay as they are once released, whatever happens to the titles.
+launcher_id = vcs-recomp
 # Unlocks of these from before version 2 may be wrong. They are forgotten once, and
 # come back by themselves with a save that has earned them.
 recheck = 2, 3, 4, 5, 6
@@ -49,6 +54,7 @@ recheck = 2, 3, 4, 5, 6
 [achievement]
 id = 1
 title = Soldier
+event = soldier
 description = Complete "Soldier".
 category = Story
 points = 10
@@ -57,6 +63,7 @@ trigger = 0xX4CD190=1131413504SI:0xX48741C_0xX18>=2SI:0xX48741C_0xX208>=1
 [achievement]
 id = 2
 title = To Victor, the Spoils
+event = to-victor-the-spoils
 description = Complete "To Victor, the Spoils".
 category = Story
 points = 10
@@ -65,6 +72,7 @@ trigger = 0xX4CD190=1131413504SI:0xX48741C_0xX208=0_I:0xX48741C_0xX24>=5SI:0xX48
 [achievement]
 id = 3
 title = Jive Drive
+event = jive-drive
 description = Complete "Jive Drive".
 category = Story
 points = 10
@@ -73,6 +81,7 @@ trigger = 0xX4CD190=1131413504SI:0xX48741C_0xX208=1_I:0xX48741C_0xX28>=2SI:0xX48
 [achievement]
 id = 4
 title = From Zero to Hero
+event = from-zero-to-hero
 description = Complete "From Zero to Hero".
 category = Story
 points = 10
@@ -81,6 +90,7 @@ trigger = 0xX4CD190=1131413504SI:0xX48741C_0xX208=1_I:0xX48741C_0xX28>=7SI:0xX48
 [achievement]
 id = 5
 title = Brawn of the Dead
+event = brawn-of-the-dead
 description = Complete "Brawn of the Dead".
 category = Story
 points = 10
@@ -89,6 +99,7 @@ trigger = 0xX4CD190=1131413504_I:0xX48741C_0xX208>=2_I:0xX48741C_0xX28>=2
 [achievement]
 id = 6
 title = Last Stand
+event = last-stand
 description = Complete "Last Stand".
 category = Story
 points = 50
@@ -103,6 +114,7 @@ trigger = 0xX4CD190=1131413504_I:0xX48741C_0xXA58=1
 [achievement]
 id = 7
 title = Designated Driver
+event = designated-driver
 description = Complete "Cholo Victory" without Phil's truck ever catching fire.
 category = Challenge
 points = 10
@@ -112,6 +124,7 @@ trigger = 0xX2000004=1
 [achievement]
 id = 8
 title = One More Lance Vance Chance
+event = one-more-lance-vance-chance
 description = Complete "Jive Drive" without your health dropping below 50.
 category = Challenge
 points = 10
@@ -121,6 +134,7 @@ trigger = 0xX2000008=1
 [achievement]
 id = 9
 title = Level Headed
+event = level-headed
 description = Complete "Taking the Fall" with the helicopter never below half health.
 category = Challenge
 points = 10
@@ -130,6 +144,7 @@ trigger = 0xX200000C=1
 [achievement]
 id = 10
 title = Nobody's Soldier
+event = nobodys-soldier
 description = Complete "Last Stand" on the first try.
 category = Challenge
 points = 25
@@ -141,6 +156,7 @@ trigger = 0xX2000010=1
 [achievement]
 id = 11
 title = Vice Sights
+event = vice-sights
 description = Complete all 5 levels of Vice Sights.
 category = Side
 points = 10
@@ -149,6 +165,7 @@ trigger = 0xX4CD190=1131413504_M:0xX4CD228>=5
 [achievement]
 id = 12
 title = Beach Patrol
+event = beach-patrol
 description = Complete all 15 levels of Beach Patrol.
 category = Side
 points = 10
@@ -157,6 +174,7 @@ trigger = 0xX4CD190=1131413504_M:0xX4CD234>=15
 [achievement]
 id = 13
 title = Air Rescue
+event = air-rescue
 description = Complete all 15 levels of Air Rescue.
 category = Side
 points = 10
@@ -165,6 +183,7 @@ trigger = 0xX4CD190=1131413504_M:0xX4CD224>=15
 [achievement]
 id = 14
 title = Fire Copter
+event = fire-copter
 description = Complete all 15 levels of Fire Copter.
 category = Side
 points = 10
@@ -173,6 +192,7 @@ trigger = 0xX4CD190=1131413504_M:0xX4CD230>=15
 [achievement]
 id = 15
 title = Playing Doctor
+event = playing-doctor
 description = Complete Paramedic level 15.
 category = Side
 points = 10
@@ -181,6 +201,7 @@ trigger = 0xX4CD190=1131413504_M:0xX4CD494>=15
 [achievement]
 id = 16
 title = Splish Splash
+event = splish-splash
 description = Complete Firefighter level 15.
 category = Side
 points = 10
@@ -189,6 +210,7 @@ trigger = 0xX4CD190=1131413504_M:0xX4CD48C>=15
 [achievement]
 id = 17
 title = Going Rogue
+event = going-rogue
 description = Complete Vigilante level 15.
 category = Side
 points = 10
@@ -197,6 +219,7 @@ trigger = 0xX4CD190=1131413504_M:0xX4CD490>=15
 [achievement]
 id = 18
 title = Where To?
+event = where-to
 description = Complete 15 taxi fares.
 category = Side
 points = 10
@@ -205,6 +228,7 @@ trigger = 0xX4CD190=1131413504_M:0xX4CD1B0>=15
 [achievement]
 id = 19
 title = Vice City Mogul
+event = vice-city-mogul
 description = Acquire all 30 Empire Building sites.
 category = Side
 points = 25
@@ -213,6 +237,7 @@ trigger = 0xX4CD190=1131413504_M:0xH4CD280>=30
 [achievement]
 id = 20
 title = Full Artillery
+event = full-artillery
 description = Complete all 5 rounds at the Shooting Range.
 category = Side
 points = 10
@@ -223,6 +248,7 @@ trigger = 0xX4CD190=1131413504_I:0xX48741C_0xX1164=1
 [achievement]
 id = 21
 title = 99 Red Balloons
+event = 99-red-balloons
 description = Burst all 99 red balloons.
 category = Collect
 points = 25
@@ -231,6 +257,7 @@ trigger = 0xX4CD190=1131413504_M:0x 4CD1E0>=99
 [achievement]
 id = 22
 title = Wheels Up
+event = wheels-up
 description = Complete all 36 unique stunt jumps.
 category = Collect
 points = 25
@@ -239,6 +266,7 @@ trigger = 0xX4CD190=1131413504_M:0xX4CD1A8>=36
 [achievement]
 id = 23
 title = Rampage
+event = rampage
 description = Complete every rampage.
 category = Collect
 points = 25
@@ -249,6 +277,7 @@ trigger = 0xX4CD190=1131413504_M:0xX4CD4A0>=35
 [achievement]
 id = 24
 title = Dirty Money
+event = dirty-money
 description = Amass a fortune of $1,000,000.
 category = Stat
 points = 10
@@ -257,6 +286,7 @@ trigger = 0xX4CD190=1131413504_0xX4E49CC>=1000000_0xX4E49CC<2147483648
 [achievement]
 id = 25
 title = Not Bad for a Soldier
+event = not-bad-for-a-soldier
 description = Earn the criminal rating "Hitman".
 category = Stat
 points = 25
@@ -265,6 +295,7 @@ trigger = 0xX4CD190=1131413504_0xX2000000>=5000_0xX2000000<2147483648
 [achievement]
 id = 26
 title = Catch Me if You Can
+event = catch-me-if-you-can
 description = Achieve a six-star wanted level.
 category = Stat
 points = 10
@@ -274,6 +305,7 @@ trigger = 0xX4CD190=1131413504_0xH486752=8
 [achievement]
 id = 27
 title = Reputation
+event = reputation
 description = Reach maximum empire reputation.
 category = Stat
 points = 10
@@ -282,6 +314,7 @@ trigger = 0xX4CD190=1131413504_0xH4CD1E8>=2_0xH4CD1E9>=2_0xH4CD1EA>=2_0xH4CD1EB>
 [achievement]
 id = 28
 title = Street Sweeper
+event = street-sweeper
 description = Waste 100 gang members.
 category = Stat
 points = 10
@@ -290,6 +323,7 @@ trigger = 0xX4CD190=1131413504_A:0xX7419B8_A:0xX7419BC_M:0xX7419C8>=100
 [achievement]
 id = 29
 title = Bull in a China Shop
+event = bull-in-a-china-shop
 description = Cause $1,000,000 in property damage.
 category = Stat
 points = 10
@@ -300,6 +334,7 @@ trigger = 0xX4CD190=1131413504_M:0xX4CD150>=1000000
 [achievement]
 id = 30
 title = Born in the 80s
+event = born-in-the-80s
 description = Listen to every radio station at least once.
 category = Quirky
 points = 10
@@ -309,6 +344,7 @@ trigger = 0xX4CD190=1131413504_A:0xX4E4768_0xX741B70!=0_A:0xX4E476C_0xX741B74!=0
 [achievement]
 id = 31
 title = One is Better Than Two
+event = one-is-better-than-two
 description = Perform a 30 second wheelie.
 category = Quirky
 points = 10
@@ -317,6 +353,7 @@ trigger = 0xX4CD190=1131413504_M:0xX4CD368>=30
 [achievement]
 id = 32
 title = Fore!
+event = fore
 description = Complete the golf driving range challenge.
 category = Quirky
 points = 10
@@ -325,6 +362,7 @@ trigger = 0xX4CD190=1131413504_I:0xX48741C_0xX113C=1
 [achievement]
 id = 33
 title = Crash!
+event = crash
 description = Complete "Crash".
 category = Quirky
 points = 10
@@ -335,6 +373,7 @@ trigger = 0xX4CD190=1131413504_I:0xX48741C_0xX115C=1
 [achievement]
 id = 34
 title = Is That All You've Got?
+event = is-that-all-youve-got
 description = Achieve 100% completion.
 category = Capstone
 points = 50
@@ -343,6 +382,7 @@ trigger = 0xX4CD190=1131413504_0xX4CD18C=1131413504
 [achievement]
 id = 35
 title = King of Vice City
+event = king-of-vice-city
 description = Unlock every achievement that is not hidden.
 category = Capstone
 points = 50

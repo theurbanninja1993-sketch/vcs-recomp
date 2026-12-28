@@ -33,6 +33,7 @@
 
 #include <mutex>
 #include "runtime/ps2_achievements.h"
+#include "runtime/ps2_recomp_launcher.h"
 
 #include "runtime/ps2_platform.h"
 #include "runtime/ps2_memory.h" // PS2_RAM_MASK: the guest's own wrap
@@ -59,6 +60,7 @@ namespace
     {
         uint32_t id = 0;
         std::string title, description, category, trigger;
+        std::string event; // what RecompLauncher knows it by; never changes once released
         int points = 0;
         bool hidden = false; // listed without its name until it is unlocked
     };
@@ -82,6 +84,9 @@ namespace
     double s_savedAt = 0.0;
     uint32_t s_cheatFlag = 0; // a 32-bit guest word the set names, or 0 for none
     unsigned s_setVersion = 1;
+    uint32_t s_clock = 0;     // the game's milliseconds, saved with the game: a jump is a load
+    double s_loadedAt = 0.0;  // when a save was last loaded
+    std::string s_launcherId; // the game's name at RecompLauncher
     std::vector<uint32_t> s_recheck; // unlocks older sets may have given wrongly
     std::vector<uint32_t> s_refused; // met while cheating: armed again afterwards
     Ps2AchievementValueFn s_valueFn = nullptr; // values the game hook works out
@@ -255,6 +260,10 @@ namespace
                     s_setName = value;
                 else if (key == "cheat_flag")
                     s_cheatFlag = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 0));
+                else if (key == "clock")
+                    s_clock = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 0));
+                else if (key == "launcher_id")
+                    s_launcherId = value;
                 else if (key == "version")
                     s_setVersion = static_cast<unsigned>(std::strtoul(value.c_str(), nullptr, 10));
                 else if (key == "recheck")
@@ -277,6 +286,8 @@ namespace
                 current.points = std::atoi(value.c_str());
             else if (key == "trigger")
                 current.trigger = value;
+            else if (key == "event")
+                current.event = value;
             else if (key == "hidden")
                 current.hidden = std::atoi(value.c_str()) != 0;
         }
@@ -304,6 +315,45 @@ namespace
         for (uint32_t i = 0; i < numBytes; ++i)
             buffer[i] = rdram[(address + i) & PS2_RAM_MASK];
         return numBytes;
+    }
+
+    // Earned: remembered, shown (unless RecompLauncher does that) and passed on. What a
+    // save brings along the moment it is loaded was earned before this session.
+    void unlock(const Achievement &achievement)
+    {
+        s_unlocked.push_back(achievement.id);
+        std::fprintf(stderr, "[achievements] unlocked: %s\n", achievement.title.c_str());
+        ps2LauncherEvent(achievement.event, GetTime() - s_loadedAt < 10.0);
+        if (!ps2LauncherShowsUnlocks())
+            s_toasts.push_back({achievement.title, achievement.points, GetTime()});
+    }
+
+    // "0.1.16" of a source revision like "stories-v0.1.16-3-g1234567"; empty for others.
+    std::string releaseVersion()
+    {
+#ifdef PS2X_SOURCE_REVISION
+        unsigned major = 0, minor = 0, patch = 0;
+        for (const char *at = PS2X_SOURCE_REVISION; (at = std::strchr(at, 'v')) != nullptr; ++at)
+            if (std::sscanf(at, "v%u.%u.%u", &major, &minor, &patch) == 3)
+                return std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
+#endif
+        return {};
+    }
+
+    // The clock comes back with a save: backwards, or far ahead.
+    void watchForLoad()
+    {
+        static uint32_t s_last = 0;
+        if (s_clock == 0)
+            return;
+        uint32_t clock = 0;
+        std::memcpy(&clock, s_rdram + (s_clock & PS2_RAM_MASK & ~3u), sizeof clock);
+        if (clock < s_last || clock - s_last > 5000u)
+        {
+            s_loadedAt = GetTime();
+            ps2LauncherSaveLoaded();
+        }
+        s_last = clock;
     }
 
     bool cheating();       // defined below, and used by the unlock handler
@@ -334,14 +384,11 @@ namespace
         }
         if (isUnlocked(event->id))
             return;
-        s_unlocked.push_back(event->id);
-        for (const Achievement &achievement : s_achievements)
-            if (achievement.id == event->id)
-            {
-                s_toasts.push_back({achievement.title, achievement.points, GetTime()});
-                std::fprintf(stderr, "[achievements] unlocked: %s\n", achievement.title.c_str());
-                break;
-            }
+        const auto earned = std::find_if(s_achievements.begin(), s_achievements.end(),
+                                         [event](const Achievement &a) { return a.id == event->id; });
+        if (earned == s_achievements.end())
+            return;
+        unlock(*earned);
         // Three at once is already a lot on screen; the oldest goes.
         while (s_toasts.size() > 3)
             s_toasts.erase(s_toasts.begin());
@@ -412,11 +459,7 @@ namespace
             return;
         for (const Achievement &achievement : s_achievements)
             if (achievement.trigger.empty() && achievement.category == "Capstone" && !isUnlocked(achievement.id))
-            {
-                s_unlocked.push_back(achievement.id);
-                s_toasts.push_back({achievement.title, achievement.points, GetTime()});
-                std::fprintf(stderr, "[achievements] unlocked: %s\n", achievement.title.c_str());
-            }
+                unlock(achievement);
     }
 }
 
@@ -481,6 +524,11 @@ void ps2AchievementsInit(uint8_t *rdram)
     }
     s_ready = true;
     loadState();
+    // RecompLauncher may not know yet what was earned without it.
+    ps2LauncherStart(s_launcherId, releaseVersion());
+    for (const Achievement &achievement : s_achievements)
+        if (isUnlocked(achievement.id))
+            ps2LauncherEvent(achievement.event, true);
     // Validation comes last, and is what makes a trigger evaluable at all: done
     // before the restore, a blob's memref state can leave every trigger sitting
     // there being read and never tested - which looks exactly like a set whose
@@ -609,7 +657,14 @@ void ps2AchievementsFrame(uint8_t *rdram)
         s_refused.clear();
         s_cheatBlocked = false;
     }
+    watchForLoad();
+    if (static bool s_told = false; !s_told && cheating())
+    {
+        s_told = true; // for the rest of the session, as the launcher counts it
+        ps2LauncherCasual("cheats");
+    }
     rc_runtime_do_frame(&s_runtime, onRuntimeEvent, readGuestMemory, rdram, nullptr);
+    ps2LauncherFrame();
 
     // A set that never fires is either a set whose addresses are wrong or an engine
     // that is not evaluating at all, and the difference is worth being able to see:

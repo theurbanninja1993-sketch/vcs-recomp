@@ -238,7 +238,8 @@ the last, which the port grants. (Ids 7-10, the hidden challenges, came after: a
 - **RecompLauncher** (docs/recomplauncher.md has the packaging): its "Recomp
   Achievements" take a list from the developer and events from the game over a local
   pipe (`RL_SESSION`). Our ids fit its "events" source and our points its 5/10/25/50.
-  Not wired up; sending anything to them needs the owner's OK.
+  Wired up since (docs/recomplauncher.md, "Achievements"); sending anything to them
+  needs the owner's OK.
 
 ## 2026-10-18 (Claude): the local achievement set is built
 

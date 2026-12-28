@@ -508,6 +508,7 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_programs.cpp
     src/lib/games_database.cpp
     src/lib/ps2_achievements.cpp
+    src/lib/ps2_recomp_launcher.cpp
     src/lib/ps2_retry_screen.cpp
 )
 
@@ -528,7 +529,7 @@ if(GIT_FOUND)
         set(PS2X_SOURCE_REVISION "${PS2X_GIT_DESCRIBE}")
     endif()
 endif()
-set_source_files_properties(src/lib/ps2_log_capture.cpp PROPERTIES
+set_source_files_properties(src/lib/ps2_log_capture.cpp src/lib/ps2_achievements.cpp PROPERTIES
     COMPILE_DEFINITIONS "PS2X_SOURCE_REVISION=\"${PS2X_SOURCE_REVISION}\"")
 
 # Host-CPU code generation for the runtime/IOP libraries (VU1 interpreter, GS

@@ -61,6 +61,36 @@ SDK: <https://recomplauncher.com/sdk>.
   on Windows (Wine), and the owner's RecompLauncher run built and played both
   games. Release folders and archives exist for both games and platforms.
 
+## Achievements ("Recomp Achievements")
+
+Their page: <https://github.com/elripalda/RecompAchievements> (read 2026-12-27; format
+and channel version 1). Its licence lets any game use the channel with its own code.
+**A launcher may not**: the collection launcher must not read the channel or show their
+lists, unlocks or profiles without their written permission.
+
+- `ps2_recomp_launcher.{h,cpp}`: our client. Active only when `RL_SESSION` is set. JSON
+  lines over a named pipe (Windows) or Unix socket (Linux); it never waits, looks for a
+  lost connection every 2 s, and keeps what it could not send.
+- We are an "events" game: `ps2_achievements.cpp` judges the rules as always and sends
+  the achievement's `event` name. **Event names never change once released.**
+- `earlier` (kept, never Ranked) is sent for what `achievements.unlocked` already holds
+  and for anything unlocked within 10 s of loading a save. A load is seen by the game's
+  saved clock (`clock` in `[set]`) jumping. `save_loaded` goes with it.
+- `casual: cheats` is sent once if cheats or patches are on; those unlock nothing anyway.
+- While the launcher says it shows the unlocks (`quiet`), our banner stays away.
+- `tools/recomplauncher_list.py games/<id>/achievements.toml` writes the list for their
+  List Builder. Their format has no hidden flag: hidden challenges get a neutral
+  description there (their titles show), and are `bonus` and `missable`.
+- The game's name in `launcher_id` (`lcs-recomp`, `vcs-recomp`) is a guess until the
+  entries exist there; a mismatch is only noted in their log.
+
+Tested 2026-12-27 with a stand-in launcher (`/mnt/2TBSSD/tmp/claude-vcs/ach`: `rl/rltest.cpp`,
+`fakelauncher.py`): the client alone on Linux and as a Windows program under Wine; both
+games on Linux, with a dropped connection, a loaded save and a cheat.
+
+Owner's steps, none done: have the two games listed, claim them in the developer hub,
+enter the lists, wait for their check. Not tried with the real RecompLauncher yet.
+
 ## Not done
 
 - **Repositories.** `lcs-recomp` and `vcs-recomp`, one each (the launcher always
