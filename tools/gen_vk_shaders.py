@@ -53,9 +53,37 @@ def programs(s):
     if plain not in s["kVertexShader"]:
         sys.exit("kVertexShader changed: update programs() to match initGpuObjects")
     draw_vertex = s["kVertexShader"].replace(plain, s["kDrawParamsGlsl"], 1)
+    # As Renderer::buildDrawProgram with the texel pool. v_texel names the
+    # texture of a primitive in a run of draws, which this backend has not.
+    body = "void main()\n{\n"
+    if body not in draw_vertex or "//PACK_CASES\n" not in s["kFragmentShader"]:
+        sys.exit("the draw shaders changed: update programs() to match buildDrawProgram")
+    draw_vertex = draw_vertex.replace(body, "flat out uint v_texel;\n" + body + "    v_texel = 0u;\n", 1)
+
+    # Whether a draw has tests that drop pixels is a constant of the pipeline
+    # here: without a discard in the shader the GPU tests depth before shading.
+    fragment = s["kFragmentShader"].replace("//PACK_CASES\n", "", 1)
+    for test in ("    if (u_ate != 0)\n", "    if (u_date != 0)\n"):
+        if fragment.count(test) != 1:
+            sys.exit("kFragmentShader's tests changed: update programs()")
+        fragment = fragment.replace(test, test.replace("(u_", "(kTests && u_"), 1)
+    constants = "layout(constant_id = 0) const bool kTests = true;\n"
+
+    def draw(kind, factor=1):  # Renderer::DrawKind, and FACTOR_OUT
+        defines = f"#define TEXEL_POOL 1\n#define PACK_UNITS 0\n#define DRAW_KIND {kind}\n#define FACTOR_OUT {factor}\n"
+        return [("vert", draw_vertex),
+                ("frag", header + defines + s["kDrawParamsGlsl"] + constants + fragment)]
+
     full = s["kFullscreenVertexShader"]
     return {
-        "draw": [("vert", draw_vertex), ("frag", header + s["kDrawParamsGlsl"] + s["kFragmentShader"])],
+        "draw": draw(0),
+        "drawPlain": draw(1),
+        "drawTarget": draw(2),
+        "drawPool": draw(3),
+        "drawFixed": draw(0, 0),
+        "drawPlainFixed": draw(1, 0),
+        "drawTargetFixed": draw(2, 0),
+        "drawPoolFixed": draw(3, 0),
         "loadColor": [("vert", full), ("frag", header + s["kLoadColorShader"])],
         "loadDepth": [("vert", full), ("frag", header + s["kLoadDepthShader"])],
         "resolve": [("comp", header + s["kResolveShader"])],

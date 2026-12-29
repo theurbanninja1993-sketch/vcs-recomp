@@ -106,6 +106,7 @@ namespace gsrepl
 
         std::shared_ptr<const Index> m_index;
         uint64_t m_version = ~0ull;
+        std::vector<uint32_t> m_bits; // the Key::bits there are files for, sorted
 
         struct Replacement
         {

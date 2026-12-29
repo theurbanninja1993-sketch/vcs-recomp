@@ -7,6 +7,8 @@
 #include "runtime/gs/ps2_gs_memory.h"
 
 #include <algorithm>
+#include <emmintrin.h>
+#include "runtime/ps2_host_settings.h" // smoothFiltering
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -83,6 +85,12 @@ namespace gsvk
                 key.equation = 1; // Cs*as - Cd*|ad|
             else if (sk < 0.0f && sc == 0.0f)
                 key.equation = 2; // Cd*ad - Cs*|as|
+            if (!state.pabe && (dk == 0.0f || c >= 2u))
+            {
+                setup.blendFactor = std::min(
+                    std::abs((c >= 2u ? float((alpha >> 32) & 0xFFu) / 128.0f : 0.0f) * dk + dc), 1.0f);
+                key.factor = setup.blendFactor == 0.0f ? 1u : setup.blendFactor == 1.0f ? 2u : 3u;
+            }
         }
         params.blend[0] = sk;
         params.blend[1] = sc;
@@ -168,7 +176,7 @@ namespace gsvk
     }
 
     void appendPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t vertexCount, uint32_t scale,
-                         std::vector<Vertex> &out)
+                         VertexList &out)
     {
         // Mirrors Renderer::appendPrimitiveTo (gs_gpu_renderer.cpp); keep in step.
         const GSContext &ctx = state.context;
@@ -244,6 +252,55 @@ namespace gsvk
             out.push_back(makeVertex(vertices[i], state.prim.iip ? vertices[i] : flat));
     }
 
+    void appendCorners(const GSDrawState &state, const GSVertex *vertices, size_t count, uint32_t scale,
+                       VertexList &out)
+    {
+        // The GL renderer's CornerWriter (gs_gpu_renderer.cpp); keep in step.
+        static_assert(offsetof(Vertex, z) == 8 && offsetof(Vertex, rgba) == 12 && offsetof(Vertex, s) == 16 &&
+                      offsetof(Vertex, fog) == 28);
+        static_assert(offsetof(GSVertex, z) == 8 && offsetof(GSVertex, r) == 16 && offsetof(GSVertex, q) == 20 &&
+                      offsetof(GSVertex, s) == 24 && offsetof(GSVertex, t) == 28);
+        thread_local float t_fogs[256], t_scale = -1.0f, t_bias = 0.0f;
+        const float fogScale = g_gsFogScale.load(std::memory_order_relaxed), fogBias = g_gsFogBias.load(std::memory_order_relaxed);
+        if (fogScale != t_scale || fogBias != t_bias)
+        {
+            for (uint32_t i = 0; i < 256u; ++i)
+                t_fogs[i] = gsVertexFog(i);
+            t_scale = fogScale;
+            t_bias = fogBias;
+        }
+        const float halfPixel = 0.5f / static_cast<float>(scale);
+        const __m128 offset = _mm_setr_ps(static_cast<float>(state.context.xyoffset.ofx) / 16.0f - halfPixel,
+                                          static_cast<float>(state.context.xyoffset.ofy) / 16.0f - halfPixel, 0.0f, 0.0f);
+        const float texW = static_cast<float>(state.textureWidth), texH = static_cast<float>(state.textureHeight);
+        const bool fst = state.prim.fst;
+        const size_t first = out.size();
+        out.resize(first + count);
+        Vertex *to = out.data() + first;
+        const float *const fogs = t_fogs;
+        for (const GSVertex *v = vertices, *end = vertices + count; v != end; ++v, ++to)
+        {
+            uint32_t rgba;
+            std::memcpy(&rgba, &v->r, 4);
+            const __m128d z = _mm_min_sd(_mm_max_sd(_mm_add_sd(_mm_load_sd(&v->z), _mm_set_sd(0.5)), _mm_setzero_pd()),
+                                         _mm_set_sd(4294967295.0));
+            const uint64_t zColor = static_cast<uint32_t>(_mm_cvttsd_si64(z)) | (static_cast<uint64_t>(rgba) << 32);
+            const __m128 xy = _mm_sub_ps(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(&v->x))), offset);
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(&to->x),
+                             _mm_unpacklo_epi64(_mm_castps_si128(xy), _mm_cvtsi64_si128(static_cast<long long>(zColor))));
+            const float fog = fogs[v->fog];
+            if (fst)
+                _mm_storeu_ps(&to->s, _mm_setr_ps((static_cast<float>(v->u) / 16.0f) / texW,
+                                                  (static_cast<float>(v->v) / 16.0f) / texH, 1.0f, fog));
+            else
+            {
+                const __m128 colorQst = _mm_loadu_ps(reinterpret_cast<const float *>(&v->r));
+                const __m128 qFog = _mm_shuffle_ps(colorQst, _mm_set_ss(fog), _MM_SHUFFLE(0, 0, 1, 1));
+                _mm_storeu_ps(&to->s, _mm_shuffle_ps(colorQst, qFog, _MM_SHUFFLE(2, 0, 3, 2)));
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ GsGpu
 
     namespace
@@ -254,9 +311,14 @@ namespace gsvk
         // storage buffers 8 + GL binding (VRAM 8, swizzle 9, CLUT 10, staging
         // 11), textures 16 + GL unit.
         constexpr uint32_t kBindDrawParams = 0, kBindLoose = 7, kBindVram = 8, kBindSwizzle = 9, kBindClut = 10,
-                           kBindStaging = 11;
+                           kBindStaging = 11, kBindOverlayBuffer = 12, kBindTexels = 13;
         constexpr uint32_t kBindSource = 16, kBindTarget = 17, kBindOverlay = 18, kBindRtTex = 19, kBindReplTex = 20;
-        constexpr VkDeviceSize kUniformRingBytes = 16u << 20, kVertexRingBytes = 32u << 20,
+        // Decoded textures, as the GL renderer's pool; the size every device's
+        // storage buffer range covers (maxStorageBufferRange).
+        constexpr VkDeviceSize kTexelBytes = 128u << 20;
+        // For each frame in flight.
+        constexpr uint32_t kShareProof = 3; // pictures compared before sharing is trusted
+        constexpr VkDeviceSize kUniformRingBytes = 8u << 20, kVertexRingBytes = 16u << 20,
                                kStagingRingBytes = 16u << 20;
 
         uint32_t streamBits(uint32_t psm)
@@ -280,16 +342,41 @@ namespace gsvk
         if (!makeBuffer(m_vram, kVramBytes, storage, device) ||
             !makeBuffer(m_swizzle, swizzle.size() * sizeof(uint32_t), storage, device) ||
             !makeBuffer(m_clut, VkDeviceSize(kClutSlots) * 512u * sizeof(uint32_t), storage, device) ||
+            !makeBuffer(m_texels, kTexelBytes, storage, device) ||
             // Read back by the CPU: cached memory where there is some.
             !makeBuffer(m_readback, kVramBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                         host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ||
-            !makeBuffer(m_uniforms.buffer, kUniformRingBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host) ||
-            !makeBuffer(m_vertices.buffer, kVertexRingBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host) ||
-            !makeBuffer(m_staging.buffer, kStagingRingBytes,
+            !makeBuffer(m_uniforms.buffer, kFrames * kUniformRingBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host) ||
+            !makeBuffer(m_vertices.buffer, kFrames * kVertexRingBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host) ||
+            !makeBuffer(m_staging.buffer, kFrames * kStagingRingBytes,
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host))
             return;
+        if (std::getenv("PS2X_VK_TIMERS") != nullptr)
+        {
+            VkPhysicalDeviceProperties properties{};
+            vkGetPhysicalDeviceProperties(m_vk.physicalDevice(), &properties);
+            if (properties.limits.timestampComputeAndGraphics)
+                m_timestampPeriod = properties.limits.timestampPeriod;
+        }
+        m_uniforms.part = kUniformRingBytes;
+        m_vertices.part = kVertexRingBytes;
+        m_staging.part = kStagingRingBytes;
         if (!makeImage(kColorFormat, VK_IMAGE_USAGE_SAMPLED_BIT, 1, 1, false, m_dummy, m_dummyMemory, m_dummyView))
             return;
+
+        {
+            // The draw program samples replacements as arrays.
+            VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            info.image = m_dummy;
+            info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            info.format = kColorFormat;
+            info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(m_vk.device(), &info, nullptr, &m_dummyArrayView) != VK_SUCCESS)
+            {
+                fail("image view");
+                return;
+            }
+        }
 
         VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         samplerInfo.magFilter = samplerInfo.minFilter = VK_FILTER_NEAREST;
@@ -309,6 +396,8 @@ namespace gsvk
             {kBindSwizzle, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, all, nullptr},
             {kBindClut, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, all, nullptr},
             {kBindStaging, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1, all, nullptr},
+            {kBindOverlayBuffer, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, all, nullptr},
+            {kBindTexels, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, all, nullptr},
             {kBindSource, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, all, nullptr},
             {kBindTarget, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, all, nullptr},
             {kBindOverlay, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, all, nullptr},
@@ -334,7 +423,7 @@ namespace gsvk
         // Two sets per render target plus the base one.
         constexpr uint32_t kSets = 4096;
         const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2 * kSets},
-                                              {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * kSets},
+                                              {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * kSets},
                                               {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, kSets},
                                               {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5 * kSets}};
         VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -417,8 +506,7 @@ namespace gsvk
     GsGpu::~GsGpu()
     {
         VkDevice device = m_vk.device();
-        if (m_commands != VK_NULL_HANDLE || !m_inFlight.empty())
-            flush();
+        flush();
         vkDeviceWaitIdle(device);
         for (auto &entry : m_drawPipelines)
             vkDestroyPipeline(device, entry.second, nullptr);
@@ -429,7 +517,15 @@ namespace gsvk
             destroyTarget(*t);
         destroyImage(m_present);
         destroyImage(m_presentSmall);
-        freeBuffer(m_presentReadback);
+        m_share.reset();
+        for (Frame &frame : m_frames)
+        {
+            recycle(frame);
+            if (frame.times != VK_NULL_HANDLE)
+                vkDestroyQueryPool(device, frame.times, nullptr);
+            freeBuffer(frame.readback);
+        }
+        vkDestroyImageView(device, m_dummyArrayView, nullptr);
         vkDestroyImageView(device, m_dummyView, nullptr);
         vkDestroyImage(device, m_dummy, nullptr);
         vkFreeMemory(device, m_dummyMemory, nullptr);
@@ -442,13 +538,11 @@ namespace gsvk
             vkDestroyImage(device, entry.second.image, nullptr);
             vkFreeMemory(device, entry.second.memory, nullptr);
         }
-        for (Buffer &b : m_uploadBuffers)
-            freeBuffer(b);
         vkDestroyDescriptorPool(device, m_replPool, nullptr);
         vkDestroyDescriptorPool(device, m_pool, nullptr);
         vkDestroyPipelineLayout(device, m_layout, nullptr);
         vkDestroyDescriptorSetLayout(device, m_setLayout, nullptr);
-        for (Buffer *b : {&m_vram, &m_swizzle, &m_clut, &m_readback, &m_uniforms.buffer, &m_vertices.buffer,
+        for (Buffer *b : {&m_vram, &m_swizzle, &m_clut, &m_readback, &m_texels, &m_uniforms.buffer, &m_vertices.buffer,
                           &m_staging.buffer})
             freeBuffer(*b);
     }
@@ -594,6 +688,11 @@ namespace gsvk
             stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
             stages[1].module = frag;
             stages[1].pName = "main";
+            const VkBool32 tests = key.tests ? VK_TRUE : VK_FALSE;
+            const VkSpecializationMapEntry entry{0, 0, sizeof(tests)};
+            const VkSpecializationInfo constants{1, &entry, sizeof(tests), &tests};
+            if (vertexInput) // the draw programs
+                stages[1].pSpecializationInfo = &constants;
 
             // The GL renderer's vertex array (Renderer::initGpuObjects).
             const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
@@ -635,7 +734,9 @@ namespace gsvk
             attachment.blendEnable = key.blend ? VK_TRUE : VK_FALSE;
             static const VkBlendOp kOps[3] = {VK_BLEND_OP_ADD, VK_BLEND_OP_SUBTRACT, VK_BLEND_OP_REVERSE_SUBTRACT};
             attachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-            attachment.dstColorBlendFactor = VK_BLEND_FACTOR_SRC1_COLOR;
+            static const VkBlendFactor kFactors[4] = {VK_BLEND_FACTOR_SRC1_COLOR, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE,
+                                                      VK_BLEND_FACTOR_CONSTANT_COLOR};
+            attachment.dstColorBlendFactor = kFactors[key.factor & 3u];
             attachment.colorBlendOp = kOps[std::min<uint32_t>(key.equation, 2u)];
             attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
@@ -644,9 +745,10 @@ namespace gsvk
             VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
             blend.attachmentCount = colorAttachment ? 1u : 0u;
             blend.pAttachments = &attachment;
-            const VkDynamicState dynamics[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+            const VkDynamicState dynamics[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                               VK_DYNAMIC_STATE_BLEND_CONSTANTS};
             VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-            dynamic.dynamicStateCount = 2;
+            dynamic.dynamicStateCount = 3;
             dynamic.pDynamicStates = dynamics;
             VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
             const VkFormat colorFormat = kColorFormat;
@@ -685,7 +787,9 @@ namespace gsvk
         auto it = m_drawPipelines.find(key.packed());
         if (it != m_drawPipelines.end())
             return it->second;
-        VkPipeline pipeline = graphicsPipeline("draw", key, true, key.depth, true);
+        static const char *const kPrograms[8] = {"draw", "drawPlain", "drawTarget", "drawPool",
+                                                 "drawFixed", "drawPlainFixed", "drawTargetFixed", "drawPoolFixed"};
+        VkPipeline pipeline = graphicsPipeline(kPrograms[(key.kind & 3u) + (key.blend && key.factor == 0u ? 0u : 4u)], key, true, key.depth, true);
         if (pipeline != VK_NULL_HANDLE)
             m_drawPipelines.emplace(key.packed(), pipeline);
         return pipeline;
@@ -710,32 +814,39 @@ namespace gsvk
                                                   {m_vram.buffer, 0, VK_WHOLE_SIZE},
                                                   {m_swizzle.buffer, 0, VK_WHOLE_SIZE},
                                                   {m_clut.buffer, 0, VK_WHOLE_SIZE},
-                                                  {m_staging.buffer.buffer, 0, kStagingRange}};
-        const uint32_t bufferBindings[] = {kBindDrawParams, kBindLoose, kBindVram, kBindSwizzle, kBindClut, kBindStaging};
+                                                  {m_staging.buffer.buffer, 0, kStagingRange},
+                                                  {m_vram.buffer, 0, VK_WHOLE_SIZE}, // no block overlay (p_ovl is 0)
+                                                  {m_texels.buffer, 0, VK_WHOLE_SIZE}};
+        const uint32_t bufferBindings[] = {kBindDrawParams, kBindLoose, kBindVram, kBindSwizzle, kBindClut, kBindStaging,
+                                           kBindOverlayBuffer, kBindTexels};
         const VkDescriptorType bufferTypes[] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
                                                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
                                                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC};
+                                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
         const VkDescriptorImageInfo images[] = {{m_sampler, source, VK_IMAGE_LAYOUT_GENERAL},
                                                 {m_sampler, target, VK_IMAGE_LAYOUT_GENERAL},
                                                 {m_sampler, rtTex != VK_NULL_HANDLE ? rtTex : m_dummyView,
                                                  VK_IMAGE_LAYOUT_GENERAL},
                                                 {repl != VK_NULL_HANDLE ? replSampler : m_sampler,
-                                                 repl != VK_NULL_HANDLE ? repl : m_dummyView,
+                                                 repl != VK_NULL_HANDLE ? repl : m_dummyArrayView,
                                                  repl != VK_NULL_HANDLE ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                                                                         : VK_IMAGE_LAYOUT_GENERAL},
                                                 {m_sampler, overlay != VK_NULL_HANDLE ? overlay : m_dummyView,
                                                  VK_IMAGE_LAYOUT_GENERAL}};
         const uint32_t imageBindings[] = {kBindSource, kBindTarget, kBindRtTex, kBindReplTex, kBindOverlay};
-        VkWriteDescriptorSet writes[11]{};
-        for (uint32_t i = 0; i < 11; ++i)
+        constexpr uint32_t kBuffers = static_cast<uint32_t>(std::size(bufferBindings)),
+                           kWrites = kBuffers + static_cast<uint32_t>(std::size(imageBindings));
+        VkWriteDescriptorSet writes[kWrites]{};
+        for (uint32_t i = 0; i < kWrites; ++i)
         {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = set;
             writes[i].descriptorCount = 1;
-            if (i < 6)
+            if (i < kBuffers)
             {
                 writes[i].dstBinding = bufferBindings[i];
                 writes[i].descriptorType = bufferTypes[i];
@@ -743,12 +854,12 @@ namespace gsvk
             }
             else
             {
-                writes[i].dstBinding = imageBindings[i - 6];
+                writes[i].dstBinding = imageBindings[i - kBuffers];
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                writes[i].pImageInfo = &images[i - 6];
+                writes[i].pImageInfo = &images[i - kBuffers];
             }
         }
-        vkUpdateDescriptorSets(m_vk.device(), 11, writes, 0, nullptr);
+        vkUpdateDescriptorSets(m_vk.device(), kWrites, writes, 0, nullptr);
         return set;
     }
 
@@ -757,11 +868,14 @@ namespace gsvk
         if (m_commands != VK_NULL_HANDLE)
             return m_commands;
         m_commands = m_vk.beginOneShot();
+        m_bound = Bound{};
         if (m_commands == VK_NULL_HANDLE)
         {
             fail("command buffer");
             return VK_NULL_HANDLE;
         }
+        const float constants[4] = {};
+        vkCmdSetBlendConstants(m_commands, constants);
         // New images (the dummy, new targets) start in GENERAL, which every
         // pass here uses for every image.
         std::vector<VkImageMemoryBarrier2> images;
@@ -822,7 +936,7 @@ namespace gsvk
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
             VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
             VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-            VK_PIPELINE_STAGE_2_COPY_BIT;
+            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT; // copies, and the display's scaling blit
         VkMemoryBarrier2 memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         memory.srcStageMask = kStages;
         memory.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
@@ -994,7 +1108,7 @@ namespace gsvk
         // any ring is short, flush first, so no allocation flushes midway
         // (which would let the next pass reuse this pass's data).
         auto fits = [](const Ring &ring, VkDeviceSize bytes, VkDeviceSize align)
-        { return bytes == 0u || (ring.used + align - 1u) / align * align + bytes <= ring.buffer.size; };
+        { return bytes == 0u || (ring.used + align - 1u) / align * align + bytes <= ring.part; };
         if (!fits(m_vertices, vertices, sizeof(Vertex)) || !fits(m_uniforms, uniforms, m_uboAlign) ||
             !fits(m_staging, staging, m_ssboAlign))
             flush();
@@ -1004,14 +1118,14 @@ namespace gsvk
     {
         const VkDeviceSize need = std::max(bytes, reserve);
         VkDeviceSize offset = (ring.used + align - 1u) / align * align;
-        if (offset + need > ring.buffer.size)
+        if (offset + need > ring.part)
         {
             // Full: run what uses it, then start over.
             flush();
             offset = 0;
         }
         ring.used = offset + bytes;
-        return offset;
+        return m_frame * ring.part + offset;
     }
 
     GsGpu::Loose GsGpu::looseBlock(const char *program)
@@ -1038,25 +1152,76 @@ namespace gsvk
                      VkDeviceSize loose, VkDeviceSize staging)
     {
         VkCommandBuffer cmd = commands();
-        vkCmdBindPipeline(cmd, point, pipeline);
+        if (point != VK_PIPELINE_BIND_POINT_GRAPHICS || m_bound.pipeline != pipeline)
+            vkCmdBindPipeline(cmd, point, pipeline);
+        if (point == VK_PIPELINE_BIND_POINT_GRAPHICS)
+            m_bound.pipeline = pipeline;
         // Dynamic offsets in binding order: DrawParams (0), loose (7), staging (11).
         const uint32_t offsets[3] = {static_cast<uint32_t>(drawParams), static_cast<uint32_t>(loose),
                                      static_cast<uint32_t>(staging)};
         vkCmdBindDescriptorSets(cmd, point, m_layout, 0, 1, &set, 3, offsets);
     }
 
+    VkCommandBuffer GsGpu::prologue()
+    {
+        if (m_prologue != VK_NULL_HANDLE)
+            return m_prologue;
+        m_prologue = m_vk.beginOneShot();
+        if (m_prologue == VK_NULL_HANDLE)
+        {
+            fail("command buffer");
+            return VK_NULL_HANDLE;
+        }
+        // Earlier submissions may still read the places written here.
+        VkMemoryBarrier2 memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        memory.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        memory.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        memory.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        memory.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &memory;
+        vkCmdPipelineBarrier2(m_prologue, &dep);
+        return m_prologue;
+    }
+
     void GsGpu::submit()
     {
+        if (m_prologue != VK_NULL_HANDLE)
+        {
+            // Its writes, visible to what follows (whose command buffers begin
+            // with a barrier for all earlier writes).
+            VkCommandBuffer first = m_prologue;
+            m_prologue = VK_NULL_HANDLE;
+            VkMemoryBarrier2 memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            memory.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            memory.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            memory.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            memory.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &memory;
+            vkCmdPipelineBarrier2(first, &dep);
+            const uint64_t value = m_vk.submit(first);
+            m_frames[m_frame].commands.push_back(first);
+            if (value == 0u)
+                fail("submit");
+            else
+                m_lastSubmit = value;
+        }
         if (m_commands == VK_NULL_HANDLE)
             return;
+        ++m_submissionId;
+        ++m_stats.submits;
         endRendering();
+        work(kWorkNone); // the wait for the next submission is no work
         m_pendingReads.clear();
         m_pendingWrites.clear();
         VkCommandBuffer cmd = m_commands;
         m_commands = VK_NULL_HANDLE;
         m_passesInBuffer = 0;
         const uint64_t value = m_vk.submit(cmd);
-        m_inFlight.push_back(cmd);
+        m_frames[m_frame].commands.push_back(cmd);
         if (value == 0u)
             fail("submit");
         else
@@ -1071,23 +1236,156 @@ namespace gsvk
             submit();
     }
 
+    void GsGpu::work(Work kind)
+    {
+        if (m_timestampPeriod == 0.0f)
+            return;
+        Frame &frame = m_frames[m_frame];
+        if ((!frame.spans.empty() && frame.spans.back() == kind) || frame.spans.size() >= kTimestamps)
+            return;
+        VkCommandBuffer cmd = commands();
+        if (frame.times == VK_NULL_HANDLE)
+        {
+            VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            info.queryCount = kTimestamps;
+            if (vkCreateQueryPool(m_vk.device(), &info, nullptr, &frame.times) != VK_SUCCESS)
+            {
+                m_timestampPeriod = 0.0f;
+                return;
+            }
+        }
+        if (frame.spans.empty())
+            vkCmdResetQueryPool(cmd, frame.times, 0, kTimestamps); // (a frame starts outside of render passes)
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, frame.times, static_cast<uint32_t>(frame.spans.size()));
+        frame.spans.push_back(kind);
+    }
+
+    // The GPU is done with it.
+    void GsGpu::recycle(Frame &frame)
+    {
+        if (frame.spans.size() > 1u)
+        {
+            std::vector<uint64_t> at(frame.spans.size());
+            if (vkGetQueryPoolResults(m_vk.device(), frame.times, 0, static_cast<uint32_t>(at.size()), at.size() * 8u, at.data(),
+                                      8u, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+                for (size_t i = 0; i + 1u < at.size(); ++i)
+                    m_workMs[frame.spans[i]] += double(at[i + 1u] - at[i]) * m_timestampPeriod / 1e6;
+            if (++m_workFrames == 300u)
+            {
+                double busy = 0.0;
+                for (uint32_t k = 0; k < kWorkNone; ++k)
+                    busy += m_workMs[k] /= m_workFrames;
+                std::fprintf(stderr,
+                             "[gs:vk:gputime] scale=%u ms/frame: draw=%.2f load=%.2f resolve=%.2f feedback=%.2f transfer=%.2f "
+                             "present=%.2f busy=%.2f\n",
+                             m_scale, m_workMs[0], m_workMs[1], m_workMs[2], m_workMs[3], m_workMs[4], m_workMs[5], busy);
+                std::fill(std::begin(m_workMs), std::end(m_workMs), 0.0);
+                m_workFrames = 0;
+            }
+        }
+        frame.spans.clear();
+        for (VkCommandBuffer cmd : frame.commands)
+            m_vk.freeCommands(cmd);
+        frame.commands.clear();
+        for (Buffer &b : frame.uploads)
+            freeBuffer(b);
+        frame.uploads.clear();
+    }
+
+    void GsGpu::endFrame()
+    {
+        submit();
+        m_frames[m_frame].value = m_lastSubmit;
+        m_frame = (m_frame + 1u) % kFrames;
+        // The oldest: the GPU is that far behind at most.
+        Frame &next = m_frames[m_frame];
+        if (next.value != 0u && !m_vk.finished(next.value))
+        {
+            ++m_stats.flushes;
+            if (!m_vk.waitFor(next.value))
+            {
+                fail("submit (device lost or timed out)");
+                return;
+            }
+        }
+        recycle(next);
+        m_uniforms.used = m_vertices.used = m_staging.used = 0;
+    }
+
+    bool GsGpu::takeFrame(Display &display, bool wait)
+    {
+        Frame *newest = nullptr;
+        for (Frame &frame : m_frames)
+            if (frame.composed != 0u && (wait || m_vk.finished(frame.value)) &&
+                (newest == nullptr || frame.composed > newest->composed))
+                newest = &frame;
+        if (newest == nullptr)
+            return false;
+        if (wait && !m_vk.waitFor(newest->value))
+            return fail("submit (device lost or timed out)");
+        const uint64_t taken = newest->composed;
+        for (Frame &frame : m_frames)
+            if (frame.composed <= taken)
+                frame.composed = 0u;
+        const size_t bytes = static_cast<size_t>(newest->width) * newest->height * 4u;
+        display.width = newest->width;
+        display.height = newest->height;
+        display.tick = newest->tick;
+        const GlShare::Picture shared = newest->shared;
+        if (newest->rows)
+        {
+            const uint8_t *rows = static_cast<const uint8_t *>(newest->readback.mapped);
+            display.pixels.assign(rows, rows + bytes);
+            // The first pictures go both ways. A driver that says it can and
+            // hands over something else is found out here, not on the screen.
+            // (One colour all over proves nothing.)
+            if (m_share && shared.image != VK_NULL_HANDLE &&
+                std::memcmp(rows, rows + 4, bytes - 4u) != 0)
+            {
+                const bool same = m_share->read(shared, newest->width, newest->height, m_shareRows) &&
+                                  std::memcmp(m_shareRows.data(), rows, bytes) == 0;
+                if (!same)
+                {
+                    std::cerr << "[gs:vk] a picture shared with OpenGL differs: reading back instead" << std::endl;
+                    m_vk.waitFor(m_lastSubmit);
+                    m_share.reset();
+                    for (Frame &frame : m_frames)
+                        frame.shared = {};
+                }
+                else if (++m_shareProven == kShareProof)
+                    std::cerr << "[gs:vk] pictures are shared with OpenGL, no readback" << std::endl;
+            }
+            return true;
+        }
+        display.pixels.clear();
+        display.glTexture = shared.glTexture;
+        display.glWidth = shared.width;
+        display.glHeight = shared.height;
+        m_share->setFilter(shared, ps2HostSettings().smoothFiltering);
+        return true;
+    }
+
+    void GsGpu::dropFrames()
+    {
+        for (Frame &frame : m_frames)
+            frame.composed = 0u;
+    }
+
     bool GsGpu::flush()
     {
-        if (m_commands == VK_NULL_HANDLE && m_inFlight.empty())
+        if (m_commands == VK_NULL_HANDLE && m_prologue == VK_NULL_HANDLE && m_frames[m_frame].commands.empty() &&
+            m_vk.finished(m_lastSubmit))
             return m_error.empty();
         submit();
         const bool submitted = m_lastSubmit == 0u || m_vk.waitFor(m_lastSubmit);
-        for (VkCommandBuffer cmd : m_inFlight)
-            m_vk.freeCommands(cmd);
-        m_inFlight.clear();
-        m_uniforms.used = m_vertices.used = m_staging.used = 0;
+        ++m_stats.flushes;
         if (submitted)
         {
-            for (Buffer &b : m_uploadBuffers)
-                freeBuffer(b);
-            m_uploadBuffers.clear();
+            for (Frame &frame : m_frames)
+                recycle(frame);
+            m_uniforms.used = m_vertices.used = m_staging.used = 0;
         }
-        ++m_stats.flushes;
         if (!submitted)
             return fail("submit (device lost or timed out)");
         return m_error.empty();
@@ -1103,7 +1401,64 @@ namespace gsvk
         std::memcpy(static_cast<uint8_t *>(m_staging.buffer.mapped) + staged, data, bytes);
         const VkBufferCopy region{staged, offset, bytes};
         beginPass({}, {vramSpan(offset, offset + bytes)});
+        work(kWorkTransfer);
         vkCmdCopyBuffer(commands(), m_staging.buffer.buffer, m_vram.buffer, 1, &region);
+    }
+
+    void GsGpu::uploadBlocks(const std::vector<std::pair<uint32_t, uint32_t>> &runs, const uint8_t *vram)
+    {
+        VkDeviceSize bytes = 0;
+        for (const auto &run : runs)
+            bytes += VkDeviceSize(run.second) * 256u;
+        if (bytes == 0u)
+            return;
+        makeRoom(0, 0, bytes + 16u);
+        VkDeviceSize staged = alloc(m_staging, bytes, 16, bytes);
+        std::vector<VkBufferCopy> regions;
+        regions.reserve(runs.size());
+        m_spans.clear();
+        for (const auto &run : runs)
+        {
+            const uint32_t offset = run.first * 256u, size = run.second * 256u;
+            std::memcpy(static_cast<uint8_t *>(m_staging.buffer.mapped) + staged, vram + offset, size);
+            regions.push_back({staged, offset, size});
+            m_spans.push_back(vramSpan(offset, offset + size));
+            staged += size;
+        }
+        ++m_stats.uploads;
+        m_stats.uploadBytes += bytes;
+        beginPass(std::vector<Span>{}, m_spans);
+        work(kWorkTransfer);
+        vkCmdCopyBuffer(commands(), m_staging.buffer.buffer, m_vram.buffer, static_cast<uint32_t>(regions.size()),
+                        regions.data());
+    }
+
+    void GsGpu::uploadTexels(uint32_t firstTexel, const uint32_t *texels, uint32_t count)
+    {
+        const VkDeviceSize bytes = VkDeviceSize(count) * 4u;
+        makeRoom(0, 0, bytes + 16u);
+        const VkDeviceSize staged = alloc(m_staging, bytes, 16, bytes);
+        std::memcpy(static_cast<uint8_t *>(m_staging.buffer.mapped) + staged, texels, bytes);
+        const VkBufferCopy region{staged, VkDeviceSize(firstTexel) * 4u, bytes};
+        if (VkCommandBuffer cmd = prologue(); cmd != VK_NULL_HANDLE)
+            vkCmdCopyBuffer(cmd, m_staging.buffer.buffer, m_texels.buffer, 1, &region);
+        ++m_stats.uploads;
+        m_stats.uploadBytes += bytes;
+    }
+
+    void GsGpu::uploadClut(uint32_t slot, const uint16_t *entries)
+    {
+        constexpr VkDeviceSize bytes = 512u * sizeof(uint32_t);
+        makeRoom(0, 0, bytes + 16u);
+        const VkDeviceSize staged = alloc(m_staging, bytes, 16, bytes);
+        uint32_t *out = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(m_staging.buffer.mapped) + staged);
+        for (uint32_t i = 0; i < 512u; ++i)
+            out[i] = entries[i];
+        const VkBufferCopy region{staged, VkDeviceSize(slot) * bytes, bytes};
+        if (VkCommandBuffer cmd = prologue(); cmd != VK_NULL_HANDLE)
+            vkCmdCopyBuffer(cmd, m_staging.buffer.buffer, m_clut.buffer, 1, &region);
+        ++m_stats.uploads;
+        m_stats.uploadBytes += bytes;
     }
 
     bool GsGpu::downloadVram(uint8_t *out)
@@ -1161,6 +1516,7 @@ namespace gsvk
         m_spans.clear();
         rectSpans(dbp, dbw, dpsm, dsax, dsay + row0, rrwSafe, row1 - row0 + 1u, m_spans);
         beginPass(std::vector<Span>{}, m_spans);
+        work(kWorkTransfer);
         bind(VK_PIPELINE_BIND_POINT_COMPUTE, m_hostToLocal, m_baseSet, 0, loose.offset, staged);
         vkCmdDispatch(commands(), (pixels + 63u) / 64u, 1u, 1u);
     }
@@ -1185,6 +1541,7 @@ namespace gsvk
         rectSpans(sbp, sbw, spsm, ssax, ssay, rrw, rrh, src);
         rectSpans(dbp, dbw, dpsm, dsax, dsay, rrw, rrh, dst);
         beginPass(src, dst);
+        work(kWorkTransfer);
         bind(VK_PIPELINE_BIND_POINT_COMPUTE, m_localToLocal, m_baseSet, 0, loose.offset, 0);
         vkCmdDispatch(commands(), overlap ? 1u : (rrw * rrh + 63u) / 64u, 1u, 1u);
     }
@@ -1196,6 +1553,7 @@ namespace gsvk
         const VkDeviceSize bytes = 512u * sizeof(uint32_t);
         const VkBufferCopy region{VkDeviceSize(from) * bytes, VkDeviceSize(to) * bytes, bytes};
         beginPass({clutSpan(from)}, {clutSpan(to)});
+        work(kWorkTransfer);
         vkCmdCopyBuffer(commands(), m_clut.buffer, m_clut.buffer, 1, &region);
     }
 
@@ -1216,6 +1574,7 @@ namespace gsvk
         else
             rectSpans(cbp, cbw, cpsm, cou * 16u, cov, fourBit ? 16u : 256u, 1u, src);
         beginPass(src, std::vector<Span>{clutSpan(slot)});
+        work(kWorkTransfer);
         bind(VK_PIPELINE_BIND_POINT_COMPUTE, m_clutLoad, m_baseSet, 0, loose.offset, 0);
         vkCmdDispatch(commands(), 1u, 1u, 1u);
     }
@@ -1269,6 +1628,7 @@ namespace gsvk
         std::vector<Span> memory;
         rectSpans(block, bw, psm, 0u, y0, target.width, rows, memory);
         beginPass(memory, std::vector<Span>{targetSpan(target)});
+        work(kWorkLoad);
         VkCommandBuffer cmd = commands();
         VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         attachment.imageView = target.view;
@@ -1292,6 +1652,7 @@ namespace gsvk
         const VkRect2D scissor{{0, static_cast<int32_t>(y0 * s)}, {target.width * s, rows * s}};
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
+        m_bound.scissor = scissor;
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
     }
@@ -1312,12 +1673,14 @@ namespace gsvk
         std::vector<Span> memory;
         rectSpans(block, bw, psm, 0u, y0, target.width, rows, memory);
         beginPass(std::vector<Span>{targetSpan(target)}, memory);
+        work(kWorkResolve);
         bind(VK_PIPELINE_BIND_POINT_COMPUTE, m_resolve, target.resolveSet, 0, loose.offset, 0);
         vkCmdDispatch(commands(), (target.width + 63u) / 64u, (rows + 3u) / 4u, 1u);
     }
 
     void GsGpu::draw(Target &color, Target *depth, const DrawSetup &setup, const Vertex *vertices, size_t count,
-                     Target *rtSource, uint32_t replacement, uint32_t replSampler)
+                     Target *rtSource, uint32_t replacement, uint32_t replSampler, const uint16_t *indices,
+                     size_t indexCount)
     {
         const ReplImage *repl = nullptr;
         if (replacement != 0u)
@@ -1390,24 +1753,33 @@ namespace gsvk
         }
         if (x1 < x0 || y1 < y0)
             return;
-        VkPipeline pipeline = drawPipeline(setup.pipeline);
+        PipelineKey pipelineKey = setup.pipeline;
+        pipelineKey.tests = setup.params.flags1[0] != 0 || setup.params.flags2[3] != 0;
+        if (!pipelineKey.blend)
+            pipelineKey.factor = 0u, pipelineKey.equation = 0u;
+        pipelineKey.kind = repl != nullptr ? 0u : rtSource != nullptr ? 2u : setup.decoded ? 3u : setup.params.flags0[0] == 0 ? 1u : 0u;
+        VkPipeline pipeline = drawPipeline(pipelineKey);
         if (pipeline == VK_NULL_HANDLE)
             return;
         const VkDeviceSize vertexBytes = count * sizeof(Vertex);
-        if (vertexBytes > m_vertices.buffer.size)
+        const VkDeviceSize indexBytes = (indexCount * sizeof(uint16_t) + 3u) & ~VkDeviceSize{3};
+        if (vertexBytes + indexBytes + 2u * sizeof(Vertex) > m_vertices.part)
         {
             fail("draw batch larger than the vertex ring");
             return;
         }
-        makeRoom(vertexBytes + sizeof(Vertex), 4u * (kLooseRange + m_uboAlign), 0);
+        makeRoom(vertexBytes + indexBytes + 2u * sizeof(Vertex), 5u * (kLooseRange + m_uboAlign), 0);
         const VkDeviceSize vertexOffset = alloc(m_vertices, vertexBytes, sizeof(Vertex), vertexBytes);
         std::memcpy(static_cast<uint8_t *>(m_vertices.buffer.mapped) + vertexOffset, vertices, vertexBytes);
+        VkDeviceSize indexOffset = 0;
+        if (indexCount != 0u)
+        {
+            indexOffset = alloc(m_vertices, indexBytes, 4u, indexBytes);
+            std::memcpy(static_cast<uint8_t *>(m_vertices.buffer.mapped) + indexOffset, indices,
+                        indexCount * sizeof(uint16_t));
+        }
         const VkDeviceSize paramsOffset = alloc(m_uniforms, sizeof(DrawParams), m_uboAlign, kLooseRange);
         std::memcpy(static_cast<uint8_t *>(m_uniforms.buffer.mapped) + paramsOffset, &setup.params, sizeof(DrawParams));
-        const Loose loose = looseBlock("draw");
-        const int32_t alphaPass = 0;
-        setLoose(loose, "draw", "u_alphaPass", &alphaPass, sizeof(alphaPass));
-
         maybeSubmit();
         VkCommandBuffer cmd = commands();
         Target *depthTarget = setup.useDepth ? depth : nullptr;
@@ -1418,6 +1790,7 @@ namespace gsvk
             // draw samples a copy taken just before it (the same values). As
             // a texture, anywhere in it: the whole target.
             beginPass({targetSpan(color)}, {feedbackSpan(color)});
+            work(kWorkFeedback);
             VkImageCopy region{};
             region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             region.dstSubresource = region.srcSubresource;
@@ -1451,13 +1824,13 @@ namespace gsvk
             readList.push_back(targetSpan(*depthTarget));
             writes[writeCount++] = targetSpan(*depthTarget);
         }
-        if (setup.indexed)
+        if (setup.indexed && !setup.decoded && rtSource == nullptr && repl == nullptr)
             readList.push_back(clutSpan(setup.clutSlot));
         if (setup.readsTarget || selfSource)
             readList.push_back(feedbackSpan(color));
         if (rtSource != nullptr && !selfSource)
             readList.push_back(targetSpan(*rtSource));
-        if (setup.textured && rtSource == nullptr && repl == nullptr)
+        if (setup.textured && !setup.decoded && rtSource == nullptr && repl == nullptr)
             rectSpans(setup.texBp, setup.texBw, setup.texPsm, 0u, 0u, setup.texW, setup.texH, readList);
         const Span *reads = readList.data();
         const size_t readCount = readList.size();
@@ -1469,6 +1842,7 @@ namespace gsvk
             if (conflict || m_pendingReads.size() + m_pendingWrites.size() > 512u ||
                 this->conflicts(reads, readCount, writes, writeCount, nullptr, 0))
                 barrier();
+            work(kWorkDraw);
             // The whole target (both attachments) as the render area; each
             // draw scissors itself.
             uint32_t areaW = color.width, areaH = color.height;
@@ -1519,19 +1893,52 @@ namespace gsvk
                 return;
             set = cached;
         }
-        vkCmdSetScissor(cmd, 0, 1, &area);
-        vkCmdBindVertexBuffers(cmd, 0, 1, &m_vertices.buffer.buffer, &vertexOffset);
+        if (pipelineKey.factor == 3u && m_bound.blendFactor != setup.blendFactor)
+        {
+            m_bound.blendFactor = setup.blendFactor;
+            const float constants[4] = {setup.blendFactor, setup.blendFactor, setup.blendFactor, setup.blendFactor};
+            vkCmdSetBlendConstants(cmd, constants);
+        }
+        if (std::memcmp(&m_bound.scissor, &area, sizeof(area)) != 0)
+        {
+            vkCmdSetScissor(cmd, 0, 1, &area);
+            m_bound.scissor = area;
+        }
+        if (!m_bound.vertices)
+        {
+            const VkDeviceSize zero = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &m_vertices.buffer.buffer, &zero);
+            vkCmdBindIndexBuffer(cmd, m_vertices.buffer.buffer, 0, VK_INDEX_TYPE_UINT16);
+            m_bound.vertices = true;
+        }
+        const uint32_t firstVertex = static_cast<uint32_t>(vertexOffset / sizeof(Vertex));
+        const uint32_t firstIndex = static_cast<uint32_t>(indexOffset / sizeof(uint16_t));
+        const uint32_t elements = static_cast<uint32_t>(indexCount != 0u ? indexCount : count);
+        const auto emit = [&](uint32_t first, uint32_t n)
+        {
+            if (indexCount != 0u)
+                vkCmdDrawIndexed(cmd, n, 1, firstIndex + first, static_cast<int32_t>(firstVertex), 0);
+            else
+                vkCmdDraw(cmd, n, 1, firstVertex + first, 0);
+        };
         if (setup.alphaSplit == 0u || !setup.pipeline.depthWrite)
         {
-            bind(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline, set, paramsOffset, loose.offset, 0);
-            vkCmdDraw(cmd, static_cast<uint32_t>(count), 1, 0, 0);
+            if (m_bound.allPasses == ~VkDeviceSize{0})
+            {
+                const Loose loose = looseBlock("draw");
+                const int32_t alphaPass = 0;
+                setLoose(loose, "draw", "u_alphaPass", &alphaPass, sizeof(alphaPass));
+                m_bound.allPasses = loose.offset;
+            }
+            bind(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline, set, paramsOffset, m_bound.allPasses, 0);
+            emit(0u, elements);
         }
         else
         {
             // Alpha-passing fragments with depth writes, then the failing
             // ones blended without: the pipeline variant without depth writes
             // and u_alphaPass 1 / 2.
-            PipelineKey noWrite = setup.pipeline;
+            PipelineKey noWrite = pipelineKey;
             noWrite.depthWrite = false;
             VkPipeline pipelineNoZ = drawPipeline(noWrite);
             if (pipelineNoZ == VK_NULL_HANDLE)
@@ -1543,13 +1950,13 @@ namespace gsvk
             auto passes = [&](uint32_t first, uint32_t n)
             {
                 bind(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline, set, paramsOffset, passLoose.offset, 0);
-                vkCmdDraw(cmd, n, 1, first, 0);
+                emit(first, n);
                 bind(VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineNoZ, set, paramsOffset, failLoose.offset, 0);
-                vkCmdDraw(cmd, n, 1, first, 0);
+                emit(first, n);
             };
             if (setup.alphaSplit == 1u)
-                passes(0u, static_cast<uint32_t>(count));
-            else
+                passes(0u, elements);
+            else // (never with indices: the backend writes the triangles out)
             {
                 // Non-overlapping triangles share the two passes; a group ends
                 // before any possible overlap, keeping colour and depth order.
@@ -1663,8 +2070,7 @@ namespace gsvk
     }
 
     bool GsGpu::compose(const Circuit &c1, const Circuit *c2, uint32_t bgcolor, float modeAlpha, bool slbg,
-                        uint32_t maxWidth, uint32_t maxHeight, std::vector<uint8_t> &pixels, uint32_t &width,
-                        uint32_t &height)
+                        uint32_t maxWidth, uint32_t maxHeight, uint64_t tick)
     {
         if (c1.target == nullptr || c1.target->depth || (c2 && (c2->target == nullptr || c2->target->depth)))
             return false;
@@ -1690,12 +2096,42 @@ namespace gsvk
         if (downscale && !ensureImage(m_presentSmall, outW, outH, usage))
             return false;
         const VkDeviceSize bytes = VkDeviceSize(outW) * outH * 4u;
-        if (m_presentReadback.size < bytes)
+        // This frame's readback: the GPU was done with it when the frame began.
+        Frame &frame = m_frames[m_frame];
+        frame.composed = 0u;
+        if (!m_shareTried)
         {
-            flush();
-            vkDeviceWaitIdle(m_vk.device());
-            freeBuffer(m_presentReadback);
-            if (!makeBuffer(m_presentReadback, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            m_shareTried = true;
+            static const char *s_env = std::getenv("PS2X_GS_PRESENT_SHARE");
+            std::string why = "PS2X_GS_PRESENT_SHARE=0";
+            if (s_env == nullptr || std::atoi(s_env) != 0)
+                m_share = GlShare::create(m_vk, kColorFormat, why);
+            if (!m_share)
+                std::cerr << "[gs:vk] pictures are read back (" << why << ")" << std::endl;
+        }
+        frame.shared = {};
+        if (m_share)
+        {
+            if (const GlShare::Picture *picture = m_share->next(outW, outH))
+                frame.shared = *picture;
+            else
+            {
+                std::cerr << "[gs:vk] no picture to share with OpenGL: reading back instead" << std::endl;
+                m_vk.waitFor(m_lastSubmit);
+                m_share.reset();
+                for (Frame &other : m_frames)
+                    if (other.shared.image != VK_NULL_HANDLE)
+                    {
+                        other.shared = {};
+                        other.composed = other.rows ? other.composed : 0u;
+                    }
+            }
+        }
+        frame.rows = frame.shared.image == VK_NULL_HANDLE || m_shareProven < kShareProof;
+        if (frame.rows && frame.readback.size < bytes)
+        {
+            freeBuffer(frame.readback);
+            if (!makeBuffer(frame.readback, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                                 VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
                 return false;
@@ -1736,6 +2172,7 @@ namespace gsvk
             beginPass({targetSpan(*c1.target), targetSpan(*c2->target)}, {presentSpan});
         else
             beginPass({targetSpan(*c1.target)}, {presentSpan});
+        work(kWorkPresent);
         VkCommandBuffer cmd = commands();
         VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         attachment.imageView = m_present.view;
@@ -1753,6 +2190,7 @@ namespace gsvk
         const VkRect2D scissor{{0, 0}, {w, h}};
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
+        m_bound.scissor = scissor;
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
         barrier();
@@ -1768,18 +2206,50 @@ namespace gsvk
             barrier();
             readImage = m_presentSmall.image;
         }
-        VkBufferImageCopy copy{};
-        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.imageExtent = {outW, outH, 1};
-        vkCmdCopyImageToBuffer(cmd, readImage, VK_IMAGE_LAYOUT_GENERAL, m_presentReadback.buffer, 1, &copy);
-        hostBarrier();
-        if (!flush())
-            return false;
-        pixels.resize(static_cast<size_t>(bytes));
-        std::memcpy(pixels.data(), m_presentReadback.mapped, static_cast<size_t>(bytes));
-        width = outW;
-        height = outH;
-        return true;
+        if (frame.shared.image != VK_NULL_HANDLE)
+        {
+            // What it held is done with; afterwards it is OpenGL's to read.
+            VkImageMemoryBarrier2 ours{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            ours.srcStageMask = ours.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+            ours.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            ours.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ours.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ours.srcQueueFamilyIndex = ours.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ours.image = frame.shared.image;
+            ours.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &ours;
+            vkCmdPipelineBarrier2(cmd, &dep);
+            VkImageCopy whole{};
+            whole.srcSubresource = whole.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            whole.extent = {outW, outH, 1};
+            vkCmdCopyImage(cmd, readImage, VK_IMAGE_LAYOUT_GENERAL, frame.shared.image, VK_IMAGE_LAYOUT_GENERAL, 1, &whole);
+            VkImageMemoryBarrier2 theirs = ours;
+            theirs.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            theirs.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
+            theirs.dstAccessMask = 0;
+            theirs.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            theirs.srcQueueFamilyIndex = m_vk.queueFamily();
+            theirs.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+            dep.pImageMemoryBarriers = &theirs;
+            vkCmdPipelineBarrier2(cmd, &dep);
+        }
+        if (frame.rows)
+        {
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageExtent = {outW, outH, 1};
+            vkCmdCopyImageToBuffer(cmd, readImage, VK_IMAGE_LAYOUT_GENERAL, frame.readback.buffer, 1, &copy);
+            hostBarrier();
+        }
+        work(kWorkNone);
+        frame.tick = tick;
+        frame.width = outW;
+        frame.height = outH;
+        frame.composed = ++m_composed;
+        endFrame();
+        return m_error.empty();
     }
 
     uint32_t GsGpu::createReplacement(const gsrepl::Image &image)
@@ -1826,7 +2296,7 @@ namespace gsvk
         allocInfo.allocationSize = req.size;
         allocInfo.memoryTypeIndex = m_vk.findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY; // sampled as an array of one
         viewInfo.format = format;
         viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
         // Staging: each level at a 16-byte offset (a BC block, and 4 bytes).
@@ -1894,8 +2364,10 @@ namespace gsvk
         toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr,
                              0, nullptr, 1, &toRead);
-        m_uploadBuffers.push_back(staging);
+        m_frames[m_frame].uploads.push_back(staging);
         const uint32_t id = m_nextRepl++;
+        out.alphaLow = image.alphaLow;
+        out.alphaHigh = image.alphaHigh;
         m_replImages.emplace(id, out);
         return id;
     }

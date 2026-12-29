@@ -136,6 +136,11 @@ namespace gsgpu
         }
     }
 
+    void *GLContext::function(const char *name)
+    {
+        return glProc(name);
+    }
+
     GLContext::~GLContext()
     {
         destroy();
@@ -375,6 +380,11 @@ namespace gsgpu
             }
             return eglGetDisplay(EGL_DEFAULT_DISPLAY);
         }
+    }
+
+    void *GLContext::function(const char *name)
+    {
+        return reinterpret_cast<void *>(glXGetProcAddressARB(reinterpret_cast<const GLubyte *>(name)));
     }
 
     GLContext::~GLContext()

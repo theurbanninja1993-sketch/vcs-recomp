@@ -477,6 +477,7 @@ add_library(ps2_runtime STATIC
     src/lib/gs/gpu/gl_context.cpp
     src/lib/gs/vk/vk_context.cpp
     src/lib/gs/vk/vk_gs.cpp
+    src/lib/gs/vk/vk_share.cpp
     src/lib/gs/vk/vk_tests.cpp
     src/lib/gs/vk/vk_backend.cpp
     src/lib/gs/gs_swizzle_tables.cpp

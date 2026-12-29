@@ -16,6 +16,7 @@
 
 #include "runtime/gs/gs_types.h"
 #include "runtime/gs/vk/vk_context.h"
+#include "runtime/gs/vk/vk_share.h"
 
 #include <cstdint>
 #include <initializer_list>
@@ -25,6 +26,7 @@
 #include <vector>
 
 #include "runtime/gs/gs_texture_replacements.h"
+#include <new>
 #include <tuple>
 #include <unordered_map>
 
@@ -41,6 +43,28 @@ namespace gsvk
     };
     static_assert(sizeof(Vertex) == 32, "Vertex layout");
 
+    // Vectors that leave new elements as they are: they are written right after.
+    template <typename T>
+    struct Uninitialised : std::allocator<T>
+    {
+        template <typename U>
+        struct rebind
+        {
+            using other = Uninitialised<U>;
+        };
+        template <typename U>
+        void construct(U *at) noexcept
+        {
+            ::new (static_cast<void *>(at)) U;
+        }
+        template <typename U, typename... Args>
+        void construct(U *at, Args &&...args)
+        {
+            ::new (static_cast<void *>(at)) U(std::forward<Args>(args)...);
+        }
+    };
+    using VertexList = std::vector<Vertex, Uninitialised<Vertex>>;
+
     // The draw program's per-draw values; layout of kDrawParamsGlsl (std140).
     struct DrawParams
     {
@@ -51,9 +75,10 @@ namespace gsvk
         int32_t texSize[4] = {};
         float fog[4] = {}, target[4] = {};
         int32_t flags0[4] = {}, flags1[4] = {}, flags2[4] = {}, flags3[4] = {};
-        int32_t clut[4] = {};
+        int32_t clut[4] = {}; // palette slot's first entry; a decoded texture's first texel
+        int32_t ovl[4] = {};  // the GL renderer's block overlay: not used here
     };
-    static_assert(sizeof(DrawParams) == 13 * 16, "DrawParams must match the std140 block");
+    static_assert(sizeof(DrawParams) == 14 * 16, "DrawParams must match the std140 block");
 
     // The fixed-function state a draw selects; one pipeline per distinct value.
     struct PipelineKey
@@ -64,10 +89,17 @@ namespace gsvk
         bool depth = false;    // a depth target is attached and tested
         uint8_t depthFunc = 1; // GS ZTST: never, always, gequal, greater
         bool depthWrite = false;
+        uint8_t kind = 0; // the draw program: Renderer::DrawKind (any, plain, target, pool)
+        // What the picture so far is multiplied by: the shader's second output,
+        // or 0, 1 or a constant of the draw (much cheaper to blend; see the GL
+        // renderer's applyDrawState).
+        uint8_t factor = 0; // 0 the shader's, 1 zero, 2 one, 3 DrawSetup::blendFactor
+        bool tests = true;  // the shader may drop pixels
         uint32_t packed() const
         {
             return uint32_t(blend) | uint32_t(equation) << 1 | uint32_t(colorMask) << 3 | uint32_t(depth) << 7 |
-                   uint32_t(depthFunc) << 8 | uint32_t(depthWrite) << 10;
+                   uint32_t(depthFunc) << 8 | uint32_t(depthWrite) << 10 | uint32_t(kind) << 11 |
+                   uint32_t(factor) << 13 | uint32_t(tests) << 15;
         }
     };
 
@@ -77,12 +109,14 @@ namespace gsvk
     {
         PipelineKey pipeline;
         DrawParams params;
+        float blendFactor = 0.0f;
         bool useDepth = false;
         bool readsTarget = false; // DATE or Ad blending: sample the target
         int32_t scissor[4] = {};  // x0, y0, x1, y1 in GS pixels, inclusive, clipped to the target
         // What the draw reads from local memory and the CLUT pool, for
         // ordering it against other passes.
         bool textured = false, indexed = false;
+        bool decoded = false; // the texture is in the texel pool (from texel params.clut[1])
         uint32_t texBp = 0, texBw = 0, texPsm = 0, texW = 0, texH = 0; // the texture's rectangle
         uint32_t clutSlot = 0;
         // Settings > Fix tree transparency (the GL renderer's drawAlphaBatch):
@@ -100,7 +134,11 @@ namespace gsvk
     // A primitive's vertices as the GL renderer builds them (sprites become two
     // triangles; GS pixel centres moved to GL/Vulkan's).
     void appendPrimitive(const GSDrawState &state, const GSVertex *vertices, uint8_t count, uint32_t scale,
-                         std::vector<Vertex> &out);
+                         VertexList &out);
+    // Triangle corners as they are (flat shading is settled before): what the
+    // former makes of them, 16 bytes at a time.
+    void appendCorners(const GSDrawState &state, const GSVertex *vertices, size_t count, uint32_t scale,
+                       VertexList &out);
 
     class GsGpu
     {
@@ -137,6 +175,14 @@ namespace gsvk
 
         // --- local memory
         void uploadVram(uint32_t offset, uint32_t bytes, const uint8_t *data);
+        // Runs of whole 256-byte blocks (first, count) of `vram`, in one pass.
+        void uploadBlocks(const std::vector<std::pair<uint32_t, uint32_t>> &runs, const uint8_t *vram);
+        // Written before everything recorded so far for this submission: only
+        // for places nothing in it reads yet (submissionId tells).
+        void uploadTexels(uint32_t firstTexel, const uint32_t *texels, uint32_t count);
+        void uploadClut(uint32_t slot, const uint16_t *entries);
+        uint32_t texelCount() const { return static_cast<uint32_t>(m_texels.size / 4u); }
+        uint64_t submissionId() const { return m_submissionId; }
         // Flushes, then copies all 4 MB out.
         bool downloadVram(uint8_t *out);
         bool downloadClut(uint32_t slot, std::vector<uint32_t> &out);
@@ -168,8 +214,10 @@ namespace gsvk
         // replacement: a texture-pack image (createReplacement) sampled in
         // place of local memory (setup.params.flags3[2] = 1) with sampler
         // variant replSampler (4 linear | 2 clamp S | 1 clamp T).
+        // indices: triangles over the vertices; none: every three of them.
         void draw(Target &color, Target *depth, const DrawSetup &setup, const Vertex *vertices, size_t count,
-                  Target *rtSource = nullptr, uint32_t replacement = 0, uint32_t replSampler = 0);
+                  Target *rtSource = nullptr, uint32_t replacement = 0, uint32_t replSampler = 0,
+                  const uint16_t *indices = nullptr, size_t indexCount = 0);
 
         // Texture-pack images: 0 when the device cannot take the format (BCn
         // without textureCompressionBC) or on failure. Release waits for the
@@ -181,15 +229,30 @@ namespace gsvk
         // GS pixels; c2 may be null) merged as the CRTC does - the GL
         // renderer's compose program - at the internal resolution, then
         // scaled down to fit maxWidth x maxHeight when given (0 = no cap), and
-        // read back as RGBA8 rows. Runs everything recorded and waits.
+        // read back as RGBA8 rows. Ends the frame: everything recorded goes to
+        // the GPU, and takeFrame has the rows once it is done.
         struct Circuit
         {
             Target *target = nullptr;
             uint32_t x = 0, y = 0, width = 0, height = 0;
         };
         bool compose(const Circuit &c1, const Circuit *c2, uint32_t bgcolor, float modeAlpha, bool slbg,
-                     uint32_t maxWidth, uint32_t maxHeight, std::vector<uint8_t> &pixels, uint32_t &width,
-                     uint32_t &height);
+                     uint32_t maxWidth, uint32_t maxHeight, uint64_t tick);
+        // A finished display: its rows, or (glTexture not 0) an OpenGL texture
+        // with it at the top left, glWidth x glHeight in all (vk_share.h).
+        struct Display
+        {
+            std::vector<uint8_t> pixels;
+            uint32_t width = 0, height = 0;
+            uint32_t glTexture = 0, glWidth = 0, glHeight = 0;
+            uint64_t tick = 0; // as compose was given it
+        };
+        // The newest finished display not taken yet (older ones are dropped);
+        // `wait`: the last one composed, waited for.
+        bool takeFrame(Display &display, bool wait = false);
+        void dropFrames(); // none of those composed so far is wanted any more
+        // Work recorded without a display to compose: the next frame's.
+        void endFrame();
 
         // Runs everything recorded and waits for it.
         bool flush();
@@ -198,9 +261,16 @@ namespace gsvk
         void submit();
         bool recording() const { return m_commands != VK_NULL_HANDLE; }
 
+        // The lowest and highest alpha of a replacement's texels.
+        std::pair<uint32_t, uint32_t> replacementAlpha(uint32_t id) const
+        {
+            const auto it = m_replImages.find(id);
+            return it == m_replImages.end() ? std::pair<uint32_t, uint32_t>{0u, 255u}
+                                            : std::pair<uint32_t, uint32_t>{it->second.alphaLow, it->second.alphaHigh};
+        }
         struct Stats
         {
-            uint64_t flushes = 0, passes = 0, barriers = 0, renderPasses = 0, draws = 0, vertices = 0;
+            uint64_t flushes = 0, submits = 0, uploads = 0, uploadBytes = 0, passes = 0, barriers = 0, renderPasses = 0, draws = 0, vertices = 0;
         };
         Stats takeStats()
         {
@@ -220,8 +290,43 @@ namespace gsvk
         struct Ring
         {
             Buffer buffer;
-            VkDeviceSize used = 0;
+            VkDeviceSize used = 0; // in the current frame's part: from frame * part
+            VkDeviceSize part = 0;
         };
+        // Frames the GPU may still be working on while the next is recorded:
+        // each has its part of the rings, its command buffers and a readback.
+        static constexpr uint32_t kFrames = 3;
+        struct Frame
+        {
+            uint64_t value = 0; // the last submission of it
+            std::vector<VkCommandBuffer> commands;
+            std::vector<Buffer> uploads; // replacement staging
+            Buffer readback;
+            uint32_t width = 0, height = 0;
+            uint64_t composed = 0; // when (m_composed), 0: nothing to take
+            uint64_t tick = 0;
+            VkQueryPool times = VK_NULL_HANDLE; // PS2X_VK_TIMERS
+            std::vector<uint8_t> spans;         // the kind of work from each timestamp to the next
+            bool rows = false; // the readback has it
+            GlShare::Picture shared; // and this, with an image
+        };
+        Frame m_frames[kFrames];
+        uint32_t m_frame = 0;
+        uint64_t m_composed = 0;
+        void recycle(Frame &frame);
+        // PS2X_VK_TIMERS=1: the GPU's time by kind of work.
+        enum Work : uint8_t { kWorkDraw, kWorkLoad, kWorkResolve, kWorkFeedback, kWorkTransfer, kWorkPresent, kWorkNone, kWorkKinds };
+        static constexpr uint32_t kTimestamps = 4096;
+        void work(Work kind);
+        double m_workMs[kWorkKinds] = {};
+        uint32_t m_workFrames = 0;
+        float m_timestampPeriod = 0.0f; // 0: no timers
+        // Sharing with OpenGL: settled at the first display, and trusted once
+        // some pictures were the same both ways.
+        std::unique_ptr<GlShare> m_share;
+        bool m_shareTried = false;
+        uint32_t m_shareProven = 0;
+        std::vector<uint8_t> m_shareRows;
         static constexpr VkDeviceSize kLooseRange = 256;
         static constexpr VkDeviceSize kStagingRange = kVramBytes;
 
@@ -243,10 +348,10 @@ namespace gsvk
             VkImage image = VK_NULL_HANDLE;
             VkDeviceMemory memory = VK_NULL_HANDLE;
             VkImageView view = VK_NULL_HANDLE;
+            uint8_t alphaLow = 0, alphaHigh = 255; // gsrepl::Image's
         };
         std::unordered_map<uint32_t, ReplImage> m_replImages;
         uint32_t m_nextRepl = 1;
-        std::vector<Buffer> m_uploadBuffers; // replacement staging, freed at the next waiting flush
         VkSampler m_replSamplers[8] = {};
         // Draw sets sampling a replacement: (draw target's feedback, image,
         // sampler) from their own pool, emptied when it fills.
@@ -257,6 +362,19 @@ namespace gsvk
 
         // The command buffer being recorded (begun on first use).
         VkCommandBuffer commands();
+        // The copies that go before it (uploadTexels, uploadClut).
+        VkCommandBuffer prologue();
+        VkCommandBuffer m_prologue = VK_NULL_HANDLE;
+        uint64_t m_submissionId = 1;
+        // What the draws of m_commands set last (reset with it).
+        struct Bound
+        {
+            VkPipeline pipeline = VK_NULL_HANDLE;
+            VkRect2D scissor{{-1, -1}, {0, 0}};
+            bool vertices = false;
+            float blendFactor = 0.0f;
+            VkDeviceSize allPasses = ~VkDeviceSize{0}; // the loose block with u_alphaPass 0
+        } m_bound;
         // Ordering. Each pass names what it reads and writes (local memory
         // bytes, CLUT slots, target images, in one address space); a barrier
         // goes in only when it touches something an earlier pass since the
@@ -285,7 +403,6 @@ namespace gsvk
         void barrier();
         void hostBarrier();
         std::vector<Span> m_pendingReads, m_pendingWrites;
-        std::vector<VkCommandBuffer> m_inFlight;
         uint32_t m_scale = 1;
         void destroyTarget(Target &t);
         // Presentation: the composed display, a downscaled copy, a readback.
@@ -299,7 +416,6 @@ namespace gsvk
         bool ensureImage(Image &img, uint32_t width, uint32_t height, VkImageUsageFlags usage);
         void destroyImage(Image &img);
         Image m_present, m_presentSmall;
-        Buffer m_presentReadback;
         VkPipeline m_compose = VK_NULL_HANDLE;
         std::map<std::pair<VkImageView, VkImageView>, VkDescriptorSet> m_composeSets;
         std::vector<VkImage> m_newImages; // to GENERAL at the next command buffer
@@ -330,12 +446,12 @@ namespace gsvk
         VkDeviceSize m_uboAlign = 256, m_ssboAlign = 256;
         Stats m_stats;
 
-        Buffer m_vram, m_swizzle, m_clut, m_readback;
+        Buffer m_vram, m_swizzle, m_clut, m_readback, m_texels;
         Ring m_uniforms, m_vertices, m_staging;
         VkSampler m_sampler = VK_NULL_HANDLE;
         VkImage m_dummy = VK_NULL_HANDLE;
         VkDeviceMemory m_dummyMemory = VK_NULL_HANDLE;
-        VkImageView m_dummyView = VK_NULL_HANDLE;
+        VkImageView m_dummyView = VK_NULL_HANDLE, m_dummyArrayView = VK_NULL_HANDLE;
         bool m_dummyReady = false;
         VkDescriptorSetLayout m_setLayout = VK_NULL_HANDLE;
         VkPipelineLayout m_layout = VK_NULL_HANDLE;
