@@ -51,7 +51,7 @@ namespace gsvk
 
     GlShare::GlShare(Context &vk, VkFormat format) : m_vk(vk), m_format(format) {}
 
-    std::unique_ptr<GlShare> GlShare::create(Context &vk, VkFormat format, std::string &error)
+    std::unique_ptr<GlShare> GlShare::create(Context &vk, VkFormat format, int how, std::string &error)
     {
         if (!vk.externalMemory())
         {
@@ -64,6 +64,7 @@ namespace gsvk
             return nullptr;
         }
         std::unique_ptr<GlShare> share(new GlShare(vk, format));
+        share->m_how = how;
         share->m_gl = std::make_unique<gsgpu::GLContext>();
         if (!share->m_gl->create(error))
             return nullptr;
@@ -201,7 +202,7 @@ namespace gsvk
         VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
         dedicated.image = picture.image;
         VkExportMemoryAllocateInfo exported{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
-        exported.pNext = &dedicated;
+        exported.pNext = m_how < 3 ? &dedicated : nullptr;
         exported.handleTypes = kHandle;
         VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         alloc.pNext = &exported;
@@ -215,7 +216,8 @@ namespace gsvk
         Functions &f = *m_functions;
         f.createMemoryObjects(1, &picture.glMemory);
         const GLint yes = GL_TRUE;
-        f.memoryObjectParameteriv(picture.glMemory, kDedicatedMemoryObject, &yes);
+        if (m_how < 3)
+            f.memoryObjectParameteriv(picture.glMemory, kDedicatedMemoryObject, &yes);
 #if defined(_WIN32)
         VkMemoryGetWin32HandleInfoKHR get{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
         get.memory = picture.memory;
@@ -224,7 +226,9 @@ namespace gsvk
         if (f.exportMemory(device, &get, &handle) != VK_SUCCESS || handle == nullptr)
             return false;
         f.importMemory(picture.glMemory, req.size, kHandleTypeOpaqueWin32, handle);
-        CloseHandle(handle); // the import does not take it over
+        // The import does not take it over, and a driver that works through its
+        // calls on another thread may not have looked at it yet.
+        picture.handle = handle;
 #else
         VkMemoryGetFdInfoKHR get{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
         get.memory = picture.memory;
@@ -242,7 +246,10 @@ namespace gsvk
         picture.width = width;
         picture.height = height;
         const bool ok = gl.glGetError() == GL_NO_ERROR;
-        gl.glFlush(); // the texture, for the window's context
+        if (m_how >= 2)
+            gl.glFinish();
+        else
+            gl.glFlush(); // the texture, for the window's context
         return ok;
     }
 
@@ -252,6 +259,13 @@ namespace gsvk
             m_gl->gl.glDeleteTextures(1, &picture.glTexture);
         if (picture.glMemory != 0u)
             m_functions->deleteMemoryObjects(1, &picture.glMemory);
+#if defined(_WIN32)
+        if (picture.handle != nullptr)
+        {
+            m_gl->gl.glFinish();
+            CloseHandle(picture.handle);
+        }
+#endif
         if (picture.image != VK_NULL_HANDLE)
             vkDestroyImage(m_vk.device(), picture.image, nullptr);
         if (picture.memory != VK_NULL_HANDLE)

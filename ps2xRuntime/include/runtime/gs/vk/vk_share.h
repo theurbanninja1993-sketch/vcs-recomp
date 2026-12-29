@@ -25,9 +25,12 @@ namespace gsvk
         // smooth motion keeps some. As many as the OpenGL renderer has.
         static constexpr uint32_t kPictures = 8;
 
-        // Null (with the reason in `error`) when it cannot be done here. On the
-        // thread that uses it from then on: it has an OpenGL context of its own.
-        static std::unique_ptr<GlShare> create(Context &vk, VkFormat format, std::string &error);
+        // Null (with the reason in `error`) when it cannot be done here.
+        // `how`: 1; 2 with every import finished before the next; 3 and without
+        // the dedicated-memory hint, which Mesa needs (to find out what a driver
+        // stumbles over).
+        // On the thread that uses it from then on: it has an OpenGL context of its own.
+        static std::unique_ptr<GlShare> create(Context &vk, VkFormat format, int how, std::string &error);
         ~GlShare();
 
         struct Picture
@@ -35,6 +38,7 @@ namespace gsvk
             VkImage image = VK_NULL_HANDLE;
             VkDeviceMemory memory = VK_NULL_HANDLE;
             uint32_t glMemory = 0, glTexture = 0;
+            void *handle = nullptr; // Windows: open while OpenGL has the memory
             uint32_t width = 0, height = 0; // the image's: at least what was asked for
         };
         // The next picture to write, of at least this size; null on failure.
@@ -50,6 +54,7 @@ namespace gsvk
         struct Functions;
         Context &m_vk;
         VkFormat m_format;
+        int m_how = 1;
         std::unique_ptr<gsgpu::GLContext> m_gl;
         std::unique_ptr<Functions> m_functions;
         Picture m_pictures[kPictures];

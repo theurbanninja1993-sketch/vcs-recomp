@@ -306,4 +306,4 @@ The user played LCS on Vulkan: everything renders correctly, close to a locked 6
 - **Tools:** `PS2X_VK_TIMERS=1`, `PS2X_VK_STATS=1`, `PS2X_VK_CHECK=60`, `PS2X_VK_VALIDATION=1`, `PS2X_VK_PROBE=1`.
 - **Results and what is not tested:** see the entries of 2026-12-29 in `lcs-windows-perf-handoff.md`.
 - **Still missing next to OpenGL:** smooth motion, the newer motion blur and the switches for the games' own blur, glow and colour grading, haze correction for longer view distances, loading packs ahead, the one scrambled frame.
-- **Decision:** the renderer stays experimental until it matches OpenGL on the RX 580 Windows PC (round 9). If it does not, the missing features are not ported.
+- **Decision:** the renderer stays experimental until it matches OpenGL on the RX 580 Windows PC (rounds 9 and 10). If it does not, the missing features are not ported.

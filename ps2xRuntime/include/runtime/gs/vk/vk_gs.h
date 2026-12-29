@@ -147,6 +147,13 @@ namespace gsvk
         // Palettes in the pool: slot s holds 512 entries from s * 512.
         static constexpr uint32_t kClutSlots = 4096;
 
+        struct Rect // pixels (scale 1), both ends included
+        {
+            int32_t x0 = 0, y0 = 0, x1 = -1, y1 = -1;
+            bool inside(const Rect &r) const { return x0 >= r.x0 && y0 >= r.y0 && x1 <= r.x1 && y1 <= r.y1; }
+            bool meets(const Rect &r) const { return x0 <= r.x1 && r.x0 <= x1 && y0 <= r.y1 && r.y0 <= y1; }
+        };
+
         struct Target
         {
             bool depth = false;
@@ -159,6 +166,13 @@ namespace gsvk
             VkImage feedback = VK_NULL_HANDLE;
             VkDeviceMemory feedbackMemory = VK_NULL_HANDLE;
             VkImageView feedbackView = VK_NULL_HANDLE;
+            // Where its alpha is still the target's: in copyArea, but not in what
+            // was drawn since.
+            bool copied = false;
+            Rect copyArea;
+            std::vector<Rect> drawnSince;
+            uint64_t copyFrame = 0;
+            uint32_t wholeCopies = 0; // in copyFrame
             VkDescriptorSet drawSet = VK_NULL_HANDLE;    // samples the feedback copy (17)
             VkDescriptorSet resolveSet = VK_NULL_HANDLE; // samples the target (16)
         };
@@ -315,6 +329,7 @@ namespace gsvk
         uint64_t m_composed = 0;
         void recycle(Frame &frame);
         // PS2X_VK_TIMERS=1: the GPU's time by kind of work.
+        void copyTarget(Target &color, const Rect &area);
         enum Work : uint8_t { kWorkDraw, kWorkLoad, kWorkResolve, kWorkFeedback, kWorkTransfer, kWorkPresent, kWorkNone, kWorkKinds };
         static constexpr uint32_t kTimestamps = 4096;
         void work(Work kind);
@@ -323,6 +338,7 @@ namespace gsvk
         float m_timestampPeriod = 0.0f; // 0: no timers
         // Sharing with OpenGL: settled at the first display, and trusted once
         // some pictures were the same both ways.
+        uint64_t m_frameNumber = 0; // endFrame calls
         std::unique_ptr<GlShare> m_share;
         bool m_shareTried = false;
         uint32_t m_shareProven = 0;

@@ -1296,6 +1296,7 @@ namespace gsvk
     void GsGpu::endFrame()
     {
         submit();
+        ++m_frameNumber;
         m_frames[m_frame].value = m_lastSubmit;
         m_frame = (m_frame + 1u) % kFrames;
         // The oldest: the GPU is that far behind at most.
@@ -1627,6 +1628,7 @@ namespace gsvk
         setLoose(loose, program, "u_scale", &scale, sizeof(scale));
         std::vector<Span> memory;
         rectSpans(block, bw, psm, 0u, y0, target.width, rows, memory);
+        target.copied = false;
         beginPass(memory, std::vector<Span>{targetSpan(target)});
         work(kWorkLoad);
         VkCommandBuffer cmd = commands();
@@ -1676,6 +1678,26 @@ namespace gsvk
         work(kWorkResolve);
         bind(VK_PIPELINE_BIND_POINT_COMPUTE, m_resolve, target.resolveSet, 0, loose.offset, 0);
         vkCmdDispatch(commands(), (target.width + 63u) / 64u, (rows + 3u) / 4u, 1u);
+    }
+
+    // GL samples the bound target after a texture barrier; here a draw samples
+    // a copy taken before it (the same values).
+    void GsGpu::copyTarget(Target &color, const Rect &area)
+    {
+        beginPass({targetSpan(color)}, {feedbackSpan(color)});
+        work(kWorkFeedback);
+        const int32_t sc = static_cast<int32_t>(m_scale);
+        VkImageCopy region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.dstSubresource = region.srcSubresource;
+        region.srcOffset = region.dstOffset = {area.x0 * sc, area.y0 * sc, 0};
+        region.extent = {static_cast<uint32_t>((area.x1 - area.x0 + 1) * sc),
+                         static_cast<uint32_t>((area.y1 - area.y0 + 1) * sc), 1};
+        vkCmdCopyImage(commands(), color.image, VK_IMAGE_LAYOUT_GENERAL, color.feedback, VK_IMAGE_LAYOUT_GENERAL, 1,
+                       &region);
+        color.copied = true;
+        color.copyArea = area;
+        color.drawnSince.clear();
     }
 
     void GsGpu::draw(Target &color, Target *depth, const DrawSetup &setup, const Vertex *vertices, size_t count,
@@ -1784,31 +1806,56 @@ namespace gsvk
         VkCommandBuffer cmd = commands();
         Target *depthTarget = setup.useDepth ? depth : nullptr;
         const bool selfSource = rtSource == &color;
-        if (setup.readsTarget || selfSource)
+        // What reads the target reads its alpha, of the pixels it covers (DATE,
+        // Ad blending), from a copy. The copy serves until something else is
+        // drawn there: LCS puts reflections on a street with 150 draws that
+        // leave the alpha alone.
+        const bool writesAlpha = (pipelineKey.colorMask & 8u) != 0u;
+        const bool readsAlpha = setup.readsTarget && !selfSource;
+        if (readsAlpha || (writesAlpha && color.copied))
         {
-            // GL samples the bound target after a texture barrier; here the
-            // draw samples a copy taken just before it (the same values). As
-            // a texture, anywhere in it: the whole target.
-            beginPass({targetSpan(color)}, {feedbackSpan(color)});
-            work(kWorkFeedback);
-            VkImageCopy region{};
-            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.dstSubresource = region.srcSubresource;
-            const int32_t sc = static_cast<int32_t>(m_scale);
-            if (selfSource)
+            float left = 1e9f, top = 1e9f, right = -1e9f, bottom = -1e9f;
+            for (size_t i = 0; i < count; ++i)
             {
-                region.srcOffset = region.dstOffset = {0, 0, 0};
-                region.extent = {color.width * m_scale, color.height * m_scale, 1};
+                left = std::min(left, vertices[i].x), right = std::max(right, vertices[i].x);
+                top = std::min(top, vertices[i].y), bottom = std::max(bottom, vertices[i].y);
             }
-            else
+            const auto within = [](float at, int32_t low, int32_t high)
+            { return static_cast<int32_t>(std::clamp(at, float(low), float(high))); };
+            const Rect covered{within(std::floor(left) - 1.0f, x0, x1), within(std::floor(top) - 1.0f, y0, y1),
+                               within(std::ceil(right) + 1.0f, x0, x1), within(std::ceil(bottom) + 1.0f, y0, y1)};
+            if (readsAlpha)
             {
-                region.srcOffset = region.dstOffset = {x0 * sc, y0 * sc, 0};
-                region.extent = {static_cast<uint32_t>((x1 - x0 + 1) * sc),
-                                 static_cast<uint32_t>((y1 - y0 + 1) * sc), 1};
+                // PS2X_VK_COPY_ALWAYS=1 (debug): one for every draw; the picture must not change.
+                static const bool s_always = std::getenv("PS2X_VK_COPY_ALWAYS") != nullptr;
+                bool current = !s_always && color.copied && covered.inside(color.copyArea);
+                for (size_t i = 0; i < color.drawnSince.size() && current; ++i)
+                    current = !covered.meets(color.drawnSince[i]);
+                if (!current)
+                {
+                    // All of it at once, for the draws that follow; not if
+                    // they undo that each time.
+                    if (color.copyFrame != m_frameNumber)
+                        color.copyFrame = m_frameNumber, color.wholeCopies = 0u;
+                    const bool whole = !writesAlpha && color.wholeCopies < 6u;
+                    color.wholeCopies += whole ? 1u : 0u;
+                    copyTarget(color, whole ? Rect{x0, y0, x1, y1} : covered);
+                    cmd = commands(); // it may have submitted the last one
+                }
             }
-            cmd = commands(); // beginPass may have submitted the last one
-            vkCmdCopyImage(cmd, color.image, VK_IMAGE_LAYOUT_GENERAL, color.feedback, VK_IMAGE_LAYOUT_GENERAL, 1,
-                           &region);
+            if (writesAlpha && color.copied)
+            {
+                if (color.drawnSince.size() < 32u)
+                    color.drawnSince.push_back(covered);
+                else
+                    color.copied = false;
+            }
+        }
+        else if (selfSource) // as a texture, anywhere in it
+        {
+            copyTarget(color, Rect{0, 0, int32_t(color.width) - 1, int32_t(color.height) - 1});
+            color.copied = false;
+            cmd = commands();
         }
         // What the draw touches. Its own attachments may be written again
         // inside one render pass (primitive order keeps blending and depth in
@@ -2104,8 +2151,18 @@ namespace gsvk
             m_shareTried = true;
             static const char *s_env = std::getenv("PS2X_GS_PRESENT_SHARE");
             std::string why = "PS2X_GS_PRESENT_SHARE=0";
-            if (s_env == nullptr || std::atoi(s_env) != 0)
-                m_share = GlShare::create(m_vk, kColorFormat, why);
+#if defined(_WIN32)
+            // AMD's OpenGL driver (RX 580, 22.20) crashes in a thread of its own
+            // soon after it was given one, where nothing here can catch it; no
+            // other card was tried on Windows. 1 to 3 try it (see GlShare).
+            const int how = s_env != nullptr ? std::atoi(s_env) : 0;
+            if (s_env == nullptr)
+                why = "not used on Windows";
+#else
+            const int how = s_env != nullptr ? std::atoi(s_env) : 1;
+#endif
+            if (how != 0)
+                m_share = GlShare::create(m_vk, kColorFormat, how, why);
             if (!m_share)
                 std::cerr << "[gs:vk] pictures are read back (" << why << ")" << std::endl;
         }
