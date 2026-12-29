@@ -469,6 +469,8 @@ void ps2HostSettingsLoad()
         }
         else if (key == "haze")
             s.haze = std::clamp(std::strtof(v, nullptr), 0.0f, 1.0f);
+        else if (key == "mouse_vehicle_camera")
+            s.mouseVehicleCamera = std::clamp(std::atoi(v), 0, 3);
         else if (key == "mouse_turns_player")
             s.mouseTurnsPlayer = std::atoi(v) != 0;
         else if (key == "free_aim")
@@ -925,6 +927,7 @@ void ps2HostSettingsSave()
         << "haze=" << s.haze << "\n"
         << "mouse_sensitivity=" << s.mouseSensitivity << "\n"
         << "mouse_invert_y=" << (s.mouseInvertY ? 1 : 0) << "\n"
+        << "mouse_vehicle_camera=" << s.mouseVehicleCamera << "\n"
         << "mouse_turns_player=" << (s.mouseTurnsPlayer ? 1 : 0) << "\n"
         << "free_aim=" << (s.freeAim ? 1 : 0) << "\n"
         << "gyro=" << static_cast<int>(s.gyro) << "\n"

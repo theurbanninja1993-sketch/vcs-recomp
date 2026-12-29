@@ -176,6 +176,7 @@ struct PS2HostSettings
     bool highFidelity = false;    // "High fidelity": more than that, for high-end PCs; noPopIn is on too
     float mouseSensitivity = 1.0f;
     bool mouseInvertY = false;
+    int mouseVehicleCamera = 0;   // VehicleCameraMode: 0 natural, 1 quick centring, 2 keeps its angle to the vehicle, 3 keeps its direction
     bool mouseTurnsPlayer = true; // on foot, mouse turns also turn a moving player (no skid stops)
     // Modern free aim: on foot with a gun, the aim button (right mouse; the
     // aim trigger on the Modern/Custom pad layouts) aims where the camera

@@ -3270,6 +3270,11 @@ bool PS2DebugPanel::drawKeyboardPage()
     changed |= menu::toggle("Invert vertical look", &settings.mouseInvertY);
     changed |= menu::toggle("Player turns with the camera while moving", &settings.mouseTurnsPlayer);
     menu::help("On: no skid stop when the mouse turns you while running (pressing back still skids).");
+    const char *const vehicleCameras[] = {"Natural", "Quick centering", "Stays at its angle", "Free"};
+    changed |= menu::choice("Camera in vehicles", &settings.mouseVehicleCamera, vehicleCameras, 4);
+    menu::help("With the mouse. Natural: points where you aim it while the vehicle turns, then drifts back behind it as you drive, like "
+               "San Andreas on PC. Quick centering: turns with the vehicle and goes back after a moment. Stays at its angle: turns with "
+               "the vehicle and never goes back. Free: keeps its direction and never goes back.");
     menu::info("Drive-bys: look to the side with the mouse and hold fire, or hold the look left / right key. The mouse wheel "
                "cycles weapons, or radio stations in a vehicle. Left Alt releases the mouse.");
 

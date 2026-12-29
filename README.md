@@ -136,6 +136,12 @@ handbrake, RB / R1 shoots, X and B / Square and Circle look left and right, L3 i
 horn. Every button can be changed on the same page, by what it does: on foot, in a
 vehicle and in menus.
 
+**The camera in vehicles with the mouse** points where you aim it while the vehicle turns
+underneath. A second after you stop moving the mouse it drifts back behind the vehicle, as
+fast as you drive; parked, it stays where it is. *PC Options > Options > Keyboard > Camera in
+vehicles* has three other kinds: "Quick centering" (earlier versions), "Stays at its angle"
+(turns with the vehicle, never goes back) and "Free" (keeps its direction, never goes back).
+
 **Drive-bys with keyboard and mouse** (with a sub-machine gun): turn the camera to one
 side with the mouse and hold fire; the game's side view stays until you let go. Or hold
 Q / E to look left / right and fire (in helicopters they turn). C looks behind, H is the
