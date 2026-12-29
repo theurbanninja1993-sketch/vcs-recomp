@@ -15,6 +15,8 @@
 #   PROFILE_DIR        directory with lcs.profdata / vcs.profdata, the recorded speed
 #                      profiles for the Windows build (see README.md). Required for a
 #                      Windows release; NO_PROFILE=1 makes one without.
+#   SETUP_DIR          directory with the built setup window, lin/ and win/ (see
+#                      packaging/setup/CMakeLists.txt). Required.
 #   VERSION            version in the folder name (default: 0.1.0)
 set -euo pipefail
 
@@ -40,6 +42,12 @@ rm -rf "$DIR"; mkdir -p "$DIR"
 (cd "$REPO" && git archive HEAD) | tar -x -C "$DIR" --one-top-level=src
 # Which commit this is, for the debug reports (the archive has no .git).
 (cd "$REPO" && git describe --always --dirty --tags) > "$DIR/src/SOURCE_REVISION"
+
+# The setup window, named after the game: what a player without a launcher opens.
+TITLE="$( [ "$GAME" = lcs ] && echo "Liberty City Stories" || echo "Vice City Stories" )"
+if [ "$PLATFORM" = windows ]; then SETUP="${SETUP_DIR:-}/win/ps2x_setup.exe" EXE=.exe; else SETUP="${SETUP_DIR:-}/lin/ps2x_setup" EXE=; fi
+[ -f "$SETUP" ] || { echo "no setup window at $SETUP: build packaging/setup and set SETUP_DIR" >&2; exit 1; }
+cp "$SETUP" "$DIR/$TITLE$EXE"
 
 # The driver, and the placeholder the build replaces.
 if [ "$PLATFORM" = windows ]; then
@@ -87,12 +95,12 @@ fi
 
 # The game looks for its achievements and art beside itself, and ps2x_build brings only
 # the button prompts there. The build leaves these alone.
-for FILE in achievements.toml menu retry weapon_icons custom_logo.png name_font.png name_font.txt; do
+for FILE in achievements.toml achievements menu retry weapon_icons custom_logo.png name_font.png name_font.txt; do
     cp -r "$DIR/src/games/$GAME/$FILE" "$DIR/src/build/ps2xRuntime/"
 done
 
 cp "$REPO/packaging/recomplauncher/$GAME.json" "$DIR/recomplauncher.json"
-sed "s/@GAME@/$NAME/g; s/@ID@/$GAME/g" "$REPO/packaging/recomplauncher/README.release.txt" > "$DIR/README.txt"
+sed "s/@GAME@/$NAME/g; s/@ID@/$GAME/g; s/@TITLE@/$TITLE/g" "$REPO/packaging/recomplauncher/README.release.txt" > "$DIR/README.txt"
 
 say "Done: $DIR"
 du -sh "$DIR"

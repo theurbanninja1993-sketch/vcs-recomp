@@ -36,8 +36,9 @@ packaging/recomplauncher/make_release.sh lcs linux   /path/to/out
 # and the same for vcs
 ```
 
-The script puts the port's source, the driver (`ps2x_build`), the manifest, a
-README and a **placeholder** at `src/build/ps2xRuntime/ps2EntryRunner` in the
+The script puts the port's source, the driver (`ps2x_build`), the setup window
+(`packaging/setup`, named after the game: disc, Build, Play for players without a
+launcher), the manifest, a README and a **placeholder** at `src/build/ps2xRuntime/ps2EntryRunner` in the
 folder. The placeholder is there for one reason: RecompLauncher checks that
 `start.program` exists when a build is added, and the game does not exist until
 the setup step has built it. The build overwrites the placeholder, and if it is
@@ -45,7 +46,8 @@ ever started early it says what to do.
 
 Environment: `PS2X_LAUNCHER_DIR` (the launcher checkout with the built drivers),
 `MINGW_PREFIX` (for the Windows placeholder's compiler; defaults to the
-launcher's `toolchains/llvm-mingw-*`), `VERSION` (folder name).
+launcher's `toolchains/llvm-mingw-*`), `SETUP_DIR` (the built setup window, `lin/` and
+`win/`), `VERSION` (folder name).
 
 ### The speed profile (Windows)
 

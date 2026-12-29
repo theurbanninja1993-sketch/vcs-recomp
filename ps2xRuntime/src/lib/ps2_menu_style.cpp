@@ -52,12 +52,15 @@ namespace ps2menu
             bool tried = false;
             Texture2D background{}, character{}, logo{};
         } g_art;
-        bool g_reload = false;
+        bool g_reload = false, g_themeRead = false;
 
         struct Sounds
         {
             bool tried = false;
             ::Sound loaded[4]{}; // by Cue
+            ::Sound unlock{};    // the achievement pop-ups'
+            std::filesystem::path unlockFile;
+            std::filesystem::file_time_type unlockTime{};
         } g_sounds;
         int g_cue = -1;       // the sound this frame asks for; one a frame, the last in Cue's order wins
         ImGuiID g_hovered = 0; // the entry, row or button under the mouse
@@ -89,15 +92,18 @@ namespace ps2menu
             return ps2ConfigDirectory() / "menu" / (g_theme.name.empty() ? "game" : g_theme.name);
         }
 
-        void loadArt()
+        std::filesystem::path shippedFolder()
         {
-            if (g_art.tried)
-                return;
-            g_art.tried = true;
-            namespace fs = std::filesystem;
             const char *dev = std::getenv("PS2X_MENU_ART"); // development: a folder like games/lcs/menu
-            const fs::path shipped = dev ? fs::path(dev) : ps2ExecutableDirectory() / "menu";
-            std::error_code ec;
+            return dev ? std::filesystem::path(dev) : ps2ExecutableDirectory() / "menu";
+        }
+
+        void loadTheme()
+        {
+            if (std::exchange(g_themeRead, true))
+                return;
+            namespace fs = std::filesystem;
+            const fs::path shipped = shippedFolder();
             if (std::ifstream in(shipped / "theme.txt"); in)
             {
                 const std::map<std::string, ImU32 *> colours = {
@@ -127,6 +133,17 @@ namespace ps2menu
                         *it->second = parseColour(value, *it->second);
                 }
             }
+        }
+
+        void loadArt()
+        {
+            if (g_art.tried)
+                return;
+            g_art.tried = true;
+            loadTheme();
+            namespace fs = std::filesystem;
+            const fs::path shipped = shippedFolder();
+            std::error_code ec;
             // The player's own pictures go before those beside the runner.
             const fs::path own = ownFolder();
             const auto load = [&](const char *stem)
@@ -275,6 +292,12 @@ namespace ps2menu
                              s.frameCount != 0u && IsSoundPlaying(s) ? "playing" : "not loaded");
         }
 
+        void measureWindow()
+        {
+            g_w = static_cast<float>(GetScreenWidth()), g_h = static_cast<float>(GetScreenHeight());
+            g_unit = std::max(0.5f, std::min(g_h / 720.0f, g_w / 1180.0f));
+        }
+
         ImTextureID textureId(const Texture2D &t) { return static_cast<ImTextureID>(static_cast<uint64_t>(t.id)); }
 
         ImU32 faded(ImU32 colour, float alpha)
@@ -315,6 +338,94 @@ namespace ps2menu
                 under[i] = ImVec2(shape[i].x + 3.0f * g_unit, shape[i].y + 3.0f * g_unit);
             draw->AddConvexPolyFilled(under, 4, IM_COL32(0, 0, 0, 90));
             draw->AddConvexPolyFilled(shape, 4, colour);
+        }
+
+        // What an achievement is marked with: a star, or a cup for finishing a set of them.
+        void star(ImDrawList *draw, ImVec2 c, float r, ImU32 colour)
+        {
+            ImVec2 p[10];
+            for (int i = 0; i < 10; ++i)
+            {
+                const float a = -1.5708f + 0.62832f * i, d = (i & 1) != 0 ? r * 0.45f : r;
+                p[i] = ImVec2(c.x + std::cos(a) * d, c.y + std::sin(a) * d);
+            }
+            draw->AddConcavePolyFilled(p, 10, colour);
+        }
+
+        void cup(ImDrawList *draw, ImVec2 c, float r, ImU32 colour)
+        {
+            const float line = std::max(1.5f, r * 0.17f);
+            draw->AddCircle(ImVec2(c.x - r * 0.62f, c.y - r * 0.42f), r * 0.30f, colour, 20, line);
+            draw->AddCircle(ImVec2(c.x + r * 0.62f, c.y - r * 0.42f), r * 0.30f, colour, 20, line);
+            const ImVec2 bowl[6] = {ImVec2(c.x - r * 0.62f, c.y - r * 0.88f), ImVec2(c.x + r * 0.62f, c.y - r * 0.88f),
+                                    ImVec2(c.x + r * 0.55f, c.y - r * 0.15f), ImVec2(c.x + r * 0.22f, c.y + r * 0.24f),
+                                    ImVec2(c.x - r * 0.22f, c.y + r * 0.24f), ImVec2(c.x - r * 0.55f, c.y - r * 0.15f)};
+            draw->AddConvexPolyFilled(bowl, 6, colour);
+            draw->AddRectFilled(ImVec2(c.x - r * 0.11f, c.y + r * 0.20f), ImVec2(c.x + r * 0.11f, c.y + r * 0.62f), colour);
+            draw->AddRectFilled(ImVec2(c.x - r * 0.48f, c.y + r * 0.60f), ImVec2(c.x + r * 0.48f, c.y + r * 0.86f), colour, r * 0.08f);
+        }
+
+        // An achievement's picture, in colour and in grey for one still to be earned.
+        struct Picture
+        {
+            Texture2D colour{}, grey{};
+        };
+        std::map<std::string, Picture> g_pictures;
+
+        // The player's own achievement pictures and sound: put here, they come first.
+        std::filesystem::path ownAchievements()
+        {
+            return ps2ConfigDirectory() / "achievements" / (g_theme.name.empty() ? "game" : g_theme.name);
+        }
+
+        const Picture &picture(const char *name)
+        {
+            const auto found = g_pictures.find(name);
+            if (found != g_pictures.end())
+                return found->second;
+            Picture &made = g_pictures[name];
+            namespace fs = std::filesystem;
+            const std::string file = std::string(name) + ".png";
+            std::error_code ec;
+            for (const fs::path &dir : {ownAchievements(),
+                                        shippedFolder().parent_path() / "achievements"})
+            {
+                if (*name == '\0' || !fs::exists(dir / file, ec))
+                    continue;
+                Image image = LoadImage((dir / file).string().c_str());
+                if (image.data == nullptr)
+                    continue;
+                const auto upload = [&]
+                {
+                    Texture2D t = LoadTextureFromImage(image);
+                    GenTextureMipmaps(&t);
+                    SetTextureFilter(t, TEXTURE_FILTER_TRILINEAR);
+                    SetTextureWrap(t, TEXTURE_WRAP_CLAMP);
+                    return t;
+                };
+                made.colour = upload();
+                ImageColorGrayscale(&image);
+                ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+                made.grey = upload();
+                UnloadImage(image);
+                break;
+            }
+            return made;
+        }
+
+        void bar(ImDrawList *draw, ImVec2 a, ImVec2 b, float part, ImU32 back, ImU32 fill)
+        {
+            const float round = (b.y - a.y) * 0.5f;
+            draw->AddRectFilled(a, b, back, round);
+            if (part > 0.0f)
+                draw->AddRectFilled(a, ImVec2(std::max(a.x + round * 2.0f, a.x + (b.x - a.x) * std::min(part, 1.0f)), b.y), fill, round);
+        }
+
+        // The largest size up to `size` at which the line is no wider than `room`.
+        float fitting(ImFont *font, float size, float room, const char *text)
+        {
+            const float wide = measure(font, size, text).x;
+            return wide <= room ? size : std::max(8.0f, std::floor(size * room / wide));
         }
 
         void drawTitle(ImDrawList *draw)
@@ -582,6 +693,12 @@ namespace ps2menu
             if (t->id != 0)
                 UnloadTexture(*t);
         g_art = Art{};
+        for (auto &[name, p] : g_pictures)
+            for (Texture2D *t : {&p.colour, &p.grey})
+                if (t->id != 0)
+                    UnloadTexture(*t);
+        g_pictures.clear();
+        g_themeRead = false;
     }
 
     void shutdown()
@@ -590,6 +707,8 @@ namespace ps2menu
         for (::Sound &s : g_sounds.loaded)
             if (s.frameCount != 0u && IsAudioDeviceReady())
                 UnloadSound(s);
+        if (g_sounds.unlock.frameCount != 0u && IsAudioDeviceReady())
+            UnloadSound(g_sounds.unlock);
         g_sounds = Sounds{};
     }
 
@@ -618,8 +737,7 @@ namespace ps2menu
             releaseArt(); // here, not when asked: that frame still draws the old ones
         loadArt();
         loadSounds();
-        g_w = static_cast<float>(GetScreenWidth()), g_h = static_cast<float>(GetScreenHeight());
-        g_unit = std::max(0.5f, std::min(g_h / 720.0f, g_w / 1180.0f));
+        measureWindow();
         ImGuiIO &io = ImGui::GetIO();
         if (keyboardNavigation)
             io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
@@ -816,7 +934,9 @@ namespace ps2menu
         draw->AddText(g_text, size, ImVec2(a.x + pad, a.y + pad * 0.5f), about ? g_theme.text : g_theme.textDim, text, nullptr, wrap);
     }
 
-    void section(const char *name)
+    void section(const char *name) { section(name, nullptr); }
+
+    void section(const char *name, const char *note)
     {
         const float h = std::floor(33.0f * g_unit), size = letters(17.0f);
         const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -825,9 +945,232 @@ namespace ps2menu
         draw->AddRectFilled(at, ImVec2(at.x + w, at.y + h), g_theme.tab);
         draw->AddRectFilled(at, ImVec2(at.x + 4.0f * g_unit, at.y + h), g_theme.accent);
         draw->AddText(g_heading, size, ImVec2(at.x + 14.0f * g_unit, at.y + (h - size) * 0.5f), g_theme.text, name);
+        if (note != nullptr)
+        {
+            const float small = letters(13.5f);
+            draw->AddText(g_text, small, ImVec2(at.x + w - 14.0f * g_unit - measure(g_text, small, note).x, std::floor(at.y + (h - small * 1.2f) * 0.5f)),
+                          g_theme.textDim, note);
+        }
         ImGui::Dummy(ImVec2(w, h));
         g_row = 0;
         g_lastLit = false;
+    }
+
+    void achievementSummary(int unlocked, int total, int points, int totalPoints)
+    {
+        const float h = std::floor(84.0f * g_unit), w = ImGui::GetContentRegionAvail().x;
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        ImDrawList *draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(at, ImVec2(at.x + w, at.y + h), g_theme.tab);
+        const float side = 58.0f * g_unit;
+        const ImVec2 a(at.x + 18.0f * g_unit, at.y + (h - side) * 0.5f);
+        slantedBlock(draw, a, ImVec2(a.x + side, a.y + side), g_theme.accent);
+        cup(draw, ImVec2(a.x + side * 0.5f, a.y + side * 0.5f), side * 0.34f, g_theme.accentText);
+        const float left = a.x + side + 22.0f * g_unit, right = at.x + w - 18.0f * g_unit;
+        char text[64];
+        std::snprintf(text, sizeof(text), "%d of %d unlocked", unlocked, total);
+        const float big = letters(25.0f), small = letters(14.0f);
+        draw->AddText(g_heading, big, ImVec2(left, at.y + 14.0f * g_unit), g_theme.text, text);
+        std::snprintf(text, sizeof(text), "%d of %d points", points, totalPoints);
+        draw->AddText(g_text, small, ImVec2(right - measure(g_text, small, text).x, at.y + 22.0f * g_unit), g_theme.textDim, text);
+        bar(draw, ImVec2(left, at.y + 54.0f * g_unit), ImVec2(right, at.y + 64.0f * g_unit),
+            total > 0 ? static_cast<float>(unlocked) / static_cast<float>(total) : 0.0f,
+            (g_theme.textDim & ~IM_COL32_A_MASK) | IM_COL32(0, 0, 0, 70), g_theme.accent);
+        ImGui::Dummy(ImVec2(w, h));
+        g_lastLit = false;
+    }
+
+    void achievement(const char *title, const char *description, const char *name, int points, bool unlocked, const char *progress)
+    {
+        const Row row = beginRow(title, 62.0f);
+        ImDrawList *draw = ImGui::GetWindowDrawList();
+        const float cy = (row.a.y + row.b.y) * 0.5f, side = 50.0f * g_unit;
+        const ImVec2 a(std::floor(row.a.x + 10.0f * g_unit), std::floor(cy - side * 0.5f)), b(a.x + side, a.y + side);
+        const ImU32 text = row.lit ? g_theme.accentText : g_theme.text, dim = row.lit ? g_theme.accentText : g_theme.textDim;
+        const Picture &shown = picture(name);
+        if (shown.colour.id != 0)
+            draw->AddImage(textureId(unlocked ? shown.colour : shown.grey), a, b, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
+                           unlocked ? IM_COL32_WHITE : IM_COL32(225, 225, 225, 235));
+        else
+        {
+            draw->AddRectFilled(a, b, unlocked ? g_theme.accent : (dim & ~IM_COL32_A_MASK) | IM_COL32(0, 0, 0, 40));
+            star(draw, ImVec2(a.x + side * 0.5f, cy), side * 0.34f, unlocked ? g_theme.accentText : (dim & ~IM_COL32_A_MASK) | IM_COL32(0, 0, 0, 150));
+        }
+
+        // At the right: the points, and below them how far it is.
+        const float right = row.b.x - 16.0f * g_unit, small = letters(12.5f);
+        char worth[32];
+        std::snprintf(worth, sizeof(worth), "%d", points);
+        const float number = letters(19.0f);
+        const bool measured = !unlocked && progress != nullptr && *progress != '\0';
+        float edge = right - 52.0f * g_unit;
+        if (points > 0)
+            draw->AddText(g_heading, number, ImVec2(right - measure(g_heading, number, worth).x, std::floor(cy - number * 0.5f)),
+                          unlocked && !row.lit ? g_theme.accent : dim, worth);
+        if (measured)
+        {
+            const float wide = 120.0f * g_unit;
+            float now = 0.0f, of = 0.0f;
+            const bool parts = std::sscanf(progress, "%f/%f", &now, &of) == 2 && of > 0.0f;
+            const ImVec2 box = measure(g_text, small, progress);
+            draw->AddText(g_text, small, ImVec2(edge - box.x, std::floor(cy - (parts ? box.y + 1.0f * g_unit : box.y * 0.5f))), dim, progress);
+            if (parts)
+                bar(draw, ImVec2(edge - wide, cy + 5.0f * g_unit), ImVec2(edge, cy + 11.0f * g_unit), now / of,
+                    (dim & ~IM_COL32_A_MASK) | IM_COL32(0, 0, 0, 70), row.lit ? g_theme.accentText : g_theme.accent);
+            edge -= wide + 14.0f * g_unit;
+        }
+
+        const float left = b.x + 16.0f * g_unit, room = edge - left;
+        const float first = fitting(g_text, letters(15.5f), room, title), second = fitting(g_text, small, room, description);
+        draw->AddText(g_text, first, ImVec2(left, std::floor(cy - 19.0f * g_unit)), unlocked || row.lit ? text : dim, title);
+        draw->AddText(g_text, second, ImVec2(left, std::floor(cy + 2.0f * g_unit)), dim, description);
+    }
+
+    // The player's own unlock.wav, .ogg or .mp3. Looked for each time, so a file put
+    // there while playing is heard at once.
+    static std::filesystem::path ownUnlockSound()
+    {
+        for (const char *name : {"unlock.wav", "unlock.ogg", "unlock.mp3"})
+        {
+            std::error_code ec;
+            const std::filesystem::path file = ownAchievements() / name;
+            if (const auto bytes = std::filesystem::file_size(file, ec); !ec && bytes > 0u && bytes <= 8u << 20)
+                return file;
+        }
+        return {};
+    }
+
+    bool hasOwnUnlockSound()
+    {
+        loadTheme();
+        return !ownUnlockSound().empty();
+    }
+
+    // The chosen sound, else the one of the game's set, else the menu's opening sound.
+    static void playUnlock()
+    {
+        if (!IsAudioDeviceReady())
+            return;
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const int chosen = ps2HostSettings().achievementSound;
+        const fs::path shipped = shippedFolder().parent_path() / "achievements";
+        fs::path file = chosen == 3 ? ownUnlockSound() : shipped / (chosen == 2 ? "classic.wav" : "unlock.wav");
+        if (!fs::exists(file, ec))
+            file = shipped / "unlock.wav";
+        if (!fs::exists(file, ec))
+            file.clear();
+        const fs::file_time_type time = file.empty() ? fs::file_time_type{} : fs::last_write_time(file, ec);
+        if (file != g_sounds.unlockFile || time != g_sounds.unlockTime)
+        {
+            if (g_sounds.unlock.frameCount != 0u)
+                UnloadSound(g_sounds.unlock);
+            g_sounds.unlock = file.empty() ? ::Sound{} : LoadSound(file.string().c_str());
+            g_sounds.unlockFile = file, g_sounds.unlockTime = time;
+            std::fprintf(stderr, "[menu] achievement sound: %u frames from %s\n", g_sounds.unlock.frameCount, file.string().c_str());
+        }
+        loadSounds();
+        const ::Sound &s = g_sounds.unlock.frameCount != 0u ? g_sounds.unlock : g_sounds.loaded[static_cast<int>(Cue::Open)];
+        if (s.frameCount != 0u)
+            PlaySound(s);
+    }
+
+    std::string achievementFolder()
+    {
+        const std::filesystem::path dir = ownAchievements();
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        if (const std::filesystem::path note = dir / "README.txt"; !std::filesystem::exists(note, ec))
+            std::ofstream(note) << "Your own sound and pictures for the achievements. All are optional:\n\n"
+                                   "unlock.wav      played when an achievement unlocks and Pop-up sound is set to\n"
+                                   "                Your own. unlock.ogg and unlock.mp3 work too. One to three\n"
+                                   "                seconds is best; 8 MB at most.\n"
+                                   "<name>.png      an achievement's picture, square, 256 pixels or more. The names\n"
+                                   "                are those in the achievements folder beside the game.\n\n"
+                                   "A new sound is heard at the next pop-up, a new picture after a restart. Take a\n"
+                                   "file out of this folder to go back to the game's own.\n";
+        return dir.string();
+    }
+
+    void achievementPopup(int slot, const char *title, const char *description, const char *name, int points, double age,
+                          double seconds, const char *label)
+    {
+        measureWindow();
+        loadTheme();
+        static double s_heard = -1.0; // when the pop-up last heard came up
+        const double came = GetTime() - age;
+        if (came > s_heard + 0.05)
+        {
+            s_heard = came;
+            if (ps2HostSettings().achievementSound != 0)
+                playUnlock();
+        }
+        // In from the side of its corner, a moment to read it, and out again.
+        const float in = std::clamp(static_cast<float>(age / 0.40), 0.0f, 1.0f);
+        const float out = std::clamp(static_cast<float>((seconds - age) / 0.35), 0.0f, 1.0f);
+        const float there = (1.0f - std::pow(1.0f - in, 3.0f)) * (out * out * (3.0f - 2.0f * out));
+        const float w = std::floor(490.0f * g_unit), h = std::floor(82.0f * g_unit), gap = 26.0f * g_unit;
+        const int corner = ps2HostSettings().achievementPopupCorner;
+        const bool atLeft = (corner & 1) != 0, atBottom = (corner & 2) != 0;
+        // The picture stands out 8 units at the left, above and below.
+        const float side0 = (atLeft ? 32.0f : 30.0f) * g_unit, away = (1.0f - there) * (w + 50.0f * g_unit);
+        const float x = std::floor(atLeft ? side0 - away : g_w - w - side0 + away);
+        const float rest = 32.0f * g_unit + (h + gap) * static_cast<float>(slot);
+        const float y = std::floor(atBottom ? g_h - h - rest : rest);
+        ImDrawList *draw = ImGui::GetForegroundDrawList();
+        const auto shade = [&](ImU32 colour) { return faded(colour, there); };
+
+        const float u = g_unit;
+        const ImVec2 a(x, y), b(x + w, y + h);
+        const auto block = [&](ImVec2 from, ImVec2 to, ImU32 colour)
+        {
+            const float s = 6.0f * u, t = to.y - from.y;
+            const ImVec2 shape[4] = {ImVec2(from.x + s * 0.4f, from.y + t * 0.02f), ImVec2(to.x + s, from.y + t * 0.05f),
+                                     ImVec2(to.x - s * 0.5f, to.y), ImVec2(from.x - s, to.y - t * 0.03f)};
+            draw->AddConvexPolyFilled(shape, 4, colour);
+        };
+        block(ImVec2(a.x + 4.0f * u, a.y + 5.0f * u), ImVec2(b.x + 4.0f * u, b.y + 5.0f * u), shade(IM_COL32(0, 0, 0, 110)));
+        block(a, b, shade(g_theme.popup));
+        // The picture at the left, a little larger than the block, comes up after it.
+        const float side = 98.0f * u;
+        const float t = std::clamp(static_cast<float>((age - 0.20) / 0.35), 0.0f, 1.0f);
+        const float grow = t <= 0.0f ? 0.0f : 1.0f + 2.2f * std::pow(t - 1.0f, 3.0f) + 1.2f * std::pow(t - 1.0f, 2.0f);
+        const ImVec2 middle(a.x + side * 0.5f - 8.0f * u, a.y + h * 0.5f);
+        block(a, ImVec2(a.x + side - 16.0f * u, b.y), shade(g_theme.accent));
+        const Picture &shown = picture(name);
+        const float half = std::floor(side * 0.5f * grow);
+        if (shown.colour.id != 0 && half >= 1.0f)
+        {
+            draw->AddRectFilled(ImVec2(middle.x - half + 3.0f * u, middle.y - half + 4.0f * u), ImVec2(middle.x + half + 3.0f * u, middle.y + half + 4.0f * u),
+                                shade(IM_COL32(0, 0, 0, 110)));
+            draw->AddImage(textureId(shown.colour), ImVec2(middle.x - half, middle.y - half), ImVec2(middle.x + half, middle.y + half),
+                           ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), shade(IM_COL32_WHITE));
+        }
+        else if (half >= 1.0f)
+            star(draw, middle, 25.0f * u * grow, shade(g_theme.accentText));
+
+        const float left = a.x + side + 12.0f * u;
+        float right = b.x - 18.0f * u;
+        if (points > 0)
+        {
+            char worth[32];
+            std::snprintf(worth, sizeof(worth), "%d", points);
+            const float big = letters(30.0f), small = letters(11.0f);
+            const float wide = std::max(measure(g_heading, big, worth).x, measure(g_text, small, "points").x), cx = right - wide * 0.5f;
+            heading(draw, big, ImVec2(cx, a.y + h * 0.5f - 8.0f * u), shade(g_theme.accent), worth);
+            draw->AddText(g_text, small, ImVec2(std::floor(cx - measure(g_text, small, "points").x * 0.5f), std::floor(a.y + h * 0.5f + 10.0f * u)),
+                          shade(g_theme.textDim), "points");
+            right -= wide + 14.0f * u;
+        }
+        const float room = right - left;
+        const float above = letters(14.0f), large = fitting(g_text, letters(19.0f), room, title);
+        draw->AddText(g_heading, above, ImVec2(left, std::floor(a.y + 10.0f * u)), shade(g_theme.accent), label);
+        draw->AddText(g_text, large, ImVec2(left, std::floor(a.y + 26.0f * u)), shade(g_theme.text), title);
+        // Two lines at most: smaller letters rather than a third.
+        float about = letters(12.0f);
+        while (about > 8.0f && g_text->CalcTextSizeA(about, FLT_MAX, room, description).y > 27.0f * u)
+            about -= 1.0f;
+        draw->AddText(g_text, about, ImVec2(left, std::floor(a.y + 50.0f * u)), shade(g_theme.textDim), description, nullptr, room);
     }
 
     bool toggle(const char *label, bool *value)
