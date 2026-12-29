@@ -72,7 +72,9 @@ namespace gsrepl
         // The replacement texture for this draw's texture (0: draw the
         // original, also while the replacement is still loading). Serves
         // texture capture requests (gs_texture_capture.h) on the way.
-        uint32_t lookup(const GSDrawState &state);
+        // `content`: names the bytes of a state's texture (the same bytes, the
+        // same number; 0: not known), so that bytes seen before need no hashing.
+        uint32_t lookup(const GSDrawState &state, const std::function<uint64_t(const GSDrawState &)> &content = {});
 
         struct Stats
         {
@@ -125,6 +127,7 @@ namespace gsrepl
             uint32_t replacement = 0;
         };
         std::unordered_map<uint64_t, Hashed> m_hashes;
+        std::unordered_map<uint64_t, uint64_t> m_contentHashes; // content and format -> Key::tex0Hash
         std::array<uint32_t, kPages> m_pageGeneration{};
         std::array<uint8_t, kPages> m_pageStale{};
 

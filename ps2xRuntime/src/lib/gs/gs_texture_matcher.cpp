@@ -430,7 +430,7 @@ namespace gsrepl
         ExportImage(image, path.c_str());
     }
 
-    uint32_t Matcher::lookup(const GSDrawState &state)
+    uint32_t Matcher::lookup(const GSDrawState &state, const std::function<uint64_t(const GSDrawState &)> &content)
     {
         if (!active() || m_vram == nullptr || m_clut == nullptr)
             return 0u;
@@ -471,7 +471,21 @@ namespace gsrepl
         Hashed &hashed = m_hashes[texKey];
         if (hashed.generation != generation)
         {
-            hashed.hash = hashTextureMemory(state);
+            // The games upload the same textures into the same few places over
+            // and over: a thousand hashes a picture otherwise.
+            const uint64_t bytes = content ? content(state) : 0u;
+            if (bytes == 0u)
+                hashed.hash = hashTextureMemory(state);
+            else
+            {
+                const uint64_t about[2] = {bytes, texKey & ~uint64_t{0x3FFF}}; // wherever it is
+                if (m_contentHashes.size() >= 65536u)
+                    m_contentHashes.clear();
+                const auto [it, isNew] = m_contentHashes.try_emplace(XXH3_64bits(about, sizeof(about)));
+                if (isNew)
+                    it->second = hashTextureMemory(state);
+                hashed.hash = it->second;
+            }
             hashed.generation = generation;
             hashed.resolved = false; // the bytes changed: resolve again
             hashed.replacement = 0;

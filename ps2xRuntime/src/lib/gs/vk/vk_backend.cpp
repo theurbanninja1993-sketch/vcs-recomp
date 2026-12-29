@@ -515,7 +515,7 @@ namespace gsvk
                 rowsToBytes(target, y0, y0 + rows - 1u, begin, end);
                 syncVram(begin, end);
                 m_gpu->resolveRows(*target.gpu, target.block, target.bw, target.psm, y0, rows);
-                gpuWrote(begin, end);
+                gpuWrote(begin, end, {2u, target.block, target.bw, target.psm, y0, rows});
                 ++m_statResolves;
             }
             target.dirtyY0 = ~0u;
@@ -990,7 +990,11 @@ namespace gsvk
                 maxY = std::max(maxY, v.y);
             }
             const int32_t batchY0 = static_cast<int32_t>(std::floor(minY));
-            const int32_t batchY1 = static_cast<int32_t>(std::ceil(maxY)) - 1; // an edge at y covers rows < y
+            // The last row touched, as the GL renderer's lastRow: the first sample
+            // is half a target pixel down. A row too many reaches the memory after
+            // the target: LCS keeps its palettes after a 224-row depth buffer.
+            const int32_t batchY1 =
+                static_cast<int32_t>(std::ceil(maxY - 0.5f / static_cast<float>(m_gpu->scale()) - 1.0f / 1024.0f)) - 1;
 
             Target &color = colorTarget(ctx.frame);
             const bool useDepth = ztst != 1u || !ctx.zbuf.zmask;
@@ -1033,7 +1037,7 @@ namespace gsvk
                 if (source == nullptr && m_repl.active())
                 {
                     m_repl.uploadLoaded();
-                    replacement = m_repl.lookup(state);
+                    replacement = m_repl.lookup(state, m_contentOf);
                 }
                 if (source != nullptr)
                     setup.params.flags3[3] = static_cast<int32_t>(m_gpu->scale());
@@ -1250,6 +1254,48 @@ namespace gsvk
             return true;
         }
 
+        // For a write or a palette that needs the CPU copy: reads local memory
+        // back if some of it is stale. Without that an image that does not fill
+        // its blocks (every palette) would go through the GPU for good, and
+        // leave them stale again each time. It waits for the GPU, so not often.
+        bool makeCurrent(const std::vector<uint32_t> &blocks)
+        {
+            if (blocksCurrent(blocks))
+                return true;
+            // PS2X_VK_STALE=1 (debug): what is wanted, and who wrote it last.
+            static const bool s_say = std::getenv("PS2X_VK_STALE") != nullptr;
+            if (s_say && m_presents % 60u == 0u && m_staleSaid < 12u)
+            {
+                ++m_staleSaid;
+                for (const uint32_t block : blocks)
+                    if ((m_cpuStale[block >> 6] >> (block & 63u)) & 1u)
+                    {
+                        std::fprintf(stderr, "[gs:vk:stale] frame %llu wants %zu blocks from 0x%x, 0x%x is stale:", (unsigned long long)m_presents,
+                                     blocks.size(), blocks.front(), block);
+                        for (size_t i = 0; i < m_gpuWrites.size(); ++i)
+                            if (const auto &w = m_gpuWrites[(m_gpuWriteNext - 1u - i) % m_gpuWrites.size()]; w[0] <= block && block < w[1])
+                            {
+                                std::fprintf(stderr, " by %u (0 upload, 1 copy, 2 resolve) of 0x%x..0x%x: target 0x%x bw %u psm 0x%x rows %u+%u\n", w[2], w[0], w[1], w[3],
+                                             w[4], w[5], w[6], w[7]);
+                                break;
+                            }
+                        std::fprintf(stderr, "\n");
+                        break;
+                    }
+            }
+            else if (m_presents % 60u != 0u)
+                m_staleSaid = 0u;
+            if (m_repairs != 0u && m_presents - m_lastRepair < m_repairGap)
+                return false;
+            m_repairGap = m_repairs != 0u && m_presents - m_lastRepair < 4u * m_repairGap
+                              ? std::min<uint64_t>(m_repairGap * 2u, 480u)
+                              : 15u;
+            m_lastRepair = m_presents;
+            ++m_repairs;
+            readbackVram();
+            return blocksCurrent(blocks);
+        }
+
         uint64_t writtenSince(const std::vector<uint32_t> &blocks) const
         {
             uint64_t seq = 0;
@@ -1270,8 +1316,9 @@ namespace gsvk
             m_anyUnsent = true;
         }
 
-        void gpuWrote(uint32_t beginByte, uint32_t endByte)
+        void gpuWrote(uint32_t beginByte, uint32_t endByte, const std::array<uint32_t, 6> &by = {})
         {
+            m_gpuWrites[m_gpuWriteNext++ % m_gpuWrites.size()] = {beginByte / 256u, (endByte + 255u) / 256u, by[0], by[1], by[2], by[3], by[4], by[5]};
             m_mirrorStale = true;
             ++m_writeSeq;
             for (uint32_t block = beginByte / 256u; block < 16384u && block * 256u < endByte; ++block)
@@ -1280,6 +1327,17 @@ namespace gsvk
                 m_blockSeq[block] = m_writeSeq;
             }
             m_repl.pagesWritten(beginByte, endByte, true);
+        }
+
+        void gpuWroteBlocks(const std::vector<uint32_t> &blocks)
+        {
+            m_mirrorStale = true;
+            ++m_writeSeq;
+            for (const uint32_t block : blocks)
+            {
+                m_cpuStale[block >> 6] |= uint64_t{1} << (block & 63u);
+                m_blockSeq[block] = m_writeSeq;
+            }
         }
 
         void syncVram(uint32_t beginByte, uint32_t endByte)
@@ -1345,6 +1403,36 @@ namespace gsvk
         // The GL renderer's decodedTexture: a texture read from local memory,
         // decoded once and known by its contents (blocks, palette, format).
         // Null: the draw reads local memory on the GPU.
+        // Names the bytes of a texture in the CPU copy of local memory: what its
+        // blocks hold, in their order. 0: the CPU copy is not current there.
+        uint64_t textureContent(const GSDrawState &state)
+        {
+            const GSTex0Reg &tex0 = state.context.tex0;
+            const uint32_t width = state.textureWidth, height = state.textureHeight;
+            const uint8_t psm = static_cast<uint8_t>(tex0.psm);
+            const uint64_t place = static_cast<uint64_t>(tex0.tbp0) | (static_cast<uint64_t>(tex0.tbw) << 16) |
+                                   (static_cast<uint64_t>(psm) << 24) | (static_cast<uint64_t>(width) << 32) |
+                                   (static_cast<uint64_t>(height) << 48);
+            if (m_textureBlocks.size() >= 8192u)
+                m_textureBlocks.clear();
+            const auto [blocks, isNew] = m_textureBlocks.try_emplace(place);
+            if (isNew && !rectBlocks(psm, tex0.tbp0, tex0.tbw, 0u, 0u, width, height, blocks->second))
+                blocks->second.clear();
+            if (blocks->second.empty() || !blocksCurrent(blocks->second))
+                return 0u;
+            m_hashes.clear();
+            for (const uint32_t block : blocks->second)
+            {
+                if (m_blockHashSeq[block] <= m_blockSeq[block])
+                {
+                    m_blockHash[block] = XXH3_64bits(m_vram + static_cast<size_t>(block) * 256u, 256u);
+                    m_blockHashSeq[block] = m_writeSeq + 1u;
+                }
+                m_hashes.push_back(m_blockHash[block]);
+            }
+            return std::max<uint64_t>(XXH3_64bits(m_hashes.data(), m_hashes.size() * sizeof(uint64_t)), 1u);
+        }
+
         const DecodedTexture *decodedTexture(const GSDrawState &state)
         {
             static const bool s_enabled = []()
@@ -1376,33 +1464,16 @@ namespace gsvk
                     return nullptr;
                 clutKey = m_cluts[m_keyClutSlot].hash;
             }
-            const uint64_t place = static_cast<uint64_t>(tex0.tbp0) | (static_cast<uint64_t>(tex0.tbw) << 16) |
-                                   (static_cast<uint64_t>(psm) << 24) | (static_cast<uint64_t>(width) << 32) |
-                                   (static_cast<uint64_t>(height) << 48);
-            if (m_textureBlocks.size() >= 8192u)
-                m_textureBlocks.clear();
-            const auto [blocks, isNew] = m_textureBlocks.try_emplace(place);
-            if (isNew && !rectBlocks(psm, tex0.tbp0, tex0.tbw, 0u, 0u, width, height, blocks->second))
-                blocks->second.clear();
-            if (blocks->second.empty() || !blocksCurrent(blocks->second))
+            const uint64_t content = textureContent(state);
+            if (content == 0u)
                 return nullptr;
-            m_hashes.clear();
-            for (const uint32_t block : blocks->second)
-            {
-                if (m_blockHashSeq[block] <= m_blockSeq[block])
-                {
-                    m_blockHash[block] = XXH3_64bits(m_vram + static_cast<size_t>(block) * 256u, 256u);
-                    m_blockHashSeq[block] = m_writeSeq + 1u;
-                }
-                m_hashes.push_back(m_blockHash[block]);
-            }
             const uint64_t params[6] = {
                 (static_cast<uint64_t>(tex0.tbp0) << 32) | (static_cast<uint64_t>(tex0.tbw) << 16) | psm,
                 (static_cast<uint64_t>(width) << 32) | height,
                 (static_cast<uint64_t>(tex0.cpsm) << 32) | (static_cast<uint64_t>(tex0.csm) << 16) | tex0.csa,
                 (static_cast<uint64_t>(state.texa.ta0) << 32) | (static_cast<uint64_t>(state.texa.ta1) << 16) |
                     (state.texa.aem ? 1u : 0u),
-                clutKey, XXH3_64bits(m_hashes.data(), m_hashes.size() * sizeof(uint64_t))};
+                clutKey, content};
             const uint64_t key = XXH3_64bits(params, sizeof(params));
             if (const auto found = m_decoded.find(key); found != m_decoded.end())
             {
@@ -1517,6 +1588,12 @@ namespace gsvk
             if (m_haveKey && m_keyIndexed)
                 flushBatch();
             resolveRange(begin, end);
+            if (known)
+            {
+                m_clutBlocks = m_blocks; // drawing reuses m_blocks
+                makeCurrent(m_clutBlocks);
+                m_blocks = m_clutBlocks;
+            }
             m_cpu.LoadClut(given, texclut);
             m_repl.clutLoaded();
             m_lastClut = key;
@@ -1622,7 +1699,7 @@ namespace gsvk
                 m_gpu->localToLocal(buf.sbp, buf.sbw, buf.spsm, command.trxpos.ssax, command.trxpos.ssay, buf.dbp,
                                     buf.dbw, buf.dpsm, command.trxpos.dsax, command.trxpos.dsay, rrw, rrh,
                                     command.trxpos.dir, overlap);
-                gpuWrote(dstBegin, dstEnd);
+                gpuWrote(dstBegin, dstEnd, {1u, buf.dbp, buf.dbw, buf.dpsm, command.trxpos.dsay, rrh});
                 vramWroteRange(dstBegin, dstEnd);
                 m_transferState.copiedPixels = m_transferState.totalPixels;
                 m_transferState.direction = 3u;
@@ -1687,9 +1764,23 @@ namespace gsvk
             {
                 resolveRange(place.begin, place.end); // and the batch, if it reads or draws there
                 vramWroteRange(place.begin, place.end);
-                if ((!place.fills && !blocksCurrent(place.blocks)) || !m_cpu.WriteWholeImage(command, data, sizeBytes))
+                if ((!place.fills && !makeCurrent(place.blocks)) || !m_cpu.WriteWholeImage(command, data, sizeBytes))
                     return false;
                 cpuWrote(place.blocks);
+                if (place.fills)
+                {
+                    // What each block holds now, without reading it again: a
+                    // piece of this image. (Bytes that came another way get
+                    // another name; the names only have to tell them apart.)
+                    const uint64_t shape[2] = {hash, uint64_t(command.bitbltbuf.dpsm) | uint64_t(command.trxreg.rrw) << 8 |
+                                                         uint64_t(command.trxreg.rrh) << 32};
+                    uint64_t name = XXH3_64bits(shape, sizeof(shape));
+                    for (const uint32_t block : place.blocks)
+                    {
+                        m_blockHash[block] = name += 0x9E3779B97F4A7C15ull;
+                        m_blockHashSeq[block] = m_writeSeq + 1u;
+                    }
+                }
                 m_repl.pagesWritten(place.begin, place.end, false);
                 place.hash = hash;
                 place.seq = m_writeSeq;
@@ -1725,7 +1816,7 @@ namespace gsvk
             }
             resolveRange(place.begin, place.end); // and the batch, if it reads or draws there
             vramWroteRange(place.begin, place.end);
-            if (!(whole && place.fills) && !blocksCurrent(place.blocks))
+            if (!(whole && place.fills) && !makeCurrent(place.blocks))
                 return false;
             m_cpu.UploadImage(data, sizeBytes);
             cpuWrote(place.blocks);
@@ -1806,7 +1897,10 @@ namespace gsvk
             m_gpu->hostToLocal(buf.dbp, buf.dbw, buf.dpsm, m_transfer.trxpos.dsax, m_transfer.trxpos.dsay,
                                m_transfer.trxreg.rrw, m_pendingFirst, m_pendingPixels, m_pending.data(),
                                m_pending.size());
-            gpuWrote(m_pendingBegin, m_pendingEnd);
+            if (m_place != nullptr && !m_place->blocks.empty())
+                gpuWroteBlocks(m_place->blocks); // the range has its neighbours too
+            else
+                gpuWrote(m_pendingBegin, m_pendingEnd);
             m_repl.pagesWritten(m_pendingBegin, m_pendingEnd, false); // the matcher takes mixed pages: a miss at worst
             ++m_statTransfers;
             ++m_statGpuTransfers;
@@ -2076,6 +2170,8 @@ namespace gsvk
 
         std::vector<std::unique_ptr<Target>> m_targets;
         uint64_t m_drawSeq = 0;
+        const std::function<uint64_t(const GSDrawState &)> m_contentOf = [this](const GSDrawState &state)
+        { return m_vram && state.textureWidth != 0u && state.textureHeight != 0u ? textureContent(state) : 0u; };
         VertexList m_vertices, m_written;
         std::vector<uint16_t, Uninitialised<uint16_t>> m_indices; // empty: the vertices as they come
         GSDrawState m_key, m_keyState;
@@ -2098,6 +2194,10 @@ namespace gsvk
 
         // Local memory, by 256-byte block.
         std::array<uint64_t, 256> m_unsent{}, m_cpuStale{};
+        std::vector<uint32_t> m_clutBlocks;
+        std::array<std::array<uint32_t, 8>, 256> m_gpuWrites{}; // the last ones, for PS2X_VK_STALE
+        uint32_t m_gpuWriteNext = 0, m_staleSaid = 0;
+        uint64_t m_lastRepair = 0, m_repairGap = 15u, m_repairs = 0; // makeCurrent
         bool m_anyUnsent = false;
         uint64_t m_writeSeq = 1;
         std::array<uint64_t, 16384> m_blockSeq{}, m_blockHash{}, m_blockHashSeq{};
