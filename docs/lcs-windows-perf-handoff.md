@@ -7,6 +7,20 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 VCS Windows port. Updated as work lands; newest state first.
 
 
+## 2026-12-29 (Claude): Linux installs without the player's build tools - built and tested, NOT released (owner's request; CLAIM until released: `ps2xRuntime/CMakeLists.txt`, `ps2xRuntime/cmake/ReleaseMode.cmake`, `ps2xRuntime/cmake/ffmpeg-min/`, `ps2xRuntime/third_party/linux-headers/`, `ps2xRuntime/src/lib/vu/ps2_vu1_programs.cpp`, `cmake/toolchains/portable-linux-x86_64.cmake`, `packaging/*`; ps2x-launcher `src/builder.*`, `src/main.cpp`, `src/platform.*`, `tools/ps2x_build.cpp`; test folder `/mnt/2TBSSD/tmp/claude-vcs/bazzite`)
+
+Vulkan is paused by the owner (round 10 results may still arrive). Reason: lcs-recomp issue 3 (Bazzite).
+
+- **Cause:** on Linux `ps2x_build` used whatever cmake, compiler and -devel packages PATH offered, and the game was tied to the FFmpeg version of the system that built it.
+- **Now:** as on Windows, it fetches pinned tools into `<install>/toolchains` (Zig 0.14.1 = clang 19 with static libc++, CMake 3.31.6, Ninja 1.12.1; SHA-256 checked). Target glibc 2.28. X11/GL/EGL headers are in the source, linked against name-only stubs; the MPEG-2 decoder and swscale are built from FFmpeg n7.1.1. The game needs only libc, libX11, libGLX, libEGL. `PS2X_BUILD_TOOLS=system` goes back to the system's tools.
+- **Checks before downloading:** folder writable, 5 GB free (first build), libEGL/libGLX/libX11 there, disc image there. Clear lines for offline, full drive, no downloader, `--play` before setup.
+- **Speed (LCS Staunton route, ab6, 2 rounds, four threads together):** GCC v0.1.19 72.3 Mcycles/frame, portable with the release profile 70.4, without it 82.6. So Linux releases carry the profile (`make_release.sh`). LTO is off: the link took over 5 minutes.
+- **Release:** build `ps2x_build`, the launcher and the setup window with the portable toolchain file; `make_release.sh` refuses others.
+- **Zig limits met:** no `--wrap`, no `--dependency-file`, no `__cpu_model` (hence the own AVX check), `__DATE__` needs `-Wno-date-time`, debug information unless `-g0`, cannot record a profile.
+
+- **Tests (containers on this PC: official Bazzite 45 image and Fedora 44 with only the runtime graphics libraries; user account, read-only system, decoy cmake/compilers/pkg-config first in PATH; the manifests' own commands; muted, scripted input to the street, all at 100% speed):** VCS fresh from the .iso on Bazzite (6.4 min, 4 cores) and, from a `make_release.sh` folder, on Fedora (7.0 min); LCS fresh from the .iso on Fedora (5.5 min); both games updated over v0.1.19 on Bazzite with saves and settings byte-identical (only the queue of recorded VU programs was consumed). LCS rebuilt for Windows runs under Wine. Sound opens (ALSA null device). The setup window opens on Bazzite. Scripts: `ctr.sh`, `play.sh` in the test folder.
+- **Not tested:** the real RecompLauncher window, a real Bazzite or SteamOS installation, a full build started from the setup window's button with the new tools, NVIDIA, long play. VCS speed was not compared by counters. The Stories launcher starts through the same builder but was not driven.
+- **Next (owner's OK needed for each):** owner tries `recomplauncher-test/linux-setup/` in the LCS workspace, push, release both games and the launcher (its version is not raised yet), answer issue 3.
 
 ## 2026-12-21 (Claude): present only when the displayed picture changed, then GPU-native textures (idea 2) - IN PROGRESS (owner OK 12-21; CLAIM: `ps2xRuntime/src/lib/gs/gs_frontend.cpp` + `include/runtime/gs/gs_frontend.h` (latchHostPresentationFrame repeat test, display-write tracking), `ps2xRuntime/src/lib/gs/gpu/gs_gpu_renderer.cpp` + `include/runtime/gs/gpu/gs_gpu_renderer.h` (texture path); builds in `/mnt/2TBSSD/tmp/claude-vcs/stories-lcs` and the session scratchpad)
 
