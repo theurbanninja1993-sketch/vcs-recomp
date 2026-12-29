@@ -1768,6 +1768,7 @@ namespace
         bool held = false;        // aiming this camera update
         float blend = 0.0f;       // shoulder offset, eased in and out (0..1)
         uint32_t pedCam = 0;      // the on-foot CCam of the last update
+        bool pending = false; // the view of that update is still to be moved
         bool aimValid = false;
         float aimPoint[3] = {};   // where the crosshair ray meets the world (or its far end)
         uint64_t aimFrame = 0;
@@ -1799,6 +1800,7 @@ namespace
         aim.held = ps2HostSettings().freeAim && runtime->padBackend().freeAimHeld() && vcsFreeAimWeapon(rdram);
         aim.blend = std::clamp(aim.blend + (aim.held ? 0.25f : -0.25f), 0.0f, 1.0f);
         aim.pedCam = cam;
+        aim.pending = true;
         g_ps2Crosshair.store(aim.held, std::memory_order_relaxed);
         static const bool s_log = std::getenv("PS2X_FREE_AIM_LOG") != nullptr;
         if (s_log)
@@ -1891,6 +1893,9 @@ namespace
         uint32_t idleUpdates = 0;
         uint32_t vehicleCam = 0;        // CCam of the last vehicle-camera update
         uint64_t vehicleFrame = 0;      // presented frame of that update
+        // That update's view is still to be turned. A scripted shot uses the same
+        // CCam: turning its first frame as well spoils the pan that starts from it.
+        bool pending = false;
         uint32_t vehicle = 0;           // the one driven then; 0 once on foot
         VehicleSideView side;
         VehicleView view;
@@ -2020,6 +2025,7 @@ namespace
         look.vehicle = vehicle;
         look.vehicleCam = getRegU32(ctx, 4);
         look.vehicleFrame = now;
+        look.pending = true;
         float yaw = 0.0f, pitch = 0.0f;
         const bool captured = runtime->padBackend().consumeMouseLook(yaw, pitch);
         const bool sideViews = vcsVehicleHasSideViews(rdram, vehicle);
@@ -2070,8 +2076,7 @@ namespace
             std::fprintf(s_log, "f=%llu afterCamProcess cam=0x%x vehicleCam=0x%x vehicleFrame=%llu\n",
                          (unsigned long long)g_ps2PresentedFrameCounter.load(std::memory_order_relaxed), cam,
                          g_vcsCarLook.vehicleCam, (unsigned long long)g_vcsCarLook.vehicleFrame);
-        const bool rotated = cam == g_vcsCarLook.vehicleCam &&
-                             g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) <= g_vcsCarLook.vehicleFrame + 1u;
+        const bool rotated = std::exchange(g_vcsCarLook.pending, false) && cam == g_vcsCarLook.vehicleCam;
         if (rotated)
         {
             const uint32_t target = cam + 0x80u <= PS2_RAM_SIZE ? vcsRead32(rdram, cam + 0x70u) : 0u;
@@ -2082,7 +2087,8 @@ namespace
                                          g_vcsCarLook.yaw, g_vcsCarLook.pitch);
             vcsRotateVehicleCam(rdram, cam, ctx, runtime);
         }
-        const bool aiming = !rotated && cam != 0u && cam == g_vcsFreeAim.pedCam && g_vcsFreeAim.blend > 0.0f;
+        const bool aiming = std::exchange(g_vcsFreeAim.pending, false) && !rotated && cam != 0u &&
+                            cam == g_vcsFreeAim.pedCam && g_vcsFreeAim.blend > 0.0f;
         if (aiming)
             vcsFreeAimOffsetCam(rdram, cam);
         // The game's own processing builds TheCamera (and the RenderWare
@@ -3572,10 +3578,10 @@ namespace
         "ak47", "sniper", "laser", "rocketla", "flame", "m249", "minigun", "bomb", "", "camera", "binoculars"};
 
     // PS2X_TELEPORT_TEST=<vsync>:<x>,<y>,<z>;... (scripted research, both
-    // games): put the player there at that vsync (the city loads around them).
+    // games): put the player (or their vehicle) there at that vsync (the city loads around them).
     // @<file> reads the list from a file: Windows allows 32767 characters in a
     // variable, a three-minute drive needs more.
-    void testTeleport(uint8_t *rdram, PS2Runtime *runtime, uint32_t ped)
+    void testTeleport(uint8_t *rdram, PS2Runtime *runtime, uint32_t ped, uint32_t vehicle)
     {
         struct Stop
         {
@@ -3612,13 +3618,13 @@ namespace
         const float *position = s_stops[s_next++].position;
         if (ped == 0u)
             return;
-        std::memcpy(rdram + ped + 0x30u, position, 12);
+        std::memcpy(rdram + (vehicle != 0u ? vehicle : ped) + 0x30u, position, 12);
         std::cerr << "[teleport] " << position[0] << ", " << position[1] << ", " << position[2] << std::endl;
     }
 
     void vcsFrameUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        testTeleport(rdram, runtime, vcsPlayerPed(rdram));
+        testTeleport(rdram, runtime, vcsPlayerPed(rdram), findPlayerVehicle(rdram));
         // PS2X_WEAPON_SLOT_TEST=<vsync>:<slot> (research, weapon wheel): select
         // a weapon slot by the player's "selected slot" byte (+0xCC8); the
         // game's own switch (compared with current, +0x789) does the rest.
@@ -8153,6 +8159,7 @@ namespace
         uint32_t idleUpdates = 0;
         uint32_t cam = 0;   // CCam of the last vehicle-camera update
         uint64_t frame = 0; // presented frame of that update
+        bool pending = false; // as in VCS: only that update's own view is turned
         uint32_t vehicle = 0; // the one driven then; 0 once on foot
         VehicleSideView side;
         VehicleView view;
@@ -8501,6 +8508,7 @@ namespace
         look.vehicle = vehicle;
         look.cam = getRegU32(ctx, 4);
         look.frame = now;
+        look.pending = true;
         float yaw = 0.0f, pitch = 0.0f;
         const bool captured = runtime->padBackend().consumeMouseLook(yaw, pitch);
         const bool sideViews = lcsVehicleHasSideViews(rdram, vehicle);
@@ -8554,6 +8562,7 @@ namespace
         bool held = false;        // aiming this camera update
         float blend = 0.0f;       // shoulder offset, eased in and out (0..1)
         uint32_t pedCam = 0;      // the on-foot CCam of the last update
+        bool pending = false; // the view of that update is still to be moved
         bool aimValid = false;
         float aimPoint[3] = {};   // where the crosshair ray meets the world (or its far end)
         uint64_t aimFrame = 0;
@@ -8608,6 +8617,7 @@ namespace
         aim.held = ps2HostSettings().freeAim && runtime->padBackend().freeAimHeld() && lcsFreeAimWeapon(rdram);
         aim.blend = std::clamp(aim.blend + (aim.held ? 0.25f : -0.25f), 0.0f, 1.0f);
         aim.pedCam = cam;
+        aim.pending = true;
         g_ps2Crosshair.store(aim.held, std::memory_order_relaxed);
         static const bool s_log = std::getenv("PS2X_FREE_AIM_LOG") != nullptr;
         if (s_log)
@@ -8767,8 +8777,7 @@ namespace
     {
         lcsRecoverIgnore(rdram);
         const uint32_t cam = getRegU32(ctx, 4);
-        const bool rotated = cam == g_lcsCarLook.cam &&
-                             g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) <= g_lcsCarLook.frame + 1u;
+        const bool rotated = std::exchange(g_lcsCarLook.pending, false) && cam == g_lcsCarLook.cam;
         if (rotated)
         {
             const uint32_t target = cam + kLcsCamTarget + 4u <= PS2_RAM_SIZE ? vcsRead32(rdram, cam + kLcsCamTarget) : 0u;
@@ -8779,7 +8788,18 @@ namespace
                                          g_lcsCarLook.yaw, g_lcsCarLook.pitch);
             lcsRotateVehicleCam(rdram, cam);
         }
-        const bool aiming = !rotated && cam != 0u && cam == g_lcsFreeAim.pedCam && g_lcsFreeAim.blend > 0.0f;
+        if (FILE *log = lcsCarLookLog(); log != nullptr && cam + kLcsCamVectors + kLcsCamVectorsSize <= PS2_RAM_SIZE)
+        {
+            const float *v = reinterpret_cast<const float *>(rdram + cam + kLcsCamVectors);
+            const uint32_t ped = lcsPlayerPed(rdram);
+            const float none[3] = {}, *at = ped != 0u ? reinterpret_cast<const float *>(rdram + ped + 0x30u) : none;
+            std::fprintf(log, "f=%llu v=%llu cam=0x%x rotated=%d front=(%.3f,%.3f,%.3f) src=(%.2f,%.2f,%.2f) player=(%.1f,%.1f,%.1f) vehicle=0x%x\n",
+                         (unsigned long long)g_ps2PresentedFrameCounter.load(std::memory_order_relaxed),
+                         (unsigned long long)runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed), cam, rotated ? 1 : 0,
+                         v[0], v[1], v[2], v[4], v[5], v[6], at[0], at[1], at[2], lcsPlayerVehicle(rdram));
+        }
+        const bool aiming = std::exchange(g_lcsFreeAim.pending, false) && !rotated && cam != 0u &&
+                            cam == g_lcsFreeAim.pedCam && g_lcsFreeAim.blend > 0.0f;
         if (aiming)
             lcsFreeAimOffsetCam(rdram, cam);
         g_lcsOrigAfterCamProcess(rdram, ctx, runtime);
@@ -10441,7 +10461,7 @@ namespace
                 std::cerr << "[test] ped +0x" << std::hex << off << std::dec << " = " << val << std::endl;
             }
         }
-        testTeleport(rdram, runtime, lcsPlayerPed(rdram));
+        testTeleport(rdram, runtime, lcsPlayerPed(rdram), lcsPlayerVehicle(rdram));
         missionRetryFrame(rdram, ctx, runtime, kLcsRetry);
         g_lcsChallenges.frame(rdram, ps2AchievementsCheating());
         // A mission pass: the game records the passed mission's name key at
