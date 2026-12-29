@@ -482,6 +482,33 @@ namespace
         return driver == ped ? vehicle : 0u;
     }
 
+    // What the vehicle camera does with the mouse (settings).
+    enum VehicleCameraMode { kCameraNatural = 0, kCameraCentres = 1, kCameraKeepsAngle = 2, kCameraKeepsDirection = 3 };
+    int vehicleCameraMode()
+    {
+        // The two that never go back need the mouse to undo them: not for a
+        // player who picked up a controller meanwhile.
+        const int chosen = ps2HostSettings().mouseVehicleCamera;
+        return chosen >= kCameraKeepsAngle && ps2InputDeviceKind() != PS2InputDevice::Keyboard ? kCameraNatural : chosen;
+    }
+
+    // A camera rising beside a wall turns from its own direction to the one down
+    // at the vehicle gradually (share 0..1), not at once.
+    void blendTowards(float down[3], const float own[3], float share)
+    {
+        share = std::clamp(share, 0.0f, 1.0f);
+        float v[3], length = 0.0f;
+        for (int i = 0; i < 3; ++i)
+        {
+            v[i] = own[i] * (1.0f - share) + down[i] * share;
+            length += v[i] * v[i];
+        }
+        length = std::sqrt(length);
+        if (length > 0.1f && std::isfinite(length))
+            for (int i = 0; i < 3; ++i)
+                down[i] = v[i] / length;
+    }
+
     // Looking to the side in a vehicle (L2 / R2: keys, pad or a mouse
     // drive-by) is the game's own view: the mouse offset comes off meanwhile,
     // or the camera would turn twice. After a mouse drive-by the offset
@@ -490,12 +517,15 @@ namespace
     {
         bool active = false;
         float after = 0.0f;
+        float restYaw = 0.0f, restPitch = 0.0f; // the player's own angle before it
         // True while the game's side view is on; yaw / pitch are adjusted.
         bool update(const PSPadBackend &pad, bool hasSideViews, float &yaw, float &pitch, uint32_t &idleUpdates)
         {
             constexpr float kSide = 1.5707963f;
             if (hasSideViews && pad.lookingSideways())
             {
+                if (!active)
+                    restYaw = yaw, restPitch = pitch;
                 active = true;
                 after = static_cast<float>(pad.sideFire()) * kSide;
                 yaw = pitch = 0.0f;
@@ -505,9 +535,95 @@ namespace
             {
                 active = false;
                 yaw = after;
+                // A glance with the look keys: back to the angle that was chosen.
+                if (after == 0.0f && vehicleCameraMode() != kCameraCentres)
+                    yaw = restYaw, pitch = restPitch;
                 idleUpdates = 0;
             }
             return false;
+        }
+    };
+
+    // The offset from the game's vehicle camera, once per camera update.
+    //
+    // Mouse look feels right when the view stays where the mouse pointed it
+    // and the vehicle turns underneath. The offset is relative to the game's camera, which turns
+    // with the vehicle, so whatever that camera turned since the last update
+    // comes off it again; otherwise every steer drags the view off its aim.
+    //
+    // Natural: a second after the mouse stopped the view drifts back behind the
+    // vehicle, driven by the distance travelled alone, as if the camera were
+    // towed. A parked vehicle's camera stays put. (The behaviour players know
+    // from the PC version of San Andreas.)
+    struct VehicleView
+    {
+        bool known = false;
+        bool chosen = false; // the mouse turned the camera on this ride; until then it is the game's
+        float heading = 0.0f; // of the game's camera: radians, clockwise seen from above, as the offset
+        float at[2] = {};
+        float hold = 1.0f;    // share of the game camera's turning taken off again
+        float speed = 0.0f;   // of the drift back, radians a second
+        float rested = 0.0f;  // seconds since the mouse moved
+        std::chrono::steady_clock::time_point when{};
+
+        void mouseMoved()
+        {
+            chosen = true;
+            hold = 1.0f;
+            speed = rested = 0.0f;
+        }
+        void restart()
+        {
+            chosen = false;
+            hold = 1.0f;
+            speed = 0.0f;
+        }
+        // front, source: the game's own camera, before the offset; pivot: the vehicle.
+        void update(const float *front, const float *source, const float *pivot, bool sideView, float &yaw, float &pitch)
+        {
+            const float now = std::atan2(front[0], front[1]);
+            if (!std::isfinite(now + source[0] + source[1] + pivot[0] + pivot[1]))
+                return;
+            const float turned = std::remainder(now - heading, 6.2831853f);
+            const float dx = pivot[0] - at[0], dy = pivot[1] - at[1];
+            const float travelled = std::sqrt(dx * dx + dy * dy);
+            // In seconds: the games update 30 or 60 times a second (settings).
+            const auto clock = std::chrono::steady_clock::now();
+            const float step = std::clamp(std::chrono::duration<float>(clock - when).count(), 0.004f, 0.1f);
+            when = clock;
+            rested = sideView ? 0.0f : rested + step;
+            const bool steady = known;
+            known = true;
+            heading = now;
+            at[0] = pivot[0];
+            at[1] = pivot[1];
+            const int mode = vehicleCameraMode();
+            // A jump (looking behind, a cut, a respawn) is the game's to show.
+            if (!steady || !chosen || sideView || (mode != kCameraNatural && mode != kCameraKeepsDirection) ||
+                std::fabs(turned) > 0.5f || travelled > 8.0f)
+                return;
+            yaw = std::remainder(yaw - turned * hold, 6.2831853f);
+            if (mode != kCameraNatural || rested < 1.0f || travelled < 0.005f)
+                return;
+            // Towed: the sideways part of the way travelled, seen from the
+            // camera, turns it by that over its distance; a little more pulls
+            // it towards the direction of travel. Eased in and limited.
+            const float away = std::fabs(yaw);
+            const float cx = source[0] - pivot[0], cy = source[1] - pivot[1];
+            const float distance = std::max(3.0f, std::sqrt(cx * cx + cy * cy));
+            const float sideways = travelled * (away < 1.5707963f ? std::sin(away) : 1.0f);
+            const float pull = std::min(away * std::min(1.0f, 0.075f * sideways), 2.5f * step);
+            const float wanted = std::min((sideways / distance + pull) / step, 10.0f);
+            speed = wanted + (speed - wanted) * std::exp(-8.0f * step);
+            yaw -= std::copysign(std::min(speed * step, away), yaw);
+            pitch -= pitch * std::min(1.0f, travelled / distance);
+            // Meanwhile the game's camera takes over again.
+            hold = std::max(0.0f, hold - step / 1.5f);
+            if (hold == 0.0f && std::fabs(yaw) < 0.004f && std::fabs(pitch) < 0.004f)
+            {
+                yaw = pitch = 0.0f;
+                restart();
+            }
         }
     };
 
@@ -1750,11 +1866,14 @@ namespace
         }
     }
 
+    void vcsForgetVehicleView();
+
     void vcsFollowPedCam(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         // Last update's shoulder offset comes off first: the camera logic
         // must build on its own values.
         vcsFreeAimUndoOffset(rdram);
+        vcsForgetVehicleView();
         const uint32_t cam = getRegU32(ctx, 4);
         vcsRunCameraWithMouse(g_vcsOrigFollowPedCam, rdram, ctx, runtime);
         vcsFreeAimPedCam(rdram, runtime, cam);
@@ -1772,9 +1891,12 @@ namespace
         uint32_t idleUpdates = 0;
         uint32_t vehicleCam = 0;        // CCam of the last vehicle-camera update
         uint64_t vehicleFrame = 0;      // presented frame of that update
+        uint32_t vehicle = 0;           // the one driven then; 0 once on foot
         VehicleSideView side;
+        VehicleView view;
     };
     VcsCarLook g_vcsCarLook;
+    void vcsForgetVehicleView() { g_vcsCarLook.vehicle = 0u; }
 
     // CCam vectors (Front +0x10, Source +0x20 / +0x50, Up +0x60) the look
     // offset rotated for this frame's rendering; put back before the next
@@ -1814,6 +1936,7 @@ namespace
         // back on alternate frames.
         uint32_t desiredCam = 0;
         float desired[3] = {};
+        float desiredFront[3] = {};
     };
     VcsCarWall g_vcsCarWall;
 
@@ -1881,13 +2004,24 @@ namespace
         }();
         vcsRestoreCamBackups(rdram);
         const uint64_t now = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+        const uint32_t vehicle = findPlayerVehicle(rdram);
+        const int mode = vehicleCameraMode();
         if (now > look.vehicleFrame + 4u)
-            look.yaw = look.pitch = 0.0f; // a new vehicle-camera stretch starts straight
+        {
+            // A new vehicle-camera stretch starts straight; one that only paused goes
+            // on as it was, unless the camera would centre itself anyway.
+            if (mode == kCameraCentres || vehicle == 0u || vehicle != look.vehicle)
+            {
+                look.yaw = look.pitch = 0.0f;
+                look.view.restart();
+            }
+            look.view.known = false;
+        }
+        look.vehicle = vehicle;
         look.vehicleCam = getRegU32(ctx, 4);
         look.vehicleFrame = now;
         float yaw = 0.0f, pitch = 0.0f;
         const bool captured = runtime->padBackend().consumeMouseLook(yaw, pitch);
-        const uint32_t vehicle = findPlayerVehicle(rdram);
         const bool sideViews = vcsVehicleHasSideViews(rdram, vehicle);
         if (look.side.update(runtime->padBackend(), sideViews, look.yaw, look.pitch, look.idleUpdates))
             ; // the game's own side view
@@ -1896,19 +2030,20 @@ namespace
             look.yaw = std::remainder(look.yaw + yaw, 6.2831853f);
             look.pitch = std::clamp(look.pitch + pitch, -0.6f, 0.9f);
             look.idleUpdates = 0;
+            look.view.mouseMoved();
         }
-        else if (++look.idleUpdates > 45u) // ~1.5 s at the game's 30 Hz
+        else if (++look.idleUpdates > 45u && mode == kCameraCentres) // ~1.5 s at the game's 30 Hz
         {
             look.yaw *= 0.9f;
             look.pitch *= 0.9f;
         }
-        if (std::fabs(look.yaw) < 1.0e-3f && std::fabs(look.pitch) < 1.0e-3f)
+        if (mode == kCameraCentres && std::fabs(look.yaw) < 1.0e-3f && std::fabs(look.pitch) < 1.0e-3f)
             look.yaw = look.pitch = 0.0f;
         runtime->padBackend().setVehicleLook(look.yaw, sideViews && !vcsVehicleHasOwnGun(rdram, vehicle));
         if (s_log)
-            std::fprintf(s_log, "f=%llu followCarCam cam=0x%x yaw=%.3f pitch=%.3f side=%d fire=%d\n",
+            std::fprintf(s_log, "f=%llu followCarCam cam=0x%x yaw=%.3f pitch=%.3f side=%d fire=%d heading=%.3f\n",
                          (unsigned long long)now, getRegU32(ctx, 4), look.yaw, look.pitch, look.side.active ? 1 : 0,
-                         runtime->padBackend().sideFire());
+                         runtime->padBackend().sideFire(), look.view.heading);
         g_vcsOrigFollowCarCam(rdram, ctx, runtime);
     }
 
@@ -1938,7 +2073,15 @@ namespace
         const bool rotated = cam == g_vcsCarLook.vehicleCam &&
                              g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) <= g_vcsCarLook.vehicleFrame + 1u;
         if (rotated)
+        {
+            const uint32_t target = cam + 0x80u <= PS2_RAM_SIZE ? vcsRead32(rdram, cam + 0x70u) : 0u;
+            if (target >= 0x00100000u && target + 0x40u <= PS2_RAM_SIZE)
+                g_vcsCarLook.view.update(reinterpret_cast<const float *>(rdram + cam + 0x10u),
+                                         reinterpret_cast<const float *>(rdram + cam + 0x20u),
+                                         reinterpret_cast<const float *>(rdram + target + 0x30u), g_vcsCarLook.side.active,
+                                         g_vcsCarLook.yaw, g_vcsCarLook.pitch);
             vcsRotateVehicleCam(rdram, cam, ctx, runtime);
+        }
         const bool aiming = !rotated && cam != 0u && cam == g_vcsFreeAim.pedCam && g_vcsFreeAim.blend > 0.0f;
         if (aiming)
             vcsFreeAimOffsetCam(rdram, cam);
@@ -2115,6 +2258,7 @@ namespace
         }
 
         std::memcpy(g_vcsCarWall.desired, c + 8, sizeof(g_vcsCarWall.desired));
+        std::memcpy(g_vcsCarWall.desiredFront, c + 4, sizeof(g_vcsCarWall.desiredFront));
         g_vcsCarWall.desiredCam = cam;
         // The game's own wall check ran before the offset: swinging the
         // camera around could put it inside a wall. The correction for that
@@ -2228,12 +2372,12 @@ namespace
         // Too little room (a wall right beside the vehicle): rise above the
         // vehicle and look down at it instead of ending up inside it - unless
         // that is blocked too (a low ceiling).
-        constexpr float kMinDistance = 1.6f;
+        constexpr float kMinDistance = 3.0f; // nearer than this the camera would be in a car's body
         const float dx = position[0] - pivot[0], dy = position[1] - pivot[1], dz = position[2] - pivot[2];
         const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
         if (distance < kMinDistance)
         {
-            float raised[3] = {position[0], position[1], position[2] + (kMinDistance - distance) * 1.5f};
+            float raised[3] = {position[0], position[1], position[2] + (kMinDistance - distance) * 1.2f};
             float ceiling[3];
             if (!vcsLineOfSightBlocked(rdram, ctx, runtime, pivot, raised, target, ceiling))
             {
@@ -2245,6 +2389,7 @@ namespace
                 {
                     for (float &x : f)
                         x /= fl;
+                    blendTowards(f, wall.desiredFront, kMinDistance - distance);
                     // Up: world Z made perpendicular to Front.
                     float u[3] = {-f[2] * f[0], -f[2] * f[1], 1.0f - f[2] * f[2]};
                     const float ul = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
@@ -7871,8 +8016,11 @@ namespace
     void lcsFreeAimUndoOffset(uint8_t *rdram);
     void lcsFreeAimPedCam(uint8_t *rdram, PS2Runtime *runtime, uint32_t cam);
 
+    void lcsForgetVehicleView();
+
     void lcsFollowPed(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        lcsForgetVehicleView();
         // Last update's free-aim shoulder offset comes off first: the camera
         // logic must build on its own values.
         lcsFreeAimUndoOffset(rdram);
@@ -8005,9 +8153,12 @@ namespace
         uint32_t idleUpdates = 0;
         uint32_t cam = 0;   // CCam of the last vehicle-camera update
         uint64_t frame = 0; // presented frame of that update
+        uint32_t vehicle = 0; // the one driven then; 0 once on foot
         VehicleSideView side;
+        VehicleView view;
     };
     LcsCarLook g_lcsCarLook;
+    void lcsForgetVehicleView() { g_lcsCarLook.vehicle = 0u; }
 
     // The vectors the rotation replaced and what it left there: put back only
     // if the game has not rewritten them itself in the meantime.
@@ -8029,6 +8180,7 @@ namespace
         float position[3] = {}, front[3] = {}, up[3] = {};
         uint32_t desiredCam = 0;
         float desired[3] = {}; // where the rotation put the camera, unclamped
+        float desiredFront[3] = {};
     };
     LcsCarWall g_lcsCarWall;
 
@@ -8205,6 +8357,7 @@ namespace
         }
         LcsCarWall &wall = g_lcsCarWall;
         std::memcpy(wall.desired, source, sizeof(wall.desired));
+        std::memcpy(wall.desiredFront, front, sizeof(wall.desiredFront));
         wall.desiredCam = cam;
         const bool clamp = lcsCarLookWalls() && wall.clamp && wall.cam == cam;
         if (clamp)
@@ -8276,12 +8429,12 @@ namespace
         wall.clamp = true;
         // No room beside the vehicle: rise above it and look down at it,
         // unless that is blocked too (a low ceiling).
-        constexpr float kMinDistance = 1.6f;
+        constexpr float kMinDistance = 3.0f; // nearer than this the camera would be in a car's body
         const float dx = position[0] - pivot[0], dy = position[1] - pivot[1], dz = position[2] - pivot[2];
         const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
         if (distance >= kMinDistance)
             return;
-        float raised[3] = {position[0], position[1], position[2] + (kMinDistance - distance) * 1.5f};
+        float raised[3] = {position[0], position[1], position[2] + (kMinDistance - distance) * 1.2f};
         float ceiling[3];
         if (lcsLineOfSightBlocked(rdram, ctx, runtime, pivot, raised, target, ceiling))
             return;
@@ -8292,6 +8445,7 @@ namespace
             return;
         for (float &x : f)
             x /= fl;
+        blendTowards(f, wall.desiredFront, kMinDistance - distance);
         float u[3] = {-f[2] * f[0], -f[2] * f[1], 1.0f - f[2] * f[2]}; // world Z made perpendicular to Front
         const float ul = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
         if (ul <= 1.0e-3f)
@@ -8332,13 +8486,23 @@ namespace
         lcsRestoreCamBackup(rdram);
         LcsCarLook &look = g_lcsCarLook;
         const uint64_t now = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+        const uint32_t vehicle = lcsPlayerVehicle(rdram);
+        const int mode = vehicleCameraMode();
         if (now > look.frame + 4u)
-            look.yaw = look.pitch = 0.0f; // a new stretch in a vehicle starts straight
+        {
+            // As in VCS: a new stretch starts straight, a paused one may go on.
+            if (mode == kCameraCentres || vehicle == 0u || vehicle != look.vehicle)
+            {
+                look.yaw = look.pitch = 0.0f;
+                look.view.restart();
+            }
+            look.view.known = false;
+        }
+        look.vehicle = vehicle;
         look.cam = getRegU32(ctx, 4);
         look.frame = now;
         float yaw = 0.0f, pitch = 0.0f;
         const bool captured = runtime->padBackend().consumeMouseLook(yaw, pitch);
-        const uint32_t vehicle = lcsPlayerVehicle(rdram);
         const bool sideViews = lcsVehicleHasSideViews(rdram, vehicle);
         if (look.side.update(runtime->padBackend(), sideViews, look.yaw, look.pitch, look.idleUpdates))
             ; // the game's own side view
@@ -8347,13 +8511,14 @@ namespace
             look.yaw = std::remainder(look.yaw + yaw, 6.2831853f);
             look.pitch = std::clamp(look.pitch + pitch, -0.6f, 0.9f);
             look.idleUpdates = 0;
+            look.view.mouseMoved();
         }
-        else if (++look.idleUpdates > 45u) // ~1.5 s at 30 camera updates a second
+        else if (++look.idleUpdates > 45u && mode == kCameraCentres) // ~1.5 s at 30 camera updates a second
         {
             look.yaw *= 0.9f;
             look.pitch *= 0.9f;
         }
-        if (std::fabs(look.yaw) < 1.0e-3f && std::fabs(look.pitch) < 1.0e-3f)
+        if (mode == kCameraCentres && std::fabs(look.yaw) < 1.0e-3f && std::fabs(look.pitch) < 1.0e-3f)
             look.yaw = look.pitch = 0.0f;
         runtime->padBackend().setVehicleLook(look.yaw, sideViews && !lcsVehicleHasOwnGun(rdram, vehicle));
         static FILE *s_log = []() -> FILE *
@@ -8362,8 +8527,8 @@ namespace
             return path ? std::fopen(path, "a") : nullptr;
         }();
         if (s_log)
-            std::fprintf(s_log, "f=%llu followCar yaw=%.3f pitch=%.3f side=%d fire=%d\n", (unsigned long long)now, look.yaw,
-                         look.pitch, look.side.active ? 1 : 0, runtime->padBackend().sideFire());
+            std::fprintf(s_log, "f=%llu followCar yaw=%.3f pitch=%.3f side=%d fire=%d heading=%.3f\n", (unsigned long long)now, look.yaw,
+                         look.pitch, look.side.active ? 1 : 0, runtime->padBackend().sideFire(), look.view.heading);
         g_lcsOrigFollowCar(rdram, ctx, runtime);
     }
 
@@ -8605,7 +8770,15 @@ namespace
         const bool rotated = cam == g_lcsCarLook.cam &&
                              g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) <= g_lcsCarLook.frame + 1u;
         if (rotated)
+        {
+            const uint32_t target = cam + kLcsCamTarget + 4u <= PS2_RAM_SIZE ? vcsRead32(rdram, cam + kLcsCamTarget) : 0u;
+            if (target >= 0x00100000u && target + 0x40u <= PS2_RAM_SIZE)
+                g_lcsCarLook.view.update(reinterpret_cast<const float *>(rdram + cam + kLcsCamVectors),
+                                         reinterpret_cast<const float *>(rdram + cam + kLcsCamVectors + 0x10u),
+                                         reinterpret_cast<const float *>(rdram + target + 0x30u), g_lcsCarLook.side.active,
+                                         g_lcsCarLook.yaw, g_lcsCarLook.pitch);
             lcsRotateVehicleCam(rdram, cam);
+        }
         const bool aiming = !rotated && cam != 0u && cam == g_lcsFreeAim.pedCam && g_lcsFreeAim.blend > 0.0f;
         if (aiming)
             lcsFreeAimOffsetCam(rdram, cam);

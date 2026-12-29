@@ -38,6 +38,7 @@ static bool g_padCapture = false; // the Gamepad page waits for a button: it is 
 #endif
 
 #include <algorithm>
+#include <map>
 #include <bit>
 #include <functional>
 #include <iterator>
@@ -2212,6 +2213,7 @@ void PS2DebugPanel::initialize()
         // ...the one the game uses; none while a button is being chosen.
         g_ps2xImGuiPadSelector = []() { return g_padCapture ? 99 : ps2ActiveGamepad(); };
         m_initialized = true;
+        ps2AchievementsPanelDrawsPopups();
     }
 #endif
 }
@@ -2418,7 +2420,8 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
     const bool showTrack = !track.empty() && GetTime() - trackStarted < 4.0;
     if (!settingsOpen)
         m_menuShown = false; // opens at its first page again
-    if (!m_visible && !settingsOpen && !showHint && !showTrack)
+    const std::vector<Ps2AchievementPopup> popups = ps2AchievementsPopups();
+    if (!m_visible && !settingsOpen && !showHint && !showTrack && popups.empty())
     {
         return;
     }
@@ -2455,6 +2458,12 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
     }
     if (m_visible)
         drawDebugger(runtime);
+    for (size_t i = 0; i < popups.size(); ++i)
+    {
+        const Ps2AchievementPopup &popup = popups[i];
+        ps2menu::achievementPopup(static_cast<int>(i), popup.title.c_str(), popup.description.c_str(), popup.picture.c_str(),
+                                  popup.points, popup.age, kPs2AchievementPopupSeconds);
+    }
     rlImGuiEnd();
 #else
     (void)runtime;
@@ -2651,76 +2660,8 @@ static void drawMemorySearch(const uint8_t *rdram)
 // is how a condition gets confirmed - so the watcher lives here rather than in a
 // separate build. See docs/vcs-handoff.md for the set's design and the addresses
 // still to be hunted.
-static void drawAchievementsTab(PS2Runtime &runtime)
+static void drawAddressTools(PS2Runtime &runtime)
 {
-    const std::vector<Ps2AchievementView> view = ps2AchievementsView();
-    const int unlocked = ps2AchievementsUnlocked();
-
-    ImGui::TextWrapped("The port's own achievement set: a file beside the port, no account, and nothing that "
-                       "goes online.");
-    if (ps2AchievementsCheating())
-    {
-        ImGui::TextColored(ImVec4(0.94f, 0.68f, 0.45f, 1.0f), "%s",
-                           "Cheats are on, so nothing will unlock. Turn them off in Mods and earn them properly.");
-    }
-    else if (ps2AchievementsCheatBlocked())
-    {
-        ImGui::TextColored(ImVec4(0.94f, 0.68f, 0.45f, 1.0f), "%s",
-                           "Something was earned while cheating, so it was not counted.");
-    }
-    if (ps2AchievementsLoaded())
-    {
-        ImGui::TextDisabled("%s", ps2AchievementsSetPath().c_str());
-        ImGui::Text("%d of %d unlocked", unlocked, static_cast<int>(view.size()));
-        if (unlocked > 0)
-        {
-            ImGui::SameLine();
-            if (ImGui::Button("Forget them"))
-                ImGui::OpenPopup("forget-achievements");
-        }
-    }
-    else
-    {
-        ImGui::TextDisabled("no set found: put achievements.toml beside the port, or point PS2X_ACHIEVEMENTS at one");
-    }
-    if (ImGui::BeginPopupModal("forget-achievements", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
-    {
-        ImGui::TextUnformatted("Every unlock is forgotten, and the hit counts with them.");
-        if (ImGui::Button("Forget"))
-        {
-            ps2AchievementsReset();
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Keep"))
-            ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-    }
-
-    ImGui::Separator();
-    for (const Ps2AchievementView &row : view)
-    {
-        const std::string heading = std::string(row.unlocked ? "[x] " : "[ ] ") + row.title;
-        if (row.unlocked)
-            ImGui::TextColored(ImVec4(0.94f, 0.78f, 0.35f, 1.0f), "%s", heading.c_str());
-        else
-            ImGui::TextUnformatted(heading.c_str());
-
-        std::string meta = row.category;
-        if (row.points > 0)
-            meta += (meta.empty() ? "" : "  -  ") + std::to_string(row.points) + " points";
-        if (row.hasProgress)
-            meta += (meta.empty() ? "" : "  -  ") + row.progress;
-        if (!meta.empty())
-        {
-            ImGui::SameLine();
-            ImGui::TextDisabled("%s", meta.c_str());
-        }
-        if (!row.description.empty())
-            ImGui::TextDisabled("        %s", row.description.c_str());
-    }
-
-    ImGui::Separator();
     const uint8_t *searchRam = runtime.memory().getRDRAM();
     if (searchRam != nullptr)
         drawMemorySearch(searchRam);
@@ -3329,6 +3270,11 @@ bool PS2DebugPanel::drawKeyboardPage()
     changed |= menu::toggle("Invert vertical look", &settings.mouseInvertY);
     changed |= menu::toggle("Player turns with the camera while moving", &settings.mouseTurnsPlayer);
     menu::help("On: no skid stop when the mouse turns you while running (pressing back still skids).");
+    const char *const vehicleCameras[] = {"Natural", "Quick centering", "Stays at its angle", "Free"};
+    changed |= menu::choice("Camera in vehicles", &settings.mouseVehicleCamera, vehicleCameras, 4);
+    menu::help("With the mouse. Natural: points where you aim it while the vehicle turns, then drifts back behind it as you drive, like "
+               "San Andreas on PC. Quick centering: turns with the vehicle and goes back after a moment. Stays at its angle: turns with "
+               "the vehicle and never goes back. Free: keeps its direction and never goes back.");
     menu::info("Drive-bys: look to the side with the mouse and hold fire, or hold the look left / right key. The mouse wheel "
                "cycles weapons, or radio stations in a vehicle. Left Alt releases the mouse.");
 
@@ -3606,6 +3552,138 @@ bool PS2DebugPanel::drawCheatsPage()
     return changed;
 }
 
+static const char *achievementKindName(const std::string &kind)
+{
+    static const std::map<std::string, const char *> kNames = {{"Side", "Side jobs"}, {"Collect", "Collecting"},
+                                                               {"Stat", "Milestones"}, {"Quirky", "Odds and ends"},
+                                                               {"Capstone", "The big ones"}, {"Challenge", "Hidden challenges"}};
+    const auto it = kNames.find(kind);
+    return it != kNames.end() ? it->second : kind.c_str();
+}
+
+bool PS2DebugPanel::drawAchievementsPage(PS2Runtime &runtime)
+{
+    PS2HostSettings &settings = ps2HostSettings();
+    bool changed = false;
+    if (!ps2AchievementsLoaded())
+    {
+        menu::info("No achievements found: put achievements.toml beside the game.");
+        return false;
+    }
+    const std::vector<Ps2AchievementView> view = ps2AchievementsView();
+    int points = 0, totalPoints = 0;
+    for (const Ps2AchievementView &row : view)
+    {
+        totalPoints += row.points;
+        points += row.unlocked ? row.points : 0;
+    }
+    menu::achievementSummary(ps2AchievementsUnlocked(), static_cast<int>(view.size()), points, totalPoints);
+    if (ps2AchievementsCheating())
+        menu::warn("Cheats are on, so nothing will unlock.");
+    else if (ps2AchievementsCheatBlocked())
+        menu::warn("Something was earned while cheating, so it was not counted.");
+
+    const char *const when[] = {"Automatic", "Always", "Never"};
+    changed |= menu::choice("Pop-ups", &settings.achievementPopups, when, 3);
+    menu::help(ps2AchievementsLauncherShows()
+                   ? "Automatic: RecompLauncher is running and says it shows them, so the game does not. Choose Always if you see none."
+                   : "Automatic: the game shows them, unless it was started from RecompLauncher, which has its own. Choose Always if you see none.");
+    ImGui::BeginDisabled(settings.achievementPopups == 2);
+    const char *const corners[] = {"Top right", "Top left", "Bottom right", "Bottom left"};
+    if (menu::choice("Pop-up position", &settings.achievementPopupCorner, corners, 4))
+    {
+        changed = true;
+        if (ps2AchievementsPopups().empty())
+            ps2AchievementsShowExample();
+    }
+    menu::help("The corner of the screen where pop-ups appear. Changing it shows an example there.");
+    const char *const sounds[] = {"Off", "This game's", "Classic", "Your own"};
+    if (menu::choice("Pop-up sound", &settings.achievementSound, sounds, 4))
+    {
+        changed = true;
+        if (settings.achievementSound != 0)
+            ps2AchievementsShowExample();
+    }
+    menu::help(settings.achievementSound == 3 && !menu::hasOwnUnlockSound()
+                   ? "There is no unlock.wav, unlock.ogg or unlock.mp3 in your folder yet, so this game's is played. The folder opens below."
+                   : "This game's was made for it, Classic is a short chime like a console's, and Your own is a file you put in the folder below. "
+                     "Changing it plays the sound.");
+    ImGui::EndDisabled();
+    if (menu::action("Show an example"))
+        ps2AchievementsShowExample();
+    menu::help("Shows what a pop-up looks and sounds like. Nothing is unlocked.");
+    if (menu::action("Open the folder for your own sound"))
+        ps2OpenFolder(menu::achievementFolder());
+    menu::help("Put a sound named unlock.wav, unlock.ogg or unlock.mp3 there and set Pop-up sound to Your own. Your own pictures go there "
+               "too; a note in the folder says more.");
+
+    // By kind, in the order the set has them.
+    std::vector<std::string> kinds;
+    for (const Ps2AchievementView &row : view)
+        if (std::find(kinds.begin(), kinds.end(), row.category) == kinds.end())
+            kinds.push_back(row.category);
+    for (const std::string &kind : kinds)
+    {
+        int done = 0, all = 0;
+        for (const Ps2AchievementView &row : view)
+            if (row.category == kind)
+                ++all, done += row.unlocked ? 1 : 0;
+        const std::string note = std::to_string(done) + " of " + std::to_string(all);
+        menu::section(achievementKindName(kind), note.c_str());
+        for (const Ps2AchievementView &row : view)
+        {
+            if (row.category != kind)
+                continue;
+            ImGui::PushID(static_cast<int>(row.id));
+            menu::achievement(row.title.c_str(), row.description.c_str(), row.picture.c_str(), row.points, row.unlocked,
+                              row.hasProgress ? row.progress.c_str() : "");
+            ImGui::PopID();
+            menu::help(row.description.c_str());
+        }
+    }
+
+    menu::section("More");
+    ImGui::BeginDisabled(ps2AchievementsUnlocked() == 0);
+    const bool forget = menu::action("Forget every unlock");
+    ImGui::EndDisabled();
+    menu::help("Starts the list from nothing again. What your save already shows as done unlocks again when you load it.");
+    if (forget)
+        ImGui::OpenPopup("Forget every unlock?");
+    ImGui::SetNextWindowPos(ImVec2(GetScreenWidth() * 0.5f, GetScreenHeight() * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f * menu::unit(), 16.0f * menu::unit()));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * menu::unit(), 6.0f * menu::unit()));
+    if (ImGui::BeginPopupModal("Forget every unlock?", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar))
+    {
+        ImGui::TextUnformatted("Forget every unlock?");
+        ImGui::TextDisabled("Their counts start from nothing too. RecompLauncher keeps its own.");
+        ImGui::Spacing();
+        const ImVec2 size(150.0f * menu::unit(), 0.0f);
+        if (ImGui::Button("Forget", size))
+        {
+            ps2AchievementsReset();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Keep", size) || ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight))
+            ImGui::CloseCurrentPopup();
+        ImGui::SetItemDefaultFocus();
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
+
+    static bool s_tools = false;
+    menu::toggle("Address tools", &s_tools);
+    menu::help("For writing achievements: search the game's memory for a value, and watch addresses while you play.");
+    if (s_tools)
+    {
+        menu::beginPlain("address-tools");
+        drawAddressTools(runtime);
+        menu::endPlain();
+    }
+    return changed;
+}
+
 bool PS2DebugPanel::drawReportPage()
 {
     static std::string s_reportPath, s_reportError;
@@ -3766,11 +3844,7 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
             case 10: changed = drawModsPage(); break;
             case 11: changed = drawMusicPage(); break;
             case 12: changed = drawCheatsPage(); break;
-            case 13:
-                menu::beginPlain("achievements");
-                drawAchievementsTab(runtime);
-                menu::endPlain();
-                break;
+            case 13: changed = drawAchievementsPage(runtime); break;
             default: changed = drawReportPage(); break;
         }
         menu::endRows();

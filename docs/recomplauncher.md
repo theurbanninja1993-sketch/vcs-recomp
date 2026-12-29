@@ -77,7 +77,14 @@ lists, unlocks or profiles without their written permission.
   and for anything unlocked within 10 s of loading a save. A load is seen by the game's
   saved clock (`clock` in `[set]`) jumping. `save_loaded` goes with it.
 - `casual: cheats` is sent once if cheats or patches are on; those unlock nothing anyway.
+- `casual: test settings` is sent at the start when one of our test variables that change
+  or play the game is set (`PS2X_ACH_POKE`, `PS2X_PAD_SCRIPT`, ...; ps2_achievements.cpp).
 - While the launcher says it shows the unlocks (`quiet`), our banner stays away.
+  That is the setting Pop-ups: Automatic (Extras > Achievements); Always shows ours
+  too, Never shows none. They come up in the corner chosen at Pop-up position (top left unless changed). On 2026-12-28 an unlock reached the launcher (0.90 beta 12,
+  Linux, list still a draft) but its own toast never appeared; cause unknown.
+- The pictures (`games/<game>/achievements/*.png`, 256 px) are also made for the
+  launcher's list, where they are uploaded by hand.
 - `tools/recomplauncher_list.py games/<id>/achievements.toml` writes the list for their
   List Builder. Their format has no hidden flag: hidden challenges get a neutral
   description there (their titles show), and are `bonus` and `missable`.

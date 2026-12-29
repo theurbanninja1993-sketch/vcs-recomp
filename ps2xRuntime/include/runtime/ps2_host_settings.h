@@ -176,6 +176,7 @@ struct PS2HostSettings
     bool highFidelity = false;    // "High fidelity": more than that, for high-end PCs; noPopIn is on too
     float mouseSensitivity = 1.0f;
     bool mouseInvertY = false;
+    int mouseVehicleCamera = 0;   // VehicleCameraMode: 0 natural, 1 quick centring, 2 keeps its angle to the vehicle, 3 keeps its direction
     bool mouseTurnsPlayer = true; // on foot, mouse turns also turn a moving player (no skid stops)
     // Modern free aim: on foot with a gun, the aim button (right mouse; the
     // aim trigger on the Modern/Custom pad layouts) aims where the camera
@@ -252,6 +253,9 @@ struct PS2HostSettings
     ButtonPrompts buttonPrompts = ButtonPrompts::Auto;
     std::vector<std::string> disabledMods; // mod folder names switched off
     bool startupHint = true;   // the first seconds of a run say where the settings are
+    int achievementPopups = 0; // 0 unless RecompLauncher says it shows them, 1 always, 2 never
+    int achievementPopupCorner = 1; // 0 top right, 1 top left, 2 bottom right, 3 bottom left; the top left keeps the HUD clear
+    int achievementSound = 1; // ...with a sound: 0 none, 1 the game's, 2 the classic kind, 3 the player's own
     bool menuSounds = true;    // the settings menu plays the game's own menu sounds
     bool showAtLaunch = false; // open the settings before the game starts, every launch (always on the first)
     bool showFps = false;      // the performance display over the picture (Display options)

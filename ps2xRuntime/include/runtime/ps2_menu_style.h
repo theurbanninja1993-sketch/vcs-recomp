@@ -22,6 +22,8 @@ namespace ps2menu
     // The player's own pictures (logo, character, background): the folder, made
     // with a note in it, and reading them again.
     std::string artFolder();
+    bool hasOwnUnlockSound();
+    std::string achievementFolder(); // the same for achievements: unlock.wav and pictures
     void reloadArt();
     bool hasOwnLogo();
     bool hasCharacter();
@@ -63,6 +65,19 @@ namespace ps2menu
     void endList();
     // About the row before: shown in the strip while that row is pointed at.
     void help(const char *text);
+    // The achievements page: how far the set is, and one achievement (a row that
+    // only shows; `progress` is "n/m" or empty). `picture` is achievements/<picture>.png
+    // beside the runner, or the player's own in config/achievements/<game>; without one, a star.
+    void achievementSummary(int unlocked, int total, int points, int totalPoints);
+    void achievement(const char *title, const char *description, const char *picture, int points, bool unlocked,
+                     const char *progress);
+    // An unlock over the game (between rlImGuiBegin and rlImGuiEnd, menu open or
+    // not), in the corner the player chose; `slot` counts from that corner's edge.
+    // Its sound comes with its first draw.
+    void achievementPopup(int slot, const char *title, const char *description, const char *picture, int points,
+                          double age, double seconds, const char *heading = "Achievement unlocked");
+    // A section's name with something at its right.
+    void section(const char *name, const char *note);
     // Lines of their own among the rows.
     void info(const char *format, ...) IM_FMTARGS(1);
     void warn(const char *format, ...) IM_FMTARGS(1);

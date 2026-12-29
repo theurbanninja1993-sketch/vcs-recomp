@@ -24,8 +24,10 @@ struct Ps2AchievementView
     std::string title;
     std::string description;
     std::string category;
+    std::string picture;        // achievements/<picture>.png beside the runner
     int points = 0;
     bool unlocked = false;
+    bool hidden = false;        // its name is kept back until it is unlocked
     bool hasProgress = false;   // the condition reports "n of m"
     std::string progress;       // formatted by rcheevos, e.g. "12/99"
 };
@@ -46,7 +48,21 @@ void ps2AchievementsSetValues(Ps2AchievementValueFn fn);
 // reads, which is nothing beside a frame of emulation.
 void ps2AchievementsFrame(uint8_t *rdram);
 
-// The unlock banner, drawn over the game. Does nothing when nothing is showing.
+// The unlocks to show now, oldest first; forgotten a few seconds after they appear.
+// The settings panel draws them in the menu's style (ps2menu::achievementPopup).
+struct Ps2AchievementPopup
+{
+    std::string title, description, picture;
+    int points = 0;
+    double age = 0.0; // seconds
+};
+constexpr double kPs2AchievementPopupSeconds = 7.0;
+std::vector<Ps2AchievementPopup> ps2AchievementsPopups();
+void ps2AchievementsPanelDrawsPopups(); // the panel is there: no plain banners
+void ps2AchievementsShowExample(); // what a pop-up looks like, from the set; unlocks nothing
+bool ps2AchievementsLauncherShows(); // RecompLauncher is connected and says it shows them
+
+// The notices below and, in builds without the settings menu, the unlocks.
 void ps2AchievementsDrawOverlay();
 // Any thread: a short notice banner (heading + one line), in the achievement
 // banner's style, for the port's own messages to the player (drawn by

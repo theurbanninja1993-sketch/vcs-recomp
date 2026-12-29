@@ -24,7 +24,8 @@ generated with Google Gemini, then cut out and resized. The weapon wheel can sho
 own icons instead (PC Options > Gameplay Enhancements > Weapons > Icon style), and any
 of this art can be replaced with your own: see *Customising the art* below.
 The settings menu's backgrounds and heading letters (`games/*/menu/`,
-`tools/menu_art/`) were drawn by scripts that Claude wrote.
+`tools/menu_art/`) were drawn by scripts that Claude wrote. The achievement pictures
+(`games/*/achievements/`) were generated with OpenAI's Codex.
 
 This is here, near the top, on purpose: some people would rather not use
 software made this way, and that is a fair position to hold. If it is yours, no
@@ -32,6 +33,15 @@ argument from me — and you have found out before spending an evening on a buil
 rather than after it.
 
 For everyone else, the licence is unchanged: GPL-3.0, inherited from PS2Recomp.
+
+## Playing it
+
+The easiest way is a download from the releases of
+[lcs-recomp](https://github.com/theurbanninja1993-sketch/lcs-recomp/releases) or
+[vcs-recomp](https://github.com/theurbanninja1993-sketch/vcs-recomp/releases): unzip it,
+open the program named after the game, choose your disc image, then Build and Play.
+[The Stories Collection launcher](https://github.com/theurbanninja1993-sketch/thestoriescollection-launcher)
+and RecompLauncher do the same for you.
 
 ## Building it
 
@@ -95,6 +105,7 @@ survive updates.
 | Custom Soundtracks logo (radio wheel) | `custom_logo.png` beside the runner | square, 256 x 256 or larger | full colour, transparent background; drawn as it is (darkened until pointed at) |
 | Radio station logos | `config/radio_icons/<game>/station_N.png` | square, 64 x 64 or larger | full colour, transparent background; drawn as they are |
 | Weapon icons | `config/weapon_icons/<Weapon>.png` | square, 256 x 256 recommended | **white or light grey art with a dark outline**, transparent background; the wheel recolours it (see below) |
+| Achievement pictures | `config/achievements/<game>/<name>.png` (names as in `games/<game>/achievements/`) | square, 256 x 256 | full colour; shown in grey until earned |
 | Name font (both wheels) | `config/name_font.png` + `config/name_font.txt` | any; letters about 100 px tall | **white letters on a transparent background** (tinted when drawn); the `.txt` lists each letter's box (see below) |
 
 **Settings menu.** Its look comes from `menu/` beside the runner
@@ -125,6 +136,12 @@ handbrake, RB / R1 shoots, X and B / Square and Circle look left and right, L3 i
 horn. Every button can be changed on the same page, by what it does: on foot, in a
 vehicle and in menus.
 
+**The camera in vehicles with the mouse** points where you aim it while the vehicle turns
+underneath. A second after you stop moving the mouse it drifts back behind the vehicle, as
+fast as you drive; parked, it stays where it is. *PC Options > Options > Keyboard > Camera in
+vehicles* has three other kinds: "Quick centering" (earlier versions), "Stays at its angle"
+(turns with the vehicle, never goes back) and "Free" (keeps its direction, never goes back).
+
 **Drive-bys with keyboard and mouse** (with a sub-machine gun): turn the camera to one
 side with the mouse and hold fire; the game's side view stays until you let go. Or hold
 Q / E to look left / right and fire (in helicopters they turn). C looks behind, H is the
@@ -132,6 +149,10 @@ horn, R the radio, T starts taxi, vigilante and other side missions, F gets in a
 
 The menu plays the game's own menu sounds, read from your copy of the game (none
 are included); *Menu sounds* on the same page turns them off.
+
+Achievement pop-ups have a sound of their own, made for this project. *Pop-up sound* in
+PC Options > Extras > Achievements changes it: this game's, a classic console-style
+chime, or your own (an `unlock.wav`, `.ogg` or `.mp3` in the folder that page opens).
 
 PC Options > Options > Display > *Open the menu art folder* opens the right folder;
 *Look for new menu pictures* reads it again without a restart. Without a logo
