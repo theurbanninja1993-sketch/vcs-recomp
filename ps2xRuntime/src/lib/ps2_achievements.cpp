@@ -52,6 +52,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -642,6 +643,17 @@ void ps2AchievementsFrame(uint8_t *rdram)
     s_rdram = rdram;
     if (std::getenv("PS2X_ACH_TRACE") != nullptr)
         traceWatchedAddresses(rdram);
+    // Our own test settings that change the game or play it: RecompLauncher counts the
+    // session as Casual, said before anything can unlock.
+    if (static bool s_asked = false; !std::exchange(s_asked, true))
+        for (const char *name : {"PS2X_ACH_POKE", "PS2X_CHEAT_TEST", "PS2X_TELEPORT_TEST", "PS2X_PED_FLOAT_TEST",
+                                 "PS2X_MISSION_PASS_TEST", "PS2X_PAD_SCRIPT"})
+            if (std::getenv(name) != nullptr)
+            {
+                ps2LauncherCasual("test settings");
+                std::fprintf(stderr, "[achievements] %s is set: this session counts as Casual\n", name);
+                break;
+            }
     if (static const char *const poke = std::getenv("PS2X_ACH_POKE"); poke != nullptr)
         pokeForTests(rdram, poke);
     // A condition fires once. One that was met while cheating gets another chance
