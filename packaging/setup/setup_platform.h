@@ -77,17 +77,4 @@ namespace host
     void letNextWindowTakeFront();
     // As a program that reads its arguments in the system's own letters can take it.
     std::string plainPath(const std::filesystem::path &path);
-
-    // What a build needs from this system. On Windows nothing: it is fetched.
-    struct Needs
-    {
-        bool known = false;           // the check has run
-        std::string missing;          // names for the player, empty if all is there
-        std::vector<std::string> install; // the program that installs it, empty if we do not know how
-        std::string command;          // the same for a terminal
-        std::string note;             // why it cannot be installed from here
-    };
-    // The script that prints one `missing <name>` line for each; empty on Windows.
-    std::vector<std::string> needsCheck();
-    Needs needsFrom(const std::vector<std::string> &lines);
 }

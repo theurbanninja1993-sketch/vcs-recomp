@@ -18,7 +18,7 @@ release folder as `recomplauncher.json`.
 | Part | What it does here |
 | --- | --- |
 | `game` | Asks for the player's `.iso` and checks it is the right release by its serial in the ISO9660 tree. |
-| `prepare` | Runs `ps2x_build --prepare --game {game} --id <lcs\|vcs>`: fetches the toolchain once (~200 MB), extracts the disc and **recompiles and builds the game** on the player's machine, printing the launcher's `progress` lines. |
+| `prepare` | Runs `ps2x_build --prepare --game {game} --id <lcs\|vcs>`: fetches the toolchain once (Windows ~200 MB, Linux ~120 MB; nothing of the system's is used, see `cmake/toolchains/portable-linux-x86_64.cmake`), extracts the disc and **recompiles and builds the game** on the player's machine, printing the launcher's `progress` lines. |
 | `start` | Starts the built `src/build/ps2xRuntime/ps2EntryRunner`, pointed at the extracted `src/build/disc/SLUS_*.23`. |
 | `config` | The runner is built with `portable.txt` beside it, so settings live in `src/build/ps2xRuntime/config/settings.ini`. |
 | `settings` | Internal resolution, window mode, V-Sync, motion blur, aspect and the FPS counter. |
@@ -49,15 +49,19 @@ Environment: `PS2X_LAUNCHER_DIR` (the launcher checkout with the built drivers),
 launcher's `toolchains/llvm-mingw-*`), `SETUP_DIR` (the built setup window, `lin/` and
 `win/`), `VERSION` (folder name).
 
-### The speed profile (Windows)
+The Linux driver and setup window have to be built with
+`cmake/toolchains/portable-linux-x86_64.cmake`, or they run only on systems as new as
+the one that built them; `make_release.sh` checks it.
+
+### The speed profile
 
 `PROFILE_DIR` names the folder with `lcs.profdata` and `vcs.profdata`. A profile says
 which functions and branches run most; the compiler then arranges the code for them.
 It is not in git (about 11 MB each, recorded anew for a release) and holds function
 names and counts only. The build finds it as `profile/windows-x64.profdata` and uses it
 with clang 19, the compiler `ps2x_build` fetches on Windows; any other compiler
-builds without it. Linux releases have none: GCC reads a profile only from the same
-GCC version, and players bring their own.
+builds without it. The portable Linux build uses the same recording (its compiler is
+clang 19 too): LCS needed 14% fewer cycles per frame with it, and matches the GCC build.
 
 To record one: build with `-DPS2X_PGO=generate` and llvm-mingw 20241217, play the
 routes with `LLVM_PROFILE_FILE` set and `PS2X_PGO_EXIT=1`, then merge the files with

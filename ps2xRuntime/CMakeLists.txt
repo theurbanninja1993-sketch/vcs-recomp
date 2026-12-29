@@ -364,17 +364,31 @@ elseif(WIN32)
         CACHE INTERNAL
         "Script used to stage FFmpeg runtime DLLs beside executables")
 else()
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET GLOBAL
-        libavcodec
-        libavformat
-        libavutil
-        libswresample
-        libswscale
-    )
+    # The system's FFmpeg when it is asked for and there; else the part the games need,
+    # from its source (cmake/ffmpeg-min).
+    if(PS2X_PORTABLE_LINUX OR PS2X_IS_ANDROID)
+        set(PS2X_SYSTEM_FFMPEG_DEFAULT OFF)
+    else()
+        set(PS2X_SYSTEM_FFMPEG_DEFAULT ON)
+    endif()
+    option(PS2X_SYSTEM_FFMPEG "Use the system's FFmpeg when it is installed" ${PS2X_SYSTEM_FFMPEG_DEFAULT})
+    if(PS2X_SYSTEM_FFMPEG)
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(FFMPEG QUIET IMPORTED_TARGET GLOBAL libavcodec libavutil libswscale)
+        endif()
+    endif()
 
     add_library(ffmpeg INTERFACE)
-    target_link_libraries(ffmpeg INTERFACE PkgConfig::FFMPEG)
+    if(TARGET PkgConfig::FFMPEG)
+        target_link_libraries(ffmpeg INTERFACE PkgConfig::FFMPEG)
+    elseif(UNIX AND NOT APPLE)
+        message(STATUS "FFmpeg: the MPEG-2 decoder is built from its source")
+        add_subdirectory(cmake/ffmpeg-min)
+        target_link_libraries(ffmpeg INTERFACE ps2x_avcodec ps2x_swscale)
+    else()
+        message(FATAL_ERROR "FFmpeg (libavcodec, libavutil, libswscale) was not found through pkg-config")
+    endif()
 endif()
 
 function(ps2x_stage_ffmpeg_runtime_dlls target_name)
@@ -580,11 +594,12 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     set(PS2X_PGO_GENERATE_FLAGS -fprofile-generate)
     set(PS2X_PGO_GENERATE_LINK_FLAGS -fprofile-generate)
     set(PS2X_PGO_PROFILE "${PS2X_PGO_DIR}/default.profdata")
-    # A Windows release carries a profile recorded for its game. Only the compiler
-    # generation that recorded it hashes functions the same way.
+    # A release carries a profile recorded for its game (on Windows, hence the name; the
+    # portable Linux build uses it too). Only the compiler generation that recorded it
+    # hashes functions the same way.
     option(PS2X_RELEASE_PROFILE "Use the profile a release carries (profile/windows-x64.profdata)" ON)
     set(PS2X_RELEASE_PROFILE_FILE "${CMAKE_SOURCE_DIR}/profile/windows-x64.profdata")
-    if(PS2X_RELEASE_PROFILE AND PS2X_PGO STREQUAL "off" AND WIN32 AND EXISTS "${PS2X_RELEASE_PROFILE_FILE}")
+    if(PS2X_RELEASE_PROFILE AND PS2X_PGO STREQUAL "off" AND (WIN32 OR PS2X_PORTABLE_LINUX) AND EXISTS "${PS2X_RELEASE_PROFILE_FILE}")
         if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 19 AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 20)
             set(PS2X_PGO "use")
             set(PS2X_PGO_PROFILE "${PS2X_RELEASE_PROFILE_FILE}")
@@ -816,7 +831,12 @@ endif()
 # the host window's (the game, so the composed display texture can be drawn
 # directly) on Linux / a hidden window's WGL context on Windows.
 if(UNIX AND NOT APPLE AND NOT PS2X_IS_ANDROID)
-    target_link_libraries(ps2_runtime PUBLIC EGL X11 GLX)
+    if(PS2X_PORTABLE_LINUX)
+        target_include_directories(ps2_runtime PRIVATE "${PS2X_LINUX_HEADERS}/include")
+        target_link_libraries(ps2_runtime PUBLIC "${PS2X_EGL_LIBRARY}" "${PS2X_X11_LIBRARY}" "${PS2X_GLX_LIBRARY}")
+    else()
+        target_link_libraries(ps2_runtime PUBLIC EGL X11 GLX)
+    endif()
 elseif(WIN32)
     target_link_libraries(ps2_runtime PUBLIC opengl32 gdi32 setupapi hid)
 endif()
