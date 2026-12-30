@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-10.706 -108.706 134.078 134.078">
+  <title>Knife</title>
+  <defs>
+    <g id="art" transform="rotate(-33)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M45 -8L115 -8Q131 -7 146 -14C139 3 123 11 98 11H45Z" fill="#fff"/>
+      <path d="M64 4Q122 6 143 -12Q130 10 103 11H64Z" fill="#e7e6e3"/>
+      <path d="M3 -9L14 -8Q19 -5 52 -8V9Q22 6 14 11L4 12Q0 4 3 -9Z" fill="#c5c3c0"/>
+      <path d="M3 -10H10V12H4Q1 6 3 -10Z" fill="#e7e6e3"/>
+      <path d="M13 -7H52" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <path d="M17 -6l0 14" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M26 -6l0 14" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M35 -6l0 14" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M44 -6l0 14" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <rect x="51" y="-15" width="6" height="31" rx="2" fill="#f5f4f2"/>
+      <path d="M57 -8H63V3" fill="none" stroke="#100f11" stroke-width="1.1"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.49"/>
+  <use xlink:href="#art" stroke-width="1.05"/>
+</svg>

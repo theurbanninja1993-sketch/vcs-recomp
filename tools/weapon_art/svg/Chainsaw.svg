@@ -1,0 +1,46 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="7.176 -93.158 129.316 129.316">
+  <title>Chainsaw</title>
+  <defs>
+    <g id="art" transform="rotate(-44)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <rect x="59" y="13" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="59" y="41" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="66" y="13" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="66" y="41" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="73" y="13" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="73" y="41" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="80" y="13" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="80" y="41" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="87" y="13" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="87" y="41" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="94" y="13" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="94" y="41" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="101" y="13" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="101" y="41" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="108" y="13" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="108" y="41" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="115" y="13" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="115" y="41" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="122" y="13" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="122" y="41" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="129" y="13" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <rect x="129" y="41" width="4" height="5" rx="0.6" fill="#e7e6e3"/>
+      <path d="M51 16H132A13 13 0 0 1 132 43H51Z" fill="#e7e6e3"/>
+      <path d="M53 19H132A10 10 0 0 1 132 40H53Z" fill="#fff"/>
+      <ellipse cx="134" cy="29" rx="2.3" ry="2.3" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M132.85 30.15l2.3 -2.3" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <path d="M32 13L10 16L1 20L0 36Q0 40 6 40H29V34H7V24L27 22Z" fill="#fff"/>
+      <path d="M22 9H59Q64 9 64 16V45H21Q16 45 16 39V18Z" fill="#f5f4f2"/>
+      <path d="M17 33L63 35V44H21L17 41Z" fill="#e7e6e3" stroke="none"/>
+      <path d="M23 38L35 -1Q36 -5 41 -5H59Q64 -5 64 1V16H58V2H41L30 41Z" fill="#fff"/>
+      <rect x="43" y="24" width="17" height="8" rx="2" fill="#e7e6e3"/>
+      <ellipse cx="48" cy="28" rx="1.9" ry="1.9" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M47.05 28.95l1.9 -1.9" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <ellipse cx="56" cy="28" rx="1.9" ry="1.9" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M55.05 28.95l1.9 -1.9" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <path d="M20 37L27 43M59 42H35" fill="none" stroke="#100f11" stroke-width="1.1"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.36"/>
+  <use xlink:href="#art" stroke-width="1.01"/>
+</svg>

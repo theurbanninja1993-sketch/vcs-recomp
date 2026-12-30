@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-88.521 -40.687 174.375 174.375">
+  <title>vcs-Molotovs</title>
+  <defs>
+    <g id="art" transform="rotate(43)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M19 3H36L37 28Q38 31 46 35Q55 39 55 48V115Q54 120 28 120Q0 120 0 115V48Q1 38 10 34Q18 30 18 26Z" fill="#f5f4f2"/>
+      <path d="M28 5H35V28Q37 32 46 36Q54 40 54 49V115L39 118V49Q39 42 30 31Z" fill="#c5c3c0" stroke="none"/>
+      <rect x="16" y="1" width="23" height="7" rx="2" fill="#e7e6e3"/>
+      <path d="M0 57Q25 61 55 57V94Q26 99 0 94Z" fill="#fff"/>
+      <path d="M40 60L54 58V93L40 95Z" fill="#e7e6e3" stroke="none"/>
+      <path d="M19 0Q-1 -16 11 -42L18 -30Q15 -56 36 -73Q29 -47 41 -37L43 -60Q60 -49 54 -27Q70 -14 36 1Z" fill="#fff"/>
+      <path d="M24 0Q17 -10 24 -23Q25 -15 32 -11Q41 -18 39 -24Q49 -10 34 0Z" fill="#c5c3c0" stroke="none"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="4.53"/>
+  <use xlink:href="#art" stroke-width="1.36"/>
+</svg>

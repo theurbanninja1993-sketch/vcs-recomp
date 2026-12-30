@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-9.336 -118.503 140.672 140.672">
+  <title>Machete</title>
+  <defs>
+    <g id="art" transform="rotate(-35)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M5 -7Q0 -6 0 4L2 9L8 10Q11 6 15 8T23 7T31 6T39 5L48 6V-8Z" fill="#e7e6e3"/>
+      <path d="M46 -8Q126 -6 156 -16Q154 9 124 13C108 16 73 6 46 10Z" fill="#fff"/>
+      <path d="M48 7Q118 11 128 7Q148 4 155 -12Q150 11 125 12C108 15 73 5 48 9Z" fill="#c5c3c0" stroke="none"/>
+      <path d="M48 6Q118 11 128 7Q148 4 155 -12" fill="none" stroke="#100f11" stroke-width="1.1"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.66"/>
+  <use xlink:href="#art" stroke-width="1.1"/>
+</svg>

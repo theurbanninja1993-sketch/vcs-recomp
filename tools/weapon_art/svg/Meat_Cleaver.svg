@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-11.352 -117.186 141.038 141.038">
+  <title>Meat Cleaver</title>
+  <defs>
+    <g id="art" transform="rotate(-45)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M0 -4Q2 -8 10 -8H54V5H37L12 10Q-1 13 0 -4Z" fill="#e7e6e3"/>
+      <ellipse cx="9" cy="0" rx="2" ry="2" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M8 1l2 -2" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <ellipse cx="25" cy="0" rx="2" ry="2" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M24 1l2 -2" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <ellipse cx="41" cy="0" rx="2" ry="2" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M40 1l2 -2" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <path d="M48 -8Q92 -6 123 -11Q130 -11 130 -4V42Q91 46 51 41L52 6H48Z" fill="#fff"/>
+      <path d="M54 34Q90 38 129 34" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <ellipse cx="120" cy="-1" rx="3.4" ry="3.4" fill="#100f11" stroke="none"/>
+      <ellipse cx="120" cy="-1" rx="1.4" ry="1.4" fill="#fff" stroke="none"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.67"/>
+  <use xlink:href="#art" stroke-width="1.1"/>
+</svg>

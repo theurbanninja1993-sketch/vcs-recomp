@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-9.699 -112.866 148.731 148.731">
+  <title>Nightstick</title>
+  <defs>
+    <g id="art" transform="rotate(-34)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M39 4V36L37 38V41Q46 44 55 41V38L53 36V4Z" fill="#e7e6e3"/>
+      <rect x="0" y="-7" width="156" height="14" rx="7" fill="#fff"/>
+      <path d="M3 2H153L147 6H8Z" fill="#c5c3c0" stroke="none"/>
+      <path d="M5 -6V6M11 -6V6M17 -6V6M23 -6V6M29 -6V6M35 -6V6M39 16H53M39 22H53M39 28H53M39 34H53" fill="none" stroke="#100f11" stroke-width="1.1"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.87"/>
+  <use xlink:href="#art" stroke-width="1.16"/>
+</svg>

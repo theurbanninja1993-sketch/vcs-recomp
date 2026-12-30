@@ -1,0 +1,37 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-5.230 -62.064 153.127 153.127">
+  <title>Silenced Ingram</title>
+  <defs>
+    <g id="art" transform="rotate(-17)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <g transform="translate(53 22) scale(0.850 1.154)">
+        <path d="M0 0H20L19 8Q19 13 14 13H0Z" fill="#e7e6e3"/>
+        <path d="M3 2H17L16 8Q15 11 12 11H2Z" fill="#100f11"/>
+        <path d="M5 2H9Q7 7 11 10Q6 9 5 2Z" fill="#f5f4f2" stroke="none"/>
+      </g>
+      <g transform="translate(35 24)">
+        <rect x="3" y="19" width="12" height="31" rx="0.6" fill="#e7e6e3"/>
+        <rect x="2" y="48" width="14" height="3" rx="0.7" fill="#c5c3c0"/>
+        <path d="M12 23h2v25h-2Z" fill="#c5c3c0" stroke="none"/>
+        <path d="M0 0H18L20 7H17V23H2Q-1 23 1 18L2 7Z" fill="#f5f4f2"/>
+        <path d="M2 5L7 10L7 22H2Z" fill="#e7e6e3" stroke="none"/>
+      </g>
+      <path d="M1 8L10 11V24H6V43H2Z" fill="#e7e6e3"/>
+      <path d="M7 7H83V25H7Z" fill="#fff"/>
+      <path d="M7 7H18L31 15H82V24H7Z" fill="#e7e6e3"/>
+      <rect x="37" y="9" width="16" height="6" rx="1" fill="#c5c3c0"/>
+      <path d="M11 7V2H16L22 7Z M71 7V3H75V7Z" fill="#fff"/>
+      <ellipse cx="31" cy="20" rx="1.45" ry="1.45" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M30.275 20.725l1.45 -1.45" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <ellipse cx="62" cy="20" rx="1.45" ry="1.45" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M61.275 20.725l1.45 -1.45" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <ellipse cx="73" cy="20" rx="1.45" ry="1.45" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M72.275 20.725l1.45 -1.45" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <rect x="83" y="12" width="10" height="8" rx="1" fill="#c5c3c0"/>
+      <rect x="89" y="9" width="50" height="14" rx="2" fill="#f5f4f2"/>
+      <path d="M90 18H138V21H90Z" fill="#e7e6e3" stroke="none"/>
+      <path d="M96 10V22M135 10V22 M9 13H22" fill="none" stroke="#100f11" stroke-width="1.1"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.98"/>
+  <use xlink:href="#art" stroke-width="1.19"/>
+</svg>

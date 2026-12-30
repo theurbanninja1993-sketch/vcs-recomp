@@ -26,6 +26,10 @@ struct Ps2PromptSheetArt
     const char *fileName;
     const Ps2PromptSheetCell *cells;
     size_t cellCount;
+    // Free places in the atlas for the other keys and buttons the help texts
+    // name (ps2PromptHelpSlot); ps2Button is unused.
+    const Ps2PromptSheetCell *keyCells = nullptr;
+    size_t keyCellCount = 0;
 };
 
 struct Ps2PromptArtTables
@@ -34,6 +38,7 @@ struct Ps2PromptArtTables
     size_t textureCount;
     const Ps2PromptSheetArt *sheets;
     size_t sheetCount;
+    float cellWidth = 1.0f; // how wide the text's cells are drawn for their height
 };
 
 // Selects the tables for the running game. Called once from the game override
@@ -61,6 +66,30 @@ std::string ps2PromptArtDirectory();
 // key bound to an action (ps2controls::ActionId). Empty for an unknown set.
 // Main thread, with the window open.
 std::vector<unsigned char> ps2PromptArtPreview(const std::string &set, int buttonOrAction, int size);
+
+// Pictures of a stick to move, not to click: the left one, the right one, the
+// left one to the sides or up and down, the right one up, down. Numbered after the host buttons.
+enum Ps2StickPicture
+{
+    kPs2StickLeft = 16,
+    kPs2StickRight,
+    kPs2StickLeftSides,
+    kPs2StickLeftUpDown,
+    kPs2StickRightUp,
+    kPs2StickRightDown,
+    kPs2StickPicturesEnd
+};
+
+// The games only have pictures of the face buttons and write the others out
+// ("L2 button"). The atlases' free cells get the rest: a keycap for every key
+// the help texts name (steering, horn, ...), or the controller's shoulders and
+// sticks. Which cell shows `wanted` - a ps2controls::ActionId for the keyboard
+// set, a host button (PadLB...) or Ps2StickPicture for the others - or -1 while none does.
+int ps2PromptHelpSlot(const std::string &set, int wanted);
+// Another number whenever the cells show other pictures.
+int ps2PromptHelpDrawn();
+// The free cells of the running game's first atlas.
+const Ps2PromptSheetCell *ps2PromptHelpCells(size_t &count);
 
 // Regenerates the runtime art when the drawn result would change. Returns
 // true when files were (re)written and the replacement index needs a refresh.

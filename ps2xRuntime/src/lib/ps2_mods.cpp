@@ -291,6 +291,15 @@ void ps2ModsRefreshButtonPromptsIfNeeded()
     }
 }
 
+std::string ps2ModsTextureFile(const std::string &dumpName)
+{
+    const auto key = gsrepl::parseFileName(dumpName);
+    if (!key || !g_modsIndex)
+        return {};
+    const auto it = g_modsIndex->files.find(*key);
+    return it != g_modsIndex->files.end() ? it->second.path : std::string();
+}
+
 std::string ps2CurrentPromptSet()
 {
     return resolvedPromptSet(ps2HostSettings());

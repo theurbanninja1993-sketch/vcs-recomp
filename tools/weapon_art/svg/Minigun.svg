@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-3.300 -98.133 147.266 147.266">
+  <title>Minigun</title>
+  <defs>
+    <g id="art" transform="rotate(-38)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M22 20Q6 25 9 6H2Q0 24 6 28L21 29Z" fill="#e7e6e3"/>
+      <rect x="6" y="29" width="27" height="7" rx="0.6" fill="#fff"/>
+      <rect x="36" y="14" width="108" height="7" rx="2" fill="#f5f4f2"/>
+      <rect x="36" y="22" width="110" height="7" rx="2" fill="#c5c3c0"/>
+      <rect x="36" y="30" width="108" height="7" rx="2" fill="#f5f4f2"/>
+      <rect x="131" y="12" width="5" height="26" rx="1" fill="#fff"/>
+      <rect x="109" y="11" width="6" height="29" rx="1" fill="#fff"/>
+      <rect x="80" y="11" width="6" height="29" rx="1" fill="#fff"/>
+      <rect x="42" y="-1" width="6" height="18" rx="1" fill="#fff"/>
+      <path d="M20 21L52 12H60V39H30L19 33Z" fill="#fff"/>
+      <path d="M21 33H59L56 48H20Q12 48 12 41T21 33Z" fill="#e7e6e3"/>
+      <path d="M16 43H53" fill="none" stroke="#c5c3c0" stroke-width="1.1"/>
+      <rect x="28" y="30" width="10" height="20" rx="1" fill="#fff"/>
+      <rect x="40" y="28" width="18" height="21" rx="2" fill="#fff"/>
+      <rect x="56" y="9" width="8" height="32" rx="1" fill="#e7e6e3"/>
+      <rect x="39" y="20" width="13" height="5" rx="0.6" fill="#e7e6e3"/>
+      <path d="M42 44H55M32 24H36" fill="none" stroke="#100f11" stroke-width="1.1"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.83"/>
+  <use xlink:href="#art" stroke-width="1.15"/>
+</svg>

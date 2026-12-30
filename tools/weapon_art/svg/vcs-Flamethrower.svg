@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-3.696 -83.696 156.058 156.058">
+  <title>vcs-Flamethrower</title>
+  <defs>
+    <g id="art" transform="rotate(-30)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <rect x="32" y="14" width="90" height="9" rx="0.5" fill="#fff"/>
+      <rect x="57" y="8" width="12" height="21" rx="0.5" fill="#e7e6e3"/>
+      <path d="M107 13L120 6Q133 4 150 9V27Q135 32 120 30L107 24Z" fill="#fff"/>
+      <path d="M115 9V27M120 7V29M146 9V26" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <g transform="translate(31 24) scale(1.000 1.077)">
+        <path d="M0 0H20L19 8Q19 13 14 13H0Z" fill="#e7e6e3"/>
+        <path d="M3 2H17L16 8Q15 11 12 11H2Z" fill="#100f11"/>
+        <path d="M5 2H9Q7 7 11 10Q6 9 5 2Z" fill="#f5f4f2" stroke="none"/>
+      </g>
+      <path d="M20 14V-20Q20 -30 28 -30H32Q41 -30 41 -20V14Z" fill="#f5f4f2"/>
+      <path d="M21 -21H40M22 7H40" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <path d="M4 24Q-4 24 -3 40V58Q-3 65 3 65H27V59H5V32H17V23Z" fill="#e7e6e3"/>
+      <rect x="15" y="26" width="23" height="43" rx="5" fill="#f5f4f2"/>
+      <path d="M16 40H37M16 62H37" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <rect x="6" y="6" width="32" height="24" rx="2" fill="#fff"/>
+      <ellipse cx="30" cy="34" rx="3" ry="3" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M28.5 35.5l3 -3" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <path d="M8 25H30" fill="none" stroke="#100f11" stroke-width="1.1"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="4.06"/>
+  <use xlink:href="#art" stroke-width="1.22"/>
+</svg>

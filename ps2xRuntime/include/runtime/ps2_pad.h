@@ -45,6 +45,14 @@ inline bool ps2StickHeld(float x, float y)
     return x * x + y * y > 0.15f * 0.15f;
 }
 
+// The right stick on a forklift's forks: 1 raise, -1 lower, 0 neither. Pushed
+// well up or down, so that turning the camera to the sides does not move them.
+inline int ps2ForkStick(float x, float y)
+{
+    const float up = -y, side = x < 0.0f ? -x : x;
+    return up > 0.4f && up > side ? 1 : up < -0.4f && -up > side ? -1 : 0;
+}
+
 // Whether the mouse, rather than a controller, was used last: the menus show
 // their cursor only then. Pure, for the tests; ps2MouseInUse() is the result.
 class Ps2PointerUse
@@ -278,6 +286,9 @@ public:
         m_vehicleProbe = probe;
         m_rdram = rdram;
     }
+    // Whether the vehicle is a forklift, whose forks move with the D-pad's up
+    // and down: the keyboard has keys of their own for them.
+    void setForkliftProbe(VehicleProbe probe) { m_forkliftProbe = probe; }
 
     // Whether the game's pause menu / map is open: the pad then uses the fixed
     // menu layout instead of the gameplay one.
@@ -324,6 +335,7 @@ private:
     std::atomic<bool> m_onFoot{false};     // in play, not in a vehicle or a menu
     std::atomic<bool> m_gyroActive{false}; // the pad's turn has the camera
     VehicleProbe m_vehicleProbe = nullptr;
+    VehicleProbe m_forkliftProbe = nullptr;
     const uint8_t *m_rdram = nullptr;
     MenuProbe m_menuProbe = nullptr;
     const uint8_t *m_menuRdram = nullptr;

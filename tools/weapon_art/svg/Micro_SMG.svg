@@ -1,0 +1,33 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="6.162 -50.838 100.009 100.009">
+  <title>Micro SMG</title>
+  <defs>
+    <g id="art" transform="rotate(-30)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <g transform="translate(54 18) scale(0.950 1.231)">
+        <path d="M0 0H20L19 8Q19 13 14 13H0Z" fill="#e7e6e3"/>
+        <path d="M3 2H17L16 8Q15 11 12 11H2Z" fill="#100f11"/>
+        <path d="M5 2H9Q7 7 11 10Q6 9 5 2Z" fill="#f5f4f2" stroke="none"/>
+      </g>
+      <g transform="translate(36 21)">
+        <rect x="3" y="21" width="12" height="27" rx="0.6" fill="#e7e6e3"/>
+        <rect x="2" y="46" width="14" height="3" rx="0.7" fill="#c5c3c0"/>
+        <path d="M12 25h2v21h-2Z" fill="#c5c3c0" stroke="none"/>
+        <path d="M0 0H18L20 7H17V25H2Q-1 25 1 20L2 7Z" fill="#f5f4f2"/>
+        <path d="M2 5L7 10L7 24H2Z" fill="#e7e6e3" stroke="none"/>
+      </g>
+      <path d="M6 22H15V31H9V50H3V27Z" fill="#e7e6e3"/>
+      <path d="M10 8L15 4H22L25 9H94V24H10Z" fill="#fff"/>
+      <path d="M11 17H93V25H23L16 30H11Z" fill="#e7e6e3"/>
+      <path d="M12 8V4Q17 -4 23 3V8Z" fill="#fff"/>
+      <ellipse cx="18" cy="4" rx="1.8" ry="1.8" fill="#c5c3c0" stroke-width="1"/>
+      <path d="M82 8V4H89V8Z" fill="#fff"/>
+      <rect x="94" y="12" width="11" height="7" rx="1" fill="#c5c3c0"/>
+      <rect x="91" y="4" width="4" height="24" rx="1" fill="#f5f4f2"/>
+      <path d="M31 13H80 M50 38V46H46V38Z" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <ellipse cx="27" cy="21" rx="1.45" ry="1.45" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M26.275 21.725l1.45 -1.45" fill="none" stroke="#100f11" stroke-width="0.6"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="2.6"/>
+  <use xlink:href="#art" stroke-width="0.78"/>
+</svg>

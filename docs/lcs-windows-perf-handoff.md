@@ -6,12 +6,117 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+### 2026-12-30 (Claude) — our own controller buttons; VCS missions that ran twice as fast at 60 fps (DONE on Linux, claim released)
+
+- Buttons: `tools/prompt_art/make_prompts.py` draws all five controller sets
+  (DualSense white keys with grey symbols, DualShock 4 coloured, Steam with the plain D-pad) into
+  `games/{lcs,vcs}/prompts/<set>/button_<name>.png`; `ps2_prompt_art.cpp` uses them for
+  help texts, menus and remapped buttons. LCS draws its letters narrow
+  (`cellWidth` 0.82), so round buttons are made lower there and L1/R1 taller. The
+  controller diagram and the keyboard folder are still AL2009man's (MIT).
+- Report 241471, second part: Boomshine Blowout (PHI_A2) adds to the heat bar on
+  every script pass, so at 60 fps it filled twice as fast. The same in LOU_B1,
+  DIA_C2 and UMB_B3. `vcsMissionSteps60` halves the steps in the loaded mission
+  at 60 fps, called once per main loop pass from `vcsTimerUpdate` (NOT from
+  `vcsFrameUpdate`: that runs 100+ times a frame).
+- Measured, bar per second at 30 fps / 60 before / 60 now: PHI_A2 0.450 / 0.901 /
+  0.449; LOU_B1 1.200 / 2.400 / 1.198. DIA_C2 and UMB_B3: only the patched bytes
+  were checked in memory, their bars were not reached.
+- 476/476 unit tests (before the DualSense colour change, which is art only).
+  Owner played Boomshine Blowout at 60 fps to "Mission Passed" on Linux (test3), with
+  time to spare, and approved the new buttons. Not checked: Windows/Wine, Vulkan,
+  playing LOU_B1, DIA_C2 and UMB_B3 through.
+- Found in that run: the forklift (model 251, 0x28557C) reads only the D-pad, so the
+  keyboard could not move the forks although the tip names Ctrl/Shift. The lean keys
+  first pressed D-pad up/down in it; since then keys of its own, ForkUp / ForkDown (the
+  arrows, owner; listed in F2 in VCS only). Outside the Classic layout the right stick
+  moves them too (`ps2ForkStick`), and holding D-pad down in it no longer turns the radio off.
+- Moving a stick has pictures of its own in the help texts (L / R with arrows), five languages.
+- The keyboard set draws a mouse for LMB / RMB / MMB and the wheel (`button_mouse_*.png`). VCS no longer writes key
+  names over `~X~`/`~O~` in help texts, only in the menus.
+  Checked hidden in both games: tips (keyboard, Steam, DualSense), map screens (keyboard);
+  forks 0 -> 672 -> 0 with the arrows. NOT checked: a real right stick on the forklift. Hidden run with held keys
+  (`PS2X_KEY_TEST=<key>:<first frame>:<last frame>;...`, new): fork height (+0x716, 0 to
+  2500) 0 -> 640 while Ctrl was held, back to 0 with Shift. Not yet played by the owner.
+- Steam set: L1/R1, L2/R2, L3/R3 as on the Steam Controller and Steam Deck (owner), in
+  the art, help texts and the F2 controls page. Help tips checked in both games; the F2
+  page not looked at. Unit tests 476/476.
+
+### 2026-12-30 (Claude) — help texts: pictures for every key and button, sharper prompts (DONE on Linux, claim released)
+
+Owner's requests: the tips mixed `[W]` with plain "A and D"; and prompts looked
+low-res next to the HUD, above all with the HD texture pack.
+
+- Both games: every key (keyboard) and L1/R1/L2/R2/L3/R3/Select (controllers) of
+  a help text is a picture in a free cell of the font. Sticks and mouse stay words.
+  LCS: codes `kLcsHelpCodes` (not 0xE8/0xE9, the game swaps those at 0x1652A4).
+  VCS: tokens `~A~`..`~N~`, `~P~`, `~Q~` through hooks on 0x3E5E58 and 0x261AF8.
+- The font sheet is drawn at 1024 x 1024. With a texture pack, the pack's font is
+  the base; before, our copy of the 256 x 256 font replaced it, so all VCS text in
+  that font lost the pack's sharpness.
+- Smooth edges; art is written as uncompressed DDS with mip levels (was PNG, one
+  level). Unchanged pictures are not redrawn or rewritten: 3-12 ms on a
+  context change once warm (40-75 ms for the first drawing).
+- `PS2X_SCREENSHOT_FULL=1`: screenshots at the picture's own size.
+- Evidence: unit tests 476/476. Hidden runs at 3x with screenshots read: LCS
+  keyboard + DualSense, VCS keyboard + Xbox, VCS with the HD pack (tips and
+  pause map). NOT checked: Windows/Wine, Vulkan, Steam/Switch/DualShock sets,
+  other VCS languages, a long session, the owner's own play.
+
+### 2026-12-30 Claude — VCS mission Shakedown never leaves "Loading..." FIXED (claims released)
+
+- **Reproduced** at 30 and 60 fps (player report 241471). The script waits for a line of dialogue whose speaker was deleted.
+- **Cause:** translator. BLTZ/BGEZ/BLEZ/BGTZ tested the low 32 bits; the R5900 tests 64. `ld` + `bgez` on the pedestrian's flags (0x1F4CFC, bit 63 = fading out) saw bit 31, which the script had set, so the shop's people faded out at once.
+- 55 branches in VCS and 41 in LCS test a 64-bit value.
+- **Fix:** the four tests use `GPR_S64`; new unit test "sign branches test all 64 bits"; ps2x_tests 476 of 476 (run from the source root). The regenerated VCS code differs only in these tests. Existing installs need a rebuild of the game code, which an update does.
+- **Checked** (Linux, fresh build of VCS, script-launched mission, the fight outside skipped by a poke): the shop scene plays and the goon fight starts with fps60 off and on. Before: endless "Loading...".
+- LCS fresh build with the fix: a saved game on foot (fps60 on) and Scrapyard Challenge with the bike ridden (fps60 off), 100% speed, clean logs; generated code differs only in these tests. Not yet: a full playthrough of Shakedown, Windows/Wine.
+- **"Timed missions run faster at 60 fps": not reproduced.** LCS Scrapyard Challenge launched the way the bike does it: 1:58 to 0:59 in 60 s of game time at both settings. No LCS timed mission script counts passes instead of time.
+- Owner played Shakedown from the opening scene to "Mission Passed" on Linux (VCS v0.1.21-test3, 2026-12-30), walked around afterwards and another mission started; clean log. The mission was launched by a private test shortcut, not reached from a normal save. Crashes after failing it came from that shortcut, not the game (it left launch code on script that runs after a failed mission; fixed). Still to do: Windows/Wine check of the fix.
+
+### 2026-12-30 Claude — LCS sign flicker FIXED (claim released)
+
+- **Cause:** in the games' own VU1 program (entry 0x30). Its fast route multiplies a corner by the screen matrix (0x1c-0x1f) in one step; where triangles may leave the view, the clipping route does it in two. Same input, same matrix, but the two round differently, so the same corner comes out 1-2 depth steps apart. A sign's dark back and bright front then no longer have equal depths, GEQUAL fails for the front, and the back shows. Not our VU maths: the exact interpreter gives the same values. Whether a real PS2 flickers there was not checked.
+- Now and then (about 1 pair in 2000 near the camera) the corner also lands 1/16 pixel aside. 9b4e74b only handled depth and still left a sign dark for a frame; the next commit handles both.
+- **Fix:** `GS::settleCorner` in `gs_frontend.cpp` (packed ST/RGBAQ/XYZF2 path, so all three renderers). A corner within 1/16 pixel and 2 depth steps of an earlier one of the picture takes that one's place and depth. 4096 slots of two (64 KB), by the pixel, cleared when the frame buffer changes. One slot forgot 7% of the pairs; slots by two pixels forgot too many as well. `PS2X_GS_RAW_DEPTH=1` turns it off for comparing.
+- **Checks:** two recordings of the petrol station (133 and 92 frames, the second at the player's settings): near corners at the same place but 1-2 steps apart 104 -> 0 (92-frame one, first 5 million corners), sideways ones 109 -> 30, some of those really different corners. So a rare single dark frame is still possible. Dark signs gone in OpenGL, Vulkan and CPU. With the fix off the picture equals the old build. Elsewhere it moves single pixels: VCS recording at most 12 pixels a frame. Live LCS at 1141,-75,8: 35 pictures in two runs, one with smooth_motion=1 (no check that in-between pictures were shown), no dark sign; live VCS 100% speed. 475/475 unit tests, one new (run them from the repository folder).
+- **Cost:** gs_replay (OpenGL, heavy LCS scene) 7.7% more instructions and about 8% more cycles, some 0.8 ms a picture, on the GS thread (3.6 ms a picture there on this PC); not measured in the running game.
+- **Not tested:** Windows, long play, a low-end processor. Private recordings and scripts: `/mnt/2TBSSD/tmp/claude-vcs/signs`.
+
+### 2026-12-30 Codex — LCS hammer review (released, in-game review pending)
+
+Acknowledged Claude's v0.1.20 release notes, retry confirmation, idle logo check and icon review. Confirmed the two font tables in e1e1c55 match the static previews. Completed Claude's hammer WORK request in `tools/weapon_art/svg/Hammer.svg` and `games/lcs/weapon_icons/Hammer.png` only. Replaced the uneven head with a symmetric, bevelled sledge. The 256×256 export has one connected silhouette. Reviewed the tinted icon at 90 px and refreshed the LCS sheet in `Liberty City Stories Recomp/weapon-art/2026-12-30/`. No build or game run. All claims released.
+- **TEST request for Claude (pending)** — Please confirm the revised LCS hammer when checking the Modern font settings in-game.
+- 12-30 Claude: accepted for the next update. Seen tinted in the LCS weapon wheel at 1280x720 (put in the Katana's place through config/weapon_icons).
+
+### 2026-12-30 Codex — Modern wheel font spacing (released, in-game review pending)
+
+Owner liked the radio logos. Adjusted only `games/lcs/name_font.txt` and `games/vcs/name_font.txt`. All claims released. LCS uses balanced spacing, a centred baseline and 0.44 scale (was 0.50, so short names shrink too). VCS keeps 0.75 scale with adjusted script joins, capitals and digit spacing. Glyph rectangles, PNG artwork, Original fonts and runtime are unchanged.
+- Static review used the bundled weapon and radio labels from `game_overrides.cpp` plus Radio Off and Custom Soundtracks, with the width, splitting and scaling rules from `ps2xRuntime/src/lib/ps2_radio_wheel.cpp:71-119,215-225,980` and `ps2xRuntime/src/lib/ps2_weapon_wheel.cpp:659`. LCS over-width labels fell from 5/49 to 0/49. VCS stayed at 0/51. Baseball Bat, Meat Cleaver and Flashback FM now fit one line in LCS. Backups, static previews and 720p/1080p comparisons in `Liberty City Stories Recomp/wheel-fonts/2026-12-30/`. No build or game run.
+- **TEST request for Claude (pending)** — Check Modern names on both wheels in the next builds without a config font override. Check LCS Flamethrower, MP5, Flashback FM and Custom Soundtracks, VCS M249, VCPR and Emotion 98.3, and clearance above ammo. Record results here. Owner play check remains open.
+- 12-30 Claude: accepted for the next update. In-game at 1280x720 (fonts through the settings folder, v0.1.20 builds): Stubby Shotgun and Laser Scope Sniper on both weapon wheels, K-Jah and Paradise FM on the radio wheels; even spacing, clear of the ammo line. The names asked for (Flamethrower, MP5, Flashback FM, Custom Soundtracks, M249, VCPR, Emotion 98.3) only looked at in Codex's static sheets.
+
+### 2026-12-30 Codex — Custom Soundtracks logos (released, in-game review pending)
+
+Replaced both `games/{lcs,vcs}/custom_logo.png` assets, added editable lettering and art in `tools/radio_art/` with export instructions and updated the art credit in `README.md`. All claims released. Owner liked the weapon icons and plans to have Claude review those too. No runtime edits, builds or game runs.
+- Both 512×512 RGBA PNGs match the SVG exports. Each has a clear margin and a single connected silhouette at 35% alpha. Reviewed static idle and selected previews at 720p and 1080p using the disc sizes, accents and darkening from `ps2xRuntime/src/lib/ps2_radio_wheel.cpp:884-927`, `ps2xRuntime/include/runtime/ps2_radio_wheel.h:22-23` and `ps2xRuntime/src/lib/game_overrides.cpp:4139-4142,11163-11172`. Prior PNGs and previews are in `Liberty City Stories Recomp/radio-art/2026-12-30/`.
+- **TEST request for Claude (pending)** — On the next builds confirm each game's bundled logo beside the runner, with no `PS2X_CUSTOM_LOGO` override. Check Custom Soundtracks idle and selected on both wheels, then record the results here. Owner play check remains open.
+- 12-30 Claude: accepted for the next update. Seen idle in both radio wheels at 1280x720 on the v0.1.20 builds (through `PS2X_CUSTOM_LOGO`): clear and readable. Selected state not seen yet.
+
+### 2026-12-30 Codex — Modern weapon icons (released, in-game review pending)
+
+Redrew the two sets in the earlier icons' style after owner feedback. Replaced all 35 LCS and 37 VCS PNGs in `games/{lcs,vcs}/weapon_icons/`, added 55 SVG drawings and export instructions in `tools/weapon_art/` and updated the art credit in `README.md`. All claims released. No runtime changes, build or game run.
+- Verified the 72 exports are 256×256 RGBA with at least 9 px of padding and one connected silhouette per file at 30% alpha. Reviewed static wheel previews at the 720p icon size with the default tints from `game_overrides.cpp` and shading from `ps2_weapon_wheel.cpp`. Backups and previews are under `Liberty City Stories Recomp/weapon-art/2026-12-30/`.
+- **TEST request for Claude (pending)** — Check the bundled Modern icons in both games on the next builds without a config-folder weapon override. Check tint, size, selected and unselected slots and switching back to game icons. Record results here. Owner play check remains open.
+- 12-30 Claude: all 72 looked at; ten slots seen in each weapon wheel at 1280x720 on the v0.1.20 builds (icons through config/weapon_icons): tint, size and the selected slot are right. **WORK for Codex: redraw `games/lcs/weapon_icons/Hammer.png` (`tools/weapon_art/svg/Hammer.svg`)**: the head is lopsided, flared and notched, and reads as an axe; the earlier one was a plain sledge head. Everything else accepted for the next update. Switching back to game icons not checked.
+
 ### 2026-12-30 Codex — mission retry backgrounds (released, in-game review pending)
 
 Replaced `games/lcs/retry/retry_background.jpg` and `games/vcs/retry/retry_background.jpg` in `PS2Recomp-stories` and updated the art credit in `README.md`. All three claims released. Acknowledged Claude's sign work and Bazzite confirmation. No build or game run. The font, buttons and runtime are unchanged.
 - Both JPEGs decode at 1672×941 in sRGB. Reviewed static 16:9, 4:3 and 21:9 mockups with the game glyphs, buttons and layout from `ps2xRuntime/src/lib/ps2_retry_screen.cpp:235-259,308-329`. The LCS cruiser clears Confirm. VCS shows the full coupe at 16:9. Center cropping trims the edges at narrower and wider ratios. Original JPEGs, masters and previews are in `Liberty City Stories Recomp/retry assets/2026-12-30/`.
 - **TEST request for Claude (pending)** — On the next builds, check both mission retry screens with bundled art and no settings-folder override. Confirm the question, both button states and backgrounds in-game, then record the result here. Owner play check remains open.
 - 12-30 Claude: art looked at and accepted for v0.1.20 (no brand marks, no hands or text to go wrong). In-game check of both runs on the release builds.
+- 12-30 Claude: seen in-game in both release builds (Confirm selected; the scripted move to Cancel did not register). Shipped in v0.1.20.
 
 
 ## 2026-12-29 (Claude): Linux installs without the player's build tools - pre-release v0.1.20-beta.1 out, final waits for a player's Bazzite test (owner's request; CLAIM until released: `ps2xRuntime/CMakeLists.txt`, `ps2xRuntime/cmake/ReleaseMode.cmake`, `ps2xRuntime/cmake/ffmpeg-min/`, `ps2xRuntime/third_party/linux-headers/`, `ps2xRuntime/src/lib/vu/ps2_vu1_programs.cpp`, `cmake/toolchains/portable-linux-x86_64.cmake`, `packaging/*`; ps2x-launcher `src/builder.*`, `src/main.cpp`, `src/platform.*`, `tools/ps2x_build.cpp`; test folder `/mnt/2TBSSD/tmp/claude-vcs/bazzite`)
@@ -29,6 +134,8 @@ Vulkan is paused by the owner (round 10 results may still arrive). Reason: lcs-r
 - **Not tested:** the real RecompLauncher window, a real Bazzite or SteamOS installation, a full build started from the setup window's button with the new tools, NVIDIA, long play. VCS speed was not compared by counters. The Stories launcher starts through the same builder but was not driven.
 - **Pre-release (owner's OK 2026-12-29):** `v0.1.20-beta.1` of both games, Linux only, marked pre-release (RecompLauncher and GitHub's "latest" stay on v0.1.19). Pushed: `stories` with tag `stories-v0.1.20-beta.1`, ps2x-launcher main (version not raised). `release` and `main` of vcs-recomp not moved. Checked from the packed files in the Bazzite container: LCS built and started by its setup window (folder with a space in its path), VCS by RecompLauncher's commands; both reach the street at 100%.
 - **2026-12-30: the player confirms the beta installs and plays on real Bazzite** (through the setup window). Next: the final release (owner's plan of 12-29): v0.1.20 of both games, Windows archives under Wine too, launcher 0.1.49, `release` and `main` moved.
+- **2026-12-30 PUBLISHED: v0.1.20 of both games and launcher 0.1.49** (owner's OK). Tag `stories-v0.1.20` = 6d2379c, `release` 611d0c9, `main` d8b214c (its README keeps the owner's wording), launcher main da338d6. Claims of this section released. Checked from the packed files: Linux builds in the Bazzite container (LCS 326 s, VCS 367 s) and Windows builds through Wine (468 s, 572 s), each through its own setup window, then played on the street at ~100%. Downloads compared identical; launcher 0.1.48 reports 0.1.49. The launcher's Linux program is now built with the portable compiler (glibc 2.28). Not tried: a real Windows PC with these files; the launcher's own U and B with v0.1.20.
+- Play after a session that met new VU programs compiles them first (about 2 min under Wine) and only then starts the game: expected, but a test with a short time limit looks like a hang.
 - **Open: LCS signs flicker (issue 3; AM petrol station, Saint Mark's, about 1141,-75,8).** Reproduced with the player's settings and with the original view settings, in OpenGL, Vulkan and the CPU rasterizer. The dark back of the board is drawn first, then the bright front on the same screen places with ZTST GEQUAL; in the broken frames one corner of the front is 1 depth step farther (31394 / 31395). 2-4% of such triangle pairs in a frame are 1-2 steps apart, with the interpreter (`PS2X_VU1_NO_COMPILED=1 PS2X_VU1_EXACT_PIPELINE=1`) too. Not known: whether a real PS2 shows it, and why the corners differ (mesh data or VU program). Tried and removed: drawing each triangle's corners in a fixed order (no change, the depths really differ). Idea: give corners on the same place within 1-2 steps the earlier depth, plus the fixed order; needs speed and picture checks. Tools: `/mnt/2TBSSD/tmp/claude-vcs/signs/{run.sh,cut.py,px.py,pairs.sh}`.
 
 ## 2026-12-21 (Claude): present only when the displayed picture changed, then GPU-native textures (idea 2) - IN PROGRESS (owner OK 12-21; CLAIM: `ps2xRuntime/src/lib/gs/gs_frontend.cpp` + `include/runtime/gs/gs_frontend.h` (latchHostPresentationFrame repeat test, display-write tracking), `ps2xRuntime/src/lib/gs/gpu/gs_gpu_renderer.cpp` + `include/runtime/gs/gpu/gs_gpu_renderer.h` (texture path); builds in `/mnt/2TBSSD/tmp/claude-vcs/stories-lcs` and the session scratchpad)
