@@ -295,3 +295,15 @@ The user played LCS on Vulkan: everything renders correctly, close to a locked 6
   - No pack: VCS capture hashes are unchanged (fc75083…/0c99a14…/34273eb…) and all self-tests pass.
 - **Not ported:** `PS2X_TEXREPL_DUMP`/`DUMP_ALL` (pack-authoring dumps) and GL's repeat-upload skip (an optimisation).
 - **Differs from GL:** GL settles a palettized texture's answer once per address. A texture drawn with a second palette keeps the first palette's answer there; the matcher looks palettized textures up per draw (work request in the handoff).
+
+### Progress: speed (2026-12-29)
+
+- **Thread:** Vulkan runs behind `GSGpuBackend`'s render thread and queue, as OpenGL does (`PS2X_VK_THREAD=0`: on the caller's thread). Three frames in flight, buffers split per frame.
+- **Fewer passes and barriers:** repeated uploads are recognised by content, decoded textures and palettes are kept by content, local memory is tracked per 256-byte block in both copies.
+- **Presenting:** `GlShare` (`vk_share.{h,cpp}`) gives finished pictures to the window's OpenGL context through external memory, only on the same card; the first three non-uniform pictures are compared with a readback before it is trusted. Otherwise it reads back as before (`PS2X_GS_PRESENT_SHARE=0` forces that).
+- **Drawing:** shared corners, tests and blending dropped where the texture's alpha allows it (`PS2X_VK_SIMPLIFY=0`: off), targets resolved only where drawn rows overlap.
+- **Texture packs:** the matcher takes a name for a texture's bytes from the renderer, so bytes seen before are not hashed again.
+- **Tools:** `PS2X_VK_TIMERS=1`, `PS2X_VK_STATS=1`, `PS2X_VK_CHECK=60`, `PS2X_VK_VALIDATION=1`, `PS2X_VK_PROBE=1`.
+- **Results and what is not tested:** see the entries of 2026-12-29 in `lcs-windows-perf-handoff.md`.
+- **Still missing next to OpenGL:** smooth motion, the newer motion blur and the switches for the games' own blur, glow and colour grading, haze correction for longer view distances, loading packs ahead, the one scrambled frame.
+- **Decision:** the renderer stays experimental until it matches OpenGL on the RX 580 Windows PC (rounds 9 and 10). If it does not, the missing features are not ported.

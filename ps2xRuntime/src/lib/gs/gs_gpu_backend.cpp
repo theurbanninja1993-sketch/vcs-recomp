@@ -111,8 +111,11 @@ namespace
     constexpr size_t kMaxPairedCommands = 65536u;
 }
 
-GSGpuBackend::GSGpuBackend()
+GSGpuBackend::GSGpuBackend() : GSGpuBackend(nullptr) {}
+
+GSGpuBackend::GSGpuBackend(std::unique_ptr<GSRasterBackend> other) : m_other(std::move(other))
 {
+    if (!m_other)
     {
         const char *env = std::getenv("PS2X_INTERP_GEOM");
         m_pairing = env != nullptr && std::atoi(env) == 1;
@@ -529,10 +532,60 @@ void GSGpuBackend::renderLoop()
     }
     m_hostRenderer.store(nullptr);
     m_renderer.reset(); // GL objects die with the context, on this thread
+    m_other.reset();
+}
+
+void GSGpuBackend::executeOther(Command &command)
+{
+    switch (command.type)
+    {
+    case CommandType::State:
+        m_currentState = command.payload->state;
+        m_stateChanged = true;
+        break;
+    case CommandType::SubmitRun:
+        if (command.vertexCount != 0u && command.run.vertices != 0u)
+            m_other->SubmitDrawRun(m_currentState, command.vertexCount, m_execVertices + command.run.begin,
+                                   command.run.vertices / command.vertexCount, m_stateChanged);
+        m_stateChanged = false;
+        break;
+    case CommandType::SubmitIndexed:
+        m_other->SubmitIndexedTriangles(m_currentState, m_execVertices + command.run.begin, command.run.vertices,
+                                        m_execIndices + command.run.indexBegin, command.run.indices / 3u, m_stateChanged);
+        m_stateChanged = false;
+        break;
+    case CommandType::LoadClut:
+        m_other->LoadClut(command.clut.tex0, command.clut.texclut);
+        break;
+    case CommandType::BeginTransfer:
+        m_other->BeginTransfer(command.transfer);
+        break;
+    case CommandType::TransferImage:
+        m_other->TransferImage(command.transfer, command.upload(), command.uploadBytes, command.uploadHash);
+        break;
+    case CommandType::UploadImage:
+        m_other->UploadImage(command.upload(), command.uploadBytes);
+        break;
+    case CommandType::TextureFlush:
+        m_other->TextureFlush();
+        break;
+    case CommandType::Call:
+        command.payload->call();
+        break;
+    case CommandType::Submit: // the pairing and the pictures in between are the OpenGL renderer's
+    case CommandType::SetLayers:
+    case CommandType::ReleaseChunks:
+        break;
+    }
 }
 
 void GSGpuBackend::execute(Command &command)
 {
+    if (m_other)
+    {
+        executeOther(command);
+        return;
+    }
     // Created on the first command rather than when the thread starts. The
     // Renderer's constructor creates its GL context, and that context can only
     // join the window's share group if the window exists and its context has
@@ -596,13 +649,13 @@ void GSGpuBackend::execute(Command &command)
 void GSGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 {
     runSync([&]()
-            { m_renderer->initialize(vram, vramSize); });
+            { m_other ? m_other->Initialize(vram, vramSize) : m_renderer->initialize(vram, vramSize); });
 }
 
 void GSGpuBackend::Reset()
 {
     runSync([&]()
-            { m_renderer->reset(); });
+            { m_other ? m_other->Reset() : m_renderer->reset(); });
 }
 
 void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
@@ -928,7 +981,7 @@ void GSGpuBackend::Sync(GSSyncReason reason)
     if (reason == GSSyncReason::Finish || reason == GSSyncReason::Presentation)
         return;
     runSync([&]()
-            { m_renderer->syncLocalMemory(); }, "sync");
+            { m_other ? m_other->Sync(reason) : m_renderer->syncLocalMemory(); }, "sync");
 }
 
 PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
@@ -941,7 +994,7 @@ PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
         Command command = Command::make(CommandType::Call);
         command.payload->call = [this, request]()
         {
-            PresentationFrame frame = m_renderer->present(request);
+            PresentationFrame frame = m_other ? m_other->Present(request) : m_renderer->present(request);
             if (frame.unchanged)
                 return; // nothing finished yet: a later poll collects it
             std::lock_guard<std::mutex> lock(m_frameMutex);
@@ -964,7 +1017,7 @@ PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
     }
     PresentationFrame frame;
     runSync([&]()
-            { frame = m_renderer->present(request); }, "present");
+            { frame = m_other ? m_other->Present(request) : m_renderer->present(request); }, "present");
     return frame;
 }
 
@@ -980,7 +1033,7 @@ bool GSGpuBackend::PollPresentation(PresentationFrame &out)
     command.payload->call = [this]()
     {
         PresentationFrame frame;
-        if (!m_renderer->collectPendingReadback(frame))
+        if (!(m_other ? m_other->PollPresentation(frame) : m_renderer->collectPendingReadback(frame)))
             return;
         std::lock_guard<std::mutex> lock(m_frameMutex);
         m_lastFrame = std::move(frame);
@@ -1095,7 +1148,7 @@ bool GSGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
 {
     bool cleared = false;
     runSync([&]()
-            { cleared = m_renderer->clearFramebuffer(context, rgba); }, "clear");
+            { cleared = m_other ? m_other->ClearFramebuffer(context, rgba) : m_renderer->clearFramebuffer(context, rgba); }, "clear");
     return cleared;
 }
 
@@ -1103,7 +1156,7 @@ uint32_t GSGpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
     uint32_t count = 0;
     runSync([&]()
-            { count = m_renderer->consumeLocalToHostBytes(dst, maxBytes); }, "localToHost");
+            { count = m_other ? m_other->ConsumeLocalToHostBytes(dst, maxBytes) : m_renderer->consumeLocalToHostBytes(dst, maxBytes); }, "localToHost");
     return count;
 }
 
@@ -1111,26 +1164,26 @@ uint32_t GSGpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32
 {
     uint32_t value = 0;
     runSync([&]()
-            { value = m_renderer->readVram(psm, base, bw, x, y); }, "readVram");
+            { value = m_other ? m_other->ReadVram(psm, base, bw, x, y) : m_renderer->readVram(psm, base, bw, x, y); }, "readVram");
     return value;
 }
 
 void GSGpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
     runSync([&]()
-            { m_renderer->writeVram(psm, base, bw, x, y, value); }, "writeVram");
+            { m_other ? m_other->WriteVram(psm, base, bw, x, y, value) : m_renderer->writeVram(psm, base, bw, x, y, value); }, "writeVram");
 }
 
 void GSGpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
 {
     runSync([&]()
-            { m_renderer->snapshotVram(out); }, "snapshot");
+            { m_other ? m_other->SnapshotVram(out) : m_renderer->snapshotVram(out); }, "snapshot");
 }
 
 GSTransferSnapshot GSGpuBackend::GetTransferSnapshot() const
 {
     GSTransferSnapshot snapshot{};
     runSync([&]()
-            { snapshot = m_renderer->transferSnapshot(); }, "transferSnapshot");
+            { snapshot = m_other ? m_other->GetTransferSnapshot() : m_renderer->transferSnapshot(); }, "transferSnapshot");
     return snapshot;
 }

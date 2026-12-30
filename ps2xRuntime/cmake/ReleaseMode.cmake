@@ -7,7 +7,9 @@ include(CheckIPOSupported)
 # resolver takes USER32's copy and stops. See the note in build.sh. Kept off here
 # because it is the configuration the Windows build is tested in, and it was never
 # established to work with LTO on.
-if(WIN32)
+# Off in the portable Linux build too (its cmake/toolchains file): the same compiler
+# generation, and there the link alone took over five minutes, at every relink.
+if(WIN32 OR PS2X_PORTABLE_LINUX)
     set(PS2X_LTO_DEFAULT OFF)
 else()
     set(PS2X_LTO_DEFAULT ON)

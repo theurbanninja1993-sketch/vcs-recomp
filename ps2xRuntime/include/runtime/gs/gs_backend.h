@@ -70,6 +70,14 @@ public:
 
     virtual void BeginTransfer(const GSTransferCommand &command) = 0;
     virtual void UploadImage(const uint8_t *data, uint32_t sizeBytes) = 0;
+    // BeginTransfer and the whole image's UploadImage in one. `hash`: XXH3_64bits
+    // of the bytes, 0 when not known.
+    virtual void TransferImage(const GSTransferCommand &command, const uint8_t *data, uint32_t sizeBytes, uint64_t hash)
+    {
+        (void)hash;
+        BeginTransfer(command);
+        UploadImage(data, sizeBytes);
+    }
     // UploadImage of bytes that stay where they are, unchanged, until
     // EndStableImages: the same pointer and size again are the same image.
     virtual void UploadStableImage(const uint8_t *data, uint32_t sizeBytes) { UploadImage(data, sizeBytes); }

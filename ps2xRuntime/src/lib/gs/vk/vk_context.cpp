@@ -305,6 +305,22 @@ namespace gsvk
             deviceExtensions.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
         }
 
+        {
+#if defined(_WIN32)
+            const char *name = "VK_KHR_external_memory_win32";
+#else
+            const char *name = "VK_KHR_external_memory_fd";
+#endif
+            uint32_t extensionCount = 0;
+            vkEnumerateDeviceExtensionProperties(m_physical, nullptr, &extensionCount, nullptr);
+            std::vector<VkExtensionProperties> available(extensionCount);
+            vkEnumerateDeviceExtensionProperties(m_physical, nullptr, &extensionCount, available.data());
+            for (const VkExtensionProperties &extension : available)
+                m_externalMemory = m_externalMemory || std::strcmp(extension.extensionName, name) == 0;
+            if (m_externalMemory)
+                deviceExtensions.push_back(name);
+        }
+
         VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         deviceInfo.pNext = &features;
         deviceInfo.queueCreateInfoCount = 1;
@@ -321,6 +337,8 @@ namespace gsvk
         // other name.
         if (vkCmdPipelineBarrier2 == nullptr)
             vkCmdPipelineBarrier2 = vkCmdPipelineBarrier2KHR;
+        if (vkCmdWriteTimestamp2 == nullptr)
+            vkCmdWriteTimestamp2 = vkCmdWriteTimestamp2KHR;
         if (vkCmdBeginRendering == nullptr)
         {
             vkCmdBeginRendering = vkCmdBeginRenderingKHR;
@@ -443,6 +461,12 @@ namespace gsvk
         wait.pSemaphores = &m_timeline;
         wait.pValues = &value;
         return vkWaitSemaphores(m_device, &wait, 5'000'000'000ull) == VK_SUCCESS;
+    }
+
+    bool Context::finished(uint64_t value) const
+    {
+        uint64_t now = 0;
+        return vkGetSemaphoreCounterValue(m_device, m_timeline, &now) == VK_SUCCESS && now >= value;
     }
 
     void Context::freeCommands(VkCommandBuffer commands)

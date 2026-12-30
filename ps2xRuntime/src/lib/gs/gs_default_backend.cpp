@@ -48,7 +48,13 @@ std::unique_ptr<GSRasterBackend> gsMakeDefaultBackend()
         // Experimental: where Vulkan cannot start, OpenGL takes over.
         std::string error;
         if (auto vulkan = gsvk::makeBackend(error))
-            return vulkan;
+        {
+            // PS2X_VK_THREAD=0: on the caller's thread, as a test.
+            const char *env = std::getenv("PS2X_VK_THREAD");
+            if (env != nullptr && std::atoi(env) == 0)
+                return vulkan;
+            return std::make_unique<GSGpuBackend>(std::move(vulkan));
+        }
         std::cerr << "[gs] Vulkan renderer unavailable (" << error << "): using OpenGL" << std::endl;
     }
     if (!useCpu)

@@ -248,14 +248,6 @@ namespace host
         }
         return utf8(path);
     }
-
-    std::vector<std::string> needsCheck() { return {}; }
-    Needs needsFrom(const std::vector<std::string> &)
-    {
-        Needs needs;
-        needs.known = true;
-        return needs;
-    }
 #else
     fs::path programFolder()
     {
@@ -422,74 +414,5 @@ namespace host
 
     void letNextWindowTakeFront() {}
     std::string plainPath(const fs::path &path) { return path.string(); }
-
-    std::vector<std::string> needsCheck()
-    {
-        // Looks only. A header counts as there when the compiler finds it.
-        static const char *const kScript = R"(
-need() { command -v "$1" >/dev/null 2>&1 || echo "missing $2"; }
-need cmake CMake; need make make; need git git; need pkg-config pkg-config
-command -v c++ >/dev/null 2>&1 && command -v cc >/dev/null 2>&1 || { echo "missing a C++ compiler"; exit 0; }
-head() { printf '#include <%s>\n' "$1" | c++ -E -x c++ - >/dev/null 2>&1 || echo "missing $2"; }
-head GL/gl.h OpenGL; head GL/glu.h GLU; head EGL/egl.h EGL; head X11/Xlib.h X11
-head X11/extensions/Xrandr.h Xrandr; head X11/extensions/Xinerama.h Xinerama
-head X11/Xcursor/Xcursor.h Xcursor; head X11/extensions/XInput2.h Xi
-head alsa/asoundlib.h ALSA; head pulse/pulseaudio.h PulseAudio
-command -v pkg-config >/dev/null 2>&1 && { pkg-config --exists libavcodec libavformat libavutil libswresample libswscale || echo "missing FFmpeg"; }
-exit 0
-)";
-        return {"/bin/sh", "-c", kScript};
-    }
-
-    Needs needsFrom(const std::vector<std::string> &lines)
-    {
-        Needs needs;
-        needs.known = true;
-        for (const std::string &line : lines)
-            if (line.rfind("missing ", 0) == 0)
-                needs.missing += (needs.missing.empty() ? "" : ", ") + line.substr(8);
-        if (needs.missing.empty())
-            return needs;
-
-        std::string system = " ";
-        std::ifstream release("/etc/os-release");
-        for (std::string line; std::getline(release, line);)
-            if (line.rfind("ID=", 0) == 0 || line.rfind("ID_LIKE=", 0) == 0)
-            {
-                for (const char c : line.substr(line.find('=') + 1))
-                    if (c != '"')
-                        system += c;
-                system += ' ';
-            }
-        const auto is = [&](const char *name) { return system.find(std::string(" ") + name + " ") != std::string::npos; };
-        // The same lists as in README.release.txt.
-        std::string install;
-        if (is("debian") || is("ubuntu"))
-            install = "apt-get install -y build-essential cmake ninja-build git libgl-dev libglu1-mesa-dev libegl-dev mesa-common-dev "
-                      "libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libasound2-dev libpulse-dev pkg-config "
-                      "libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev";
-        else if (is("fedora"))
-            install = "dnf install -y gcc-c++ cmake ninja-build git mesa-libGL-devel mesa-libGLU-devel mesa-libEGL-devel libX11-devel "
-                      "libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel alsa-lib-devel pulseaudio-libs-devel pkgconf "
-                      "ffmpeg-free-devel";
-        else if (is("arch"))
-            install = "pacman -S --needed --noconfirm base-devel cmake ninja git mesa glu libx11 libxrandr libxinerama libxcursor libxi "
-                      "alsa-lib libpulse ffmpeg";
-        std::error_code ec;
-        if (is("steamos") || fs::exists("/run/ostree-booted", ec))
-        {
-            needs.note = "This system does not let programs be added to it. Build inside a container (Distrobox), or on another PC.";
-            return needs;
-        }
-        if (install.empty())
-        {
-            needs.note = "Install them with your system's package manager; README.txt has the names for the common systems.";
-            return needs;
-        }
-        needs.command = "sudo " + install;
-        if (!onPath("pkexec").empty())
-            needs.install = {"pkexec", "/bin/sh", "-c", (is("debian") || is("ubuntu") ? "apt-get update; " : "") + install};
-        return needs;
-    }
 #endif
 }

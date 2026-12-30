@@ -181,6 +181,10 @@ namespace gsgpu
         // renderer's textures can be drawn by the host.
         [[nodiscard]] bool sharedWithHost() const { return m_shared; }
 
+        // An entry point not in `gl` (an extension's), with a context current.
+        // Not null does not mean the driver has it: ask for the extension.
+        static void *function(const char *name);
+
     private:
         bool createGlxShared(std::string &error);
         void *m_display = nullptr; // EGLDisplay (Windows: the hidden HWND)

@@ -1,13 +1,14 @@
 # The setup window of a release: choose the disc, build, play. make_release.sh puts
 # it beside ps2x_build, which does the work; this only draws and asks.
 #
-#   cmake -S packaging/setup -B build-setup -DCMAKE_BUILD_TYPE=Release && cmake --build build-setup
+#   cmake -S packaging/setup -B build-setup -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build-setup
+#   Linux: for a release, add -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/portable-linux-x86_64.cmake
+#     -DPS2X_ZIG_ROOT=<zig 0.14.1>, or it runs only on systems as new as the one it was built on.
 #   Windows: add -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/llvm-mingw-x86_64.cmake -DLLVM_MINGW_ROOT=<llvm-mingw>
 cmake_minimum_required(VERSION 3.20)
 project(ps2x_setup C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-# gnu17: C23's strtol would ask for glibc 2.38.
 set(CMAKE_C_STANDARD 17)
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
@@ -53,9 +54,5 @@ if(WIN32)
     target_link_libraries(ps2x_setup PRIVATE comdlg32 ole32)
     target_link_options(ps2x_setup PRIVATE -static -s)
 else()
-    # Runs on systems with an older glibc than this one: see glibc_compat.c.
-    target_sources(ps2x_setup PRIVATE glibc_compat.c)
-    target_link_options(ps2x_setup PRIVATE -s -static-libstdc++ -static-libgcc
-        "-Wl,--wrap=sqrtf" "-Wl,--wrap=acosf" "-Wl,--wrap=asinf" "-Wl,--wrap=atan2f"
-        "-Wl,--wrap=fmod" "-Wl,--wrap=fmodf")
+    target_link_options(ps2x_setup PRIVATE -s)
 endif()
