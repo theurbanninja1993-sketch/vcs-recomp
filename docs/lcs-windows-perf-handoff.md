@@ -6,6 +6,27 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+### 2026-12-30 (Claude) — help texts: pictures for every key and button, sharper prompts (DONE on Linux, claim released)
+
+Owner's requests: the tips mixed `[W]` with plain "A and D"; and prompts looked
+low-res next to the HUD, above all with the HD texture pack.
+
+- Both games: every key (keyboard) and L1/R1/L2/R2/L3/R3/Select (controllers) of
+  a help text is a picture in a free cell of the font. Sticks and mouse stay words.
+  LCS: codes `kLcsHelpCodes` (not 0xE8/0xE9, the game swaps those at 0x1652A4).
+  VCS: tokens `~A~`..`~N~`, `~P~`, `~Q~` through hooks on 0x3E5E58 and 0x261AF8.
+- The font sheet is drawn at 1024 x 1024. With a texture pack, the pack's font is
+  the base; before, our copy of the 256 x 256 font replaced it, so all VCS text in
+  that font lost the pack's sharpness.
+- Smooth edges; art is written as uncompressed DDS with mip levels (was PNG, one
+  level). Unchanged pictures are not redrawn or rewritten: 3-12 ms on a
+  context change once warm (40-75 ms for the first drawing).
+- `PS2X_SCREENSHOT_FULL=1`: screenshots at the picture's own size.
+- Evidence: unit tests 476/476. Hidden runs at 3x with screenshots read: LCS
+  keyboard + DualSense, VCS keyboard + Xbox, VCS with the HD pack (tips and
+  pause map). NOT checked: Windows/Wine, Vulkan, Steam/Switch/DualShock sets,
+  other VCS languages, a long session, the owner's own play.
+
 ### 2026-12-30 Claude — VCS mission Shakedown never leaves "Loading..." FIXED (claims released)
 
 - **Reproduced** at 30 and 60 fps (player report 241471). The script waits for a line of dialogue whose speaker was deleted.

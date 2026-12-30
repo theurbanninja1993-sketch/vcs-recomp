@@ -67,7 +67,10 @@ extern std::atomic<uint32_t> g_ps2DiscSpeed; // ps2_iop_host.cpp
 namespace ps2_game_overrides::detail
 {
     void lcsTilesInstall(PS2Runtime &runtime); // stories_tiles.cpp
-    std::string lcsHelpButtonText(const std::string &entry, const std::string &original, const std::string &set, int context);
+    // `picture` turns a prompt-atlas cell (ps2PromptHelpSlot) into the text that
+    // draws it; without it every key and button is written out.
+    std::string helpButtonText(const std::string &entry, const std::string &original, const std::string &set, int context,
+                               std::string (*picture)(int slot) = nullptr);
 
     bool lcsPlayerInVehicle(const uint8_t *rdram)
     {
@@ -972,39 +975,62 @@ namespace
 
 } // namespace
 
-// The button named in an LCS help text. The texts refer to actions ("hold
+// The button named in a help text. The texts refer to actions ("hold
 // ~k~ ~VELL~"), and the GXT entry "C<control setup><action>" names the button:
 // "L2 button", or one of the pad symbols ("~X~", which the prompt art draws).
 // `set` is the prompt set, `context` where the player is now.
-std::string ps2_game_overrides::detail::lcsHelpButtonText(const std::string &entry, const std::string &original,
-                                                          const std::string &set, int context)
+std::string ps2_game_overrides::detail::helpButtonText(const std::string &entry, const std::string &original,
+                                                       const std::string &set, int context,
+                                                       std::string (*picture)(int slot))
 {
     namespace pc = ps2controls;
     if (set.empty() || entry.size() < 3u || original.empty() || original[0] == '~')
         return original;
     const std::string action = entry.substr(2);
+    const auto pictureOf = [&](int wanted)
+    {
+        const int slot = picture != nullptr ? ps2PromptHelpSlot(set, wanted) : -1;
+        return slot >= 0 ? picture(slot) : std::string();
+    };
     if (set == "keyboard")
     {
-        const auto key = [](int id)
+        // Vice City Stories has other languages: there only keys, no words.
+        const bool english = original.find(" button") != std::string::npos || original.find("stick") != std::string::npos;
+        const auto key = [&](int id)
         {
             const auto &keys = ps2HostSettings().keys[id];
             const std::string first = pc::promptBindingName(keys[0]);
-            return first.empty() ? pc::promptBindingName(keys[1]) : first;
+            const std::string name = first.empty() ? pc::promptBindingName(keys[1]) : first;
+            const std::string drawn = name.empty() ? std::string() : pictureOf(id);
+            return drawn.empty() ? name : drawn;
         };
         const auto both = [&](int a, int b)
         {
             const std::string one = key(a), two = key(b);
-            return one.empty() || two.empty() ? std::string() : one + " and " + two;
+            return one.empty() || two.empty() ? std::string() : one + (english ? " and " : " / ") + two;
         };
+        const auto words = [&](const char *text) { return english ? std::string(text) : std::string(); };
+        const bool driving = context == pc::InVehicle;
         std::string text;
         if (action == "PDLOO" || action == "VEWEA")
-            text = "the mouse";
+            text = words("the mouse");
         else if (action == "FREE2")
-            text = "mouse"; // "then use the ..."
+            text = words("mouse"); // "then use the ..."
         else if (action == "PDCWE" || action == "PDCTL")
-            text = key(pc::NextWeapon).empty() ? "the mouse wheel" : "the mouse wheel or " + key(pc::NextWeapon);
-        else if (action == "VESTR" || action == "AMMOV")
+            text = key(pc::NextWeapon).empty() || !english ? words("the mouse wheel") : "the mouse wheel or " + key(pc::NextWeapon);
+        else if (action == "VESTR" || action == "AMMOV" || action == "HEPI" || action == "DOSLR")
             text = both(pc::MoveLeft, pc::MoveRight);
+        else if (action == "HERO")
+            text = both(pc::LookLeft, pc::LookRight);
+        else if (action == "DOARM")
+            text = both(driving ? pc::Radio : pc::Interact, driving ? pc::Handbrake : pc::Aim);
+        else if (action == "DOSUD")
+            text = driving ? both(pc::VehicleLeanForward, pc::VehicleLeanBack) : both(pc::MoveForward, pc::MoveBackward);
+        else if (action == "SWIMD")
+        {
+            for (const int id : {pc::MoveForward, pc::MoveLeft, pc::MoveBackward, pc::MoveRight})
+                text += (text.empty() ? "" : " ") + key(id);
+        }
         else if (action == "VEWEI")
             text = both(pc::VehicleLeanBack, pc::VehicleLeanForward);
         else
@@ -1013,9 +1039,11 @@ std::string ps2_game_overrides::detail::lcsHelpButtonText(const std::string &ent
                 {"VELL", pc::LookLeft}, {"VELR", pc::LookRight}, {"VELB", pc::LookBehind}, {"PDBAK", pc::LookBehind},
                 {"VEHN", pc::Horn}, {"VECRS", pc::Radio}, {"TGSUB", pc::SideMission}, {"VEHB", pc::Handbrake},
                 {"VEACC", pc::MoveForward}, {"VEBRK", pc::MoveBackward}, {"VEWEP", pc::Fire}, {"PDFW", pc::Fire},
-                {"PDLT", pc::Aim}, {"PUCF", pc::Interact}, {"CVEIW", pc::CameraMode}, {"VEEE", pc::EnterVehicle}};
+                {"PDLT", pc::Aim}, {"PUCF", pc::Interact}, {"CVEIW", pc::CameraMode}, {"VEEE", pc::EnterVehicle},
+                {"AMLEF", pc::MoveLeft}, {"AMRIG", pc::MoveRight}, {"PUTE", pc::Aim}, {"TAXJU", pc::Horn},
+                {"FLUP", pc::VehicleLeanForward}, {"FLDN", pc::VehicleLeanBack}};
             if (action == "ANS") // L1, wherever the player is
-                text = key(context == pc::InVehicle ? pc::Radio : pc::Interact);
+                text = key(driving ? pc::Radio : pc::Interact);
             for (const auto &[name, id] : kKeys)
                 if (action == name)
                     text = key(id);
@@ -1025,11 +1053,12 @@ std::string ps2_game_overrides::detail::lcsHelpButtonText(const std::string &ent
     // Controllers: the same words with this controller's names, where the
     // action is used: "VE..." in vehicles.
     if (action != "TGSUB" && action != "ANS" && action != "VEEE")
-        context = action.rfind("VE", 0) == 0 ? pc::InVehicle : pc::OnFoot;
+        context = action.rfind("VE", 0) == 0 || action == "HERO" || action == "TAXJU" ? pc::InVehicle : pc::OnFoot;
     const char *const *labels = set == "xbox" || set == "steam" ? kHostLabelsXbox
                                 : set == "switch"               ? kHostLabelsSwitch
                                                                 : kHostLabelsPs;
     std::string text;
+    bool pictures = false;
     for (size_t at = 0; at < original.size();)
     {
         int found = -1;
@@ -1038,8 +1067,14 @@ std::string ps2_game_overrides::detail::lcsHelpButtonText(const std::string &ent
                 found = t;
         const int host = found >= 0 ? pc::hostButtonForPs2(kVcsTokenPs2[found], static_cast<pc::Context>(context)) : pc::kNone;
         const std::string word = found >= 0 ? kButtonTokens[found] : original.substr(at, 1);
-        text += host != pc::kNone ? labels[host] : word;
+        const std::string drawn = host != pc::kNone ? pictureOf(host) : std::string();
+        text += !drawn.empty() ? drawn : host != pc::kNone ? labels[host] : word;
         at += word.size();
+        pictures = !drawn.empty() || (pictures && found < 0);
+        // A picture says it is a button.
+        for (const char *button : {" buttons", " button"})
+            if (pictures && original.compare(at, std::strlen(button), button) == 0)
+                at += std::strlen(button);
     }
     return text;
 }
@@ -1117,6 +1152,173 @@ namespace
         g_vcsMenuPromptSites.push_back(std::move(site));
     }
 
+    // Help texts with the player's own keys or buttons: the GXT entries that
+    // name them point at texts of ours, as in gxtRename. The game copies the
+    // name into a message when it shows it. Both games keep them the same way.
+    std::string vcsHelpPicture(int slot);
+    constexpr uint32_t kHelpTextStart = 0x000FF000u, kHelpTextEnd = 0x000FFE00u;
+    // The strings the entries came with, for vcsFindButtonText to leave alone.
+    std::unordered_set<uint32_t> g_helpTextStrings;
+
+    void storiesHelpButtonsFrame(uint8_t *rdram, std::string (*picture)(int slot))
+    {
+        struct Entry
+        {
+            uint32_t at, text; // the GXT entry; what we made it point to
+            std::string key, original;
+        };
+        static std::vector<Entry> s_entries;
+        static std::string s_set;
+        static uint64_t s_signature = 0;
+        static int s_cooldown = 0;
+        const auto isKey = [rdram](uint32_t at, const char *key)
+        { return std::strncmp(reinterpret_cast<const char *>(rdram + at + 4u), key, 8u) == 0; };
+        if (!s_entries.empty() && (!isKey(s_entries[0].at, s_entries[0].key.c_str()) ||
+                                   vcsRead32(rdram, s_entries[0].at) != s_entries[0].text))
+        {
+            s_entries.clear(); // loaded again
+            g_helpTextStrings.clear();
+            s_cooldown = 0;
+        }
+        if (s_entries.empty())
+        {
+            if (s_cooldown-- > 0)
+                return;
+            s_cooldown = 60;
+            uint32_t at = 0x00100000u;
+            while (at + 24u < PS2_GUEST_RAM_SIZE &&
+                   !(rdram[at + 4u] == 'C' && isKey(at, "C0AMBUY") && isKey(at + 12u, "C0AMEXI")))
+                at += 4u;
+            for (; at + 24u < PS2_GUEST_RAM_SIZE && rdram[at + 4u] == 'C' && rdram[at + 5u] >= '0' && rdram[at + 5u] <= '3'; at += 12u)
+            {
+                Entry entry{at, vcsRead32(rdram, at), {}, {}};
+                for (uint32_t i = 0; i < 8u && rdram[at + 4u + i] != 0u; ++i)
+                    entry.key.push_back(static_cast<char>(rdram[at + 4u + i]));
+                if (entry.text < 0x00100000u || entry.text + 256u > PS2_RAM_SIZE)
+                    continue;
+                for (uint32_t i = 0; i < 100u; ++i)
+                {
+                    const uint16_t c = vcsUtf16At(rdram, entry.text + i * 2u);
+                    if (c == 0u)
+                        break;
+                    entry.original.push_back(static_cast<char>(c < 256u ? c : '?'));
+                }
+                if (!entry.original.empty() && entry.original[0] != '~') // the symbols are pictures
+                {
+                    for (uint32_t i = 0; i < entry.original.size(); ++i)
+                        g_helpTextStrings.insert(entry.text + i * 2u);
+                    s_entries.push_back(std::move(entry));
+                }
+            }
+            if (s_entries.empty())
+                return;
+            s_set = "<none>";
+        }
+        const std::string set = ps2CurrentPromptSet();
+        // Written out until the pictures are in the font.
+        const uint64_t signature = vcsMappingSignature() * 4u + static_cast<uint64_t>(ps2PromptHelpDrawn());
+        if (set == s_set && signature == s_signature)
+            return;
+        s_set = set;
+        s_signature = signature;
+        // Below the pause menu's texts, equal ones once.
+        uint32_t next = kHelpTextStart;
+        std::vector<std::pair<std::string, uint32_t>> written;
+        const bool trace = std::getenv("PS2X_PROMPT_TRACE") != nullptr;
+        for (Entry &entry : s_entries)
+        {
+            std::string text =
+                ps2_game_overrides::detail::helpButtonText(entry.key, entry.original, set, ps2controls::currentContext(), picture);
+            if (picture == &vcsHelpPicture && text == "the mouse" && entry.key.ends_with("PDLOO"))
+                text = "mouse"; // its text there: "Use the ..."
+            auto same = std::find_if(written.begin(), written.end(), [&](const auto &w) { return w.first == text; });
+            if (same == written.end())
+            {
+                const uint32_t bytes = (static_cast<uint32_t>(text.size()) * 2u + 2u + 3u) & ~3u;
+                if (next + bytes > kHelpTextEnd)
+                    break;
+                for (size_t i = 0; i <= text.size(); ++i)
+                {
+                    rdram[next + i * 2u] = i < text.size() ? static_cast<uint8_t>(text[i]) : 0u;
+                    rdram[next + i * 2u + 1u] = 0u;
+                }
+                same = written.emplace(written.end(), text, next);
+                next += bytes;
+            }
+            entry.text = same->second;
+            std::memcpy(rdram + entry.at, &entry.text, 4);
+            if (trace && entry.key[1] == '0')
+                std::cerr << "[prompts] " << entry.key << ": " << entry.original << " -> " << text << std::endl;
+        }
+        if (trace)
+            std::cerr << "[prompts] help texts: " << s_entries.size() << " names, set " << set << ", " << next - kHelpTextStart << " bytes" << std::endl;
+    }
+
+    // Vice City Stories draws "~X~" from a table of symbols in the font. "~A~",
+    // "~B~", ... (which no text uses) are the pictures in the font's free cells:
+    // the lookup (0x3E5E58, a0 = font, a1 = the letter) finds a copy of the
+    // cross's record with that cell's place. A record is seven halfwords: the
+    // letter at +8, the place in the 256 x 256 atlas at +10 and +12.
+    constexpr uint32_t kVcsHelpSymbols = kHelpTextEnd; // one record per cell, below the pause menu's texts
+    PS2Runtime::RecompiledFunction g_vcsOrigFindSymbol = nullptr;
+    PS2Runtime::RecompiledFunction g_vcsOrigDrawSymbol = nullptr;
+    int g_vcsDrawnPicture = -1; // the cell the next lookup of the cross is for
+
+    std::string vcsHelpPicture(int slot)
+    {
+        return std::string("~") + static_cast<char>(slot < 14 ? 'A' + slot : 'P' + slot - 14) + "~"; // "~O~" is the circle
+    }
+    constexpr uint32_t kVcsHelpPictures = 16u;
+    uint32_t vcsPictureSlot(uint32_t letter)
+    {
+        return letter >= 'A' && letter <= 'N' ? letter - 'A' : letter == 'P' || letter == 'Q' ? letter - 'P' + 14u : ~0u;
+    }
+
+    void vcsFindSymbol(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        size_t cells = 0;
+        const Ps2PromptSheetCell *cell = ps2PromptHelpCells(cells);
+        const uint32_t letter = getRegU32(ctx, 5) & 0xFFFFu;
+        const int drawn = std::exchange(g_vcsDrawnPicture, -1);
+        const uint32_t slot = letter == 'X' && drawn >= 0 ? static_cast<uint32_t>(drawn) : vcsPictureSlot(letter);
+        const uint32_t font = getRegU32(ctx, 4) & PS2_RAM_MASK;
+        if (slot < std::min<size_t>(cells, kVcsHelpPictures) && font + 16u < PS2_RAM_SIZE)
+        {
+            const uint32_t count = vcsUtf16At(rdram, font + 2u);
+            const uint32_t table = vcsRead32(rdram, font + 12u) & PS2_RAM_MASK;
+            for (uint32_t i = 0; i < count && table + i * 14u + 14u < PS2_RAM_SIZE; ++i)
+            {
+                uint16_t record[7];
+                std::memcpy(record, rdram + table + i * 14u, sizeof(record));
+                if (record[4] != 'X' || record[5] != 22u || record[6] != 230u)
+                    continue;
+                record[4] = static_cast<uint16_t>(vcsHelpPicture(static_cast<int>(slot))[1]);
+                record[5] = static_cast<uint16_t>(cell[slot].x);
+                record[6] = static_cast<uint16_t>(cell[slot].y);
+                const uint32_t at = kVcsHelpSymbols + slot * 14u;
+                std::memcpy(rdram + at, record, sizeof(record));
+                setReturnU32(ctx, at);
+                ctx->pc = getRegU32(ctx, 31);
+                return;
+            }
+        }
+        g_vcsOrigFindSymbol(rdram, ctx, runtime);
+    }
+
+    // Drawing (0x261AF8, a1 = the letter) enlarges only X, O, T and S by 1.33:
+    // a picture is drawn as a cross whose record the lookup exchanges.
+    void vcsDrawSymbol(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        size_t cells = 0;
+        const uint32_t slot = vcsPictureSlot(getRegU32(ctx, 5) & 0xFFFFu);
+        if (ps2PromptHelpCells(cells) != nullptr && slot < std::min<size_t>(cells, kVcsHelpPictures))
+        {
+            g_vcsDrawnPicture = static_cast<int>(slot);
+            SET_GPR_U32(ctx, 5, 'X');
+        }
+        g_vcsOrigDrawSymbol(rdram, ctx, runtime);
+    }
+
     void vcsFindButtonText(const uint8_t *rdram)
     {
         // The strings load lazily, with the menus that use them (cheat menu,
@@ -1180,7 +1382,7 @@ namespace
                     tokenLen = static_cast<int>(n);
                 }
             }
-            if (token < 0)
+            if (token < 0 || g_helpTextStrings.count(a) != 0u) // the help texts' names: storiesHelpButtonsFrame
                 continue;
             VcsButtonTextSite site;
             site.addr = a;
@@ -1236,6 +1438,7 @@ namespace
     {
         if (!g_vcsStationNames.found) // waits for the loaded GXT
             return;
+        storiesHelpButtonsFrame(rdram, &vcsHelpPicture);
         vcsFindButtonText(rdram);
         if (g_vcsButtonSites.empty() && g_vcsMenuPromptSites.empty())
             return;
@@ -4070,6 +4273,10 @@ namespace
             runtime.replaceFunction(0x0029FAF0u, &vcsFollowCarCam);
         if ((g_vcsOrigAfterCamProcess = runtime.lookupFunction(0x002A2ED0u)))
             runtime.replaceFunction(0x002A2ED0u, &vcsAfterCamProcess);
+        if ((g_vcsOrigFindSymbol = runtime.lookupFunction(0x003E5E58u)))
+            runtime.replaceFunction(0x003E5E58u, &vcsFindSymbol);
+        if (g_vcsOrigFindSymbol && (g_vcsOrigDrawSymbol = runtime.lookupFunction(0x00261AF8u)))
+            runtime.replaceFunction(0x00261AF8u, &vcsDrawSymbol);
         if ((g_vcsOrigFrameUpdate = runtime.lookupFunction(0x001B4688u)))
             runtime.replaceFunction(0x001B4688u, &vcsFrameUpdate);
         if ((g_vcsOrigSetViewWindow = runtime.lookupFunction(0x0018F2D8u)))
@@ -8873,11 +9080,19 @@ namespace
         {80, 239, 16, 16, 6},  // page down
         {96, 239, 16, 16, 5},  // page right
     };
+    // Free cells for the help texts' other keys and buttons (kLcsHelpCodes).
+    const Ps2PromptSheetCell kLcsKeyCells[] = {
+        {112, 239, 16, 16, 0}, {160, 239, 16, 16, 0},
+        {176, 239, 16, 16, 0}, {192, 239, 16, 16, 0}, {208, 239, 16, 16, 0}, {224, 239, 16, 16, 0},
+        {240, 239, 16, 16, 0}, {0, 200, 16, 20, 0},   {16, 200, 16, 20, 0},  {32, 200, 16, 20, 0},
+        {48, 200, 16, 20, 0},  {64, 200, 16, 20, 0},  {80, 200, 16, 20, 0},  {96, 200, 16, 20, 0},
+        {128, 200, 16, 20, 0}, {144, 200, 16, 20, 0},
+    };
     const Ps2PromptSheetArt kLcsPromptSheets[] = {
         {"59b8327de0f05f67-9be6429a8fe9ca57-00002214.png", kLcsFontCells,
-         sizeof(kLcsFontCells) / sizeof(kLcsFontCells[0])},
+         sizeof(kLcsFontCells) / sizeof(kLcsFontCells[0]), kLcsKeyCells, sizeof(kLcsKeyCells) / sizeof(kLcsKeyCells[0])},
         {"c66cfb5f7143099a-b4c6dc072d1649c0-00002214.png", kLcsFontCells,
-         sizeof(kLcsFontCells) / sizeof(kLcsFontCells[0])},
+         sizeof(kLcsFontCells) / sizeof(kLcsFontCells[0]), kLcsKeyCells, sizeof(kLcsKeyCells) / sizeof(kLcsKeyCells[0])},
     };
     const Ps2PromptArtTables kLcsPromptTables{
         kLcsPromptTextures, sizeof(kLcsPromptTextures) / sizeof(kLcsPromptTextures[0]), kLcsPromptSheets,
@@ -10556,90 +10771,33 @@ namespace
         g_lcsAutosaveRenamePending = true;
     }
 
-    // Help texts with the player's own keys or buttons: the GXT entries that
-    // name them point at texts of ours, as in gxtRename. The game copies the
-    // name into a message when it shows it.
-    void lcsHelpButtonsFrame(uint8_t *rdram)
+    // The help texts' pictures in Liberty City Stories are characters: the cells
+    // after the symbols (0xE0..0xE6), then seven accented ones no text uses.
+    // Not 0xE8 and 0xE9: the game draws them as "~" and "^" (0x1652A4).
+    constexpr uint8_t kLcsHelpCodes[] = {0xE7, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF,
+                                         0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC8, 0xC9};
+
+    std::string lcsHelpPicture(int slot)
     {
-        struct Entry
-        {
-            uint32_t at, text; // the GXT entry; what we made it point to
-            std::string key, original;
-        };
-        static std::vector<Entry> s_entries;
-        static std::string s_set;
-        static uint64_t s_signature = 0;
-        static int s_cooldown = 0;
-        const auto isKey = [rdram](uint32_t at, const char *key)
-        { return std::strncmp(reinterpret_cast<const char *>(rdram + at + 4u), key, 8u) == 0; };
-        if (!s_entries.empty() && (!isKey(s_entries[0].at, s_entries[0].key.c_str()) ||
-                                   vcsRead32(rdram, s_entries[0].at) != s_entries[0].text))
-            s_entries.clear(); // loaded again
-        if (s_entries.empty())
-        {
-            if (s_cooldown-- > 0)
-                return;
-            s_cooldown = 60;
-            uint32_t at = 0x00100000u;
-            while (at + 24u < PS2_GUEST_RAM_SIZE &&
-                   !(rdram[at + 4u] == 'C' && isKey(at, "C0AMBUY") && isKey(at + 12u, "C0AMEXI")))
-                at += 4u;
-            for (; at + 24u < PS2_GUEST_RAM_SIZE && rdram[at + 4u] == 'C' && rdram[at + 5u] >= '0' && rdram[at + 5u] <= '3'; at += 12u)
-            {
-                Entry entry{at, vcsRead32(rdram, at), {}, {}};
-                for (uint32_t i = 0; i < 8u && rdram[at + 4u + i] != 0u; ++i)
-                    entry.key.push_back(static_cast<char>(rdram[at + 4u + i]));
-                if (entry.text < 0x00100000u || entry.text + 256u > PS2_RAM_SIZE)
-                    continue;
-                for (uint32_t i = 0; i < 100u; ++i)
-                {
-                    const uint16_t c = vcsUtf16At(rdram, entry.text + i * 2u);
-                    if (c == 0u)
-                        break;
-                    entry.original.push_back(static_cast<char>(c < 256u ? c : '?'));
-                }
-                if (!entry.original.empty() && entry.original[0] != '~') // the symbols are pictures
-                    s_entries.push_back(std::move(entry));
-            }
-            if (s_entries.empty())
-                return;
-            s_set = "<none>";
-        }
-        const std::string set = ps2CurrentPromptSet();
-        const uint64_t signature = vcsMappingSignature();
-        if (set == s_set && signature == s_signature)
+        return std::string(1, static_cast<char>(kLcsHelpCodes[slot]));
+    }
+
+    // Their widths: a table of halfwords per font (0x346 bytes each, from the
+    // space) at 0x38D148, in the program's data. The symbols' own width.
+    void lcsHelpWidths(uint8_t *rdram)
+    {
+        static bool s_done = false;
+        if (std::exchange(s_done, true))
             return;
-        s_set = set;
-        s_signature = signature;
-        // Below the pause menu's texts, equal ones once.
-        uint32_t next = 0x000FF000u;
-        std::vector<std::pair<std::string, uint32_t>> written;
-        const bool trace = std::getenv("PS2X_PROMPT_TRACE") != nullptr;
-        for (Entry &entry : s_entries)
+        for (uint32_t font = 0; font < 2u; ++font)
         {
-            const std::string text =
-                ps2_game_overrides::detail::lcsHelpButtonText(entry.key, entry.original, set, ps2controls::currentContext());
-            auto same = std::find_if(written.begin(), written.end(), [&](const auto &w) { return w.first == text; });
-            if (same == written.end())
-            {
-                const uint32_t bytes = (static_cast<uint32_t>(text.size()) * 2u + 2u + 3u) & ~3u;
-                if (next + bytes > 0x000FFF00u)
-                    break;
-                for (size_t i = 0; i <= text.size(); ++i)
-                {
-                    rdram[next + i * 2u] = i < text.size() ? static_cast<uint8_t>(text[i]) : 0u;
-                    rdram[next + i * 2u + 1u] = 0u;
-                }
-                same = written.emplace(written.end(), text, next);
-                next += bytes;
-            }
-            entry.text = same->second;
-            std::memcpy(rdram + entry.at, &entry.text, 4);
-            if (trace && entry.key[1] == '0')
-                std::cerr << "[prompts] " << entry.key << ": " << entry.original << " -> " << text << std::endl;
+            const uint32_t widths = 0x0038D148u + font * 0x346u;
+            uint16_t symbol, letter;
+            std::memcpy(&symbol, rdram + widths + (0xE0u - 0x20u) * 2u, 2);
+            std::memcpy(&letter, rdram + widths + ('W' - 0x20u) * 2u, 2);
+            for (const uint8_t code : kLcsHelpCodes)
+                std::memcpy(rdram + widths + (code - 0x20u) * 2u, code >= 0xE0u ? &symbol : &letter, 2);
         }
-        if (trace)
-            std::cerr << "[prompts] help texts: " << s_entries.size() << " names, set " << set << ", " << next - 0x000FF000u << " bytes" << std::endl;
     }
 
     void lcsRadioFrame(uint8_t *rdram)
@@ -11066,7 +11224,8 @@ namespace
             }
             storiesScaleGeneration(rdram, 0x0043BBF0u + 0x174u);
             lcsRadioFrame(rdram);
-            lcsHelpButtonsFrame(rdram);
+            lcsHelpWidths(rdram);
+            storiesHelpButtonsFrame(rdram, &lcsHelpPicture);
             lcsWeaponWheelFrame(rdram, runtime);
             lcsAutosaveFrame(rdram, ctx, runtime);
         }

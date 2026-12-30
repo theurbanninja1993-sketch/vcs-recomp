@@ -5762,7 +5762,10 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
                 lastShotVsyncBucket = shotBucket;
                 Image shot = LoadImageFromTexture(presentDraw);
                 ImageCrop(&shot, Rectangle{0.0f, 0.0f, srcWidth, srcHeight});
-                ImageResize(&shot, 640, 480); // 4:3 display aspect, like the window
+                // PS2X_SCREENSHOT_FULL=1: at the picture's own size, to judge sharpness.
+                static const bool s_fullShot = std::getenv("PS2X_SCREENSHOT_FULL") != nullptr;
+                if (!s_fullShot)
+                    ImageResize(&shot, 640, 480); // 4:3 display aspect, like the window
                 char shotPath[64];
                 std::snprintf(shotPath, sizeof(shotPath), guestShot ? "frame_vsync_%06llu.png" : "frame_%06llu.png",
                               static_cast<unsigned long long>(guestShot ? shotVsync : s_presentedFrames));

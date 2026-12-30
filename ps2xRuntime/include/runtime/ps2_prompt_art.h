@@ -26,6 +26,10 @@ struct Ps2PromptSheetArt
     const char *fileName;
     const Ps2PromptSheetCell *cells;
     size_t cellCount;
+    // Free places in the atlas for the other keys and buttons the help texts
+    // name (ps2PromptHelpSlot); ps2Button is unused.
+    const Ps2PromptSheetCell *keyCells = nullptr;
+    size_t keyCellCount = 0;
 };
 
 struct Ps2PromptArtTables
@@ -61,6 +65,17 @@ std::string ps2PromptArtDirectory();
 // key bound to an action (ps2controls::ActionId). Empty for an unknown set.
 // Main thread, with the window open.
 std::vector<unsigned char> ps2PromptArtPreview(const std::string &set, int buttonOrAction, int size);
+
+// The games only have pictures of the face buttons and write the others out
+// ("L2 button"). The atlases' free cells get the rest: a keycap for every key
+// the help texts name (steering, horn, ...), or the controller's shoulders and
+// sticks. Which cell shows `wanted` - a ps2controls::ActionId for the keyboard
+// set, a host button (PadLB...) for the others - or -1 while none does.
+int ps2PromptHelpSlot(const std::string &set, int wanted);
+// Whose pictures the cells have now: 0 none (yet), 1 the keyboard's, 2 a controller's.
+int ps2PromptHelpDrawn();
+// The free cells of the running game's first atlas.
+const Ps2PromptSheetCell *ps2PromptHelpCells(size_t &count);
 
 // Regenerates the runtime art when the drawn result would change. Returns
 // true when files were (re)written and the replacement index needs a refresh.
