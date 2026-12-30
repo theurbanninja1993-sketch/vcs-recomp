@@ -100,7 +100,7 @@ namespace gsvk
                 gpu.resolveRows(*t.gpu, t.block, t.bw, t.psm, 0, t.height);
                 return gpu.ok();
             }
-            bool draw(Target &color, Target *depth, const DrawSetup &setup, const std::vector<Vertex> &vertices)
+            bool draw(Target &color, Target *depth, const DrawSetup &setup, const VertexList &vertices)
             {
                 gpu.draw(*color.gpu, depth ? depth->gpu : nullptr, setup, vertices.data(), vertices.size());
                 return gpu.ok();
@@ -682,7 +682,7 @@ namespace gsvk
                 g_gsGpuScaleRequest.store(savedScale);
                 return false;
             }
-            std::vector<Vertex> vertices;
+            VertexList vertices;
             for (const auto &prim : c.prims)
             {
                 GSPrimitiveBatch batch;

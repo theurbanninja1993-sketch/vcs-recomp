@@ -63,6 +63,9 @@ class GSGpuBackend final : public GSRasterBackend
 {
 public:
     GSGpuBackend();
+    // The same queue and thread for another renderer (Vulkan) in place of the
+    // OpenGL one: everything it is asked happens on the render thread, in order.
+    explicit GSGpuBackend(std::unique_ptr<GSRasterBackend> other);
     ~GSGpuBackend() override;
 
     void Initialize(uint8_t *vram, uint32_t vramSize) override;
@@ -234,6 +237,8 @@ private:
     void execute(Command &command);
 
     std::unique_ptr<gsgpu::Renderer> m_renderer; // render thread only
+    std::unique_ptr<GSRasterBackend> m_other;    // render thread only; m_renderer stays null then
+    void executeOther(Command &command);
 
     // Lockstep interpolation by geometry (PS2X_INTERP_GEOM=1): commands pass
     // through a pairing thread on their way to the render thread, which gives

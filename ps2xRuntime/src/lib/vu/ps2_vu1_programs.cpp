@@ -4,6 +4,9 @@
 #include "runtime/ps2_vu1_plugin.h"
 #include "ps2_vu1_jit.h"
 
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+#include <cpuid.h>
+#endif
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -90,6 +93,21 @@ namespace ps2x_vu1_avx
 
 namespace
 {
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    // Asked of the CPU itself: __builtin_cpu_supports needs a part of libgcc that the
+    // portable Linux compiler does not have.
+    bool cpuRunsAvx()
+    {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        constexpr unsigned kNeeded = (1u << 27) | (1u << 28); // OSXSAVE, AVX
+        if (!__get_cpuid(1, &a, &b, &c, &d) || (c & kNeeded) != kNeeded)
+            return false;
+        unsigned low = 0, high = 0;
+        __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+        return (low & 6u) == 6u; // the system keeps the SSE and AVX registers
+    }
+#endif
+
     // The AVX copy when it was built and this CPU (and OS) can run it;
     // PS2X_VU1_AVX=0 keeps the baseline code.
     bool useAvxPrograms()
@@ -102,8 +120,7 @@ namespace
             if (env && *env == '0')
                 return false;
 #if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
-            __builtin_cpu_init();
-            const bool avx = __builtin_cpu_supports("avx");
+            const bool avx = cpuRunsAvx();
 #else
             const bool avx = false;
 #endif

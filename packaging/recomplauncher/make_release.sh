@@ -13,8 +13,8 @@
 #   MINGW_PREFIX       directory holding x86_64-w64-mingw32-clang (Windows only;
 #                      default: the llvm-mingw in the launcher's toolchains/)
 #   PROFILE_DIR        directory with lcs.profdata / vcs.profdata, the recorded speed
-#                      profiles for the Windows build (see README.md). Required for a
-#                      Windows release; NO_PROFILE=1 makes one without.
+#                      profiles (see README.md). Required;
+#                      NO_PROFILE=1 makes a release without.
 #   SETUP_DIR          directory with the built setup window, lin/ and win/ (see
 #                      packaging/setup/CMakeLists.txt). Required.
 #   VERSION            version in the folder name (default: 0.1.0)
@@ -67,30 +67,43 @@ if [ "$PLATFORM" = windows ]; then
     "$CC_MINGW/x86_64-w64-mingw32-clang" -O2 -s -DGAME_ID="\"$GAME\"" \
         "$REPO/packaging/recomplauncher/stub/not_built.c" \
         -o "$DIR/src/build/ps2xRuntime/ps2EntryRunner.exe"
-    # The speed profile: which code of the game runs most (function names, counts).
-    if [ -z "${NO_PROFILE:-}" ]; then
-        PROFILE="${PROFILE_DIR:-}/$GAME.profdata"
-        [ -n "${PROFILE_DIR:-}" ] && [ -f "$PROFILE" ] || {
-            echo "no speed profile: set PROFILE_DIR, or NO_PROFILE=1 to go without" >&2; exit 1; }
-        # A name with a folder in it came from a recording that fits only that folder.
-        NAMES="$(mktemp)"
-        "$CC_MINGW/llvm-profdata" show --all-functions "$PROFILE" > "$NAMES"
-        if grep -qE '^ +[^ ]*[/\\][^ ]*;' "$NAMES"; then
-            rm -f "$NAMES"; echo "$PROFILE names this PC's folders; record it again" >&2; exit 1
-        fi
-        rm -f "$NAMES"
-        mkdir -p "$DIR/src/profile"
-        cp "$PROFILE" "$DIR/src/profile/windows-x64.profdata"
-    fi
 else
     [ -x "$LAUNCHER/build-driver/ps2x_build" ] || {
         echo "build it first: cmake -S $LAUNCHER -B $LAUNCHER/build-driver && \\" >&2
         echo "  cmake --build $LAUNCHER/build-driver --target ps2x_build" >&2; exit 1; }
+    # Old systems must be able to start them: both are built with the portable compiler.
+    for PROGRAM in "$LAUNCHER/build-driver/ps2x_build" "$SETUP"; do
+        if readelf -d "$PROGRAM" | grep -q 'libstdc++' ||
+           [ "$(readelf -V "$PROGRAM" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 | sort -V - <(echo GLIBC_2.28) | tail -1)" != GLIBC_2.28 ]; then
+            echo "$PROGRAM needs this PC's libraries: build it with cmake/toolchains/portable-linux-x86_64.cmake" >&2; exit 1
+        fi
+    done
     cp "$LAUNCHER/build-driver/ps2x_build" "$DIR/"
+    strip "$DIR/ps2x_build" "$DIR/$TITLE" # debug data names the folders of this PC
     mkdir -p "$DIR/src/build/ps2xRuntime"
     "${CC:-cc}" -O2 -s -DGAME_ID="\"$GAME\"" \
         "$REPO/packaging/recomplauncher/stub/not_built.c" \
         -o "$DIR/src/build/ps2xRuntime/ps2EntryRunner"
+fi
+
+# The speed profile: which code of the game runs most (function names, counts). Recorded
+# on Windows; the Linux build uses a compiler of the same generation, so it fits both.
+if [ -z "${NO_PROFILE:-}" ]; then
+    PROFILE="${PROFILE_DIR:-}/$GAME.profdata"
+    [ -n "${PROFILE_DIR:-}" ] && [ -f "$PROFILE" ] || {
+        echo "no speed profile: set PROFILE_DIR, or NO_PROFILE=1 to go without" >&2; exit 1; }
+    PROFDATA="$(ls "$LAUNCHER"/toolchains/llvm-mingw-*/bin/llvm-profdata 2>/dev/null | head -1 || true)"
+    [ -x "$PROFDATA" ] || PROFDATA="${MINGW_PREFIX:-}/llvm-profdata"
+    [ -x "$PROFDATA" ] || { echo "no llvm-profdata to check the speed profile with (set MINGW_PREFIX)" >&2; exit 1; }
+    # A name with a folder in it came from a recording that fits only that folder.
+    NAMES="$(mktemp)"
+    "$PROFDATA" show --all-functions "$PROFILE" > "$NAMES"
+    if grep -qE '^ +[^ ]*[/\\][^ ]*;' "$NAMES"; then
+        rm -f "$NAMES"; echo "$PROFILE names this PC's folders; record it again" >&2; exit 1
+    fi
+    rm -f "$NAMES"
+    mkdir -p "$DIR/src/profile"
+    cp "$PROFILE" "$DIR/src/profile/windows-x64.profdata"
 fi
 
 # The game looks for its achievements and art beside itself, and ps2x_build brings only

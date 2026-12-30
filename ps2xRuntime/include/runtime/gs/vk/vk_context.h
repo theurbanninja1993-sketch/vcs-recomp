@@ -38,6 +38,9 @@ namespace gsvk
         bool bcTextures() const { return m_bc; }
         float maxAnisotropy() const { return m_maxAnisotropy; }
 
+        // Memory can be handed to OpenGL (vk_share.h).
+        bool externalMemory() const { return m_externalMemory; }
+
         // Memory type with the given bits and properties; UINT32_MAX if none.
         uint32_t findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags properties) const;
 
@@ -49,6 +52,7 @@ namespace gsvk
         // takes. The caller frees the buffer (freeCommands) once it is done.
         uint64_t submit(VkCommandBuffer commands);
         bool waitFor(uint64_t value);
+        bool finished(uint64_t value) const;
         void freeCommands(VkCommandBuffer commands);
 
     private:
@@ -69,6 +73,7 @@ namespace gsvk
         uint32_t m_apiVersion = 0;
         bool m_float64 = false;
         bool m_bc = false;
+        bool m_externalMemory = false;
         float m_maxAnisotropy = 0.0f; // 0: not enabled
     };
 

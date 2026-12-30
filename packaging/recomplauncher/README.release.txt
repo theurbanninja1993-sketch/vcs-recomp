@@ -13,9 +13,10 @@ Start here
 To update, unzip the new download next to the old folder and open the program in
 it. It finds the older version and offers to bring your saves and settings here.
 
-On Linux, if a double click does nothing, right-click the file and choose "Run
-as a program". The window also finds out which tools are missing and can install
-them.
+On Linux, unzip it inside your own home folder and don't open it as administrator:
+file managers don't start programs from a folder opened that way. If a double click
+doesn't start it, open a terminal in the folder and type "./@TITLE@", with the
+quotes. Nothing has to be installed, on systems like Bazzite and SteamOS too.
 
 RecompLauncher does the same by itself: add this folder there as a game.
 
@@ -27,22 +28,15 @@ From a command line
 It builds src/build/ps2xRuntime/ps2EntryRunner, which reads src/build/disc/.
 Settings and saves stay beside it (portable mode).
 
-On Windows the first run fetches its compiler, CMake and Ninja (about 200 MB)
-into toolchains/. On Linux the system cmake, ninja and C++ compiler are used;
-install them and the OpenGL / X11 development files first:
+The first run fetches a compiler, CMake and Ninja (about 200 MB on Windows, 120 MB
+on Linux) into toolchains/, and small libraries' sources from GitHub. Nothing is
+installed on the system. On Linux the build needs a 64-bit PC with glibc 2.28 (2018)
+or newer and curl, wget or Python 3 to download with; the game needs X11 (XWayland
+is fine) and an OpenGL 4.5 driver, which every desktop system has.
 
-    Debian / Ubuntu:  sudo apt install build-essential cmake ninja-build git \
-                        libgl-dev libglu1-mesa-dev libegl-dev mesa-common-dev \
-                        libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
-                        libxi-dev libasound2-dev libpulse-dev pkg-config \
-                        libavcodec-dev libavformat-dev libavutil-dev \
-                        libswresample-dev libswscale-dev
-    Fedora:           sudo dnf install gcc-c++ cmake ninja-build git mesa-libGL-devel \
-                        mesa-libGLU-devel mesa-libEGL-devel libX11-devel libXrandr-devel \
-                        libXinerama-devel libXcursor-devel libXi-devel alsa-lib-devel \
-                        pulseaudio-libs-devel pkgconf ffmpeg-free-devel
-    Arch:             sudo pacman -S base-devel cmake ninja git mesa glu libx11 \
-                        libxrandr libxinerama libxcursor libxi alsa-lib libpulse ffmpeg
+To build on Linux with the system's own compiler instead, set
+PS2X_BUILD_TOOLS=system and install cmake, a C++ compiler and the development
+files of X11, OpenGL, GLU and EGL.
 
 Start the game with
 
@@ -61,6 +55,29 @@ If new areas stutter, the build has met a VU program it had not seen (it runs
 interpreted, about ten times slower). Compile them with:
 
     ps2x_build --optimize
+
+Your own music
+--------------
+In the game: PC Options > Extras > Music > Open the music folder. Copy MP3, OGG,
+FLAC or WAV files there, then choose "Look for new music". They play in vehicles
+on the "Custom Soundtracks" station, past the game's own ones.
+
+The folder is src/build/ps2xRuntime/music, beside the game program; make it if it
+is not there.
+
+Weapon icons
+------------
+The port's own weapon icons are in the weapon wheel, not in the corner of the
+screen: on foot, turn the mouse wheel or hold L2 / R2. Turn the wheel on, and
+choose between Modern and Original icons, at PC Options > Options > Gameplay.
+"Open my icons folder" there is for icons of your own.
+
+Your own art
+------------
+The settings folder has a place for your own versions of the port's art: the
+retry screen (below), weapon icons, the menu's pictures and the logo of the Custom
+Soundtracks station. The names and sizes are under "Customising the art" at
+https://github.com/theurbanninja1993-sketch/vcs-recomp#customising-the-art
 
 Mission retry screen art
 ------------------------

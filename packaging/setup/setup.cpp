@@ -232,7 +232,7 @@ namespace
 #endif
     constexpr int kStepCount = static_cast<int>(std::size(kSteps));
 
-    enum class Work { None, Build, Play, Look, Install };
+    enum class Work { None, Build, Play, Look };
 
     struct App
     {
@@ -258,9 +258,6 @@ namespace
         std::deque<std::string> log;
         std::ofstream logFile;
 
-        host::Needs needs;
-        std::vector<std::string> needsLines;
-        bool checkedNeeds = false;
         host::FileDialog dialog;
         std::vector<std::string> drives;
 
@@ -270,9 +267,8 @@ namespace
         double popup = -1.0;
         const char *popupHeading = "", *popupTitle = "", *popupText = "";
         bool quit = false;
-        double copied = -10.0;
 
-        bool busy() const { return work == Work::Build || work == Work::Play || work == Work::Install; }
+        bool busy() const { return work == Work::Build || work == Work::Play; }
     };
 
     fs::path stopFile(const App &app) { return app.home / ".stop-setup"; }
@@ -304,7 +300,7 @@ namespace
         app.step = -1, app.part = 0.0f;
         app.began = GetTime();
         app.note.clear(), app.lastLine.clear();
-        if (work == Work::Build || work == Work::Play || work == Work::Install)
+        if (work == Work::Build || work == Work::Play)
         {
             app.problem.clear();
             app.log.clear();
@@ -430,13 +426,6 @@ namespace
         app.logFile.flush();
         if (work == Work::Look)
             return;
-        if (work == Work::Install)
-        {
-            app.checkedNeeds = false;
-            if (code != 0)
-                app.problem = code == 126 || code == 127 ? "Nothing was installed." : "Not everything could be installed. The Log tab has the reason.";
-            return;
-        }
         const bool stopped = app.stopping;
         const bool ran = app.started;
         look(app);
@@ -492,14 +481,6 @@ namespace
             card(Mark::Work, "Starting", app.note.empty() ? "The game opens in a moment." : "Compiling graphics programs met while playing. About a minute.", -1.0f);
             return;
         }
-        if (app.work == Work::Install)
-        {
-            card(Mark::Work, "Installing", "Your system may ask for your password.", -1.0f, clock(GetTime() - app.began).c_str());
-            if (!app.log.empty())
-                info("%s", app.log.back().c_str());
-            return;
-        }
-
         const bool stopped = app.problem.rfind("Stopped", 0) == 0;
         if (!app.problem.empty() && !stopped)
             card(Mark::Problem, "That did not work", app.problem.c_str(), -1.0f);
@@ -507,8 +488,6 @@ namespace
             card(Mark::Ready, "Ready to play", "Your game is built. Choose Play.", -1.0f);
         else if (app.update)
             card(Mark::Disc, "New version", "Choose Build to bring your game up to date. Saves and settings stay.", -1.0f);
-        else if (app.needs.known && !app.needs.missing.empty())
-            card(Mark::Problem, "Something is missing", "Your system needs a few more tools first: see the list below.", -1.0f);
         else if (app.disc.result == Disc::Right || app.disc.result == Disc::Unread)
             card(Mark::Disc, "Ready to build", stopped ? app.problem.c_str() : "Choose Build. It usually takes 5 to 20 minutes.", -1.0f);
         else
@@ -570,31 +549,7 @@ namespace
         if (app.home.native().size() > 110)
             warn("This folder's name is very long, and Windows may refuse files in it. Move it somewhere shorter, like C:\\Games.");
 #else
-        if (!app.needs.known)
-            line(State::Now, "Build tools", "Looking for them.");
-        else if (app.needs.missing.empty())
-            line(State::Done, "Build tools", "Everything the build needs is there.");
-        else
-        {
-            line(State::Problem, "Build tools", "Something is missing.");
-            warn("Missing: %s.", app.needs.missing.c_str());
-            if (!app.needs.note.empty())
-                info("%s", app.needs.note.c_str());
-            if (!app.needs.install.empty())
-            {
-                if (action("Install what is missing"))
-                    begin(app, Work::Install, app.needs.install);
-                help("Your system's own package manager installs them. It asks for your password.");
-            }
-            if (!app.needs.command.empty())
-            {
-                if (action("Copy the command instead", GetTime() - app.copied < 2.0 ? "Copied" : nullptr))
-                    SetClipboardText(app.needs.command.c_str()), app.copied = GetTime();
-                help("For those who would rather do it in a terminal.");
-            }
-            if (action("Look again"))
-                app.checkedNeeds = false;
-        }
+        line(State::Done, "Compiler", "The first build fetches it (about 120 MB). Nothing is installed on your system.");
 #endif
         if (app.built)
         {
@@ -687,8 +642,7 @@ namespace
 
     bool canBuild(const App &app)
     {
-        return app.complete && app.writable && app.work == Work::None && (app.disc.result == Disc::Right || app.disc.result == Disc::Unread) &&
-               app.needs.known && app.needs.missing.empty();
+        return app.complete && app.writable && app.work == Work::None && (app.disc.result == Disc::Right || app.disc.result == Disc::Unread);
     }
 
     void draw(App &app)
@@ -738,7 +692,7 @@ namespace
             else if (canBuild(app))
                 build(app);
             else if (app.work == Work::None && app.complete)
-                announce(app, "Not yet", app.disc.result == Disc::Right || app.disc.result == Disc::Unread ? "Something is missing" : "Choose your disc image first",
+                announce(app, "Not yet", app.disc.result == Disc::Right || app.disc.result == Disc::Unread ? "This folder cannot be used" : "Choose your disc image first",
                          "See the list at the right.");
         }
         else if (chosen == 1)
@@ -830,7 +784,6 @@ int main()
     if (app.complete)
         look(app);
 
-    host::Process checking; // of the build tools, beside whatever else runs
     double closeAsked = -1.0, shotAt = 0.0;
     int shot = 0;
     bool away = false;
@@ -846,26 +799,13 @@ int main()
         if (app.quit)
         {
             // A build is told to end first: its compiler must not run on alone.
-            if (!app.process.active() || app.started || app.work == Work::Look || app.work == Work::Install)
+            if (!app.process.active() || app.started || app.work == Work::Look)
                 break;
             if (closeAsked < 0.0)
                 stop(app), closeAsked = GetTime();
             else if (GetTime() - closeAsked > 15.0)
                 break;
         }
-
-        if (!app.checkedNeeds && !checking.active())
-        {
-            app.checkedNeeds = true;
-            app.needs = {}, app.needsLines.clear();
-            const std::vector<std::string> check = host::needsCheck();
-            if (check.empty() || !checking.start(check, {}))
-                app.needs = host::needsFrom({});
-        }
-        for (const std::string &line : checking.lines())
-            app.needsLines.push_back(line);
-        if (int code = 0; checking.ended(code))
-            app.needs = host::needsFrom(app.needsLines);
 
         if (fs::path chosen; app.dialog.take(chosen) && !chosen.empty() && !app.busy())
             chooseDisc(app, chosen);
@@ -877,7 +817,7 @@ int main()
             UnloadDroppedFiles(files);
         }
 
-        if (app.work == Work::None && !app.quit && app.needs.known && !testDo.empty())
+        if (app.work == Work::None && !app.quit && !testDo.empty())
         {
             const std::string now = testDo.substr(0, testDo.find(','));
             testDo.erase(0, std::min(testDo.size(), now.size() + 1));

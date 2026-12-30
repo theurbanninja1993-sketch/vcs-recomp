@@ -54,6 +54,12 @@ namespace gsrepl
         m_version = version;
         const bool wasActive = active();
         m_index = current();
+        m_bits.clear();
+        if (m_index)
+            for (const auto &file : m_index->files)
+                m_bits.push_back(file.first.bits);
+        std::sort(m_bits.begin(), m_bits.end());
+        m_bits.erase(std::unique(m_bits.begin(), m_bits.end()), m_bits.end());
         {
             std::lock_guard lock(m_mutex);
             m_requests.clear();
@@ -156,6 +162,8 @@ namespace gsrepl
                 std::cerr << "[gs:vk] replacement " << request.second << ": " << error << std::endl;
                 image.reset();
             }
+            else
+                measureAlpha(*image);
             std::lock_guard lock(m_mutex);
             m_results.emplace_back(request.first, std::move(image));
             m_resultCount.fetch_add(1u, std::memory_order_release);
@@ -422,7 +430,7 @@ namespace gsrepl
         ExportImage(image, path.c_str());
     }
 
-    uint32_t Matcher::lookup(const GSDrawState &state)
+    uint32_t Matcher::lookup(const GSDrawState &state, const std::function<uint64_t(const GSDrawState &)> &content)
     {
         if (!active() || m_vram == nullptr || m_clut == nullptr)
             return 0u;
@@ -435,6 +443,16 @@ namespace gsrepl
         if ((ctx.clamp & 3u) >= 2u || ((ctx.clamp >> 2) & 3u) >= 2u)
             return 0u; // region clamp / repeat: not supported by replacements
         ++m_stats.draws;
+        const bool texa = !palettized && psm != PSM_CT32;
+        const uint32_t bits = makeBits(psm, tex0.tw, tex0.th, texa ? state.texa.ta0 : 0u, texa ? state.texa.aem : 0u,
+                                       texa ? state.texa.ta1 : 0u);
+        // No file for a texture of this format and size: nothing to hash.
+        static const bool s_every = std::getenv("PS2X_TEXREPL_LOG_MISSES") != nullptr;
+        if (!s_every && !std::binary_search(m_bits.begin(), m_bits.end(), bits) && !gsTextureCaptureWanted())
+        {
+            ++m_stats.misses;
+            return 0u;
+        }
         uint32_t begin = 0, end = 0;
         if (!bufferRange(tex0, begin, end))
             return 0u;
@@ -445,7 +463,6 @@ namespace gsrepl
                 return 0u; // drawn by the GPU (render-to-texture): never a replacement
             generation += m_pageGeneration[page];
         }
-        const bool texa = !palettized && psm != PSM_CT32;
         const uint64_t texKey = uint64_t(tex0.tbp0) | uint64_t(tex0.tbw) << 14 | uint64_t(psm) << 20 |
                                 uint64_t(tex0.tw) << 26 | uint64_t(tex0.th) << 30 |
                                 (texa ? (uint64_t(state.texa.ta0) << 34 | uint64_t(state.texa.aem) << 42 |
@@ -454,7 +471,21 @@ namespace gsrepl
         Hashed &hashed = m_hashes[texKey];
         if (hashed.generation != generation)
         {
-            hashed.hash = hashTextureMemory(state);
+            // The games upload the same textures into the same few places over
+            // and over: a thousand hashes a picture otherwise.
+            const uint64_t bytes = content ? content(state) : 0u;
+            if (bytes == 0u)
+                hashed.hash = hashTextureMemory(state);
+            else
+            {
+                const uint64_t about[2] = {bytes, texKey & ~uint64_t{0x3FFF}}; // wherever it is
+                if (m_contentHashes.size() >= 65536u)
+                    m_contentHashes.clear();
+                const auto [it, isNew] = m_contentHashes.try_emplace(XXH3_64bits(about, sizeof(about)));
+                if (isNew)
+                    it->second = hashTextureMemory(state);
+                hashed.hash = it->second;
+            }
             hashed.generation = generation;
             hashed.resolved = false; // the bytes changed: resolve again
             hashed.replacement = 0;
@@ -462,8 +493,7 @@ namespace gsrepl
         Key key;
         key.tex0Hash = hashed.hash;
         key.clutHash = palettized ? hashClut(state) : 0u;
-        key.bits = makeBits(psm, tex0.tw, tex0.th, texa ? state.texa.ta0 : 0u, texa ? state.texa.aem : 0u,
-                            texa ? state.texa.ta1 : 0u);
+        key.bits = bits;
         serveCapture(state, key);
         // A palettized texture's answer also depends on its palette: settled
         // only for direct colour. (The GL renderer settles both, so a texture
@@ -509,6 +539,7 @@ namespace gsrepl
                 std::string error;
                 if (loadImage(file->second.path, image, error) && !image.levels.empty())
                 {
+                    measureAlpha(image);
                     replacement.texture = m_upload(image);
                     ++m_stats.loaded;
                     hashed.resolved = replacement.texture != 0u;
