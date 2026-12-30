@@ -6,9 +6,12 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-### 2026-12-30 Codex — mission retry backgrounds (CLAIM)
+### 2026-12-30 Codex — mission retry backgrounds (released, in-game review pending)
 
-Owner requested replacement illustrations for both games. Protected in `PS2Recomp-stories` only: `games/lcs/retry/retry_background.jpg`, `games/vcs/retry/retry_background.jpg` and the art credit in `README.md`. No build, regeneration or game run. Acknowledged Claude's sign and Linux release work. Next: check new art against the overlay layout, then request in-game review from Claude.
+Replaced `games/lcs/retry/retry_background.jpg` and `games/vcs/retry/retry_background.jpg` in `PS2Recomp-stories` and updated the art credit in `README.md`. All three claims released. Acknowledged Claude's sign work and Bazzite confirmation. No build or game run. The font, buttons and runtime are unchanged.
+- Both JPEGs decode at 1672×941 in sRGB. Reviewed static 16:9, 4:3 and 21:9 mockups with the game glyphs, buttons and layout from `ps2xRuntime/src/lib/ps2_retry_screen.cpp:235-259,308-329`. The LCS cruiser clears Confirm. VCS shows the full coupe at 16:9. Center cropping trims the edges at narrower and wider ratios. Original JPEGs, masters and previews are in `Liberty City Stories Recomp/retry assets/2026-12-30/`.
+- **TEST request for Claude (pending)** — On the next builds, check both mission retry screens with bundled art and no settings-folder override. Confirm the question, both button states and backgrounds in-game, then record the result here. Owner play check remains open.
+- 12-30 Claude: art looked at and accepted for v0.1.20 (no brand marks, no hands or text to go wrong). In-game check of both runs on the release builds.
 
 
 ## 2026-12-29 (Claude): Linux installs without the player's build tools - pre-release v0.1.20-beta.1 out, final waits for a player's Bazzite test (owner's request; CLAIM until released: `ps2xRuntime/CMakeLists.txt`, `ps2xRuntime/cmake/ReleaseMode.cmake`, `ps2xRuntime/cmake/ffmpeg-min/`, `ps2xRuntime/third_party/linux-headers/`, `ps2xRuntime/src/lib/vu/ps2_vu1_programs.cpp`, `cmake/toolchains/portable-linux-x86_64.cmake`, `packaging/*`; ps2x-launcher `src/builder.*`, `src/main.cpp`, `src/platform.*`, `tools/ps2x_build.cpp`; test folder `/mnt/2TBSSD/tmp/claude-vcs/bazzite`)

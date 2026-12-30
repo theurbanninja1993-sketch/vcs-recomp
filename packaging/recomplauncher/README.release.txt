@@ -72,6 +72,13 @@ screen: on foot, turn the mouse wheel or hold L2 / R2. Turn the wheel on, and
 choose between Modern and Original icons, at PC Options > Options > Gameplay.
 "Open my icons folder" there is for icons of your own.
 
+Your own art
+------------
+The settings folder has a place for your own versions of the port's art: the
+retry screen (below), weapon icons, the menu's pictures and the logo of the Custom
+Soundtracks station. The names and sizes are under "Customising the art" at
+https://github.com/theurbanninja1993-sketch/vcs-recomp#customising-the-art
+
 Mission retry screen art
 ------------------------
 The "Mission Failed! Retry...?" screen's background picture, its two buttons

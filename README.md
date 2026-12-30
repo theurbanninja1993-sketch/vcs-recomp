@@ -21,11 +21,13 @@ wheel (`games/lcs/custom_logo.png`, `games/vcs/custom_logo.png`) and the
 weapon wheel's Modern icons (`games/vcs/weapon_icons/`, `games/lcs/weapon_icons/`) and the wheels' Modern
 name fonts (`games/*/name_font.png`, redrawn after the games' own fonts) were
 generated with Google Gemini, then cut out and resized. The weapon wheel can show the game's
-own icons instead (PC Options > Gameplay Enhancements > Weapons > Icon style), and any
+own icons instead (PC Options > Options > Gameplay > Icon style), and any
 of this art can be replaced with your own: see *Customising the art* below.
 The settings menu's backgrounds and heading letters (`games/*/menu/`,
 `tools/menu_art/`) were drawn by scripts that Claude wrote. The achievement pictures
-(`games/*/achievements/`) were generated with OpenAI's Codex.
+(`games/*/achievements/`) were generated with OpenAI's Codex. The mission
+retry backgrounds (`games/*/retry/retry_background.jpg`) were illustrated
+with OpenAI ImageGen using the previous backgrounds as references.
 
 This is here, near the top, on purpose: some people would rather not use
 software made this way, and that is a fair position to hold. If it is yours, no
