@@ -19,6 +19,10 @@ VCS Windows port. Updated as work lands; newest state first.
   poses sit on top of it and are not in the release. Packages: rel0121b.
 - Shakedown and Boomshine start under Wine in the Windows build.
 
+### 2026-12-30 (Claude) — VCS: rain splashes on cars indoors (DONE on Linux in hidden runs, claim released; after the v0.1.21 tag)
+
+Owner saw rain splashes on the forklift inside the Boomshine Blowout warehouse. Original game bug (also at 30 fps): the rain checks the time cycle's interior value (+0x3378) as well as the zone flags, the car splashes and the rain-on-car sound only the zone flags (0 there). Hook on 0x40D478 for those two callers. LCS uses the same flags for both and needs nothing. Checked with rain forced on: specks on the forklift gone (`timer/rainrun.sh`), splashes on a truck outdoors unchanged (`timer/rainout.sh`). The sound was not listened to; Windows not run.
+
 ### 2026-12-30 (Claude) — aiming poses in free aim, both games (DONE on Linux in hidden runs, claim released; owner to try)
 
 - For the update after v0.1.21 (owner's request); not in the local tag stories-v0.1.21.

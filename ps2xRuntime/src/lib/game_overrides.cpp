@@ -2311,6 +2311,28 @@ namespace
         g_vcsOrigWeaponCamera(rdram, ctx, runtime);
     }
 
+    PS2Runtime::RecompiledFunction g_vcsOrigCamNoRain = nullptr;
+
+    // CCullZones::CamNoRain. The rain itself also stays out of interiors that
+    // only the time cycle marks (value +0x3378, e.g. the warehouse in
+    // Boomshine Blowout), but the splashes on cars (0x143994) and the sound of
+    // rain on a car (0x1B758C) ask for the zone flag alone.
+    void vcsCamNoRain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ra = getRegU32(ctx, 31);
+        if (ra == 0x00143994u || ra == 0x001B758Cu)
+        {
+            uint32_t timeCycle = 0;
+            std::memcpy(&timeCycle, rdram + 0x00486838u, 4);
+            float interior = 0.0f;
+            if (timeCycle != 0u)
+                std::memcpy(&interior, rdram + ((timeCycle + 0x3378u) & PS2_RAM_MASK), 4);
+            if (interior > 0.0f)
+                return vcsReturn(ctx, 1u);
+        }
+        g_vcsOrigCamNoRain(rdram, ctx, runtime);
+    }
+
     // The step that moves the invisible target with the stick.
     void vcsMoveAimEntity(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -4724,6 +4746,7 @@ namespace
                  {0x00319058u, &g_vcsOrigAimMarks, &vcsAimMarks},
                  {0x0023A538u, &g_vcsOrigAimRoots, &vcsAimRoots},
                  {0x002A2E30u, &g_vcsOrigMouseCamera, &vcsMouseCamera},
+                 {0x0040D478u, &g_vcsOrigCamNoRain, &vcsCamNoRain},
                  {0x00237048u, &g_vcsOrigChangeWeapon, &vcsChangeWeapon},
                  {0x00237818u, &g_vcsOrigMoveGroup, &vcsMoveGroup}})
             if ((*original = runtime.lookupFunction(address)))
