@@ -348,10 +348,10 @@ private:
     // Where m_vtxQueue's vertices are in the stage (-1: not staged).
     int16_t m_vtxStagedAt[kMaxVerts] = {-1, -1, -1, -1, -1, -1};
 
-    // Corners already seen (place on screen in the high half, depth in the low),
-    // by a hash of the place, for settleDepth.
+    // Corners of this picture already seen, by a hash of the place, for settleCorner.
     std::array<uint64_t, 8192> m_seenCorners{};
-    uint32_t settleDepth(uint32_t xy, uint32_t z, uint32_t tolerance);
+    bool m_seenCornersUsed = false;
+    uint64_t settleCorner(uint64_t corner, bool on);
     bool m_stagedStateChanged = false; // since the last SubmitDrawRun or such
     struct InBetween;
     std::unique_ptr<InBetween> m_inBetween; // null until there are such pictures

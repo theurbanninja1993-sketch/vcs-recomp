@@ -4900,7 +4900,7 @@ void register_ps2_gs_tests()
             t.Equals(different, static_cast<size_t>(0), "every triangle's state and corners are the same");
         });
 
-        tc.Run("GS strip corners a step or two behind an earlier one at the same place take its depth", [](TestCase &t)
+        tc.Run("GS strip corners a rounding error away from an earlier one are taken for it", [](TestCase &t)
         {
             // A sign's two faces from one mesh, one of them through the VU1
             // program's clipping: the second must pass GEQUAL over the first.
@@ -4939,12 +4939,18 @@ void register_ps2_gs_tests()
             const size_t second = drawn.size();
             t.Equals(second, static_cast<size_t>(4), "four triangles");
             strip(1600u, {31394u, 31392u, 31387u, 31389u, 31380u, 31368u});
-            t.IsTrue(depthsFrom(second) == std::vector<double>({31395.0, 31394.0, 31387.0, 31389.0, 31380.0, 31370.0}),
-                     "one and two steps behind settle; three behind, nearer and equal stay as they are");
+            t.IsTrue(depthsFrom(second) == std::vector<double>({31395.0, 31394.0, 31387.0, 31388.0, 31380.0, 31370.0}),
+                     "up to two steps away settle; three behind stays as it is");
             const size_t third = drawn.size();
-            strip(1601u, {31394u, 31393u, 31389u, 31387u, 31379u, 31369u});
-            t.IsTrue(depthsFrom(third) == std::vector<double>({31394.0, 31393.0, 31389.0, 31387.0, 31379.0, 31369.0}),
-                     "a sixteenth of a pixel aside is another place");
+            strip(1601u, {31393u, 31394u, 31385u, 31388u, 31381u, 31370u});
+            t.IsTrue(depthsFrom(third) == std::vector<double>({31395.0, 31394.0, 31387.0, 31388.0, 31380.0, 31370.0}) &&
+                         drawn[third].batch.vertices[0].x == 100.0f,
+                     "a sixteenth of a pixel aside is the same place, and moves there");
+            const size_t fourth = drawn.size();
+            strip(1602u, {31395u, 31393u, 31387u, 31387u, 31381u, 31370u});
+            t.IsTrue(depthsFrom(fourth) == std::vector<double>({31395.0, 31393.0, 31387.0, 31387.0, 31381.0, 31370.0}) &&
+                         drawn[fourth].batch.vertices[0].x == 100.125f,
+                     "two sixteenths are another place");
         });
 
         tc.Run("GS whole images written at once match images uploaded in pieces", [](TestCase &t)
