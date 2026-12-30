@@ -67,13 +67,26 @@ std::string ps2PromptArtDirectory();
 // Main thread, with the window open.
 std::vector<unsigned char> ps2PromptArtPreview(const std::string &set, int buttonOrAction, int size);
 
+// Pictures of a stick to move, not to click: the left one, the right one, the
+// left one to the sides or up and down, the right one up, down. Numbered after the host buttons.
+enum Ps2StickPicture
+{
+    kPs2StickLeft = 16,
+    kPs2StickRight,
+    kPs2StickLeftSides,
+    kPs2StickLeftUpDown,
+    kPs2StickRightUp,
+    kPs2StickRightDown,
+    kPs2StickPicturesEnd
+};
+
 // The games only have pictures of the face buttons and write the others out
 // ("L2 button"). The atlases' free cells get the rest: a keycap for every key
 // the help texts name (steering, horn, ...), or the controller's shoulders and
 // sticks. Which cell shows `wanted` - a ps2controls::ActionId for the keyboard
-// set, a host button (PadLB...) for the others - or -1 while none does.
+// set, a host button (PadLB...) or Ps2StickPicture for the others - or -1 while none does.
 int ps2PromptHelpSlot(const std::string &set, int wanted);
-// Whose pictures the cells have now: 0 none (yet), 1 the keyboard's, 2 a controller's.
+// Another number whenever the cells show other pictures.
 int ps2PromptHelpDrawn();
 // The free cells of the running game's first atlas.
 const Ps2PromptSheetCell *ps2PromptHelpCells(size_t &count);

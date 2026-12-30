@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -295,6 +296,13 @@ namespace
         const size_t room = helpKeyCellCount();
         if (set != "keyboard")
         {
+            if (forklift() == 1) // the forks (helpButtonText)
+            {
+                const bool classic = ps2HostSettings().gamepadLayout == GamepadLayout::Classic;
+                cells = classic ? std::vector<int>{PadUp, PadDown} : std::vector<int>{kPs2StickRightUp, kPs2StickRightDown};
+                if (room < cells.size())
+                    cells.clear();
+            }
             for (const int ps2Button : {10, 11, 8, 9, 1, 2, 0}) // L1 R1 L2 R2 L3 R3 Select
                 for (const int context : {static_cast<int>(OnFoot), static_cast<int>(InVehicle)})
                 {
@@ -302,12 +310,18 @@ namespace
                     if (host != kNone && cells.size() < room && std::find(cells.begin(), cells.end(), host) == cells.end())
                         cells.push_back(host);
                 }
+            for (const int stick : {kPs2StickLeft, kPs2StickRight, kPs2StickLeftSides, kPs2StickLeftUpDown})
+                if (cells.size() < room)
+                    cells.push_back(stick);
             return cells;
         }
         std::vector<std::string> labels;
         for (const bool letters : {true, false})
-            for (const int action : kHelpActions)
+            for (int action : kHelpActions)
             {
+                // There is no room for all: in a forklift its keys, for a bike's.
+                if (forklift() == 1 && (action == VehicleLeanBack || action == VehicleLeanForward))
+                    action = action == VehicleLeanBack ? ForkDown : ForkUp;
                 const std::string label = promptBindingName(firstBinding(action));
                 if (label.empty() || (label.size() == 1u) != letters || cells.size() >= room ||
                     std::find(labels.begin(), labels.end(), label) != labels.end())
@@ -321,6 +335,12 @@ namespace
     // The set whose help cells are in the art on disk: 0 none, 1 keyboard,
     // 2 a controller.
     std::atomic<int> g_helpCellsDrawn{0};
+    // What they show, by the key's name for the keyboard, and how often that
+    // changed. The game thread asks (ps2PromptHelpSlot).
+    std::mutex g_drawnMutex;
+    std::vector<int> g_drawnCells;
+    std::vector<std::string> g_drawnLabels;
+    std::atomic<int> g_drawnChanges{0};
 
     // The context the art is drawn for: the pad's prediction on a menu
     // toggle, or the real pad context (-1 = follow it).
@@ -532,8 +552,31 @@ namespace
         return ImageCopy(it->second);
     }
 
+    // prompts/<set>/<file> as it is, `size` pixels square. No data = no such file.
+    Image loadPicture(const std::string &set, const std::string &file, int size)
+    {
+        const fs::path path = fs::path(ps2PromptsDirectory()) / set / file;
+        std::error_code ec;
+        if (!fs::exists(path, ec))
+            return {};
+        Image img = LoadImage(path.string().c_str());
+        if (img.data == nullptr)
+            return {};
+        ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+        if (img.width != size || img.height != size)
+            ImageResize(&img, size, size);
+        return img;
+    }
+
     Image drawKeycap(const std::string &label, int size, const Font &font)
     {
+        // A mouse with the button lit says more than its initials.
+        static const std::pair<const char *, const char *> kMouse[] = {
+            {"LMB", "left"}, {"RMB", "right"}, {"MMB", "middle"}, {"MOUSE WHEEL", "wheel"}};
+        for (const auto &[name, button] : kMouse)
+            if (label == name)
+                if (Image mouse = loadPicture("keyboard", "button_mouse_" + std::string(button) + ".png", size); mouse.data != nullptr)
+                    return mouse;
         Image img = GenImageColor(size, size, BLANK);
         const float pad = static_cast<float>(std::max(2, size / 16));
         const float rim = static_cast<float>(std::max(2, size / 16));
@@ -686,22 +729,13 @@ namespace
     Image loadHostGlyph(const SetStyle &style, int host, int size)
     {
         static const char *const kNames[] = {"a", "b", "x", "y", "lb", "rb", "lt", "rt", "ls", "rs",
-                                             "back", "start", "up", "down", "left", "right"};
+                                             "back", "start", "up", "down", "left", "right",
+                                             "stick_l", "stick_r", "stick_l_sides", "stick_l_updown", "stick_r_up", "stick_r_down"};
         static_assert(PadA == 0 && PadLB == 4 && PadLT == 6 && PadLS == 8 && PadBack == 10 && PadUp == 12 &&
-                      PadDown == 13 && PadLeft == 14 && PadRight == 15);
-        if (host < 0 || host > PadRight)
+                      PadDown == 13 && PadLeft == 14 && PadRight == 15 && kPs2StickLeft == kHostButtonCount);
+        if (host < 0 || host >= kPs2StickPicturesEnd)
             return {};
-        const fs::path path = fs::path(ps2PromptsDirectory()) / setName(style) / ("button_" + std::string(kNames[host]) + ".png");
-        std::error_code ec;
-        if (!fs::exists(path, ec))
-            return {};
-        Image img = LoadImage(path.string().c_str());
-        if (img.data == nullptr)
-            return {};
-        ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
-        if (img.width != size || img.height != size)
-            ImageResize(&img, size, size);
-        return img;
+        return loadPicture(setName(style), "button_" + std::string(kNames[host]) + ".png", size);
     }
 
     Image drawHostGlyph(const SetStyle &style, int host, int size, const Font &font, float pillFill = 0.44f)
@@ -732,6 +766,13 @@ namespace
         case PadLS:
         case PadRS:
             return makeLabelDisc(style, style.stick[host - PadLS], {245, 245, 245, 255}, size, font);
+        case kPs2StickLeft:
+        case kPs2StickRight:
+        case kPs2StickLeftSides:
+        case kPs2StickLeftUpDown:
+        case kPs2StickRightUp:
+        case kPs2StickRightDown:
+            return makeLabelDisc(style, host == kPs2StickRight || host >= kPs2StickRightUp ? "R" : "L", {245, 245, 245, 255}, size, font);
         default: // host D-pad directions
             return makeArrow(host, size);
         }
@@ -854,15 +895,18 @@ int ps2PromptHelpSlot(const std::string &set, int wanted)
     if (wanted < 0 || set.empty() || g_helpCellsDrawn.load(std::memory_order_acquire) != (keyboard ? 1 : 2) ||
         (keyboard && wanted >= kActionCount))
         return -1;
-    const std::vector<int> cells = helpCells(set);
     const std::string label = keyboard ? promptBindingName(firstBinding(wanted)) : std::string();
-    for (size_t i = 0; i < cells.size(); ++i)
-        if (keyboard ? !label.empty() && promptBindingName(firstBinding(cells[i])) == label : cells[i] == wanted)
+    const std::lock_guard lock(g_drawnMutex);
+    for (size_t i = 0; i < g_drawnCells.size(); ++i)
+        if (keyboard ? !label.empty() && g_drawnLabels[i] == label : g_drawnCells[i] == wanted)
             return static_cast<int>(i);
     return -1;
 }
 
-int ps2PromptHelpDrawn() { return g_helpCellsDrawn.load(std::memory_order_acquire); }
+int ps2PromptHelpDrawn()
+{
+    return g_helpCellsDrawn.load(std::memory_order_acquire) + 4 * g_drawnChanges.load(std::memory_order_acquire);
+}
 
 const Ps2PromptSheetCell *ps2PromptHelpCells(size_t &count)
 {
@@ -1045,6 +1089,9 @@ bool ps2PromptArtRefreshIfNeeded()
     }
 
     const std::vector<int> help = helpCells(set);
+    std::vector<std::string> helpLabels;
+    for (const int cell : help)
+        helpLabels.push_back(keyboard ? promptBindingName(firstBinding(cell)) : std::string());
     // The game's letters may be narrower than their cells (cellWidth): a button
     // is made that much lower to stay round. The low shoulder bars are made
     // taller instead, to stay readable; the triggers keep the cell's height.
@@ -1096,6 +1143,13 @@ bool ps2PromptArtRefreshIfNeeded()
             ++sheetsWritten;
         }
         UnloadImage(sheet);
+    }
+    {
+        const std::lock_guard lock(g_drawnMutex);
+        if (help != g_drawnCells || helpLabels != g_drawnLabels)
+            g_drawnChanges.fetch_add(1, std::memory_order_acq_rel);
+        g_drawnCells = help;
+        g_drawnLabels = helpLabels;
     }
     g_helpCellsDrawn.store(sheetsWritten == 0 || sheetsWritten != tables.sheetCount ? 0 : keyboard ? 1 : 2,
                            std::memory_order_release);

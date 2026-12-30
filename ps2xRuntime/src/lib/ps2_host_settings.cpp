@@ -74,7 +74,11 @@ namespace ps2controls
     namespace
     {
         std::atomic<int> g_currentContext{OnFoot};
+        std::atomic<int> g_forklift{kNone};
     }
+
+    void setForklift(int state) { g_forklift.store(state, std::memory_order_relaxed); }
+    int forklift() { return g_forklift.load(std::memory_order_relaxed); }
 
     void setCurrentContext(int context)
     {
@@ -179,7 +183,8 @@ namespace ps2controls
             "Horn", "Camera mode", "Look behind", "Pause", "Menu: accept", "Menu: back", "Menu: up", "Menu: down",
             "Menu: left", "Menu: right", "Map: target", "Skip cutscene",
             "Vehicle: lean back (wheelie)", "Vehicle: lean forward (stoppie)", "Release the mouse (mouse look)",
-            "Vehicle: look left", "Vehicle: look right", "Radio (hold: radio wheel)", "Side missions (taxi, vigilante ...)"};
+            "Vehicle: look left", "Vehicle: look right", "Radio (hold: radio wheel)", "Side missions (taxi, vigilante ...)",
+            "Forklift: raise the forks", "Forklift: lower the forks"};
         return action >= 0 && action < kActionCount ? kNames[action] : "?";
     }
 
@@ -216,6 +221,8 @@ namespace ps2controls
         // back with Shift (hold accelerate for a wheelie).
         set(VehicleLeanBack, KEY_LEFT_SHIFT);
         set(VehicleLeanForward, KEY_LEFT_CONTROL);
+        set(ForkUp, KEY_UP);
+        set(ForkDown, KEY_DOWN);
         // Release the mouse from the window (click to capture it again).
         set(ReleaseMouse, KEY_LEFT_ALT);
         set(Pause, KEY_ESCAPE, KEY_P);

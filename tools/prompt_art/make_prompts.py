@@ -2,11 +2,11 @@
 """The controllers' button pictures of both games, drawn from scratch.
 
 make_prompts.py [preview.png]: writes games/{lcs,vcs}/prompts/<set>/button_<name>.png
-(256 x 256, for every host button; ps2_prompt_art.cpp draws with them) and the
+(256 x 256, for every host button and for moving a stick; ps2_prompt_art.cpp draws with them) and the
 same art under the games' texture names and as the settings menu's previews.
 Shapes are paths in a 100 x 100 box, the right-hand ones mirrored. Needs Pillow
 and DejaVu Sans Bold (/usr/share/fonts). The keyboard's keycaps are drawn by the
-runtime; the controller diagram (894ac6.. / 955f57..) is AL2009man's.
+runtime, the mouse here; the controller diagram (894ac6.. / 955f57..) is AL2009man's.
 """
 import math, pathlib, sys
 from PIL import Image, ImageDraw, ImageFont, ImageChops
@@ -94,6 +94,29 @@ def dpad(a,kind):
         c=cross(16,6,4); im=body(c,4.5); arm=(34,4,66,40)
     m=Image.new('L',(S,S),0); ImageDraw.Draw(m).rounded_rectangle([v*K for v in arm],4*K,fill=255)
     im.paste(LIT,(0,0),erode(m,3 if kind=='xbox' else 4.5).rotate(ANG[a])); return im
+def move(label, ways):
+    """A stick to move, not to click: its letter, and arrows the ways to push it."""
+    im=body(disc(30),4.5); text(im,label,45)
+    arrow=poly(bez([L(36.5,15),Q(33,18.5,38,18.5),L(62,18.5),Q(67,18.5,63.5,15),L(52.5,3),Q(50,0.5,47.5,3)]))
+    for a in ways:
+        m=arrow.rotate(ANG[a]); im.paste(RIM,(0,0),m); im.paste(LIT,(0,0),erode(m,2.5))
+    return im
+def mouse(lit):
+    """A mouse, the button meant lit; 'wheel': with arrows."""
+    m=Image.new('L',(S,S),0); ImageDraw.Draw(m).rounded_rectangle([17*K,3*K,83*K,97*K],33*K,fill=255)
+    im=Image.new('RGBA',(S,S)); im.paste(RIM,(0,0),m); inner=erode(m,5)
+    top=Image.new('L',(S,S),0); ImageDraw.Draw(top).rectangle([0,0,S,46*K],fill=255)
+    im.paste(BODY,(0,0),inner)
+    half=Image.new('L',(S,S),0); d=ImageDraw.Draw(half)
+    if lit in ('left','right'): d.rectangle([0,0,50*K,46*K] if lit=='left' else [50*K,0,S,46*K],fill=255); im.paste(LIT,(0,0),ImageChops.darker(inner,half))
+    d=ImageDraw.Draw(im); line=(154,163,179)
+    if lit=='wheel':
+        for a,y in ((1,12),(-1,76)): d.polygon([(50*K,(y if a>0 else y+12)*K),(36*K,(y+12 if a>0 else y)*K),(64*K,(y+12 if a>0 else y)*K)],fill=W)
+        d.rounded_rectangle([40*K,29*K,60*K,71*K],10*K,fill=line); d.rounded_rectangle([43*K,32*K,57*K,68*K],7*K,fill=W)
+        return im
+    d.rectangle([18*K,44*K,82*K,48*K],fill=line); d.rectangle([48*K,5*K,52*K,46*K],fill=line)
+    d.rounded_rectangle([41*K,14*K,59*K,39*K],9*K,fill=line); d.rounded_rectangle([44*K,17*K,56*K,36*K],6*K,fill=W if lit=='middle' else (38,43,52))
+    return im
 def small(kind):
     m=Image.new('L',(S,S),0); d=ImageDraw.Draw(m)
     if kind in('create','options'):
@@ -119,6 +142,8 @@ def make(faces, one, l1, r1, two, l2, r2, sticks, back, start, pad):
     out = dict(faces, lb=shoulder(one,l1,0), rb=shoulder(one,r1,1), lt=shoulder(two,l2,0), rt=shoulder(two,r2,1),
                ls=stick(sticks[0]), rs=stick(sticks[1]), back=small(back), start=small(start))
     out.update((n, dpad(n[0], pad)) for n in ('up','down','left','right'))
+    out.update(stick_l=move('L','uldr'), stick_r=move('R','uldr'), stick_l_sides=move('L','lr'), stick_l_updown=move('L','ud'),
+               stick_r_up=move('R','u'), stick_r_down=move('R','d'))
     return {k: v.resize((256,256), Image.LANCZOS) for k, v in out.items()}
 PS = (('ps1','L1','R1','ps2','L2','R2'), ('L3','R3'), 'create', 'options', 'ps')
 XB = ('xb1','LB','RB','xb2','LT','RT')
@@ -129,6 +154,7 @@ SETS = {
     'switch': make(white('BAYX'), 'sw1','L','R','sw2','ZL','ZR', ('LS','RS'), '-', '+', 'plain'),
 }
 SETS['dualshock'] = make(PLAYSTATION, *PS[0], *PS[1:])
+MOUSE = {f'mouse_{n}': mouse(n).resize((256,256), Image.LANCZOS) for n in ('left','right','middle','wheel')}
 
 # The games' textures by the button they show (the default controls), and the
 # settings menu's previews (manifest.txt).
@@ -147,6 +173,8 @@ def ps2_alpha(im): # the games' textures: 128 = opaque
 
 root = pathlib.Path(__file__).resolve().parents[2] / 'games'
 for game, keys in GAMES.items():
+    for button, im in MOUSE.items():
+        im.save(root / game / 'prompts' / 'keyboard' / f'button_{button}.png', optimize=True)
     for name, art in SETS.items():
         folder = root / game / 'prompts' / name
         for button, im in art.items():
@@ -158,7 +186,7 @@ for game, keys in GAMES.items():
             art[button].resize((64,64), Image.LANCZOS).save(folder / f'preview_{preview}.png', optimize=True)
 
 if len(sys.argv) > 1:
-    N = 132; order = 'a b x y lb rb lt rt ls rs back start up left down right'.split()
+    N = 132; order = 'a b x y lb rb lt rt ls rs back start up left down right stick_l stick_r stick_l_sides stick_l_updown stick_r_up stick_r_down'.split()
     sheet = Image.new('RGB', (10+len(order)*(N+8), len(SETS)*(N+62)), (38,42,48))
     for r, art in enumerate(SETS.values()):
         for i, n in enumerate(order):

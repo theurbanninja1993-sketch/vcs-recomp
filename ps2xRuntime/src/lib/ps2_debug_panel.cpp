@@ -3124,6 +3124,8 @@ bool PS2DebugPanel::drawGamepadPage()
         changed = true;
     }
     menu::help("Modern, after GTA 6: the triggers drive and shoot, A / Cross is the handbrake, RB / R1 shoots from vehicles, X and B / Square and Circle look left and right there. Custom: your own, in the lists below.");
+    if (pc::forklift() != pc::kNone)
+        menu::info("In a forklift the right stick raises and lowers the forks (Classic: the D-pad).");
 
     if (ps2GyroSupported())
     {
@@ -3309,6 +3311,8 @@ bool PS2DebugPanel::drawKeyboardPage()
         {
             if (first == 0 && action >= pc::MenuAccept && action <= pc::SkipCutscene)
                 continue; // the menu keys have their own section
+            if (pc::forklift() == pc::kNone && (action == pc::ForkUp || action == pc::ForkDown))
+                continue; // Liberty City has none
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::AlignTextToFramePadding();

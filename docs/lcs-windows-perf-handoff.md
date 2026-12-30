@@ -28,7 +28,14 @@ VCS Windows port. Updated as work lands; newest state first.
   playing LOU_B1, DIA_C2 and UMB_B3 through.
 - Found in that run: the forklift (model 251, 0x28557C) reads only the D-pad, so the
   keyboard could not move the forks although the tip names Ctrl/Shift. The lean keys
-  now press D-pad up/down in it (`setLiftProbe`). Hidden run with held keys
+  first pressed D-pad up/down in it; since then keys of its own, ForkUp / ForkDown (the
+  arrows, owner; listed in F2 in VCS only). Outside the Classic layout the right stick
+  moves them too (`ps2ForkStick`), and holding D-pad down in it no longer turns the radio off.
+- Moving a stick has pictures of its own in the help texts (L / R with arrows), five languages.
+- The keyboard set draws a mouse for LMB / RMB / MMB and the wheel (`button_mouse_*.png`). VCS no longer writes key
+  names over `~X~`/`~O~` in help texts, only in the menus.
+  Checked hidden in both games: tips (keyboard, Steam, DualSense), map screens (keyboard);
+  forks 0 -> 672 -> 0 with the arrows. NOT checked: a real right stick on the forklift. Hidden run with held keys
   (`PS2X_KEY_TEST=<key>:<first frame>:<last frame>;...`, new): fork height (+0x716, 0 to
   2500) 0 -> 640 while Ctrl was held, back to 0 with Shift. Not yet played by the owner.
 - Steam set: L1/R1, L2/R2, L3/R3 as on the Steam Controller and Steam Deck (owner), in

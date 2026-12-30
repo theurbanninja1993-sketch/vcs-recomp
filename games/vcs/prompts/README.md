@@ -9,7 +9,8 @@ The controllers' buttons are this project's own drawings, made by
 `tools/prompt_art/make_prompts.py`: `button_<name>.png` (one per controller
 button; the runtime draws the help texts and remapped buttons with them), the
 nine textures of single buttons and the previews. The controller diagram on the
-pause menu's controls page and the `keyboard` folder's files come from
+pause menu's controls page and the `keyboard` folder's other files (not
+`button_mouse_*.png`) come from
 AL2009man's Gamepad Prompt Asset Pack and Controller Asset Pack (MIT, see
 `LICENSE-AL2009man.txt`), made with
 `games/vcs/tools/make_prompt_packs.py`.

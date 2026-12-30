@@ -1057,7 +1057,7 @@ std::string ps2_game_overrides::detail::helpButtonText(const std::string &entry,
                 {"VEACC", pc::MoveForward}, {"VEBRK", pc::MoveBackward}, {"VEWEP", pc::Fire}, {"PDFW", pc::Fire},
                 {"PDLT", pc::Aim}, {"PUCF", pc::Interact}, {"CVEIW", pc::CameraMode}, {"VEEE", pc::EnterVehicle},
                 {"AMLEF", pc::MoveLeft}, {"AMRIG", pc::MoveRight}, {"PUTE", pc::Aim}, {"TAXJU", pc::Horn},
-                {"FLUP", pc::VehicleLeanForward}, {"FLDN", pc::VehicleLeanBack}};
+                {"FLUP", pc::ForkUp}, {"FLDN", pc::ForkDown}};
             if (action == "ANS") // L1, wherever the player is
                 text = key(driving ? pc::Radio : pc::Interact);
             for (const auto &[name, id] : kKeys)
@@ -1065,6 +1065,22 @@ std::string ps2_game_overrides::detail::helpButtonText(const std::string &entry,
                     text = key(id);
         }
         return text.empty() ? original : text;
+    }
+    // The forklift's forks: the right stick, or in the Classic layout the D-pad.
+    if (action == "FLUP" || action == "FLDN")
+    {
+        const bool up = action == "FLUP";
+        if (ps2HostSettings().gamepadLayout == pc::GamepadLayout::Classic)
+        {
+            const std::string drawn = pictureOf(up ? pc::PadUp : pc::PadDown);
+            return drawn.empty() ? original : drawn;
+        }
+        const std::string drawn = pictureOf(up ? kPs2StickRightUp : kPs2StickRightDown);
+        if (!drawn.empty())
+            return drawn;
+        return original.find(" button") == std::string::npos ? original
+               : up                                          ? "right analog stick up"
+                                                             : "right analog stick down";
     }
     // Controllers: the same words with this controller's names, where the
     // action is used: "VE..." in vehicles.
@@ -1074,10 +1090,56 @@ std::string ps2_game_overrides::detail::helpButtonText(const std::string &entry,
                                 : set == "steam"  ? kHostLabelsSteam
                                 : set == "switch" ? kHostLabelsSwitch
                                                   : kHostLabelsPs;
+    // Moving a stick, in the languages of the discs (Latin-1), the longest
+    // first. (Clicking one is "L3 button", below.)
+    static const std::pair<const char *, int> kSticks[] = {
+        {"left analog stick left and right", kPs2StickLeftSides},
+        {"left analog stick up and down", kPs2StickLeftUpDown},
+        {"left analog stick", kPs2StickLeft},
+        {"right analog stick", kPs2StickRight},
+        {"analog stick", kPs2StickLeft},
+        {"dem Linken Analog-Stick links und rechts", kPs2StickLeftSides},
+        {"Linkem Analog-Stick links und rechts", kPs2StickLeftSides},
+        {"Linker Analog-Stick links und rechts", kPs2StickLeftSides},
+        {"Linkem Analog-Stick oben und unten", kPs2StickLeftUpDown},
+        {"Linker Analog-Stick oben und unten", kPs2StickLeftUpDown},
+        {"dem Linken Analog-Stick", kPs2StickLeft},
+        {"den Linken Analog-Stick", kPs2StickLeft},
+        {"Linker Analog-Stick", kPs2StickLeft},
+        {"den Rechten Analog-Stick", kPs2StickRight},
+        {"Rechter Analog-Stick", kPs2StickRight},
+        {"das Analog-Pad", kPs2StickLeft},
+        {"Analog-Pad", kPs2StickLeft},
+        {"joystick analogique gauche \xe0 gauche et \xe0 droite", kPs2StickLeftSides},
+        {"joystick analogique gauche en haut et en bas", kPs2StickLeftUpDown},
+        {"joystick analogique gauche", kPs2StickLeft},
+        {"joystick analogique droit", kPs2StickRight},
+        {"pad analogique", kPs2StickLeft},
+        {"el joystick anal\xf3gico izquierdo a la izquierda y a la derecha", kPs2StickLeftSides},
+        {"el joystick anal\xf3gico izquierdo arriba y abajo", kPs2StickLeftUpDown},
+        {"el joystick anal\xf3gico izquierdo", kPs2StickLeft},
+        {"el joystick anal\xf3gico derecho", kPs2StickRight},
+        {"el pad anal\xf3gico", kPs2StickLeft},
+        {"levetta analogica sinistra a sinistra e destra", kPs2StickLeftSides},
+        {"levetta analogica sinistra in su e gi\xf9", kPs2StickLeftUpDown},
+        {"levetta analogica sinistra", kPs2StickLeft},
+        {"levetta analogica destra", kPs2StickRight},
+        {"pad analogico", kPs2StickLeft}};
     std::string text;
     bool pictures = false;
     for (size_t at = 0; at < original.size();)
     {
+        const auto stick = std::find_if(std::begin(kSticks), std::end(kSticks), [&](const auto &s)
+                                        { return original.compare(at, std::strlen(s.first), s.first) == 0; });
+        if (stick != std::end(kSticks))
+        {
+            // Steering is to the sides, though its text does not say so.
+            const bool steer = action == "VESTR" && stick->second == kPs2StickLeft;
+            const std::string drawn = pictureOf(steer ? kPs2StickLeftSides : stick->second);
+            text += drawn.empty() ? std::string(stick->first) : drawn;
+            at += std::strlen(stick->first);
+            continue;
+        }
         int found = -1;
         for (const int t : {VcsBtnL1, VcsBtnR1, VcsBtnL2, VcsBtnR2, VcsBtnL3, VcsBtnR3, VcsBtnSelect})
             if (original.compare(at, std::strlen(kButtonTokens[t]), kButtonTokens[t]) == 0)
@@ -1116,6 +1178,7 @@ namespace
     {
         uint32_t addr = 0;
         std::string original;
+        std::string written; // what we made of it, if anything
         int kind = 0; // 0 = a "~X~" symbol string, 1 = the map zoom pair
     };
     std::vector<VcsMenuPromptSite> g_vcsMenuPromptSites;
@@ -1518,7 +1581,8 @@ namespace
                 else if (!set.empty())
                     continue;
             }
-            else if (set == "keyboard")
+            // In play these are help texts, whose symbols are pictures of the keys.
+            else if (set == "keyboard" && ps2controls::currentContext() == ps2controls::Menus)
             {
                 auto replaceAll = [](std::string &s, const std::string &from, const std::string &to)
                 {
@@ -1557,6 +1621,17 @@ namespace
                     text = site.original;
                 }
             }
+            // A message's place may hold another one by now: leave that alone.
+            const std::string &expected = site.written.empty() ? site.original : site.written;
+            bool same = true;
+            for (size_t i = 0; i < expected.size() && same; ++i)
+            {
+                const uint16_t c = vcsUtf16At(rdram, site.addr + static_cast<uint32_t>(i) * 2u);
+                same = static_cast<char>(c < 256u ? c : '?') == expected[i];
+            }
+            if (!same)
+                continue;
+            site.written = text;
             for (size_t i = 0; i <= site.original.size(); ++i)
             {
                 const uint16_t v = i < text.size() ? static_cast<uint16_t>(static_cast<uint8_t>(text[i])) : 0u;
@@ -4385,7 +4460,7 @@ namespace
         runtime.padBackend().setFreeAimProbe(&vcsFreeAimWeapon, runtime.memory().getRDRAM());
 
         runtime.padBackend().setVehicleProbe(&vcsPlayerInVehicle, runtime.memory().getRDRAM());
-        runtime.padBackend().setLiftProbe(&vcsPlayerInForklift);
+        runtime.padBackend().setForkliftProbe(&vcsPlayerInForklift);
         // The menu probe (window thread, every pad read) also takes the radio
         // wheel's station icons while the pause menu is open: the game itself
         // is paused then, and its hooks may not run (vcsCaptureRadioIcons).

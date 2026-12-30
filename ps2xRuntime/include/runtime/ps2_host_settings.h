@@ -34,6 +34,9 @@ namespace ps2controls
     // (classic PS2 by default) so gameplay remaps never break menu navigation.
     void setCurrentContext(int context);
     int currentContext();
+    // Whether the player is in a forklift: kNone in a game without one.
+    void setForklift(int state);
+    int forklift();
 
     enum Context : int
     {
@@ -65,7 +68,8 @@ namespace ps2controls
         EnterVehicle, Handbrake, Horn, CameraMode, LookBehind, Pause, MenuAccept, MenuBack, MenuUp,
         MenuDown, MenuLeft, MenuRight, MapTarget, SkipCutscene,
         // Appended after the menu keys so saved bindings keep their slots.
-        VehicleLeanBack, VehicleLeanForward, ReleaseMouse, LookLeft, LookRight, Radio, SideMission, kActionCount
+        VehicleLeanBack, VehicleLeanForward, ReleaseMouse, LookLeft, LookRight, Radio, SideMission,
+        ForkUp, ForkDown, kActionCount
     };
     const char *actionName(int action);
     void defaultKeys(int keys[kActionCount][2]);

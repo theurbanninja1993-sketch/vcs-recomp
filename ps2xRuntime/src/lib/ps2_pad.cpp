@@ -1008,7 +1008,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             s_lastStation = station;
         const bool key = s_keyHold.update(IsKeyDown(KEY_M), blocked, now, 0.0);
         const bool held = s_padHold.update(pad >= 0 && IsGamepadButtonDown(pad, GAMEPAD_BUTTON_LEFT_FACE_DOWN),
-                                           blocked, now, 0.75);
+                                           blocked || ps2controls::forklift() == 1, now, 0.75); // there it lowers the forks
         if (settings.radioOffEnabled && (key || held))
         {
             const bool off = !ps2MusicStationRadioOff();
@@ -1073,6 +1073,8 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     };
 
     const bool driving = m_vehicleProbe && m_rdram && m_vehicleProbe(m_rdram);
+    if (m_forkliftProbe)
+        ps2controls::setForklift(driving && m_forkliftProbe(m_rdram) ? 1 : 0);
     {
         static bool s_lastDrivingForHint = false;
         static bool s_testDone = false;
@@ -1233,6 +1235,15 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         float ly = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_Y);
         float rx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_X);
         float ry = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_Y);
+        // The forks are hard to reach with the D-pad while the left stick
+        // steers: outside the Classic layout the right one moves them too.
+        if (ps2controls::forklift() == 1 && context == ps2controls::InVehicle &&
+            settings.gamepadLayout != ps2controls::GamepadLayout::Classic)
+        {
+            if (const int fork = ps2ForkStick(rx, ry))
+                press(fork > 0 ? 4 : 6); // the PS2 pad's D-pad up, down
+            ry = 0.0f; // not the camera as well
+        }
         data[6] = static_cast<uint8_t>(128 + lx * 127);
         data[7] = static_cast<uint8_t>(128 + ly * 127);
         data[4] = static_cast<uint8_t>(128 + rx * 127);
@@ -1429,11 +1440,14 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                 // Bikes: the keyboard has no analog stick, so this pulls the
                 // left stick back (hold accelerate for a wheelie) or forward
                 // for a stoppie.
-                const bool lift = m_liftProbe && m_liftProbe(m_rdram);
                 if (held(pc::VehicleLeanBack))
-                    lift ? press(Down) : void(moveY += 1.0f);
+                    moveY += 1.0f;
                 if (held(pc::VehicleLeanForward))
-                    lift ? press(Up) : void(moveY -= 1.0f);
+                    moveY -= 1.0f;
+                if (pc::forklift() == 1 && held(pc::ForkUp))
+                    press(Up);
+                if (pc::forklift() == 1 && held(pc::ForkDown))
+                    press(Down);
             }
             else
             {
