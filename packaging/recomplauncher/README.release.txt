@@ -13,9 +13,10 @@ Start here
 To update, unzip the new download next to the old folder and open the program in
 it. It finds the older version and offers to bring your saves and settings here.
 
-On Linux, if a double click does nothing, right-click the file and choose "Run
-as a program". Nothing has to be installed, on systems like Bazzite and SteamOS
-too. Keep the folder somewhere under your home folder.
+On Linux, unzip it inside your own home folder and don't open it as administrator:
+file managers don't start programs from a folder opened that way. If a double click
+doesn't start it, open a terminal in the folder and type "./@TITLE@", with the
+quotes. Nothing has to be installed, on systems like Bazzite and SteamOS too.
 
 RecompLauncher does the same by itself: add this folder there as a game.
 
