@@ -72,7 +72,7 @@ def face(label,col,ps=None,white=False):
 def stick(label):
     im=body(disc(),4); im.paste(RIM,(0,0),disc(36)); im.paste(BODY,(0,0),disc(32)); text(im,label,36,maxw=46); return im
 ANG={'u':0,'l':90,'d':180,'r':270}
-LIT=grad((255,255,255),(214,220,230)); MARK=grad((60,140,255),(20,95,220)) # the direction meant, on dark and on white keys
+LIT=grad((255,255,255),(214,220,230)); MARK=grad((104,110,122),(80,86,97)) # the direction meant, on dark and on white keys
 def poly(p):
     m=Image.new('L',(S,S),0); ImageDraw.Draw(m).polygon([(x*K,y*K) for x,y in p],fill=255); return m
 def cross(w,r,e):
@@ -86,7 +86,7 @@ def dpad(a,kind):
         key=poly(bez([L(36,7),Q(36,3,40,3),L(60,3),Q(64,3,64,7),L(64,29),Q(64,31,62.5,32.5),L(52,43.5),Q(50,45.5,48,43.5),L(37.5,32.5),Q(36,31,36,29)]))
         im=Image.new('RGBA',(S,S))
         for k,g in ANG.items():
-            m=key.rotate(g); im.paste(rim,(0,0),m); im.paste(on if k==a else off,(0,0),erode(m,3.5))
+            m=key.rotate(g); im.paste(WBODY if k==a and kind=='white' else rim,(0,0),m); im.paste(on if k==a else off,(0,0),erode(m,4.5 if k==a and kind=='white' else 3.5))
         return im
     if kind=='xbox': # a cross on a round dish
         im=body(disc(48),4); c=cross(13,4,13); im.paste(RIM,(0,0),c); im.paste(grad((92,100,115),(52,58,69)),(0,0),erode(c,3)); arm=(37,13,63,42)
