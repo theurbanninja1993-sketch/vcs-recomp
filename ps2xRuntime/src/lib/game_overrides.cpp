@@ -2113,6 +2113,27 @@ namespace
         aim.offsetCam = 0u;
     }
 
+    // Walking while aiming: the feet go where the stick points, the gun to the
+    // crosshair. Both games turn the hips up to 50 degrees towards the way
+    // walked, with the forward or the back walk; the body takes the rest here.
+    // (Their side steps, playerleft / playerright, kick the legs sideways.)
+    struct AimWalk
+    {
+        float turn = 0.0f; // of the body, from the camera's heading
+        bool back = false;
+        void stand() { turn *= 0.7f; }
+        // angle: of the stick, 0 forward, left positive.
+        void step(float angle)
+        {
+            constexpr float kDegree = 0.017453293f;
+            back = std::abs(angle) > (back ? 100.0f : 115.0f) * kDegree;
+            const float way = !back ? angle : angle > 0.0f ? angle - 180.0f * kDegree : angle + 180.0f * kDegree;
+            const float hips = std::clamp(way * 0.45f, -40.0f * kDegree, 40.0f * kDegree);
+            turn += (way - hips - turn) * 0.25f;
+        }
+    };
+    AimWalk g_aimWalk; // one game per program
+
     bool vcsAimPose(const uint8_t *rdram, PS2Runtime *runtime);
     uint32_t vcsAimEntity(const uint8_t *rdram, uint32_t ped);
     float vcsReadF(const uint8_t *rdram, uint32_t address);
@@ -2135,6 +2156,8 @@ namespace
                              runtime->padBackend().freeAimHeld() ? 1 : 0, vcsFreeAimWeapon(rdram) ? 1 : 0);
             s_lastHeld = aim.held;
         }
+        if (!aim.held)
+            g_aimWalk = {};
         if (!aim.held || cam < 0x00100000u || cam + 0x80u > PS2_RAM_SIZE)
             return;
         if (static uint64_t s_next = 0; s_log && g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) >= s_next)
@@ -2163,7 +2186,8 @@ namespace
         std::memcpy(front, rdram + cam + 0x10u, 12);
         if (!(std::fabs(front[0]) + std::fabs(front[1]) > 1e-4f))
             return;
-        const float heading = std::atan2(-front[0], front[1]);
+        g_aimWalk.stand();
+        const float heading = std::remainder(std::atan2(-front[0], front[1]) + g_aimWalk.turn, 6.2831853f);
         if (std::isfinite(heading))
             for (uint32_t off : {0x8E0u, 0x8E4u})
                 std::memcpy(rdram + ped + off, &heading, 4);
@@ -2218,6 +2242,32 @@ namespace
         if (s_off || !aim.held || !aim.aimValid || !runtime->padBackend().freeAimHeld() || !vcsFreeAimWeapon(rdram))
             return false;
         return g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) <= aim.aimFrame + 8u; // else another camera took over
+    }
+
+    // CPad's step that turns this frame's button presses into letters for the
+    // cheat check (VCS 0x2850D8, LCS 0x170A10; not called while the game is
+    // paused). A waiting cheat goes in whole: its letters into the pad's
+    // history (newest first), the last one through the game's own check.
+    PS2Runtime::RecompiledFunction g_storiesOrigCheatKeys = nullptr, g_storiesCheatCheck = nullptr;
+    template <uint32_t kHistory>
+    void storiesCheatKeys(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t history = getRegU32(ctx, 4) + kHistory;
+        const std::string letters = history + 16u <= PS2_RAM_SIZE ? ps2CheatsTake() : std::string();
+        if (letters.size() < 2u || letters.size() > 10u)
+            return g_storiesOrigCheatKeys(rdram, ctx, runtime);
+        for (size_t i = 0; i + 1u < letters.size(); ++i)
+            rdram[history + i] = static_cast<uint8_t>(letters[letters.size() - 2u - i]);
+        SET_GPR_U32(ctx, 5, static_cast<uint8_t>(letters.back()));
+        g_storiesCheatCheck(rdram, ctx, runtime); // (pad, letter), returns to our caller
+    }
+
+    template <uint32_t kKeys, uint32_t kCheck, uint32_t kHistory>
+    void storiesInstallCheats(PS2Runtime &runtime)
+    {
+        g_storiesCheatCheck = runtime.lookupFunction(kCheck);
+        if (g_storiesCheatCheck != nullptr && (g_storiesOrigCheatKeys = runtime.lookupFunction(kKeys)))
+            runtime.replaceFunction(kKeys, &storiesCheatKeys<kHistory>);
     }
 
     // Something else can end the pose while the button is held (a bump, a
@@ -2388,27 +2438,44 @@ namespace
             vcsWrite32(rdram, ped + 0x820u, target);
     }
 
-    // The player's walking animations (ped +0x308; see lcsMoveGroup). Here
-    // playerback is 0x35, playerleft 0x36, playerright 0x37.
+    float vcsAimHeading(const uint8_t *rdram)
+    {
+        const uint32_t cam = g_vcsFreeAim.pedCam;
+        return std::atan2(-vcsReadF(rdram, cam + 0x10u), vcsReadF(rdram, cam + 0x14u));
+    }
+
+    // The player's walking animations (ped +0x308; playerback is 0x35), and
+    // the body's turn: after the step that faces the camera (0x2339D0).
     void vcsMoveGroup(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t ped = getRegU32(ctx, 4);
         if (g_vcsReapplyMoveAnims != nullptr && ped != 0u && ped == vcsPlayerPed(rdram) &&
             runtime->padBackend().movingInput() && vcsAiming(rdram, runtime))
         {
-            const float angle = vcsReadF(rdram, ped + 0xCA8u); // of the stick: 0 forward, right -pi/2
-            constexpr float kEighth = 0.7853982f;
-            if (std::abs(angle) > kEighth)
+            g_aimWalk.step(vcsReadF(rdram, ped + 0xCA8u));
+            if (const float heading = std::remainder(vcsAimHeading(rdram) + g_aimWalk.turn, 6.2831853f); std::isfinite(heading))
+                for (uint32_t off : {0x8E0u, 0x8E4u})
+                    std::memcpy(rdram + ped + off, &heading, 4);
+            if (g_aimWalk.back)
             {
-                const uint32_t group = std::abs(angle) > 3.0f * kEighth ? 0x35u : (angle > 0.0f ? 0x36u : 0x37u);
-                if (vcsRead32(rdram, ped + 0x308u) == group)
+                if (vcsRead32(rdram, ped + 0x308u) == 0x35u)
                     return vcsReturn(ctx, 0u);
-                vcsWrite32(rdram, ped + 0x308u, group);
+                vcsWrite32(rdram, ped + 0x308u, 0x35u);
                 g_vcsReapplyMoveAnims(rdram, ctx, runtime); // (ped), returns to our caller
                 return;
             }
         }
         g_vcsOrigMoveGroup(rdram, ctx, runtime);
+    }
+
+    // The way walked: (ped, heading) plus the stick's angle. The stick counts
+    // from the camera, not from the turned body.
+    PS2Runtime::RecompiledFunction g_vcsOrigWalkWay = nullptr;
+    void vcsWalkWay(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (getRegU32(ctx, 31) == 0x001F2228u && getRegU32(ctx, 4) == vcsPlayerPed(rdram) && vcsAiming(rdram, runtime))
+            ctx->f[12] -= g_aimWalk.turn;
+        g_vcsOrigWalkWay(rdram, ctx, runtime);
     }
 
     // The camera takes the player's steps while aiming (see lcsAimCarryCam).
@@ -2445,7 +2512,20 @@ namespace
         vcsForgetVehicleView();
         const uint32_t cam = getRegU32(ctx, 4);
         vcsAimCarryCam(rdram, runtime, cam);
+        // The camera follows the player's heading: not our turn of the body.
+        const uint32_t ped = vcsPlayerPed(rdram);
+        float turned = 0.0f, straight = 0.0f;
+        const bool hide = ped != 0u && std::abs(g_aimWalk.turn) > 0.001f && vcsAiming(rdram, runtime);
+        if (hide)
+        {
+            turned = vcsReadF(rdram, ped + 0x8E0u);
+            straight = std::remainder(turned - g_aimWalk.turn, 6.2831853f);
+            ctx->f[12] -= g_aimWalk.turn; // the same, as the direction to settle behind
+            std::memcpy(rdram + ped + 0x8E0u, &straight, 4);
+        }
         vcsRunCameraWithMouse(g_vcsOrigFollowPedCam, rdram, ctx, runtime);
+        if (hide && vcsReadF(rdram, ped + 0x8E0u) == straight)
+            std::memcpy(rdram + ped + 0x8E0u, &turned, 4);
         vcsFreeAimPedCam(rdram, runtime, cam);
     }
 
@@ -4748,7 +4828,8 @@ namespace
                  {0x002A2E30u, &g_vcsOrigMouseCamera, &vcsMouseCamera},
                  {0x0040D478u, &g_vcsOrigCamNoRain, &vcsCamNoRain},
                  {0x00237048u, &g_vcsOrigChangeWeapon, &vcsChangeWeapon},
-                 {0x00237818u, &g_vcsOrigMoveGroup, &vcsMoveGroup}})
+                 {0x00237818u, &g_vcsOrigMoveGroup, &vcsMoveGroup},
+                 {0x001F24F0u, &g_vcsOrigWalkWay, &vcsWalkWay}})
             if ((*original = runtime.lookupFunction(address)))
                 runtime.replaceFunction(address, hook);
 
@@ -4826,6 +4907,7 @@ namespace
                 {"Pedestrian gets in your vehicle", "HOPIN", "down,up,right,l1,l1,square,up,l1"},
                 {"Commit suicide", "ICANTTAKEITANYMORE", "right,right,circle,circle,l1,r1,down,cross"},
             };
+            storiesInstallCheats<0x002850D8u, 0x00283C60u, 0xA5u>(runtime);
             ps2CheatsRegister(kVcsCheats, static_cast<int>(sizeof(kVcsCheats) / sizeof(kVcsCheats[0])));
             // Weapon wheel: pink icons with cyan highlights on light segments
             // (the VCS Definitive Edition's colours).
@@ -8675,6 +8757,7 @@ namespace
     void lcsFreeAimPedCam(uint8_t *rdram, PS2Runtime *runtime, uint32_t cam);
 
     void lcsAimCarryCam(uint8_t *rdram, PS2Runtime *runtime, uint32_t cam, uint32_t ped);
+    bool lcsAiming(const uint8_t *rdram, PS2Runtime *runtime);
 
     void lcsForgetVehicleView();
 
@@ -8753,7 +8836,19 @@ namespace
         }
         if (camOk && pedOk)
             lcsAimCarryCam(rdram, runtime, cam, ped);
+        // The camera follows the player's heading: not our turn of the body.
+        float turned = 0.0f, straight = 0.0f;
+        const bool hide = camOk && pedOk && std::abs(g_aimWalk.turn) > 0.001f && lcsAiming(rdram, runtime);
+        if (hide)
+        {
+            turned = lcsReadF(rdram, ped + kLcsPedHeading);
+            straight = std::remainder(turned - g_aimWalk.turn, 6.2831853f);
+            ctx->f[12] -= g_aimWalk.turn; // the same, as the direction to settle behind
+            lcsWriteF(rdram, ped + kLcsPedHeading, straight);
+        }
         g_lcsOrigFollowPed(rdram, ctx, runtime);
+        if (hide && lcsReadF(rdram, ped + kLcsPedHeading) == straight)
+            lcsWriteF(rdram, ped + kLcsPedHeading, turned);
         if (camOk)
             lcsFreeAimPedCam(rdram, runtime, cam);
 
@@ -9301,6 +9396,8 @@ namespace
                          std::atan2(-lcsReadF(rdram, cam + kLcsCamVectors), lcsReadF(rdram, cam + kLcsCamVectors + 4u)),
                          lcsReadF(rdram, p + 0x30u), lcsReadF(rdram, p + 0x34u));
         }
+        if (!aim.held)
+            g_aimWalk = {};
         // Face the camera (walking: see lcsMouseCamera).
         if (!aim.held || runtime->padBackend().movingInput())
             return;
@@ -9310,7 +9407,8 @@ namespace
         const float fx = lcsReadF(rdram, cam + kLcsCamVectors), fy = lcsReadF(rdram, cam + kLcsCamVectors + 4u);
         if (!(std::fabs(fx) + std::fabs(fy) > 1e-4f))
             return;
-        const float heading = std::atan2(-fx, fy); // headings point along (-sin h, cos h)
+        g_aimWalk.stand();
+        const float heading = std::remainder(std::atan2(-fx, fy) + g_aimWalk.turn, 6.2831853f); // headings point along (-sin h, cos h)
         if (std::isfinite(heading))
             for (uint32_t off : {kLcsPedHeading, kLcsPedHeadingWanted})
                 lcsWriteF(rdram, ped + off, heading);
@@ -9593,29 +9691,40 @@ namespace
             vcsWrite32(rdram, ped + 0x6BCu, target);
     }
 
-    // Picks the player's walking animations by weapon (ped +0x2E8). The PC
-    // games' side and back steps are in the data (groups playerback 0x36,
-    // playerleft 0x37, playerright 0x38), and this step still works out their
-    // angles, but no longer uses them.
+    // Picks the player's walking animations by weapon (ped +0x2E8; the back
+    // walk of the PC games is still there, playerback 0x36), and the body's
+    // turn while aiming (see AimWalk): after the step that faces the camera.
     void lcsMoveGroup(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t ped = getRegU32(ctx, 4);
         if (g_lcsReapplyMoveAnims != nullptr && ped != 0u && ped == lcsPlayerPed(rdram) &&
             runtime->padBackend().movingInput() && lcsAiming(rdram, runtime))
         {
-            const float angle = lcsReadF(rdram, ped + 0xC74u); // of the stick: 0 forward, right -pi/2
-            constexpr float kEighth = 0.7853982f;
-            if (std::abs(angle) > kEighth)
+            g_aimWalk.step(lcsReadF(rdram, ped + 0xC74u));
+            const uint32_t cam = g_lcsFreeAim.pedCam;
+            const float camera = std::atan2(-lcsReadF(rdram, cam + kLcsCamVectors), lcsReadF(rdram, cam + kLcsCamVectors + 4u));
+            if (const float heading = std::remainder(camera + g_aimWalk.turn, 6.2831853f); std::isfinite(heading))
+                for (uint32_t off : {kLcsPedHeading, kLcsPedHeadingWanted})
+                    lcsWriteF(rdram, ped + off, heading);
+            if (g_aimWalk.back)
             {
-                const uint32_t group = std::abs(angle) > 3.0f * kEighth ? 0x36u : (angle > 0.0f ? 0x37u : 0x38u);
-                if (vcsRead32(rdram, ped + 0x2E8u) == group)
+                if (vcsRead32(rdram, ped + 0x2E8u) == 0x36u)
                     return lcsReturn(ctx, 0u);
-                vcsWrite32(rdram, ped + 0x2E8u, group);
+                vcsWrite32(rdram, ped + 0x2E8u, 0x36u);
                 g_lcsReapplyMoveAnims(rdram, ctx, runtime); // (ped), returns to our caller
                 return;
             }
         }
         g_lcsOrigMoveGroup(rdram, ctx, runtime);
+    }
+
+    // The way walked: (ped, heading) plus the stick's angle (see vcsWalkWay).
+    PS2Runtime::RecompiledFunction g_lcsOrigWalkWay = nullptr;
+    void lcsWalkWay(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (getRegU32(ctx, 31) == 0x001D5A5Cu && getRegU32(ctx, 4) == lcsPlayerPed(rdram) && lcsAiming(rdram, runtime))
+            ctx->f[12] -= g_aimWalk.turn;
+        g_lcsOrigWalkWay(rdram, ctx, runtime);
     }
 
     void lcsLineOfSightHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -11964,7 +12073,8 @@ namespace
                  {0x0034CD68u, &g_lcsOrigAimRoots, &lcsAimRoots},
                  {0x00286F88u, &g_lcsOrigMouseCamera, &lcsMouseCamera},
                  {0x0034BE08u, &g_lcsOrigChangeWeapon, &lcsChangeWeapon},
-                 {0x0034C518u, &g_lcsOrigMoveGroup, &lcsMoveGroup}})
+                 {0x0034C518u, &g_lcsOrigMoveGroup, &lcsMoveGroup},
+                 {0x001D5D58u, &g_lcsOrigWalkWay, &lcsWalkWay}})
             if ((*original = runtime.lookupFunction(address)))
                 runtime.replaceFunction(address, hook);
         if ((g_lcsOrigSetMusicVolume = runtime.lookupFunction(0x00114D68u)))
@@ -12036,6 +12146,7 @@ namespace
                 {"Commit suicide", "ICANTTAKEITANYMORE", "l1,down,left,r1,cross,circle,up,triangle"},
                 {"Game credits", "CREDITS", "l1,r1,l1,r1,up,down,l1,r1"},
             };
+            storiesInstallCheats<0x00170A10u, 0x0016F030u, 0x91u>(runtime);
             ps2CheatsRegister(kLcsCheats, static_cast<int>(sizeof(kLcsCheats) / sizeof(kLcsCheats[0])));
             ps2RadioWheelRegister(wheel);
             ps2_stubs::setMemoryCardWriteGuard(&lcsCardWriteGuard);

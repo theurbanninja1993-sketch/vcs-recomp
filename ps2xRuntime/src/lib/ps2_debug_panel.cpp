@@ -3539,7 +3539,7 @@ bool PS2DebugPanel::drawCheatsPage()
     PS2HostSettings &settings = ps2HostSettings();
     bool changed = false;
     if (ps2CheatsBusy())
-        menu::warn("A cheat is waiting: close the menu to enter it.");
+        menu::warn("A cheat is waiting: it happens when you are back in the game.");
     changed |= menu::toggle("Type cheat words on the keyboard", &settings.typedCheats);
     menu::help("Type a cheat's word while playing, as on PC.");
     menu::section("Cheats");
@@ -3552,9 +3552,8 @@ bool PS2DebugPanel::drawCheatsPage()
         if (menu::action(cheat->name, cheat->word))
             ps2CheatsActivate(i);
         ImGui::PopID();
-        menu::help("Goes in when you close this menu: the game's own button combo is entered for you, so it works wherever the "
-                   "combo would - during play, not in menus or cutscenes. As on the console, cheats are noted in the game's "
-                   "stats, and some cannot be undone until you reload.");
+        menu::help("Happens as soon as you are back in the game. As on the console, cheats are noted in the game's stats, and some "
+                   "cannot be undone until you reload.");
     }
     return changed;
 }
