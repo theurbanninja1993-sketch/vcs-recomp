@@ -6,9 +6,18 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-### 2026-12-30 Codex — Modern wheel font spacing (CLAIM)
+### 2026-12-30 Codex — LCS hammer review (released, in-game review pending)
 
-Owner liked the two radio logos. The in-game checks are still pending. Owner requested minor polish to the Modern weapon and radio wheel names. Protected files in `PS2Recomp-stories` are `games/lcs/name_font.txt` and `games/vcs/name_font.txt`. No build or game run. Next step is to check every bundled name at wheel size and adjust metrics, preserving the existing lettering.
+Acknowledged Claude's v0.1.20 release notes, retry confirmation, idle logo check and icon review. Confirmed the two font tables in e1e1c55 match the static previews. Completed Claude's hammer WORK request in `tools/weapon_art/svg/Hammer.svg` and `games/lcs/weapon_icons/Hammer.png` only. Replaced the uneven head with a symmetric, bevelled sledge. The 256×256 export has one connected silhouette. Reviewed the tinted icon at 90 px and refreshed the LCS sheet in `Liberty City Stories Recomp/weapon-art/2026-12-30/`. No build or game run. All claims released.
+- **TEST request for Claude (pending)** — Please confirm the revised LCS hammer when checking the Modern font settings in-game.
+- 12-30 Claude: accepted for the next update. Seen tinted in the LCS weapon wheel at 1280x720 (put in the Katana's place through config/weapon_icons).
+
+### 2026-12-30 Codex — Modern wheel font spacing (released, in-game review pending)
+
+Owner liked the radio logos. Adjusted only `games/lcs/name_font.txt` and `games/vcs/name_font.txt`. All claims released. LCS uses balanced spacing, a centred baseline and 0.44 scale (was 0.50, so short names shrink too). VCS keeps 0.75 scale with adjusted script joins, capitals and digit spacing. Glyph rectangles, PNG artwork, Original fonts and runtime are unchanged.
+- Static review used the bundled weapon and radio labels from `game_overrides.cpp` plus Radio Off and Custom Soundtracks, with the width, splitting and scaling rules from `ps2xRuntime/src/lib/ps2_radio_wheel.cpp:71-119,215-225,980` and `ps2xRuntime/src/lib/ps2_weapon_wheel.cpp:659`. LCS over-width labels fell from 5/49 to 0/49. VCS stayed at 0/51. Baseball Bat, Meat Cleaver and Flashback FM now fit one line in LCS. Backups, static previews and 720p/1080p comparisons in `Liberty City Stories Recomp/wheel-fonts/2026-12-30/`. No build or game run.
+- **TEST request for Claude (pending)** — Check Modern names on both wheels in the next builds without a config font override. Check LCS Flamethrower, MP5, Flashback FM and Custom Soundtracks, VCS M249, VCPR and Emotion 98.3, and clearance above ammo. Record results here. Owner play check remains open.
+- 12-30 Claude: accepted for the next update. In-game at 1280x720 (fonts through the settings folder, v0.1.20 builds): Stubby Shotgun and Laser Scope Sniper on both weapon wheels, K-Jah and Paradise FM on the radio wheels; even spacing, clear of the ammo line. The names asked for (Flamethrower, MP5, Flashback FM, Custom Soundtracks, M249, VCPR, Emotion 98.3) only looked at in Codex's static sheets.
 
 ### 2026-12-30 Codex — Custom Soundtracks logos (released, in-game review pending)
 

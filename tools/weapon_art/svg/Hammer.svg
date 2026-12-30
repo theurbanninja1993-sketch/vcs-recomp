@@ -1,13 +1,14 @@
 <?xml version="1.0"?>
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-15.462 -106.795 121.256 121.256">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-14.75 -108.25 123 123">
   <title>Hammer</title>
   <defs>
     <g id="art" transform="rotate(-45)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
       <path d="M0 -10L56 -7H113V7H56L0 10Z" fill="#fff"/>
       <path d="M1 -10Q18 -11 58 -7V7Q18 11 1 10Q-2 0 1 -10Z" fill="#e7e6e3"/>
-      <path d="M2 4L106 2V6H58L2 9Z" fill="#c5c3c0" stroke="none"/>
-      <path d="M90 -26H115V-13L112 -10V7L116 11V22H89L87 18V12L91 9Z" fill="#e7e6e3"/>
-      <path d="M110 -24V-14L107 -10V8L111 12V20" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <path d="M2 4L57 3V6L2 9Z M59 3L89 2V6H59Z" fill="#c5c3c0" stroke="none"/>
+      <path d="M89 -27L92 -30H112L115 -27V27L112 30H92L89 27Z" fill="#f5f4f2"/>
+      <path d="M90 -26L95 -22V22L90 26Z" fill="#c5c3c0" stroke="none"/>
+      <path d="M110 -25V25M91 -25H113M91 25H113" fill="none" stroke="#100f11" stroke-width="1"/>
     </g>
   </defs>
   <use xlink:href="#art" stroke-width="3.15"/>
