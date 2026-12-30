@@ -1639,6 +1639,30 @@ bool GS::tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeByt
     return true;
 }
 
+// Surfaces that lie exactly on each other (the two faces of a sign, a second layer
+// of light) count on equal depths: ZTST GEQUAL then shows the one drawn last. The
+// Stories games' VU1 programs work a corner out in one step, but in two where
+// triangles may leave the view, and the two round differently: the same corner comes
+// out a step or two farther away and the layer below shows, flickering as the camera
+// turns. So a corner that falls on an earlier one, and that close behind it, takes its
+// depth. A nearer one is left alone, it passes the test as it is.
+static const uint32_t s_depthTolerance = std::getenv("PS2X_GS_RAW_DEPTH") != nullptr ? 0u : 2u; // for comparing
+
+__attribute__((always_inline)) inline uint32_t GS::settleDepth(uint32_t xy, uint32_t z, uint32_t tolerance)
+{
+    // Two to a slot: a sign's faces can be hundreds of corners apart.
+    uint64_t *seen = &m_seenCorners[((xy * 2654435761u) >> 20) * 2u];
+    const uint64_t corner = (static_cast<uint64_t>(xy) << 32) | z;
+    // One subtraction for both: another place differs in the high half.
+    if (seen[0] - corner <= tolerance)
+        return static_cast<uint32_t>(seen[0]);
+    if (seen[1] - corner <= tolerance)
+        return static_cast<uint32_t>(seen[1]);
+    seen[1] = seen[0];
+    seen[0] = corner;
+    return z;
+}
+
 // PACKED ST, RGBAQ, XYZF2 repeated `nloop` times from `offset` (all in the
 // packet): what writeRegisterPacked does for the three, without the
 // per-register dispatch and with the vertex built from the values just read.
@@ -1677,7 +1701,7 @@ uint32_t GS::processPackedStRgbaqXyzf2(const uint8_t *data, uint32_t offset, uin
                         (static_cast<uint32_t>(a) << 24));
         const uint16_t x = static_cast<uint16_t>(xyzLo & 0xFFFF);
         const uint16_t y = static_cast<uint16_t>((xyzLo >> 32) & 0xFFFF);
-        const uint32_t z = static_cast<uint32_t>((xyzHi >> 4) & 0xFFFFFF);
+        const uint32_t z = settleDepth(x | (static_cast<uint32_t>(y) << 16), static_cast<uint32_t>((xyzHi >> 4) & 0xFFFFFF), s_depthTolerance);
         const uint8_t f = static_cast<uint8_t>((xyzHi >> 36) & 0xFF);
         const bool adk = ((xyzHi >> 47) & 1) != 0;
         storeQueuedVertex(m_vtxQueue[m_vtxCount % kMaxVerts], static_cast<float>(x) / 16.0f, static_cast<float>(y) / 16.0f,
@@ -1693,7 +1717,8 @@ uint32_t GS::processPackedStRgbaqXyzf2(const uint8_t *data, uint32_t offset, uin
 // the frontend's work in LCS.
 void GS::stageStripVertices(const uint8_t *qw, uint32_t count)
 {
-    const __m128i low16 = _mm_set1_epi32(0xFFFF), low24 = _mm_set1_epi32(0xFFFFFF);
+    const __m128i low16 = _mm_set1_epi32(0xFFFF);
+    const uint32_t tolerance = s_depthTolerance;
     const __m128 sixteenth = _mm_set1_ps(1.0f / 16.0f), one = _mm_set1_ps(1.0f), none = _mm_setzero_ps();
     const __m128 onlyQ = _mm_castsi128_ps(_mm_setr_epi32(0, -1, 0, 0));
     const __m128i colorBytes = _mm_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
@@ -1723,7 +1748,10 @@ void GS::stageStripVertices(const uint8_t *qw, uint32_t count)
         const uint32_t high = static_cast<uint32_t>(_mm_extract_epi32(xyzf, 3));
 
         const __m128 xy = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(xyzf, low16)), sixteenth);
-        const __m128i z = _mm_and_si128(_mm_srli_epi32(_mm_shuffle_epi32(xyzf, _MM_SHUFFLE(2, 2, 2, 2)), 4), low24);
+        const uint64_t place = static_cast<uint64_t>(_mm_cvtsi128_si64(xyzf));
+        const uint32_t depth = (static_cast<uint32_t>(_mm_extract_epi32(xyzf, 2)) >> 4) & 0xFFFFFFu;
+        const __m128i z = _mm_cvtsi32_si128(static_cast<int>(settleDepth(
+            static_cast<uint32_t>(place & 0xFFFFu) | (static_cast<uint32_t>(place >> 32) << 16), depth, tolerance)));
         __m128 middle = _mm_shuffle_ps(stq, stq, _MM_SHUFFLE(1, 0, 2, 3)); // -, q, s, t
         middle = _mm_blendv_ps(middle, one, _mm_and_ps(_mm_cmpeq_ps(middle, none), onlyQ));
         const uint64_t tail = uv | (static_cast<uint64_t>((high >> 4) & 0xFFu) << 32);

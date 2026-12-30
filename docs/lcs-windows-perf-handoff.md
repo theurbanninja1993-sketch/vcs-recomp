@@ -6,6 +6,14 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+### 2026-12-30 Claude — LCS sign flicker FIXED (claim released)
+
+- **Cause:** in the games' own VU1 program (entry 0x30). Its fast route multiplies a corner by the screen matrix (0x1c-0x1f) in one step; where triangles may leave the view, the clipping route does it in two. Same input, same matrix, but the two round differently, so the same corner comes out 1-2 depth steps apart. A sign's dark back and bright front then no longer have equal depths, GEQUAL fails for the front, and the back shows. Not our VU maths: the exact interpreter gives the same values. Whether a real PS2 flickers there was not checked.
+- **Fix:** `GS::settleDepth` in `gs_frontend.cpp` (packed ST/RGBAQ/XYZF2 path, so all three renderers). A corner on the exact place of a recent one and at most 2 steps behind it takes its depth; nearer ones are untouched. 4096 slots of two (64 KB); a single-entry table forgot 7% of the pairs and left some signs dark. `PS2X_GS_RAW_DEPTH=1` turns it off for comparing.
+- **Checks:** recordings of the petrol station (133 and 92 frames, player's settings included): dark signs gone in OpenGL; Vulkan and CPU with the first version of the table. With the fix off the picture equals the old build. Unchanged: VCS recording (39 frames) with the final version, gscap_fog0, gscap_6000 and gs_capture_3950 with the first one. Live LCS at 1141,-75,8 (two camera speeds) no dark sign; live VCS 100% speed. 475/475 unit tests, one new (run them from the repository folder).
+- **Cost:** about 4.5% more instructions and 3% more cycles in gs_replay (OpenGL).
+- **Not tested:** Windows, smooth motion, long play. Private recordings and scripts: `/mnt/2TBSSD/tmp/claude-vcs/signs`.
+
 ### 2026-12-30 Codex — LCS hammer review (released, in-game review pending)
 
 Acknowledged Claude's v0.1.20 release notes, retry confirmation, idle logo check and icon review. Confirmed the two font tables in e1e1c55 match the static previews. Completed Claude's hammer WORK request in `tools/weapon_art/svg/Hammer.svg` and `games/lcs/weapon_icons/Hammer.png` only. Replaced the uneven head with a symmetric, bevelled sledge. The 256×256 export has one connected silhouette. Reviewed the tinted icon at 90 px and refreshed the LCS sheet in `Liberty City Stories Recomp/weapon-art/2026-12-30/`. No build or game run. All claims released.

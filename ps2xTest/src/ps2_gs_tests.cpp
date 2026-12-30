@@ -4900,6 +4900,53 @@ void register_ps2_gs_tests()
             t.Equals(different, static_cast<size_t>(0), "every triangle's state and corners are the same");
         });
 
+        tc.Run("GS strip corners a step or two behind an earlier one at the same place take its depth", [](TestCase &t)
+        {
+            // A sign's two faces from one mesh, one of them through the VU1
+            // program's clipping: the second must pass GEQUAL over the first.
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            std::vector<RecordingBackend::Drawn> drawn;
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+            gs.setRasterBackend(std::make_unique<RecordingBackend>(drawn));
+            gs.setDebugHistoryPaused(true);
+            const auto strip = [&](uint32_t left, const std::vector<uint32_t> &depths)
+            {
+                std::vector<uint8_t> packet;
+                appendU64(packet, makeGifTag(static_cast<uint16_t>(depths.size()), GIF_FMT_PACKED, 3u, true) | (1ull << 46) |
+                                      (static_cast<uint64_t>(GS_PRIM_TRISTRIP) << 47));
+                appendU64(packet, 0x412ull); // ST, RGBAQ, XYZF2
+                for (uint32_t i = 0; i < depths.size(); ++i)
+                {
+                    appendU64(packet, 0ull);
+                    appendU64(packet, 0x3F800000ull);
+                    appendU64(packet, 0ull);
+                    appendU64(packet, 0ull);
+                    appendU64(packet, (left + i * 40u) | (static_cast<uint64_t>((i & 1u) * 160u) << 32));
+                    appendU64(packet, static_cast<uint64_t>(depths[i]) << 4);
+                }
+                gs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+            };
+            const auto depthsFrom = [&](size_t first)
+            {
+                std::vector<double> z;
+                for (size_t i = first; i < drawn.size(); ++i)
+                    for (uint32_t v = i == first ? 0u : 2u; v < 3u; ++v)
+                        z.push_back(static_cast<double>(drawn[i].batch.vertices[v].z));
+                return z;
+            };
+            strip(1600u, {31395u, 31394u, 31390u, 31388u, 31380u, 31370u});
+            const size_t second = drawn.size();
+            t.Equals(second, static_cast<size_t>(4), "four triangles");
+            strip(1600u, {31394u, 31392u, 31387u, 31389u, 31380u, 31368u});
+            t.IsTrue(depthsFrom(second) == std::vector<double>({31395.0, 31394.0, 31387.0, 31389.0, 31380.0, 31370.0}),
+                     "one and two steps behind settle; three behind, nearer and equal stay as they are");
+            const size_t third = drawn.size();
+            strip(1601u, {31394u, 31393u, 31389u, 31387u, 31379u, 31369u});
+            t.IsTrue(depthsFrom(third) == std::vector<double>({31394.0, 31393.0, 31389.0, 31387.0, 31379.0, 31369.0}),
+                     "a sixteenth of a pixel aside is another place");
+        });
+
         tc.Run("GS whole images written at once match images uploaded in pieces", [](TestCase &t)
         {
             std::mt19937 random(1224u);
