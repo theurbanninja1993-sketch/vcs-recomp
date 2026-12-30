@@ -9,7 +9,7 @@ VCS Windows port. Updated as work lands; newest state first.
 ### 2026-12-30 (Claude) — our own controller buttons; VCS missions that ran twice as fast at 60 fps (DONE on Linux, claim released)
 
 - Buttons: `tools/prompt_art/make_prompts.py` draws all five controller sets
-  (DualSense white symbols, DualShock 4 coloured, Steam with the plain D-pad) into
+  (DualSense white keys with grey symbols, DualShock 4 coloured, Steam with the plain D-pad) into
   `games/{lcs,vcs}/prompts/<set>/button_<name>.png`; `ps2_prompt_art.cpp` uses them for
   help texts, menus and remapped buttons. LCS draws its letters narrow
   (`cellWidth` 0.82), so round buttons are made lower there and L1/R1 taller. The

@@ -46,8 +46,10 @@ def erode(m,px): # round: a pixel stays when the whole circle around it is insid
 def grad(top,bot):
     g=Image.new('RGB',(1,S)); [g.putpixel((0,y),tuple(int(a+(b-a)*y/S) for a,b in zip(top,bot))) for y in range(S)]; return g.resize((S,S))
 RIM=grad((196,204,218),(112,121,138)); BODY=grad((66,73,86),(24,28,35)); W=(242,245,250)
-def body(m,rim=5):
-    im=Image.new('RGBA',(S,S)); im.paste(RIM,(0,0),m); im.paste(BODY,(0,0),erode(m,rim)); return im
+# DualSense: white keys, grey symbols
+WRIM=grad((158,165,178),(112,119,132)); WBODY=grad((255,255,255),(222,226,233)); GREY=(84,90,101)
+def body(m,rim=5,white=False):
+    im=Image.new('RGBA',(S,S)); im.paste(WRIM if white else RIM,(0,0),m); im.paste(WBODY if white else BODY,(0,0),erode(m,rim)); return im
 def text(im,s,size,cx=50,cy=50,col=W,maxw=66):
     f=ImageFont.truetype(F,int(size*K)); b=f.getbbox(s)
     if b[2]-b[0]>maxw*K: f=ImageFont.truetype(F,int(size*K*maxw*K/(b[2]-b[0]))); b=f.getbbox(s)
@@ -56,8 +58,8 @@ def shoulder(shape,label,right):
     im=body(mask(bez(SH[shape]),right)); one=shape[-1]=='1'
     text(im,label,(27 if shape=='xb1' else 31) if one else 40,50+(-1 if right else 1)*(7 if shape=='xb1' else 2 if one else 3),{'xb1':48,'xb2':54}.get(shape,50 if one else 52),maxw=60); return im
 def disc(r=47): m=Image.new('L',(S,S),0); ImageDraw.Draw(m).ellipse([(50-r)*K]*2+[(50+r)*K]*2,fill=255); return m
-def face(label,col,ps=None):
-    im=body(disc(),5); d=ImageDraw.Draw(im)
+def face(label,col,ps=None,white=False):
+    im=body(disc(),5,white); d=ImageDraw.Draw(im)
     if ps is None: text(im,label,54,50,50,col); return im
     w=int(8.5*K); r=20
     def line(p): 
@@ -70,7 +72,7 @@ def face(label,col,ps=None):
 def stick(label):
     im=body(disc(),4); im.paste(RIM,(0,0),disc(36)); im.paste(BODY,(0,0),disc(32)); text(im,label,36,maxw=46); return im
 ANG={'u':0,'l':90,'d':180,'r':270}
-LIT=grad((255,255,255),(214,220,230))
+LIT=grad((255,255,255),(214,220,230)); MARK=grad((60,140,255),(20,95,220)) # the direction meant, on dark and on white keys
 def poly(p):
     m=Image.new('L',(S,S),0); ImageDraw.Draw(m).polygon([(x*K,y*K) for x,y in p],fill=255); return m
 def cross(w,r,e):
@@ -79,11 +81,12 @@ def cross(w,r,e):
     return m
 def dpad(a,kind):
     """The pad as the controller has it; the direction meant is lit."""
-    if kind=='ps': # four separate keys, each pointing to the middle
+    if kind in ('ps','white'): # four separate keys, each pointing to the middle
+        rim,on,off=(WRIM,MARK,WBODY) if kind=='white' else (RIM,LIT,BODY)
         key=poly(bez([L(36,7),Q(36,3,40,3),L(60,3),Q(64,3,64,7),L(64,29),Q(64,31,62.5,32.5),L(52,43.5),Q(50,45.5,48,43.5),L(37.5,32.5),Q(36,31,36,29)]))
         im=Image.new('RGBA',(S,S))
         for k,g in ANG.items():
-            m=key.rotate(g); im.paste(RIM,(0,0),m); im.paste(LIT if k==a else BODY,(0,0),erode(m,3.5))
+            m=key.rotate(g); im.paste(rim,(0,0),m); im.paste(on if k==a else off,(0,0),erode(m,3.5))
         return im
     if kind=='xbox': # a cross on a round dish
         im=body(disc(48),4); c=cross(13,4,13); im.paste(RIM,(0,0),c); im.paste(grad((92,100,115),(52,58,69)),(0,0),erode(c,3)); arm=(37,13,63,42)
@@ -110,7 +113,7 @@ def small(kind):
 def ps(symbol, col): return face('', col, symbol)
 XBOX = dict(a=face('A',(110,210,80)), b=face('B',(245,85,80)), x=face('X',(80,165,255)), y=face('Y',(255,205,50)))
 PLAYSTATION = dict(a=ps('x',(126,146,240)), b=ps('o',(250,104,110)), x=ps('s',(246,157,200)), y=ps('t',(98,222,200)))
-DUALSENSE = {k: ps(s, W) for k, s in zip('abxy', 'xost')} # colourless on the real one
+DUALSENSE = {k: face('', GREY, s, True) for k, s in zip('abxy', 'xost')}
 def white(letters): return {k: face(c, W) for k, c in zip('abxy', letters)}
 def make(faces, one, l1, r1, two, l2, r2, sticks, back, start, pad):
     out = dict(faces, lb=shoulder(one,l1,0), rb=shoulder(one,r1,1), lt=shoulder(two,l2,0), rt=shoulder(two,r2,1),
@@ -120,7 +123,7 @@ def make(faces, one, l1, r1, two, l2, r2, sticks, back, start, pad):
 PS = (('ps1','L1','R1','ps2','L2','R2'), ('L3','R3'), 'create', 'options', 'ps')
 XB = ('xb1','LB','RB','xb2','LT','RT')
 SETS = {
-    'dualsense': make(DUALSENSE, *PS[0], *PS[1:]),
+    'dualsense': make(DUALSENSE, *PS[0], *PS[1:-1], 'white'),
     'xbox': make(XBOX, *XB, ('LS','RS'), 'view', 'menu', 'xbox'),
     'steam': make(white('ABXY'), *XB, ('LS','RS'), 'view', 'menu', 'plain'),
     'switch': make(white('BAYX'), 'sw1','L','R','sw2','ZL','ZR', ('LS','RS'), '-', '+', 'plain'),
