@@ -4174,6 +4174,64 @@ namespace
         g_vcsOrigVBlankCounter(rdram, ctx, runtime);
     }
 
+    // Mission scripts that change a bar every time they run instead of by the
+    // clock; at 60 fps they ran twice as fast (player report 241471: Boomshine
+    // Blowout could not be finished). Their steps are halved there: a constant
+    // whose half fits its place is halved, a shorter one counts every second
+    // frame. The mission is in the script space after the main script (0x3CAE3
+    // bytes); all its steps are compared first, so nothing else is touched.
+    // Called once every pass of the main loop, like the scripts.
+    void vcsMissionSteps60(uint8_t *rdram)
+    {
+        struct Step
+        {
+            uint32_t at; // from the mission's start
+            uint8_t codeSize, size, code[5], full[4], even[4], odd[4];
+        };
+        static constexpr Step kBoomshine[] = { // PHI_A2: the warehouse's temperature
+            {0x1FCAu, 5, 2, {0x05, 0x00, 0xE2, 0xAC, 0x04}, {0x80, 0xBF}, {0x00, 0xBF}, {0x00, 0xBF}}, // -1
+            {0x2011u, 5, 2, {0x05, 0x00, 0xE2, 0xAC, 0x04}, {0x80, 0x3F}, {0x00, 0x3F}, {0x00, 0x3F}}, // 1
+            {0x2026u, 5, 4, {0x08, 0x00, 0xE2, 0xAB, 0x09}, {0x8F, 0xC2, 0x75, 0x3C}, {0x8F, 0xC2, 0xF5, 0x3B}, {0x8F, 0xC2, 0xF5, 0x3B}}, // 0.015
+        };
+        static constexpr Step kLouB1[] = { // LOU_B1: the bar's fall by its state
+            {0x06E2u, 5, 4, {0x0A, 0x00, 0xE2, 0x13, 0x09}, {0x0A, 0xD7, 0x23, 0x3D}, {0x0A, 0xD7, 0xA3, 0x3C}, {0x0A, 0xD7, 0xA3, 0x3C}}, // 0.04
+            {0x06FFu, 5, 4, {0x0A, 0x00, 0xE2, 0x13, 0x09}, {0x8F, 0xC2, 0xF5, 0x3C}, {0x8F, 0xC2, 0x75, 0x3C}, {0x8F, 0xC2, 0x75, 0x3C}}, // 0.03
+            {0x070Fu, 5, 4, {0x0A, 0x00, 0xE2, 0x13, 0x09}, {0x0A, 0xD7, 0x23, 0x3C}, {0x0A, 0xD7, 0xA3, 0x3B}, {0x0A, 0xD7, 0xA3, 0x3B}}, // 0.01
+        };
+        static constexpr Step kDiaC2[] = { // DIA_C2: the time bar
+            {0x1E3Fu, 5, 4, {0x0A, 0x00, 0xE2, 0x4C, 0x09}, {0x0A, 0xD7, 0x23, 0x3D}, {0x0A, 0xD7, 0xA3, 0x3C}, {0x0A, 0xD7, 0xA3, 0x3C}}, // 0.04
+        };
+        static constexpr Step kUmbB3[] = { // UMB_B3: the strength bar
+            {0x0E8Au, 4, 4, {0x05, 0x00, 0x0D, 0x09}, {0xCD, 0xCC, 0x4C, 0xBE}, {0xCD, 0xCC, 0xCC, 0xBD}, {0xCD, 0xCC, 0xCC, 0xBD}}, // -0.2
+            {0x0EBAu, 4, 2, {0x05, 0x00, 0x0D, 0x04}, {0x80, 0x3E}, {0x00, 0x3E}, {0x00, 0x3E}}, // 0.25
+            {0x0ED1u, 4, 1, {0x05, 0x00, 0x0D, 0x03}, {0x40}, {0x40}, {0x00}}, // 2
+            {0x0EE6u, 4, 1, {0x05, 0x00, 0x0D, 0x03}, {0x3F}, {0x3F}, {0x00}}, // 0.5
+            {0x0EFDu, 4, 1, {0x05, 0x00, 0x0D, 0x03}, {0x3F}, {0x3F}, {0x00}}, // 0.5
+            {0x0F12u, 4, 1, {0x05, 0x00, 0x0D, 0x03}, {0x3F}, {0x3F}, {0x00}}, // 0.5
+        };
+        static constexpr std::span<const Step> kMissions[] = {kBoomshine, kLouB1, kDiaC2, kUmbB3};
+
+        static const char *s_env = std::getenv("PS2X_60FPS");
+        const bool sixty = s_env != nullptr ? std::atoi(s_env) != 0 : ps2HostSettings().fps60;
+        static bool s_odd = false;
+        s_odd = !s_odd;
+        uint8_t *const mission = rdram + 0x01DE7C00u + 0x3CAE3u;
+        for (const std::span<const Step> steps : kMissions)
+        {
+            const bool loaded = std::all_of(steps.begin(), steps.end(), [&](const Step &step) {
+                const uint8_t *at = mission + step.at, *value = at + step.codeSize;
+                return std::memcmp(at, step.code, step.codeSize) == 0 &&
+                       (std::memcmp(value, step.full, step.size) == 0 || std::memcmp(value, step.even, step.size) == 0 ||
+                        std::memcmp(value, step.odd, step.size) == 0);
+            });
+            if (!loaded)
+                continue;
+            for (const Step &step : steps)
+                std::memcpy(mission + step.at + step.codeSize, !sixty ? step.full : s_odd ? step.odd : step.even, step.size);
+            return;
+        }
+    }
+
     // ---- The black screen after loading a save -------------------------------
     // From a loaded save until the script fades in, the main loop (0x0021E950)
     // skips the drawing (0x00486DE4, or 0x00486E20) and with it the only wait
@@ -4197,6 +4255,7 @@ namespace
             s_waited = !s_waited && (skipA | skipB) != 0u;
             if (s_waited)
                 runtime->eeWaitVSyncTicks(1u, 0x002F4960u); // comes back in here
+            vcsMissionSteps60(rdram);
         }
         g_vcsOrigTimerUpdate(rdram, ctx, runtime);
     }
@@ -9096,7 +9155,7 @@ namespace
     };
     const Ps2PromptArtTables kLcsPromptTables{
         kLcsPromptTextures, sizeof(kLcsPromptTextures) / sizeof(kLcsPromptTextures[0]), kLcsPromptSheets,
-        sizeof(kLcsPromptSheets) / sizeof(kLcsPromptSheets[0])};
+        sizeof(kLcsPromptSheets) / sizeof(kLcsPromptSheets[0]), 0.82f};
 
     constexpr uint32_t kLcsPauseMenuOpen = 0x003D9CB4u; // 1 while the pause menu is up
     constexpr uint32_t kLcsCutsceneRunning = 0x003D70CCu; // nonzero during in-engine cutscenes

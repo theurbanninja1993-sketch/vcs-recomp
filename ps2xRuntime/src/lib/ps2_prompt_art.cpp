@@ -384,6 +384,14 @@ namespace
         return nullptr;
     }
 
+    const char *setName(const SetStyle &style)
+    {
+        for (const char *name : {"xbox", "steam", "switch", "dualsense", "dualshock"})
+            if (setStyle(name) == &style)
+                return name;
+        return "";
+    }
+
     // The pack's PlayStation symbol colours (sampled from the Color SVGs):
     // cross blue, circle red, square pink, triangle teal.
     const Color kPsSymbolColor[4] = {{118, 126, 225, 255}, {247, 95, 102, 255}, {246, 157, 200, 255}, {107, 228, 223, 255}};
@@ -673,8 +681,33 @@ namespace
         return img;
     }
 
+    // prompts/<set>/button_<name>.png, by the host button (tools/prompt_art; a
+    // player can put others there). No data = no such file.
+    Image loadHostGlyph(const SetStyle &style, int host, int size)
+    {
+        static const char *const kNames[] = {"a", "b", "x", "y", "lb", "rb", "lt", "rt", "ls", "rs",
+                                             "back", "start", "up", "down", "left", "right"};
+        static_assert(PadA == 0 && PadLB == 4 && PadLT == 6 && PadLS == 8 && PadBack == 10 && PadUp == 12 &&
+                      PadDown == 13 && PadLeft == 14 && PadRight == 15);
+        if (host < 0 || host > PadRight)
+            return {};
+        const fs::path path = fs::path(ps2PromptsDirectory()) / setName(style) / ("button_" + std::string(kNames[host]) + ".png");
+        std::error_code ec;
+        if (!fs::exists(path, ec))
+            return {};
+        Image img = LoadImage(path.string().c_str());
+        if (img.data == nullptr)
+            return {};
+        ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+        if (img.width != size || img.height != size)
+            ImageResize(&img, size, size);
+        return img;
+    }
+
     Image drawHostGlyph(const SetStyle &style, int host, int size, const Font &font, float pillFill = 0.44f)
     {
+        if (Image file = loadHostGlyph(style, host, size); file.data != nullptr)
+            return file;
         switch (host)
         {
         case PadA:
@@ -706,8 +739,7 @@ namespace
 
     Image makeHostGlyph(const SetStyle &style, int host, int size, const Font &font, float pillFill = 0.44f)
     {
-        const std::string name = std::string(style.back) + style.shoulder[0] + (style.ring.a != 0 ? style.face[0] : "") +
-                                 (style.whiteStyle ? " white " : " ") + std::to_string(host) + (pillFill > 0.5f ? " cell" : "");
+        const std::string name = std::string(setName(style)) + " " + std::to_string(host) + (pillFill > 0.5f ? " cell" : "");
         return remembered(name, size, [&] { return drawHostGlyph(style, host, size, font, pillFill); });
     }
 
@@ -1013,6 +1045,19 @@ bool ps2PromptArtRefreshIfNeeded()
     }
 
     const std::vector<int> help = helpCells(set);
+    // The game's letters may be narrower than their cells (cellWidth): a button
+    // is made that much lower to stay round. The low shoulder bars are made
+    // taller instead, to stay readable; the triggers keep the cell's height.
+    const auto shapeForCell = [&](Image cap, int host)
+    {
+        if (tables.cellWidth >= 1.0f || cap.data == nullptr || host == PadLT || host == PadRT)
+            return cap;
+        const bool bar = host == PadLB || host == PadRB;
+        const int w = cap.width, h = cap.height, scaled = static_cast<int>(std::lround(h * (bar ? 1.3f : tables.cellWidth)));
+        ImageResize(&cap, w, scaled);
+        ImageResizeCanvas(&cap, w, h, 0, (h - scaled) / 2, BLANK);
+        return cap;
+    };
     size_t sheetsWritten = 0;
     for (size_t s = 0; s < tables.sheetCount; ++s)
     {
@@ -1036,13 +1081,14 @@ bool ps2PromptArtRefreshIfNeeded()
         {
             Image cap = glyphFor(sheetArt.cells[c].ps2Button, std::max(40, sheetArt.cells[c].h * scale), true);
             if (cap.data != nullptr) // else leave the cell as shipped
-                drawCell(sheetArt.cells[c], cap);
+                drawCell(sheetArt.cells[c],
+                         keyboard ? cap : shapeForCell(cap, hostButtonForPs2(sheetArt.cells[c].ps2Button, context)));
         }
         for (size_t c = 0; c < help.size() && c < sheetArt.keyCellCount; ++c)
         {
             const int size = std::max(40, sheetArt.keyCells[c].h * scale);
             drawCell(sheetArt.keyCells[c], keyboard ? makeKeycap(bindingLabel(help[c]), size, font)
-                                                    : makeHostGlyph(*style, help[c], size, font, 0.8f));
+                                                    : shapeForCell(makeHostGlyph(*style, help[c], size, font, 0.8f), help[c]));
         }
         if (exportAtomically(sheet, outDir / artFileName(sheetArt.fileName)))
         {

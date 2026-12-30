@@ -38,6 +38,7 @@ struct Ps2PromptArtTables
     size_t textureCount;
     const Ps2PromptSheetArt *sheets;
     size_t sheetCount;
+    float cellWidth = 1.0f; // how wide the text's cells are drawn for their height
 };
 
 // Selects the tables for the running game. Called once from the game override

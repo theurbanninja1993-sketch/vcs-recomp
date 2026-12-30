@@ -5,10 +5,18 @@ One folder per prompt set (`xbox`, `steam`, `dualsense`, `dualshock`, `switch`,
 `preview_*.png` files and `manifest.txt` are what the settings menu shows. The
 builder copies this folder beside the built game as `prompts/`.
 
+The controllers' buttons are this project's own drawings, made by
+`tools/prompt_art/make_prompts.py`: `button_<name>.png` (one per controller
+button; the runtime draws the help texts and remapped buttons with them), the
+nine textures of single buttons and the previews. The controller diagram on the
+pause menu's controls page and the `keyboard` folder's files come from
+AL2009man's Gamepad Prompt Asset Pack and Controller Asset Pack (MIT, see
+`LICENSE-AL2009man.txt`).
+
 The keys are **Liberty City Stories'**, taken from a live capture
 (`PS2X_TEXREPL_DUMP`). They are not Vice City's: the two games upload
 different textures even for the same buttons, so a pack made for one does
-nothing in the other. The art itself is the same AL2009man art, re-keyed:
+nothing in the other. The art itself is the same, re-keyed:
 
 | button | LCS key |
 | --- | --- |

@@ -6,6 +6,25 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+### 2026-12-30 (Claude) — our own controller buttons; VCS missions that ran twice as fast at 60 fps (DONE on Linux, claim released)
+
+- Buttons: `tools/prompt_art/make_prompts.py` draws all five controller sets
+  (DualSense white symbols, DualShock 4 coloured, Steam with the plain D-pad) into
+  `games/{lcs,vcs}/prompts/<set>/button_<name>.png`; `ps2_prompt_art.cpp` uses them for
+  help texts, menus and remapped buttons. LCS draws its letters narrow
+  (`cellWidth` 0.82), so round buttons are made lower there and L1/R1 taller. The
+  controller diagram and the keyboard folder are still AL2009man's (MIT).
+- Report 241471, second part: Boomshine Blowout (PHI_A2) adds to the heat bar on
+  every script pass, so at 60 fps it filled twice as fast. The same in LOU_B1,
+  DIA_C2 and UMB_B3. `vcsMissionSteps60` halves the steps in the loaded mission
+  at 60 fps, called once per main loop pass from `vcsTimerUpdate` (NOT from
+  `vcsFrameUpdate`: that runs 100+ times a frame).
+- Measured, bar per second at 30 fps / 60 before / 60 now: PHI_A2 0.450 / 0.901 /
+  0.449; LOU_B1 1.200 / 2.400 / 1.198. DIA_C2 and UMB_B3: only the patched bytes
+  were checked in memory, their bars were not reached.
+- 476/476 unit tests (before the DualSense colour change, which is art only).
+  Not checked: Windows/Wine, Vulkan, playing any of the four missions through.
+
 ### 2026-12-30 (Claude) — help texts: pictures for every key and button, sharper prompts (DONE on Linux, claim released)
 
 Owner's requests: the tips mixed `[W]` with plain "A and D"; and prompts looked
