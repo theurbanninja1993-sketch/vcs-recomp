@@ -1,0 +1,42 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-2.445 -27.612 120.890 120.890">
+  <title>Pistol</title>
+  <defs>
+    <g id="art" transform="rotate(-11)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <g transform="translate(38 25) scale(1.200 1.308)">
+        <path d="M0 0H20L19 8Q19 13 14 13H0Z" fill="#e7e6e3"/>
+        <path d="M3 2H17L16 8Q15 11 12 11H2Z" fill="#100f11"/>
+        <path d="M5 2H9Q7 7 11 10Q6 9 5 2Z" fill="#f5f4f2" stroke="none"/>
+      </g>
+      <path d="M11 14Q4 7 6 6L13 7L22 19L35 23H95V31H62L55 32H45Q39 35 35 49L25 79H0L14 41Q16 32 7 30L1 28L0 25Q10 28 11 21Z" fill="#f5f4f2"/>
+      <path d="M2 77L16 38L13 31L41 29L35 40L22 77Z" fill="#c5c3c0" stroke="none"/>
+      <path d="M11 10L13 3L22 5L24 9H106L108 11V28H86L83 31H56L44 32L39 39L29 74L25 75L32 40L30 25H11Z" fill="#e7e6e3"/>
+      <path d="M11 10L14 8H105L107 10V19H90L84 22H12Z" fill="#fff"/>
+      <path d="M11 10L13 3L22 5L24 8H14Z" fill="#e7e6e3"/>
+      <path d="M97 8L99 5H104L105 8Z" fill="#e7e6e3"/>
+      <path d="M50 8H67V14H53Q50 14 50 12Z" fill="#c5c3c0"/>
+      <path d="M12 13H50 M67 11H106 M84 22V29 M105 10V27" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <path d="M23 13l-3.5 9" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M25.7 13l-3.5 9" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M28.4 13l-3.5 9" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M31.1 13l-3.5 9" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M33.8 13l-3.5 9" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M36.5 13l-3.5 9" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M39.2 13l-3.5 9" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M21 27Q30 24 37 28L35 36Q39 39 34 42L25 76H4Z" fill="#c5c3c0"/>
+      <path d="M22 29L26 28L12 71L8 73Z" fill="#e7e6e3" stroke="none"/>
+      <ellipse cx="27" cy="33" rx="2" ry="2" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M26 34l2 -2" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <ellipse cx="15" cy="68" rx="2" ry="2" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M14 69l2 -2" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <ellipse cx="34" cy="39" rx="1.7" ry="1.7" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M33.15 39.85l1.7 -1.7" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <ellipse cx="54" cy="26" rx="1.2" ry="1.2" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M53.4 26.6l1.2 -1.2" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <path d="M0 76H27L28 80H0Z" fill="#c5c3c0"/>
+      <rect x="4" y="80" width="21" height="3" rx="1" fill="#e7e6e3"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.14"/>
+  <use xlink:href="#art" stroke-width="0.94"/>
+</svg>

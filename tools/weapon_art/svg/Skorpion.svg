@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-0.669 -48.003 103.672 103.672">
+  <title>Skorpion</title>
+  <defs>
+    <g id="art" transform="rotate(-29)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <g transform="translate(27 22) scale(0.900 1.077)">
+        <path d="M0 0H20L19 8Q19 13 14 13H0Z" fill="#e7e6e3"/>
+        <path d="M3 2H17L16 8Q15 11 12 11H2Z" fill="#100f11"/>
+        <path d="M5 2H9Q7 7 11 10Q6 9 5 2Z" fill="#f5f4f2" stroke="none"/>
+      </g>
+      <path d="M42 20L56 20Q56 39 65 55L52 61Q43 48 42 20Z" fill="#e7e6e3"/>
+      <path d="M49 28Q51 45 58 56" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <path d="M3 9L12 7H80L86 11V21L65 23L59 28H28Q20 34 22 56H3L8 34L3 27Z" fill="#fff"/>
+      <path d="M6 21L64 19L59 27H26L17 38L15 54H6L10 30Z" fill="#e7e6e3" stroke="none"/>
+      <path d="M5 13V3H14L19 6H73V3H86L95 8V28H83L80 13H85V23H89V9H76L69 12H15Z" fill="#e7e6e3"/>
+      <rect x="94" y="10" width="7" height="8" rx="1" fill="#fff"/>
+      <path d="M13 17H62 M6 52H21" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <ellipse cx="31" cy="22" rx="1.45" ry="1.45" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M30.275 22.725l1.45 -1.45" fill="none" stroke="#100f11" stroke-width="0.6"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="2.7"/>
+  <use xlink:href="#art" stroke-width="0.81"/>
+</svg>

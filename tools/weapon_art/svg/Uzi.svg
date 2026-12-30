@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-1.570 -46.071 101.474 101.474">
+  <title>Uzi</title>
+  <defs>
+    <g id="art" transform="rotate(-29)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <g transform="translate(52 24) scale(1.100 1.154)">
+        <path d="M0 0H20L19 8Q19 13 14 13H0Z" fill="#e7e6e3"/>
+        <path d="M3 2H17L16 8Q15 11 12 11H2Z" fill="#100f11"/>
+        <path d="M5 2H9Q7 7 11 10Q6 9 5 2Z" fill="#f5f4f2" stroke="none"/>
+      </g>
+      <g transform="translate(34 26)">
+        <rect x="3" y="23" width="12" height="23" rx="0.6" fill="#e7e6e3"/>
+        <rect x="2" y="44" width="14" height="3" rx="0.7" fill="#c5c3c0"/>
+        <path d="M12 27h2v17h-2Z" fill="#c5c3c0" stroke="none"/>
+        <path d="M0 0H18L20 7H17V27H2Q-1 27 1 22L2 7Z" fill="#f5f4f2"/>
+        <path d="M2 5L7 10L7 26H2Z" fill="#e7e6e3" stroke="none"/>
+      </g>
+      <rect x="81" y="11" width="16" height="8" rx="1" fill="#c5c3c0"/>
+      <rect x="80" y="9" width="6" height="13" rx="1" fill="#e7e6e3"/>
+      <path d="M1 8L11 10V26H6V40H1Z" fill="#e7e6e3"/>
+      <path d="M8 8H13V3H20V8H72V3H78V9H81V25L61 30H8Z" fill="#fff"/>
+      <path d="M28 8L33 4H43L48 8Z" fill="#e7e6e3"/>
+      <path d="M13 14H55L61 17H76M15 20H56L59 23H73 M15 25H34 M70 19H76" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <ellipse cx="10" cy="17" rx="1.45" ry="1.45" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M9.275 17.725l1.45 -1.45" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <ellipse cx="25" cy="24" rx="1.45" ry="1.45" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M24.275 24.725l1.45 -1.45" fill="none" stroke="#100f11" stroke-width="0.6"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="2.64"/>
+  <use xlink:href="#art" stroke-width="0.79"/>
+</svg>

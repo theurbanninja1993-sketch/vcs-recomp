@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-6.748 -92.748 149.830 149.830">
+  <title>vcs-Rocket Launcher</title>
+  <defs>
+    <g id="art" transform="rotate(-30)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M3 3Q16 10 28 10H135V24H28Q17 24 3 31Z" fill="#f5f4f2"/>
+      <path d="M4 19H132V23H27L4 29Z" fill="#c5c3c0" stroke="none"/>
+      <rect x="0" y="2" width="5" height="30" rx="2" fill="#e7e6e3"/>
+      <g transform="translate(76 21) scale(0.750 0.769)">
+        <path d="M0 0H20L19 8Q19 13 14 13H0Z" fill="#e7e6e3"/>
+        <path d="M3 2H17L16 8Q15 11 12 11H2Z" fill="#100f11"/>
+        <path d="M5 2H9Q7 7 11 10Q6 9 5 2Z" fill="#f5f4f2" stroke="none"/>
+      </g>
+      <path d="M63 23H80L70 43H58Z" fill="#f5f4f2"/>
+      <path d="M48 8V-3H53L57 8Z" fill="#fff"/>
+      <rect x="45" y="7" width="79" height="20" rx="1" fill="#fff"/>
+      <rect x="119" y="5" width="6" height="24" rx="1" fill="#e7e6e3"/>
+      <path d="M125 7H137L142 11V23L137 27H125Z" fill="#f5f4f2"/>
+      <path d="M135 8V26" fill="none" stroke="#100f11" stroke-width="1.1"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.9"/>
+  <use xlink:href="#art" stroke-width="1.17"/>
+</svg>

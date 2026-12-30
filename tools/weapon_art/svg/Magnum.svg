@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="2.380 -26.453 102.573 102.573">
+  <title>Magnum</title>
+  <defs>
+    <g id="art" transform="rotate(-15)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M28 34H53V42C53 55 31 55 28 44Z" fill="#e7e6e3"/>
+      <path d="M31 35H50V42C50 51 34 51 31 43Z" fill="#100f11"/>
+      <path d="M36 37H41Q37 43 44 47Q36 47 36 37Z" fill="#fff" stroke="none"/>
+      <path d="M7 8Q15 8 18 14L24 9H56V35H51Q42 39 33 39L27 47L25 51Q30 53 27 57Q29 61 26 63L28 71Q12 75 0 71Q1 47 15 30L13 23L9 20L16 19Q14 14 7 12Z" fill="#e7e6e3"/>
+      <path d="M14 40Q19 35 24 42Q19 51 23 68Q14 70 4 68Q6 49 14 40Z" fill="#c5c3c0"/>
+      <ellipse cx="14" cy="55" rx="1.6" ry="1.6" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M13.2 55.8l1.6 -1.6" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <path d="M13 24Q23 22 24 9H56L57 33H49Q37 43 32 38L27 32L22 30H14Z" fill="#fff"/>
+      <path d="M27 12H49V31H28Q24 20 27 12Z" fill="#e7e6e3"/>
+      <rect x="34" y="16" width="15" height="3.4" rx="1.6" fill="#f5f4f2"/>
+      <rect x="34" y="24" width="15" height="3.4" rx="1.6" fill="#f5f4f2"/>
+      <path d="M55 10H85L92 6H95V26H56Z" fill="#f5f4f2"/>
+      <path d="M56 15H94M56 21H94" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <path d="M26 9L24 6H38V9 M92 9v15" fill="#e7e6e3" stroke="#100f11" stroke-width="1.1"/>
+      <ellipse cx="27" cy="34" rx="1.45" ry="1.45" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M26.275 34.725l1.45 -1.45" fill="none" stroke="#100f11" stroke-width="0.6"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="2.67"/>
+  <use xlink:href="#art" stroke-width="0.8"/>
+</svg>

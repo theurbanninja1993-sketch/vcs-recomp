@@ -1,0 +1,37 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="3.888 -67.278 120.890 120.890">
+  <title>SPAS-12</title>
+  <defs>
+    <g id="art" transform="rotate(-29)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M2 19Q10 8 29 9L36 13V24Q26 25 23 34L21 43L23 47L20 50H5Q1 49 4 43L9 32Q13 25 3 28Q-2 27 2 19Z" fill="#f5f4f2"/>
+      <path d="M5 47L15 28L20 26L17 45Z" fill="#c5c3c0" stroke="none"/>
+      <ellipse cx="15" cy="21" rx="1.45" ry="1.45" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M14.275 21.725l1.45 -1.45" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <g transform="translate(24 22) scale(1.000 0.923)">
+        <path d="M0 0H20L19 8Q19 13 14 13H0Z" fill="#e7e6e3"/>
+        <path d="M3 2H17L16 8Q15 11 12 11H2Z" fill="#100f11"/>
+        <path d="M5 2H9Q7 7 11 10Q6 9 5 2Z" fill="#f5f4f2" stroke="none"/>
+      </g>
+      <rect x="52" y="8" width="73" height="9" rx="0.5" fill="#fff"/>
+      <rect x="60" y="17" width="61" height="8" rx="1" fill="#e7e6e3"/>
+      <path d="M52 7H106V26H52Z" fill="#f5f4f2"/>
+      <rect x="59" y="10" width="3" height="2" rx="0.7" fill="#100f11"/>
+      <rect x="65" y="10" width="3" height="2" rx="0.7" fill="#100f11"/>
+      <rect x="71" y="10" width="3" height="2" rx="0.7" fill="#100f11"/>
+      <rect x="77" y="10" width="3" height="2" rx="0.7" fill="#100f11"/>
+      <rect x="83" y="10" width="3" height="2" rx="0.7" fill="#100f11"/>
+      <rect x="89" y="10" width="3" height="2" rx="0.7" fill="#100f11"/>
+      <rect x="95" y="10" width="3" height="2" rx="0.7" fill="#100f11"/>
+      <path d="M62 17H74L78 13H103V26L99 30H62Z" fill="#e7e6e3"/>
+      <path d="M66 27H98M83 16H99" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <rect x="106" y="7" width="5" height="20" rx="1" fill="#fff"/>
+      <path d="M111 8V1H116L119 8Z" fill="#fff"/>
+      <path d="M8 10l14 -3h39v17l-40 1l-7 3h-6Z" fill="#fff"/>
+      <rect x="31" y="11" width="22" height="5" rx="1" fill="#e7e6e3"/>
+      <path d="M23 22h32" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <path d="M25 20H51" fill="none" stroke="#100f11" stroke-width="1.1"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.14"/>
+  <use xlink:href="#art" stroke-width="0.94"/>
+</svg>

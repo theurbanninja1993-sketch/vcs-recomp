@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-2.224 -40.224 130.781 130.781">
+  <title>Binoculars</title>
+  <defs>
+    <g id="art" transform="rotate(-21)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <g transform="translate(0 0)">
+        <rect x="0" y="12" width="24" height="22" rx="4" fill="#f5f4f2"/>
+        <path d="M5 13V33M11 13V33" fill="none" stroke="#100f11" stroke-width="1.1"/>
+        <path d="M18 5Q23 1 32 1L87 -1V47L26 45Q17 44 16 32Z" fill="#fff"/>
+        <path d="M18 32L84 31L86 46L24 43Q18 42 18 32Z" fill="#e7e6e3" stroke="none"/>
+        <path d="M25 4Q20 23 25 44M52 1Q46 22 52 45" fill="none" stroke="#100f11" stroke-width="1.1"/>
+        <ellipse cx="86" cy="23" rx="11" ry="24" fill="#f5f4f2"/>
+        <ellipse cx="87" cy="23" rx="7" ry="18" fill="#c5c3c0"/>
+      </g>
+      <g transform="translate(0 53)">
+        <rect x="0" y="12" width="24" height="22" rx="4" fill="#f5f4f2"/>
+        <path d="M5 13V33M11 13V33" fill="none" stroke="#100f11" stroke-width="1.1"/>
+        <path d="M18 5Q23 1 32 1L87 -1V47L26 45Q17 44 16 32Z" fill="#fff"/>
+        <path d="M18 32L84 31L86 46L24 43Q18 42 18 32Z" fill="#e7e6e3" stroke="none"/>
+        <path d="M25 4Q20 23 25 44M52 1Q46 22 52 45" fill="none" stroke="#100f11" stroke-width="1.1"/>
+        <ellipse cx="86" cy="23" rx="11" ry="24" fill="#f5f4f2"/>
+        <ellipse cx="87" cy="23" rx="7" ry="18" fill="#c5c3c0"/>
+      </g>
+      <rect x="23" y="40" width="29" height="19" rx="3" fill="#e7e6e3"/>
+      <rect x="51" y="36" width="12" height="27" rx="3" fill="#f5f4f2"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.4"/>
+  <use xlink:href="#art" stroke-width="1.02"/>
+</svg>

@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-12.075 -18.908 164.484 164.484">
+  <title>vcs-Golf Club</title>
+  <defs>
+    <g id="art" transform="rotate(57)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M0 -3H139L151 -45Q158 -65 175 -57Q182 -53 179 -45L153 0Q150 5 140 5L0 3Z" fill="#fff"/>
+      <path d="M151 -42L174 -36M149 -37L171 -31M148 -32L168 -26M147 -27L165 -21M146 -22L162 -16M151 -45L178 -42M96 -3V4" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <rect x="0" y="-5" width="48" height="10" rx="3" fill="#e7e6e3"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="4.28"/>
+  <use xlink:href="#art" stroke-width="1.28"/>
+</svg>

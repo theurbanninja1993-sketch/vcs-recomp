@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-23.035 -165.702 178.404 178.404">
+  <title>Katana</title>
+  <defs>
+    <g id="art" transform="rotate(-46)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M56 -3Q173 -4 205 -12Q203 -4 193 -2Q146 6 56 6Z" fill="#fff"/>
+      <path d="M65 3Q160 2 199 -7" fill="none" stroke="#c5c3c0" stroke-width="1"/>
+      <rect x="0" y="-6" width="60" height="12" rx="3" fill="#e7e6e3"/>
+      <path d="M3 0l3 -4l3 4l-3 4Z" fill="#100f11" stroke="none"/>
+      <path d="M10 0l3 -4l3 4l-3 4Z" fill="#100f11" stroke="none"/>
+      <path d="M17 0l3 -4l3 4l-3 4Z" fill="#100f11" stroke="none"/>
+      <path d="M24 0l3 -4l3 4l-3 4Z" fill="#100f11" stroke="none"/>
+      <path d="M31 0l3 -4l3 4l-3 4Z" fill="#100f11" stroke="none"/>
+      <path d="M38 0l3 -4l3 4l-3 4Z" fill="#100f11" stroke="none"/>
+      <path d="M45 0l3 -4l3 4l-3 4Z" fill="#100f11" stroke="none"/>
+      <path d="M52 0l3 -4l3 4l-3 4Z" fill="#100f11" stroke="none"/>
+      <rect x="58" y="-13" width="5" height="26" rx="2" fill="#fff"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="4.64"/>
+  <use xlink:href="#art" stroke-width="1.39"/>
+</svg>

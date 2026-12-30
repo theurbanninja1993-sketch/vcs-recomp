@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-0.179 -28.346 118.692 118.692">
+  <title>vcs-Grenades</title>
+  <defs>
+    <g id="art" transform="rotate(-18)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M41 30L43 5H64L68 30Z" fill="#c5c3c0"/>
+      <rect x="42" y="17" width="24" height="12" rx="2" fill="#e7e6e3"/>
+      <path d="M30 7L55 0H69L74 5V11L65 8L43 11L33 20Z" fill="#f5f4f2"/>
+      <ellipse cx="66" cy="5" rx="2" ry="2" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M65 6l2 -2" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <ellipse cx="54" cy="64" rx="39" ry="39" fill="#f5f4f2"/>
+      <path d="M59 26C94 32 97 72 72 88Q43 109 20 79Q29 102 54 102C108 101 102 29 59 26Z" fill="#c5c3c0" stroke="none"/>
+      <path d="M35 7Q0 2 2 27Q3 51 24 49Q48 47 46 23Q44 12 35 7ZM31 12Q42 16 41 28Q40 44 24 44Q8 44 7 27Q7 9 31 12Z" fill="#e7e6e3"/>
+      <path d="M28 10L36 11L27 30Q13 49 11 87Q8 93 5 87Q4 43 20 26Z" fill="#fff"/>
+      <ellipse cx="32" cy="14" rx="2" ry="2" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M31 15l2 -2" fill="none" stroke="#100f11" stroke-width="0.6"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.09"/>
+  <use xlink:href="#art" stroke-width="0.93"/>
+</svg>

@@ -1,0 +1,71 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1000 1000" width="512" height="512" stroke-linejoin="round" stroke-linecap="round">
+  <title>LCS Custom Soundtracks</title>
+  <defs>
+    <linearGradient id="scarlet" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ff4932"/>
+      <stop offset="65%" stop-color="#fa251d"/>
+      <stop offset="100%" stop-color="#db1414"/>
+    </linearGradient>
+    <g id="custom">
+      <g transform="translate(335 278) scale(1.16252 1.23125)" fill-rule="evenodd">
+        <path d="M76 62H47V33Q47 23 38 23T29 33V127Q29 137 38 137T47 127V97H76V126Q76 161 38 161T0 126V34Q0 -1 38 -1T76 34Z" transform="translate(0 0)"/>
+        <path d="M0 0H29V127Q29 137 38 137T47 127V0H76V126Q76 161 38 161T0 126Z" transform="translate(85 0)"/>
+        <path d="M76 52H48V32Q48 22 38 22T28 32V42C28 65 76 69 76 112V126Q76 161 38 161T0 126V106H28V128Q28 138 38 138T48 128V116C48 91 0 87 0 45V34Q0 -1 38 -1T76 34Z" transform="translate(170 0)"/>
+        <path d="M0 0H76V26H53V160H23V26H0Z" transform="translate(255 0)"/>
+        <path d="M0 34Q0 -1 38 -1T76 34V126Q76 161 38 161T0 126Z M29 33V127Q29 137 38 137T47 127V33Q47 23 38 23T29 33Z" transform="translate(340 0)"/>
+        <path d="M0 0H35L49 88L63 0H98V160H72L74 62L59 160H39L24 62L26 160H0Z" transform="translate(425 0)"/>
+      </g>
+    </g>
+    <g id="soundtracks">
+      <g transform="translate(48 497) scale(0.95560 1.275)" fill-rule="evenodd">
+        <path d="M76 52H48V32Q48 22 38 22T28 32V42C28 65 76 69 76 112V126Q76 161 38 161T0 126V106H28V128Q28 138 38 138T48 128V116C48 91 0 87 0 45V34Q0 -1 38 -1T76 34Z" transform="translate(0 0)"/>
+        <path d="M0 34Q0 -1 38 -1T76 34V126Q76 161 38 161T0 126Z M29 33V127Q29 137 38 137T47 127V33Q47 23 38 23T29 33Z" transform="translate(87 0)"/>
+        <path d="M0 0H29V127Q29 137 38 137T47 127V0H76V126Q76 161 38 161T0 126Z" transform="translate(174 0)"/>
+        <path d="M0 0H29L51 84L49 0H76V160H47L25 77L27 160H0Z" transform="translate(261 0)"/>
+        <path d="M0 0H39Q76 0 76 35V125Q76 160 39 160H0Z M29 24V136H36Q47 136 47 124V36Q47 24 36 24Z" transform="translate(348 0)"/>
+        <path d="M0 0H76V26H53V160H23V26H0Z" transform="translate(435 0)"/>
+        <path d="M0 0H39Q76 0 76 34V54Q76 75 60 80Q75 84 75 104V138L77 160H48L46 139V106Q46 93 36 93H29V160H0Z M29 24V69H36Q47 69 47 57V35Q47 24 36 24Z" transform="translate(522 0)"/>
+        <path d="M-2 160L16 0H60L78 160H49L46 128H29L26 160Z M31 104H44L38 32Z" transform="translate(609 0)"/>
+        <path d="M76 62H47V33Q47 23 38 23T29 33V127Q29 137 38 137T47 127V97H76V126Q76 161 38 161T0 126V34Q0 -1 38 -1T76 34Z" transform="translate(696 0)"/>
+        <path d="M0 0H29V63L49 0H78L52 74L79 160H48L32 99L29 107V160H0Z" transform="translate(783 0)"/>
+        <path d="M76 52H48V32Q48 22 38 22T28 32V42C28 65 76 69 76 112V126Q76 161 38 161T0 126V106H28V128Q28 138 38 138T48 128V116C48 91 0 87 0 45V34Q0 -1 38 -1T76 34Z" transform="translate(870 0)"/>
+      </g>
+    </g>
+    <g id="badge">
+      <path d="M31 507L39 440L293 408L309 298V280Q309 258 333 258H938Q967 258 967 286V691Q967 719 939 719H54Q31 719 31 691Z" fill="#090b10"/>
+      <path d="M44 369V280H81V245H103V232H117V245H129V287H146V224H159V207H171V181H178V207H191V224H204V269H217V234H252V262H282V362Z" fill="#090b10"/>
+      <path d="M54 290H67V347H54ZM91 255H104V322H91ZM155 235H166V300H155ZM227 244H236V283H227Z" fill="#8b949f"/>
+      <path d="M110 257H118V267H110ZM110 275H118V285H110ZM176 235H187V246H176ZM176 255H187V266H176ZM176 275H187V286H176Z" fill="#fffef8"/>
+      <g transform="rotate(-10 173 406)">
+        <rect x="43" y="314" width="264" height="174" rx="13" fill="#505660" stroke="#090b10" stroke-width="19"/>
+        <rect x="53" y="322" width="244" height="128" rx="9" fill="#181a21"/>
+        <rect x="60" y="329" width="230" height="114" rx="6" fill="#fff5db"/>
+        <path d="M60 351H290V367H60ZM60 375H290V418H60Z" fill="#ff3626"/>
+        <rect x="78" y="363" width="194" height="66" rx="31" fill="#090b10"/>
+        <circle cx="113" cy="396" r="23" fill="#fffef8"/>
+        <circle cx="113" cy="396" r="11" fill="#090b10"/>
+        <circle cx="237" cy="396" r="23" fill="#fffef8"/>
+        <circle cx="237" cy="396" r="11" fill="#090b10"/>
+        <rect x="148" y="380" width="54" height="32" rx="3" fill="#beb7aa"/>
+        <path d="M175 380H202V412H183Z" fill="#767b84"/>
+        <path d="M91 487L104 451H246L260 487Z" fill="#171922"/>
+        <circle cx="132" cy="471" r="6" fill="#afb5be"/>
+        <circle cx="218" cy="471" r="6" fill="#afb5be"/>
+      </g>
+      <g fill="#090b10" stroke="#090b10" stroke-width="23">
+        <use xlink:href="#custom"/>
+        <use xlink:href="#soundtracks"/>
+      </g>
+    </g>
+  </defs>
+  <g transform="translate(2 21)">
+    <use xlink:href="#badge" stroke="#fffef8" stroke-width="23"/>
+    <g transform="rotate(-10 173 406)">
+      <rect x="43" y="314" width="264" height="174" rx="13" stroke="#fffef8" stroke-width="40"/>
+    </g>
+    <use xlink:href="#badge"/>
+    <use xlink:href="#custom" fill="#fffef8"/>
+    <use xlink:href="#soundtracks" fill="url(#scarlet)"/>
+  </g>
+</svg>
