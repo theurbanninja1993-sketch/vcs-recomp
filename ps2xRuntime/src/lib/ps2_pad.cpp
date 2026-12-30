@@ -68,6 +68,34 @@ std::atomic<int> g_ps2PadMarks{0};
 int ps2PadTakeMarks() { return g_ps2PadMarks.exchange(0); }
 Ps2MapMouseHook g_ps2MapMouseHook = nullptr;
 bool (*g_ps2MapWantsCapture)() = nullptr;
+
+// PS2X_KEY_TEST=<key>:<first frame>:<last frame>;... (tests): keyboard keys, by
+// raylib's numbers, held down without a keyboard.
+static bool testKeyDown(int key)
+{
+    struct Hold
+    {
+        int key;
+        unsigned long long from, to;
+    };
+    static const std::vector<Hold> s_holds = []
+    {
+        std::vector<Hold> holds;
+        const char *at = std::getenv("PS2X_KEY_TEST");
+        for (Hold hold{}; at != nullptr && std::sscanf(at, "%d:%llu:%llu", &hold.key, &hold.from, &hold.to) == 3;)
+        {
+            holds.push_back(hold);
+            at = std::strchr(at, ';');
+            at = at != nullptr ? at + 1 : nullptr;
+        }
+        return holds;
+    }();
+    if (s_holds.empty())
+        return false;
+    const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+    return std::any_of(s_holds.begin(), s_holds.end(),
+                       [&](const Hold &hold) { return hold.key == key && frame >= hold.from && frame <= hold.to; });
+}
 void ps2SetMapMouseHook(Ps2MapMouseHook hook, bool (*wantsCapture)())
 {
     g_ps2MapMouseHook = hook;
@@ -1231,7 +1259,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                 return false;
             if (binding >= pc::kMouseBase)
                 return captured && IsMouseButtonDown(binding - pc::kMouseBase); // a click first captures the mouse
-            return !s_keysHeldByMenu && IsKeyDown(binding);
+            return !s_keysHeldByMenu && (IsKeyDown(binding) || testKeyDown(binding));
         };
         auto held = [&](int action)
         { return bindingDown(settings.keys[action][0]) || bindingDown(settings.keys[action][1]); };
@@ -1401,10 +1429,11 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                 // Bikes: the keyboard has no analog stick, so this pulls the
                 // left stick back (hold accelerate for a wheelie) or forward
                 // for a stoppie.
+                const bool lift = m_liftProbe && m_liftProbe(m_rdram);
                 if (held(pc::VehicleLeanBack))
-                    moveY += 1.0f;
+                    lift ? press(Down) : void(moveY += 1.0f);
                 if (held(pc::VehicleLeanForward))
-                    moveY -= 1.0f;
+                    lift ? press(Up) : void(moveY -= 1.0f);
             }
             else
             {

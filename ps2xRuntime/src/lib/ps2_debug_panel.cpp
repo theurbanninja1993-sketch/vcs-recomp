@@ -2364,6 +2364,9 @@ namespace
             "Create / Share", "Options", "D-pad up", "D-pad down", "D-pad left", "D-pad right"};
         const InputDeviceKind device = activeInputDevice();
         const std::string set = ps2CurrentPromptSet();
+        // The Steam Controller and Steam Deck name these as PlayStation does.
+        if ((device == InputDeviceKind::Steam || set == "steam") && button >= ps2controls::PadLB && button <= ps2controls::PadRS)
+            return kPlayStation[button];
         const bool playStation = device == InputDeviceKind::DualSense || device == InputDeviceKind::DualShock || set == "dualsense" ||
                                  set == "dualshock";
         return playStation ? kPlayStation[button] : ps2controls::hostButtonName(button);
@@ -2383,7 +2386,7 @@ namespace
                 ImGui::SameLine(0.0f, 6.0f);
             promptPreviewImage(i, size);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", g_promptPreviewIsPad ? ps2controls::hostButtonName(i)
+                ImGui::SetTooltip("%s", g_promptPreviewIsPad ? padButtonLabel(i)
                                                              : ps2controls::actionName(kPreviewActions[i]));
         }
         ImGui::Spacing();

@@ -278,6 +278,9 @@ public:
         m_vehicleProbe = probe;
         m_rdram = rdram;
     }
+    // Whether the vehicle is worked with the D-pad's up and down (a forklift's
+    // forks): the keyboard's lean keys then press those, not the left stick.
+    void setLiftProbe(VehicleProbe probe) { m_liftProbe = probe; }
 
     // Whether the game's pause menu / map is open: the pad then uses the fixed
     // menu layout instead of the gameplay one.
@@ -324,6 +327,7 @@ private:
     std::atomic<bool> m_onFoot{false};     // in play, not in a vehicle or a menu
     std::atomic<bool> m_gyroActive{false}; // the pad's turn has the camera
     VehicleProbe m_vehicleProbe = nullptr;
+    VehicleProbe m_liftProbe = nullptr;
     const uint8_t *m_rdram = nullptr;
     MenuProbe m_menuProbe = nullptr;
     const uint8_t *m_menuRdram = nullptr;

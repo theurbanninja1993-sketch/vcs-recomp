@@ -23,7 +23,17 @@ VCS Windows port. Updated as work lands; newest state first.
   0.449; LOU_B1 1.200 / 2.400 / 1.198. DIA_C2 and UMB_B3: only the patched bytes
   were checked in memory, their bars were not reached.
 - 476/476 unit tests (before the DualSense colour change, which is art only).
-  Not checked: Windows/Wine, Vulkan, playing any of the four missions through.
+  Owner played Boomshine Blowout at 60 fps to "Mission Passed" on Linux (test3), with
+  time to spare, and approved the new buttons. Not checked: Windows/Wine, Vulkan,
+  playing LOU_B1, DIA_C2 and UMB_B3 through.
+- Found in that run: the forklift (model 251, 0x28557C) reads only the D-pad, so the
+  keyboard could not move the forks although the tip names Ctrl/Shift. The lean keys
+  now press D-pad up/down in it (`setLiftProbe`). Hidden run with held keys
+  (`PS2X_KEY_TEST=<key>:<first frame>:<last frame>;...`, new): fork height (+0x716, 0 to
+  2500) 0 -> 640 while Ctrl was held, back to 0 with Shift. Not yet played by the owner.
+- Steam set: L1/R1, L2/R2, L3/R3 as on the Steam Controller and Steam Deck (owner), in
+  the art, help texts and the F2 controls page. Help tips checked in both games; the F2
+  page not looked at. Unit tests 476/476.
 
 ### 2026-12-30 (Claude) — help texts: pictures for every key and button, sharper prompts (DONE on Linux, claim released)
 

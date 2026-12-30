@@ -657,6 +657,16 @@ namespace
         return findPlayerVehicle(rdram) != 0u;
     }
 
+    // The forklift: its forks move with the D-pad only (0x28557C, model +0x56).
+    bool vcsPlayerInForklift(const uint8_t *rdram)
+    {
+        const uint32_t vehicle = findPlayerVehicle(rdram);
+        uint16_t model = 0u;
+        if (vehicle != 0u)
+            std::memcpy(&model, rdram + vehicle + 0x56u, sizeof(model));
+        return model == 251u;
+    }
+
     // Whether the game's pause menu / map is open. 0x004CD2AC is the pause
     // menu flag the game's own pause handlers set on START and clear when the
     // menu closes (the Custom Soundtracks query reads it the same way).
@@ -863,6 +873,10 @@ namespace
     const char *const kHostLabelsXbox[ps2controls::kHostButtonCount] = {
         "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "LS", "RS", "VIEW", "MENU",
         "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right"};
+    // Steam Controller and Steam Deck.
+    const char *const kHostLabelsSteam[ps2controls::kHostButtonCount] = {
+        "A", "B", "X", "Y", "L1", "R1", "L2", "R2", "L3", "R3", "VIEW", "MENU",
+        "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right"};
     const char *const kHostLabelsSwitch[ps2controls::kHostButtonCount] = {
         "B", "A", "Y", "X", "L", "R", "ZL", "ZR", "LS", "RS", "MINUS", "PLUS",
         "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right"};
@@ -942,8 +956,10 @@ namespace
         const int host = pc::hostButtonForPs2(ps2, pc::currentContext());
         if (host == pc::kNone)
             return {};
-        if (set == "xbox" || set == "steam")
+        if (set == "xbox")
             return kHostLabelsXbox[host];
+        if (set == "steam")
+            return kHostLabelsSteam[host];
         if (set == "switch")
             return kHostLabelsSwitch[host];
         return kHostLabelsPs[host]; // dualsense / dualshock
@@ -1054,9 +1070,10 @@ std::string ps2_game_overrides::detail::helpButtonText(const std::string &entry,
     // action is used: "VE..." in vehicles.
     if (action != "TGSUB" && action != "ANS" && action != "VEEE")
         context = action.rfind("VE", 0) == 0 || action == "HERO" || action == "TAXJU" ? pc::InVehicle : pc::OnFoot;
-    const char *const *labels = set == "xbox" || set == "steam" ? kHostLabelsXbox
-                                : set == "switch"               ? kHostLabelsSwitch
-                                                                : kHostLabelsPs;
+    const char *const *labels = set == "xbox"     ? kHostLabelsXbox
+                                : set == "steam"  ? kHostLabelsSteam
+                                : set == "switch" ? kHostLabelsSwitch
+                                                  : kHostLabelsPs;
     std::string text;
     bool pictures = false;
     for (size_t at = 0; at < original.size();)
@@ -4368,6 +4385,7 @@ namespace
         runtime.padBackend().setFreeAimProbe(&vcsFreeAimWeapon, runtime.memory().getRDRAM());
 
         runtime.padBackend().setVehicleProbe(&vcsPlayerInVehicle, runtime.memory().getRDRAM());
+        runtime.padBackend().setLiftProbe(&vcsPlayerInForklift);
         // The menu probe (window thread, every pad read) also takes the radio
         // wheel's station icons while the pause menu is open: the game itself
         // is paused then, and its hooks may not run (vcsCaptureRadioIcons).

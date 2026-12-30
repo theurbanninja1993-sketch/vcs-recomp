@@ -125,7 +125,7 @@ XB = ('xb1','LB','RB','xb2','LT','RT')
 SETS = {
     'dualsense': make(DUALSENSE, *PS[0], *PS[1:-1], 'white'),
     'xbox': make(XBOX, *XB, ('LS','RS'), 'view', 'menu', 'xbox'),
-    'steam': make(white('ABXY'), *XB, ('LS','RS'), 'view', 'menu', 'plain'),
+    'steam': make(white('ABXY'), *PS[0], PS[1], 'view', 'menu', 'plain'),
     'switch': make(white('BAYX'), 'sw1','L','R','sw2','ZL','ZR', ('LS','RS'), '-', '+', 'plain'),
 }
 SETS['dualshock'] = make(PLAYSTATION, *PS[0], *PS[1:])
