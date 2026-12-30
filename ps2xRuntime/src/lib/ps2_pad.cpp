@@ -1484,6 +1484,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             }
             moving = moving || moveX != 0.0f || moveY != 0.0f;
         }
+        m_movingKeys.store(moveX != 0.0f || moveY != 0.0f, std::memory_order_relaxed);
         if (moveX != 0.0f)
             data[6] = static_cast<uint8_t>(128 + moveX * 127);
         if (moveY != 0.0f)

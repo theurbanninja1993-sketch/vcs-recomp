@@ -170,6 +170,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_currentThreadId = 0;
     m_rescheduleRequested = false;
     m_timeSliceExpired = false;
+    m_interruptsHeld = false;
+    m_heldChecks = 0u;
     m_insideInterrupt = false;
     m_pendingEeTimerInterrupts = 0u;
     m_eeCycle = 0u;
@@ -320,7 +322,7 @@ void EeScheduler::run()
             continue;
         }
 
-        if (!m_pendingInvocations.empty() && running->invocations.empty())
+        if (!m_pendingInvocations.empty() && running->invocations.empty() && !holdInterrupts())
         {
             GuestInvocation invocation = std::move(m_pendingInvocations.front());
             m_pendingInvocations.pop_front();
@@ -391,7 +393,7 @@ void EeScheduler::run()
         }
 
         processPendingEvents();
-        if (m_rescheduleRequested && m_currentThreadId != 0)
+        if (m_rescheduleRequested && m_currentThreadId != 0 && !holdInterrupts())
         {
             GuestThread *preempted = currentThread();
             assert(preempted != nullptr);
@@ -447,13 +449,34 @@ bool EeScheduler::checkpointDueSlow(uint32_t cycles) noexcept
 // Executor only. Other threads store 0 after raising a flag or moving the
 // deadline (seq_cst, as here): whichever store lands last, the re-reads below
 // see their change, so the limit cannot stay above a new deadline.
+bool EeScheduler::holdInterrupts() noexcept
+{
+    constexpr uint32_t kInterruptsOn = 0x00010001u; // COP0 Status: EIE | IE
+    const GuestThread *running = currentThread();
+    if (running == nullptr || !running->invocations.empty())
+    {
+        m_interruptsHeld = false;
+        return false;
+    }
+    if ((running->context.cop0_status & kInterruptsOn) == kInterruptsOn)
+    {
+        m_interruptsHeld = false;
+        m_heldChecks = 0u;
+        return false;
+    }
+    m_interruptsHeld = m_heldChecks < kMaxHeldChecks;
+    if (m_interruptsHeld)
+        m_fastCheckLimit.store(0u, std::memory_order_seq_cst);
+    return m_interruptsHeld;
+}
+
 void EeScheduler::refreshFastCheckLimit() noexcept
 {
     const uint64_t nextDeadline = m_nextDeadlineCycle.load(std::memory_order_seq_cst);
     uint64_t limit = std::min(m_lastSyncCycle + kSyncQuantum, m_sliceEndCycle);
     if (nextDeadline != 0u)
         limit = std::min(limit, nextDeadline);
-    if (m_hostCallDepth != 0u)
+    if (m_hostCallDepth != 0u || m_interruptsHeld)
         limit = 0u;
     m_fastCheckLimit.store(limit, std::memory_order_seq_cst);
     if (m_checkpointPending.load(std::memory_order_seq_cst) || m_stopRequested.load(std::memory_order_seq_cst) ||
@@ -466,6 +489,16 @@ bool EeScheduler::checkpointDueChecks(uint32_t cycles) noexcept
     accountCycles(cycles);
     if (m_hostCallDepth != 0u)
         return false; // see beginHostCall
+
+    if (m_interruptsHeld)
+    {
+        ++m_heldChecks;
+        if (!holdInterrupts())
+        {
+            m_checkpointPending.store(true, std::memory_order_release);
+            return true;
+        }
+    }
 
     if (m_checkpointPending.load(std::memory_order_acquire) ||
         m_stopRequested.load(std::memory_order_acquire))
@@ -488,6 +521,8 @@ bool EeScheduler::checkpointDueChecks(uint32_t cycles) noexcept
     const GuestThread *running = currentThread();
     if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
     {
+        if (holdInterrupts())
+            return false;
         m_rescheduleRequested = true;
         g_rescheduleReason = "checkpointDue@387";
         m_timeSliceExpired = true;
@@ -2227,6 +2262,8 @@ void EeScheduler::applyPendingPreemption()
     }
     GuestThread *self = currentThread();
     assert(self != nullptr);
+    if (holdInterrupts())
+        return;
     enqueueReady(*self, !m_timeSliceExpired);
     m_currentThreadId = 0;
     m_rescheduleRequested = false;

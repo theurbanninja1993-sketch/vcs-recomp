@@ -6,6 +6,15 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+### 2026-12-30 (Claude) — two-handed poses while walking, scope on mouse/right stick, interrupts wait for EI (DONE on Linux in hidden runs, claim released; committed locally, not pushed; owner to try)
+
+- Two-handed guns stay up while walking, both games. `storiesAimFreeLegs` makes the aiming animation (VCS 0xD6, LCS 0xC9) partial and takes out its root, hips and leg tracks, so the walk keeps the legs; the fade of the walk in SetPointGunAt (VCS 0x1D0198, LCS 0x1BA618) and the turn to the target (VCS 0x23A420, LCS 0x34CC88) are skipped; `storiesAimTurnSpine` runs after the model's animation update (VCS 0x154D10, LCS 0x13FA48) and puts the lost body turn into the spine. One-armed animations have no root track: only animations changed by us are corrected (without that the player lay flat).
+- Diagonal back: the back walk no longer turns the hips.
+- Scope (VCS 0x297CB8, LCS 0x27D440): mouse and gyro turn it, slower when zoomed in; the walking keys do not; Modern/Custom: right stick; Classic: left stick as on the PS2. Stick up looks down, as in normal aiming (the games' own invert setting applies).
+- Scheduler: interrupt handlers, and thread switches from events and the time slice, now wait while the running guest thread has interrupts off (COP0 Status). Before, the timer handler could run inside the SDK's timer list edit and an alarm was lost: LCS black after the title movie, main thread asleep in DelayThread 0x37E2B0 (`timer/bad-start-1713`). Very likely also the wild start in the older entry below (`bad-start-1635`), not proven. A thread that stays off for 20000 checkpoints gets its interrupts anyway. New unit test fails without the change; 478/478 (run from the repo root).
+- Hidden runs: VCS pistol, SMG, shotgun, rifle, heavy gun and LCS shotgun, rifle walking in all directions (`timer/walk4.sh`, `walk5.sh`); scope in both games with mouse, D key, right stick, Classic left stick; 18 LCS starts since the scheduler change, none bad.
+- Not run: Windows, a real mouse or controller in the scope, crouch, 30 fps, long sessions, a speed comparison of the scheduler change.
+
 ### 2026-12-30 (Claude) — black screen at startup: scheduler fix; v0.1.21 rebuilt (fix DONE, release waits for the owner)
 
 - A checkpoint due right before a call leaves the call to the EE dispatcher. Host
@@ -19,13 +28,13 @@ VCS Windows port. Updated as work lands; newest state first.
   poses sit on top of it and are not in the release. Packages: rel0121b.
 - Shakedown and Boomshine start under Wine in the Windows build.
 
-### 2026-12-30 (Claude) — v0.1.21 PUBLISHED (both games); aiming poses: side and diagonal steps; cheats without button presses (CLAIMED: game_overrides.cpp, ps2_cheats.{h,cpp}, ps2_debug_panel.cpp (Cheats page), Pad.cpp)
+### 2026-12-30 (Claude) — v0.1.21 PUBLISHED (both games); aiming poses: side and diagonal steps; cheats without button presses (claim released)
 
 Owner's OK; stories/tag at 9613899, main 74e042ae, release 28aad345; downloads compared with sha.txt. The poses and the rain fix are NOT in it (local commits). Owner: walking sideways and diagonally looks strange with the poses. Diagonals: our side steps started at 45 degrees, but the games turn the hips up to 50 degrees with the forward/back walk; limits of 50/130 were not enough: the straight side run itself kicks the legs sideways. Now (`AimWalk`, both games) no side groups at all: forward or back walk, hips turned by the game, the body turned by the rest, walking direction and camera corrected for that turn. Pictures in both games (hidden runs, `timer/pose/lcs-f1,f2 vcs-e3,g41`): plain run turned to the way walked, camera and path straight. Seen, not changed: walking back lowers the long guns (the game's back walk). Owner's try pending; crouch, 30 fps, Windows not run.
 
 Cheats (owner: with our menu inside the pause menu the played button combos went into the pause menu): a chosen or typed cheat now goes straight into the game's own per-button cheat check (VCS 0x283C60 from 0x2850D8, LCS 0x16F030 from 0x170A10), which is not called while paused. No presses are played any more; the game still counts the cheat (+1000), so achievements stay blocked. Checked in hidden runs: from play and, 3 of 3 per game, chosen while paused: counter stays 0 in the pause menu, 1000 after it closes (`timer/batch5.sh`).
 
-OPEN FAILURE (LCS, cause unknown): in one batch right after a build (16:35) two of two LCS starts went wrong: one stayed black after the title movie, the other got wild reads and a call to 0x300002bf just after the autosave return (memory overwritten from 0x1000 up; also a false achievement). Before any aiming or cheat code acts. Not seen again in 38 later LCS starts (16 of them the program from 14:44): eight at once on two cores each, with and without the disc files in the cache (`timer/soak.sh`, `cold.py`), and the same batch three more times. No hardware or GPU errors in the kernel log. Evidence kept: `timer/bad-start-1635`. Watch for it.
+OPEN FAILURE (LCS; cause since found, see the interrupts entry above): in one batch right after a build (16:35) two of two LCS starts went wrong: one stayed black after the title movie, the other got wild reads and a call to 0x300002bf just after the autosave return (memory overwritten from 0x1000 up; also a false achievement). Before any aiming or cheat code acts. Not seen again in 38 later LCS starts (16 of them the program from 14:44): eight at once on two cores each, with and without the disc files in the cache (`timer/soak.sh`, `cold.py`), and the same batch three more times. No hardware or GPU errors in the kernel log. Evidence kept: `timer/bad-start-1635`. Watch for it.
 
 ### 2026-12-30 (Claude) — VCS: rain splashes on cars indoors (DONE on Linux in hidden runs, claim released; after the v0.1.21 tag)
 

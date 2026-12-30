@@ -269,6 +269,8 @@ public:
         static const bool s_fake = std::getenv("PS2X_FAKE_MOVING") != nullptr;
         return s_fake || m_movingInput.load(std::memory_order_relaxed);
     }
+    // The keyboard is what moves the left stick.
+    bool movingKeys() const { return m_movingKeys.load(std::memory_order_relaxed); }
     // The right stick the game last read is pushed up or down.
     bool lookStickUpDown() const { return m_lookStickUpDown.load(std::memory_order_relaxed); }
     // It is pushed at all, and its turn and the motion's are to add up.
@@ -346,7 +348,7 @@ private:
     std::atomic<float> m_lookYaw{0.0f}, m_lookPitch{0.0f}; // radians not yet applied
     std::atomic<int> m_wheelSteps{0};
     std::atomic<bool> m_movingInput{false};
-    std::atomic<bool> m_lookStickHeld{false}, m_lookStickUpDown{false};
+    std::atomic<bool> m_lookStickHeld{false}, m_lookStickUpDown{false}, m_movingKeys{false};
     int m_weaponPulse = 0; // pad reads left on a scripted weapon-cycle press (+ next, - previous)
     int m_menuZoomPulse = 0; // the same for the map zoom (wheel in the menu context)
 };

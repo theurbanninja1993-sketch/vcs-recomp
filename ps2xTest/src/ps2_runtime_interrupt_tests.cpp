@@ -328,6 +328,48 @@ namespace
         scheduler.waitSemaphore(g_testSemaphoreId);
     }
 
+    // As the SDK's alarm code: a timer interrupt comes due while the thread has
+    // interrupts off for its list edit; it must wait for EI (when it did not,
+    // the list lost the alarm and the thread slept for ever).
+    bool g_maskedRanInside = false;
+    void schedulerMaskedMain(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        static uint32_t s_checks = 0u;
+        if (g_dispatchTrace.empty())
+        {
+            g_dispatchTrace.push_back(1);
+            s_checks = 0u;
+            g_maskedRanInside = false;
+            scheduler.addIrqHandler(false, 11u, kTimer2HandlerPc, true, 0u, 0u, 0u);
+            ctx->cop0_status &= ~0x10000u; // DI
+            PS2Memory &memory = runtime->memory();
+            memory.writeIORegister(kTimer2Count, 0u);
+            memory.writeIORegister(kTimer2Compare, 8u);
+            memory.writeIORegister(kTimer2Mode,
+                                   kTimerModeBusClockDiv256 | kTimerModeCue | kTimerModeCmpe | kTimerModeEquf);
+        }
+        while (s_checks < 4000u)
+        {
+            ++s_checks;
+            if (scheduler.checkpointDue(64u))
+                return; // resumed here: the pc still names this function
+            g_maskedRanInside = g_maskedRanInside || g_dispatchTrace.size() > 1u;
+        }
+        ctx->cop0_status |= 0x10000u; // EI
+        for (; g_dispatchTrace.size() == 1u && s_checks < 4100u; ++s_checks)
+            if (scheduler.checkpointDue(64u))
+                return;
+        runtime->requestStop();
+        ctx->pc = 0u;
+    }
+
+    void schedulerMaskedHandler(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        g_dispatchTrace.push_back(2);
+        ctx->pc = 0u;
+    }
+
     void schedulerTimer2Resume(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
     {
         g_dispatchTrace.push_back(3);
@@ -733,6 +775,29 @@ void register_ps2_runtime_interrupt_tests()
                      "Timer2 flow should run wait, interrupt handler, then the resumed thread");
             t.Equals(g_resumedResult, g_testSemaphoreId,
                      "the Timer2 handler should hand the semaphore directly to the waiter");
+        });
+
+        tc.Run("an interrupt waits while the running thread has interrupts off", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            env.runtime.registerFunction(kTimer2WaitPc, schedulerMaskedMain);
+            env.runtime.registerFunction(kTimer2HandlerPc, schedulerMaskedHandler);
+            g_dispatchTrace.clear();
+            R5900Context mainContext{};
+            mainContext.pc = kTimer2WaitPc;
+            std::atomic<bool> done{false};
+            std::thread gameThread([&]()
+            {
+                env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+                env.runtime.eeScheduler().run();
+                done.store(true, std::memory_order_release);
+            });
+            if (!waitUntil([&]() { return done.load(std::memory_order_acquire); }, std::chrono::milliseconds(2000)))
+                env.runtime.requestStop();
+            gameThread.join();
+            t.IsFalse(g_maskedRanInside, "the handler must not run between DI and EI");
+            t.IsTrue(g_dispatchTrace == std::vector<int>({1, 2}), "the handler runs once interrupts are back on");
         });
 
         tc.Run("scheduler stop wakes an idle VSync wait without a timeout", [](TestCase &t)
