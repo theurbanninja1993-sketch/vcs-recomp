@@ -6,6 +6,15 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+### 2026-12-30 Claude — VCS mission Shakedown never leaves "Loading..." FIXED (claims released)
+
+- **Reproduced** at 30 and 60 fps (player report 241471). The script waits for a line of dialogue whose speaker was deleted.
+- **Cause:** translator. BLTZ/BGEZ/BLEZ/BGTZ tested the low 32 bits; the R5900 tests 64. `ld` + `bgez` on the pedestrian's flags (0x1F4CFC, bit 63 = fading out) saw bit 31, which the script had set, so the shop's people faded out at once.
+- 55 branches in VCS and 41 in LCS test a 64-bit value.
+- **Fix:** the four tests use `GPR_S64`; new unit test "sign branches test all 64 bits"; ps2x_tests 476 of 476 (run from the source root). The regenerated VCS code differs only in these tests. Existing installs need a rebuild of the game code, which an update does.
+- **Checked** (Linux, fresh build of VCS, script-launched mission, the fight outside skipped by a poke): the shop scene plays and the goon fight starts with fps60 off and on. Before: endless "Loading...".
+- **"Timed missions run faster at 60 fps": not reproduced.** LCS Scrapyard Challenge launched the way the bike does it: 1:58 to 0:59 in 60 s of game time at both settings. No LCS timed mission script counts passes instead of time.
+
 ### 2026-12-30 Claude — LCS sign flicker FIXED (claim released)
 
 - **Cause:** in the games' own VU1 program (entry 0x30). Its fast route multiplies a corner by the screen matrix (0x1c-0x1f) in one step; where triangles may leave the view, the clipping route does it in two. Same input, same matrix, but the two round differently, so the same corner comes out 1-2 depth steps apart. A sign's dark back and bright front then no longer have equal depths, GEQUAL fails for the front, and the back shows. Not our VU maths: the exact interpreter gives the same values. Whether a real PS2 flickers there was not checked.
