@@ -6,6 +6,19 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+### 2026-12-30 (Claude) — black screen at startup: scheduler fix; v0.1.21 rebuilt (fix DONE, release waits for the owner)
+
+- A checkpoint due right before a call leaves the call to the EE dispatcher. Host
+  handlers (`bindAddressHandler`, e.g. VCS `sceCdSearchFile` 0x44E180) leave the
+  pc alone; `callGuest` allows for that, the dispatcher did not and ran the
+  handler for ever. Old bug: every published version has it, both games.
+- Seen in the finished v0.1.21 Windows VCS build under Wine: black, stuck at
+  `\\AUDIO\\SET6\\SFX60_PS.SDT`. Old program 4 of 4 starts stuck, fixed 0 of 4,
+  run in pairs. New unit test; 477/477.
+- The local tag stories-v0.1.21 was moved to this fix (never pushed); the aiming
+  poses sit on top of it and are not in the release. Packages: rel0121b.
+- Shakedown and Boomshine start under Wine in the Windows build.
+
 ### 2026-12-30 (Claude) — aiming poses in free aim, both games (DONE on Linux in hidden runs, claim released; owner to try)
 
 - For the update after v0.1.21 (owner's request); not in the local tag stories-v0.1.21.
