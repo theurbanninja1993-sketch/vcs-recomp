@@ -56,6 +56,22 @@ interpreted, about ten times slower). Compile them with:
 
     ps2x_build --optimize
 
+Your own music
+--------------
+In the game: PC Options > Extras > Music > Open the music folder. Copy MP3, OGG,
+FLAC or WAV files there, then choose "Look for new music". They play in vehicles
+on the "Custom Soundtracks" station, past the game's own ones.
+
+The folder is src/build/ps2xRuntime/music, beside the game program; make it if it
+is not there.
+
+Weapon icons
+------------
+The port's own weapon icons are in the weapon wheel, not in the corner of the
+screen: on foot, turn the mouse wheel or hold L2 / R2. Turn the wheel on, and
+choose between Modern and Original icons, at PC Options > Options > Gameplay.
+"Open my icons folder" there is for icons of your own.
+
 Mission retry screen art
 ------------------------
 The "Mission Failed! Retry...?" screen's background picture, its two buttons
