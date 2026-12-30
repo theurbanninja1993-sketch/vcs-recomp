@@ -13,6 +13,7 @@ VCS Windows port. Updated as work lands; newest state first.
 - 55 branches in VCS and 41 in LCS test a 64-bit value.
 - **Fix:** the four tests use `GPR_S64`; new unit test "sign branches test all 64 bits"; ps2x_tests 476 of 476 (run from the source root). The regenerated VCS code differs only in these tests. Existing installs need a rebuild of the game code, which an update does.
 - **Checked** (Linux, fresh build of VCS, script-launched mission, the fight outside skipped by a poke): the shop scene plays and the goon fight starts with fps60 off and on. Before: endless "Loading...".
+- LCS fresh build with the fix: a saved game on foot (fps60 on) and Scrapyard Challenge with the bike ridden (fps60 off), 100% speed, clean logs; generated code differs only in these tests. Not yet: a full playthrough of Shakedown, Windows/Wine.
 - **"Timed missions run faster at 60 fps": not reproduced.** LCS Scrapyard Challenge launched the way the bike does it: 1:58 to 0:59 in 60 s of game time at both settings. No LCS timed mission script counts passes instead of time.
 
 ### 2026-12-30 Claude — LCS sign flicker FIXED (claim released)
