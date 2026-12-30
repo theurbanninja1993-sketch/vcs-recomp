@@ -15,6 +15,7 @@ VCS Windows port. Updated as work lands; newest state first.
 - **Checked** (Linux, fresh build of VCS, script-launched mission, the fight outside skipped by a poke): the shop scene plays and the goon fight starts with fps60 off and on. Before: endless "Loading...".
 - LCS fresh build with the fix: a saved game on foot (fps60 on) and Scrapyard Challenge with the bike ridden (fps60 off), 100% speed, clean logs; generated code differs only in these tests. Not yet: a full playthrough of Shakedown, Windows/Wine.
 - **"Timed missions run faster at 60 fps": not reproduced.** LCS Scrapyard Challenge launched the way the bike does it: 1:58 to 0:59 in 60 s of game time at both settings. No LCS timed mission script counts passes instead of time.
+- Owner played Shakedown from the opening scene to "Mission Passed" on Linux (VCS v0.1.21-test3, 2026-12-30), walked around afterwards and another mission started; clean log. The mission was launched by a private test shortcut, not reached from a normal save. Crashes after failing it came from that shortcut, not the game (it left launch code on script that runs after a failed mission; fixed). Still to do: Windows/Wine check of the fix.
 
 ### 2026-12-30 Claude — LCS sign flicker FIXED (claim released)
 
