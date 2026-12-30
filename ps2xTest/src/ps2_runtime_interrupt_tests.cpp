@@ -502,6 +502,35 @@ void register_ps2_runtime_interrupt_tests()
             cleanupRuntime(env);
         });
 
+        tc.Run("a host handler started by the dispatcher runs once and returns to $ra", [](TestCase &t)
+        {
+            // A checkpoint right before a call leaves the call to the dispatcher.
+            // Host handlers leave the pc alone, and it ran them again for ever.
+            constexpr uint32_t kHandlerPc = 0x00310000u, kReturnPc = 0x00310100u;
+            static int s_handlerRuns = 0, s_returns = 0;
+            s_handlerRuns = s_returns = 0;
+            TestEnv env;
+            env.runtime.registerFunction(kHandlerPc, [](uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                setRegU32(*ctx, 2, 1u);
+                if (++s_handlerRuns >= 3)
+                    runtime->requestStop();
+            });
+            env.runtime.registerFunction(kReturnPc, [](uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                ++s_returns;
+                ctx->pc = 0u;
+                runtime->requestStop();
+            });
+            R5900Context mainContext{};
+            mainContext.pc = kHandlerPc;
+            setRegU32(mainContext, 31, kReturnPc);
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().run();
+            t.Equals(s_handlerRuns, 1, "the handler should run once");
+            t.Equals(s_returns, 1, "the caller should go on after it");
+        });
+
         tc.Run("VBlank deadline resumes the waiter and publishes flag tick and FIELD atomically", [](TestCase &t)
         {
             TestEnv env;

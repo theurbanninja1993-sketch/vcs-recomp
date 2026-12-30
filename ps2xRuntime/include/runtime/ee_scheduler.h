@@ -486,6 +486,7 @@ private:
     int m_currentThreadId = 0;
     bool m_rescheduleRequested = false;
     bool m_unwindByReturn = false;
+    bool m_checkpointWasDue = false; // since the dispatcher entered the running function
     int m_yieldedThreadId = 0; // thread that just rotated itself out (for transferIfRequested)
     bool m_timeSliceExpired = false;
     bool m_insideInterrupt = false;
