@@ -6,6 +6,24 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+### 2026-12-30 (Claude) — aiming poses in free aim, both games (DONE on Linux in hidden runs, claim released; owner to try)
+
+- For the update after v0.1.21 (owner's request); not in the local tag stories-v0.1.21.
+- How: the game's own free aim (its invisible target) runs under ours; the target
+  is kept on the crosshair point (at least 2 m past the player), camera and
+  crosshair stay ours. One-handed guns stay raised while walking, two-handed guns
+  are carried and raised on stopping; side/back steps use the lock-on walk.
+- Snipers and now also the rocket launcher are left out of free aim (own sights).
+  VCS: the sniper slot is 8, not 7 as the code had it, so the heavy guns (7) aim now.
+- A bump or landing left the game's aim "on" with an idle player who never raised
+  the gun again; `aimPoseDropped` releases it after 15 vsyncs.
+- Checked: guns of the weapon cheats in both games, weapon change while aiming,
+  walking, falling, dying; entering a vehicle in LCS. Unit tests 476/476.
+  Not checked: a real controller, 30 fps, cutscene start while aiming, crouching,
+  VCS vehicle entry, Windows.
+- `PS2X_NO_AIM_POSE=1` turns it off. With `PS2X_PAD_SCRIPT_CLOCK=vsync` the key,
+  free-aim and fake-mouse test hooks now count guest vsyncs too.
+
 ### 2026-12-30 (Claude) — our own controller buttons; VCS missions that ran twice as fast at 60 fps (DONE on Linux, claim released)
 
 - Buttons: `tools/prompt_art/make_prompts.py` draws all five controller sets
