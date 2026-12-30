@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-82.818 -109.318 106.969 106.969">
+  <title>Brass Knuckles</title>
+  <defs>
+    <g id="art" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <clipPath id="holes">
+        <path clip-rule="evenodd" d="M-1 -1H101V80H-1Z M6 31a8 8 0 1 0 16 0a8 8 0 1 0 -16 0 M29 21a8 8 0 1 0 16 0a8 8 0 1 0 -16 0 M54 21a8 8 0 1 0 16 0a8 8 0 1 0 -16 0 M77 31a8 8 0 1 0 16 0a8 8 0 1 0 -16 0 M32 41Q36 38 44 40Q49 42 55 40Q64 38 67 41Q70 49 62 54Q50 58 37 54Q29 49 32 41Z"/>
+      </clipPath>
+      <path d="M0 30Q1 17 12 14L20 13L24 7L38 3L46 7H53L61 3L74 7L80 14L89 15Q100 21 99 34Q97 46 85 47H78Q73 51 80 54L87 58Q89 61 85 63Q48 70 14 63Q9 61 14 58L22 54Q28 50 21 47Q4 49 0 30Z" fill="#f5f4f2"/>
+      <path d="M2 34Q10 46 22 44Q36 51 14 61Q49 65 84 61Q66 51 78 44Q93 45 98 32Q94 48 80 46Q72 48 77 54L86 60L82 63Q48 69 14 62L13 60Q33 52 21 46Q5 46 2 34Z" fill="#c5c3c0" stroke="none"/>
+      <ellipse cx="14" cy="31" rx="11" ry="11" fill="#e7e6e3"/>
+      <ellipse cx="14" cy="31" rx="9" ry="9" fill="#100f11" stroke-width="0.7"/>
+      <ellipse cx="37" cy="21" rx="11" ry="11" fill="#e7e6e3"/>
+      <ellipse cx="37" cy="21" rx="9" ry="9" fill="#100f11" stroke-width="0.7"/>
+      <ellipse cx="62" cy="21" rx="11" ry="11" fill="#e7e6e3"/>
+      <ellipse cx="62" cy="21" rx="9" ry="9" fill="#100f11" stroke-width="0.7"/>
+      <ellipse cx="85" cy="31" rx="11" ry="11" fill="#e7e6e3"/>
+      <ellipse cx="85" cy="31" rx="9" ry="9" fill="#100f11" stroke-width="0.7"/>
+      <path d="M31 40Q36 36 44 39Q49 41 55 39Q64 36 68 40Q72 50 62 55Q50 59 37 55Q27 50 31 40Z" fill="#100f11"/>
+    </g>
+  </defs>
+  <g transform="rotate(207)" clip-path="url(#holes)">
+    <use xlink:href="#art" stroke-width="2.78"/>
+    <use xlink:href="#art" stroke-width="0.83"/>
+  </g>
+</svg>

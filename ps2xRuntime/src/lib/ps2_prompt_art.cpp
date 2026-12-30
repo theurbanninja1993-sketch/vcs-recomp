@@ -11,9 +11,10 @@
 //    sticks / menu buttons are pills, host D-pad inputs are arrows.
 //
 // The runtime cannot reuse the Python tools, so everything is drawn with
-// raylib's image API and exported as PNGs. Alpha is written in the GS scale
+// raylib's image API and exported as DDS files. Alpha is written in the GS scale
 // (0x80 = opaque) the replacement pipeline expects.
 #include "runtime/gs/gs_texture_capture.h"
+#include "runtime/gs/gs_texture_replacements.h"
 #include "runtime/ps2_prompt_art.h"
 
 #include "runtime/ps2_platform.h"
@@ -25,12 +26,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <cmath>
 #include <iostream>
+#include <map>
 #include <set>
 #include <string>
 #include <system_error>
@@ -47,26 +52,100 @@ namespace
     // file" then "cannot decode PNG") and the prompt art was dropped for that
     // refresh. A rename is atomic on both platforms, and the .tmp name does not
     // parse as a replacement key.
+    // Half the size. Colours count by their alpha, so an edge does not pick up
+    // the colour of the empty pixels next to it.
+    std::vector<uint8_t> halved(const uint8_t *from, int width, int height)
+    {
+        const int w = width / 2, h = height / 2;
+        std::vector<uint8_t> to(static_cast<size_t>(w) * h * 4u);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+            {
+                const uint8_t *row = from + (static_cast<size_t>(y) * 2u * width + x * 2u) * 4u;
+                const uint8_t *p[4] = {row, row + 4, row + width * 4u, row + width * 4u + 4};
+                const unsigned alpha = p[0][3] + p[1][3] + p[2][3] + p[3][3];
+                uint8_t *out = to.data() + (static_cast<size_t>(y) * w + x) * 4u;
+                for (int c = 0; c < 3; ++c)
+                {
+                    unsigned sum = 0;
+                    for (const uint8_t *q : p)
+                        sum += q[c] * (alpha != 0u ? q[3] : 1u);
+                    out[c] = static_cast<uint8_t>(alpha != 0u ? (sum + alpha / 2u) / alpha : sum / 4u);
+                }
+                out[3] = static_cast<uint8_t>((alpha + 2u) / 4u);
+            }
+        return to;
+    }
+
+    // Writes the picture as an uncompressed DDS file with its smaller sizes: it
+    // is drawn at a fraction of its size, which without them is ragged. No
+    // compression, because the art is written and read again during play.
     bool exportAtomically(Image &image, const fs::path &path)
     {
-        // ExportImage picks the encoder from the extension, so the temporary
-        // name must end in .png; the leading dot keeps it from parsing as a
+        ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+        const uint8_t *top = static_cast<const uint8_t *>(image.data);
+        // Most pictures stay the same when the player gets into a car: those
+        // are not written (and not loaded by the renderer) again.
+        std::error_code ec;
+        static std::map<fs::path, uint64_t> s_written;
+        uint64_t hash = 1469598103934665603ull;
+        for (size_t at = 0, bytes = static_cast<size_t>(image.width) * image.height * 4u; at + 8u <= bytes; at += 8u)
+        {
+            uint64_t word;
+            std::memcpy(&word, top + at, 8u);
+            hash = (hash ^ word) * 1099511628211ull;
+            hash ^= hash >> 32;
+        }
+        if (const auto it = s_written.find(path); it != s_written.end() && it->second == hash && fs::exists(path, ec))
+            return true;
+        s_written.erase(path);
+        std::vector<std::vector<uint8_t>> levels;
+        for (int w = image.width, h = image.height; levels.size() < 3u && w >= 64 && h >= 64 && w % 2 == 0 && h % 2 == 0;
+             w /= 2, h /= 2)
+            levels.push_back(halved(levels.empty() ? top : levels.back().data(), w, h));
+        uint32_t header[37] = {0x20534444u /* "DDS " */, 124u, 0x2100Fu, static_cast<uint32_t>(image.height),
+                               static_cast<uint32_t>(image.width), static_cast<uint32_t>(image.width) * 4u, 0u,
+                               static_cast<uint32_t>(levels.size() + 1u)};
+        header[19] = 32u;         // the pixel format's size
+        header[20] = 4u;          // a FourCC follows
+        header[21] = 0x30315844u; // "DX10"
+        header[27] = 0x401008u;   // a texture with mip levels
+        header[32] = 28u;         // DXGI_FORMAT_R8G8B8A8_UNORM
+        header[33] = 3u;          // 2D
+        header[35] = 1u;
+        // The leading dot keeps the temporary name from parsing as a
         // replacement key while it exists (parseFileName rejects it).
         const fs::path temp = path.parent_path() / (".tmp-" + path.filename().string());
-        if (!ExportImage(image, temp.string().c_str()))
-            return false;
-        std::error_code ec;
+        {
+            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char *>(header), sizeof(header));
+            out.write(reinterpret_cast<const char *>(top), static_cast<std::streamsize>(image.width) * image.height * 4);
+            for (const std::vector<uint8_t> &level : levels)
+                out.write(reinterpret_cast<const char *>(level.data()), static_cast<std::streamsize>(level.size()));
+            out.close();
+            if (!out)
+            {
+                fs::remove(temp, ec);
+                return false;
+            }
+        }
         for (int attempt = 0; attempt < 10; ++attempt)
         {
             fs::rename(temp, path, ec);
             if (!ec)
+            {
+                s_written[path] = hash;
                 return true;
+            }
             // Windows does not replace a file while the renderer reads it.
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         fs::remove(temp, ec);
         return false;
     }
+
+    // The tables name the pictures as the game's textures are dumped (.png).
+    fs::path artFileName(const char *name) { return fs::path(name).replace_extension(".dds"); }
 
     using namespace ps2controls;
 
@@ -112,14 +191,25 @@ namespace
 
     // The font-atlas cells the tutorial prompts live in (make_font_sheet.py).
     const SheetCell kVcsSheetCells[] = {
-        {0, 230, 24, 22, 15},   // square
-        {24, 230, 22, 22, 14},  // cross
-        {46, 230, 22, 22, 13},  // circle
-        {212, 206, 22, 22, 12}, // triangle
+        // The places the font's own symbol table gives.
+        {0, 230, 22, 22, 15},   // square
+        {22, 230, 22, 22, 14},  // cross
+        {44, 230, 22, 22, 13},  // circle
+        {213, 207, 22, 22, 12}, // triangle
+    };
+    // Free places for the keys of the help texts: the rest of the last row, then
+    // glyphs none of the game's languages uses. game_overrides.cpp (vcsFindSymbol)
+    // gives the game the same places through ps2PromptHelpCells.
+    const SheetCell kVcsKeyCells[] = {
+        {67, 230, 22, 22, 0}, {90, 230, 22, 22, 0}, {113, 230, 22, 22, 0}, {136, 230, 22, 22, 0},
+        {159, 230, 22, 22, 0}, {182, 230, 22, 22, 0}, {205, 230, 22, 22, 0}, {228, 230, 22, 22, 0},
+        {12, 207, 22, 22, 0}, {35, 207, 22, 22, 0}, {58, 207, 22, 22, 0}, {81, 207, 22, 22, 0},
+        {104, 207, 22, 22, 0}, {127, 207, 22, 22, 0}, {68, 115, 22, 22, 0}, {96, 115, 22, 22, 0},
     };
     const SheetArt kVcsSheets[] = {
         {"3ece7b57667e958b-f663bcea3bca5023-00002213.png", kVcsSheetCells,
-         sizeof(kVcsSheetCells) / sizeof(kVcsSheetCells[0])},
+         sizeof(kVcsSheetCells) / sizeof(kVcsSheetCells[0]), kVcsKeyCells,
+         sizeof(kVcsKeyCells) / sizeof(kVcsKeyCells[0])},
     };
 
     const Ps2PromptArtTables kVcsTables{kVcsTextures, sizeof(kVcsTextures) / sizeof(kVcsTextures[0]), kVcsSheets,
@@ -175,6 +265,83 @@ namespace
         }
     }
 
+    // The actions the help texts name with a key of its own, the common ones
+    // first. (Accelerate, fire, ... are face buttons, which have their cells.)
+    const int kHelpActions[] = {MoveLeft, MoveRight, LookLeft, LookRight, Radio, Horn, SideMission, LookBehind,
+                                ps2controls::CameraMode, Interact, Handbrake, Aim, NextWeapon, VehicleLeanBack,
+                                VehicleLeanForward, MoveForward, MoveBackward};
+
+    int firstBinding(int action)
+    {
+        const auto &keys = ps2HostSettings().keys[action];
+        return keys[0] != kNone ? keys[0] : keys[1];
+    }
+
+    size_t helpKeyCellCount()
+    {
+        const Ps2PromptArtTables &tables = promptTables();
+        size_t count = tables.sheetCount > 0 ? SIZE_MAX : 0;
+        for (size_t i = 0; i < tables.sheetCount; ++i)
+            count = std::min(count, tables.sheets[i].keyCellCount);
+        return count;
+    }
+
+    // What the free cells show. Keyboard: one action per cell, keys that name
+    // themselves with one letter first (the best cells come first), each key
+    // once. Controllers: the host buttons that reach the PS2 buttons the texts
+    // write out, on foot or in a vehicle.
+    std::vector<int> helpCells(const std::string &set)
+    {
+        std::vector<int> cells;
+        const size_t room = helpKeyCellCount();
+        if (set != "keyboard")
+        {
+            if (forklift() == 1) // the forks (helpButtonText)
+            {
+                const bool classic = ps2HostSettings().gamepadLayout == GamepadLayout::Classic;
+                cells = classic ? std::vector<int>{PadUp, PadDown} : std::vector<int>{kPs2StickRightUp, kPs2StickRightDown};
+                if (room < cells.size())
+                    cells.clear();
+            }
+            for (const int ps2Button : {10, 11, 8, 9, 1, 2, 0}) // L1 R1 L2 R2 L3 R3 Select
+                for (const int context : {static_cast<int>(OnFoot), static_cast<int>(InVehicle)})
+                {
+                    const int host = hostButtonForPs2(ps2Button, context);
+                    if (host != kNone && cells.size() < room && std::find(cells.begin(), cells.end(), host) == cells.end())
+                        cells.push_back(host);
+                }
+            for (const int stick : {kPs2StickLeft, kPs2StickRight, kPs2StickLeftSides, kPs2StickLeftUpDown})
+                if (cells.size() < room)
+                    cells.push_back(stick);
+            return cells;
+        }
+        std::vector<std::string> labels;
+        for (const bool letters : {true, false})
+            for (int action : kHelpActions)
+            {
+                // There is no room for all: in a forklift its keys, for a bike's.
+                if (forklift() == 1 && (action == VehicleLeanBack || action == VehicleLeanForward))
+                    action = action == VehicleLeanBack ? ForkDown : ForkUp;
+                const std::string label = promptBindingName(firstBinding(action));
+                if (label.empty() || (label.size() == 1u) != letters || cells.size() >= room ||
+                    std::find(labels.begin(), labels.end(), label) != labels.end())
+                    continue;
+                labels.push_back(label);
+                cells.push_back(action);
+            }
+        return cells;
+    }
+
+    // The set whose help cells are in the art on disk: 0 none, 1 keyboard,
+    // 2 a controller.
+    std::atomic<int> g_helpCellsDrawn{0};
+    // What they show, by the key's name for the keyboard, and how often that
+    // changed. The game thread asks (ps2PromptHelpSlot).
+    std::mutex g_drawnMutex;
+    std::vector<int> g_drawnCells;
+    std::vector<std::string> g_drawnLabels;
+    std::atomic<int> g_drawnChanges{0};
+
     // The context the art is drawn for: the pad's prediction on a menu
     // toggle, or the real pad context (-1 = follow it).
     std::atomic<int> g_artContext{-1};
@@ -207,7 +374,7 @@ namespace
         false, false, {102, 192, 244, 255},
         {"A", "B", "X", "Y"},
         {{245, 245, 245, 255}, {245, 245, 245, 255}, {245, 245, 245, 255}, {245, 245, 245, 255}},
-        {"LB", "RB", "LT", "RT"}, {"LS", "RS"}, "VIEW", "MENU"};
+        {"L1", "R1", "L2", "R2"}, {"L3", "R3"}, "VIEW", "MENU"};
     const SetStyle kSetSwitch = {
         false, false, {230, 0, 18, 255},
         {"B", "A", "Y", "X"},
@@ -235,6 +402,14 @@ namespace
         if (set == "dualshock")
             return &kSetDualshock;
         return nullptr;
+    }
+
+    const char *setName(const SetStyle &style)
+    {
+        for (const char *name : {"xbox", "steam", "switch", "dualsense", "dualshock"})
+            if (setStyle(name) == &style)
+                return name;
+        return "";
     }
 
     // The pack's PlayStation symbol colours (sampled from the Color SVGs):
@@ -282,15 +457,42 @@ namespace
         return s_font;
     }
 
-    // rounded rectangle = inner rectangles + four corner circles
+    // A rounded rectangle with smooth edges: each pixel is covered by its
+    // distance to the outline.
     void roundedRect(Image *img, Rectangle rec, float radius, Color color)
     {
-        ImageDrawRectangleRec(img, (Rectangle){rec.x + radius, rec.y, rec.width - 2 * radius, rec.height}, color);
-        ImageDrawRectangleRec(img, (Rectangle){rec.x, rec.y + radius, rec.width, rec.height - 2 * radius}, color);
-        ImageDrawCircleV(img, (Vector2){rec.x + radius, rec.y + radius}, radius, color);
-        ImageDrawCircleV(img, (Vector2){rec.x + rec.width - radius, rec.y + radius}, radius, color);
-        ImageDrawCircleV(img, (Vector2){rec.x + radius, rec.y + rec.height - radius}, radius, color);
-        ImageDrawCircleV(img, (Vector2){rec.x + rec.width - radius, rec.y + rec.height - radius}, radius, color);
+        uint8_t *data = static_cast<uint8_t *>(img->data); // GenImageColor: RGBA
+        const float hw = rec.width * 0.5f, hh = rec.height * 0.5f;
+        const float cx = rec.x + hw, cy = rec.y + hh;
+        radius = std::min({radius, hw, hh});
+        const int x0 = std::max(0, static_cast<int>(rec.x) - 1), x1 = std::min(img->width, static_cast<int>(rec.x + rec.width) + 2);
+        const int y0 = std::max(0, static_cast<int>(rec.y) - 1), y1 = std::min(img->height, static_cast<int>(rec.y + rec.height) + 2);
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+            {
+                const float dx = std::abs(x + 0.5f - cx) - (hw - radius), dy = std::abs(y + 0.5f - cy) - (hh - radius);
+                const float outside = std::hypot(std::max(dx, 0.0f), std::max(dy, 0.0f)) + std::min(std::max(dx, dy), 0.0f) - radius;
+                const float cover = std::clamp(0.5f - outside, 0.0f, 1.0f) * color.a / 255.0f;
+                if (cover <= 0.0f)
+                    continue;
+                uint8_t *p = data + (static_cast<size_t>(y) * img->width + x) * 4u;
+                const float under = p[3] / 255.0f * (1.0f - cover), alpha = cover + under;
+                const uint8_t over[3] = {color.r, color.g, color.b};
+                for (int c = 0; c < 3; ++c)
+                    p[c] = static_cast<uint8_t>((over[c] * cover + p[c] * under) / alpha + 0.5f);
+                p[3] = static_cast<uint8_t>(alpha * 255.0f + 0.5f);
+            }
+    }
+
+    // From four times the size, for the shapes drawn without smooth edges.
+    void shrinkByFour(Image *img)
+    {
+        const std::vector<uint8_t> half = halved(static_cast<const uint8_t *>(img->data), img->width, img->height);
+        const std::vector<uint8_t> quarter = halved(half.data(), img->width / 2, img->height / 2);
+        Image small = GenImageColor(img->width / 4, img->height / 4, BLANK);
+        std::memcpy(small.data, quarter.data(), quarter.size());
+        UnloadImage(*img);
+        *img = small;
     }
 
     void drawCenteredText(Image *img, const Font &font, const char *text, float fontSize, int cx, int cy, float maxWidth,
@@ -324,12 +526,57 @@ namespace
         const int big = size * 4;
         Image img = makeDiscRaw(big, kDiscDark, style.ring);
         drawCenteredText(&img, font, label, big * 0.5f, big / 2, big / 2, big * 0.6f, color);
-        ImageResize(&img, size, size);
+        shrinkByFour(&img);
         return img;
     }
 
-    Image makeKeycap(const std::string &label, int size, const Font &font)
+    // The pictures made so far: drawing one takes milliseconds, and the player
+    // getting in and out of cars asks for the same ones again. The caller owns
+    // the copy.
+    template <typename Make>
+    Image remembered(const std::string &name, int size, Make make)
     {
+        static std::map<std::string, Image> s_images;
+        const std::string key = name + "|" + std::to_string(size);
+        auto it = s_images.find(key);
+        if (it == s_images.end())
+        {
+            if (s_images.size() >= 128u) // many key bindings tried out
+            {
+                for (auto &[_, image] : s_images)
+                    UnloadImage(image);
+                s_images.clear();
+            }
+            it = s_images.emplace(key, make()).first;
+        }
+        return ImageCopy(it->second);
+    }
+
+    // prompts/<set>/<file> as it is, `size` pixels square. No data = no such file.
+    Image loadPicture(const std::string &set, const std::string &file, int size)
+    {
+        const fs::path path = fs::path(ps2PromptsDirectory()) / set / file;
+        std::error_code ec;
+        if (!fs::exists(path, ec))
+            return {};
+        Image img = LoadImage(path.string().c_str());
+        if (img.data == nullptr)
+            return {};
+        ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+        if (img.width != size || img.height != size)
+            ImageResize(&img, size, size);
+        return img;
+    }
+
+    Image drawKeycap(const std::string &label, int size, const Font &font)
+    {
+        // A mouse with the button lit says more than its initials.
+        static const std::pair<const char *, const char *> kMouse[] = {
+            {"LMB", "left"}, {"RMB", "right"}, {"MMB", "middle"}, {"MOUSE WHEEL", "wheel"}};
+        for (const auto &[name, button] : kMouse)
+            if (label == name)
+                if (Image mouse = loadPicture("keyboard", "button_mouse_" + std::string(button) + ".png", size); mouse.data != nullptr)
+                    return mouse;
         Image img = GenImageColor(size, size, BLANK);
         const float pad = static_cast<float>(std::max(2, size / 16));
         const float rim = static_cast<float>(std::max(2, size / 16));
@@ -372,6 +619,11 @@ namespace
                              inner.width * (wide ? 0.96f : 0.8f), kLabelLight);
         }
         return img;
+    }
+
+    Image makeKeycap(const std::string &label, int size, const Font &font)
+    {
+        return remembered("key " + label, size, [&] { return drawKeycap(label, size, font); });
     }
 
     // fill: the fraction of the canvas height the pill occupies. The flat
@@ -423,7 +675,7 @@ namespace
             ImageDrawRectangleRec(&img, (Rectangle){c - len, c - stem / 2, len + head, stem}, kArrowColor);
             break;
         }
-        ImageResize(&img, size, size);
+        shrinkByFour(&img);
         return img;
     }
 
@@ -468,12 +720,28 @@ namespace
             break;
         }
         }
-        ImageResize(&img, size, size);
+        shrinkByFour(&img);
         return img;
     }
 
-    Image makeHostGlyph(const SetStyle &style, int host, int size, const Font &font, float pillFill = 0.44f)
+    // prompts/<set>/button_<name>.png, by the host button (tools/prompt_art; a
+    // player can put others there). No data = no such file.
+    Image loadHostGlyph(const SetStyle &style, int host, int size)
     {
+        static const char *const kNames[] = {"a", "b", "x", "y", "lb", "rb", "lt", "rt", "ls", "rs",
+                                             "back", "start", "up", "down", "left", "right",
+                                             "stick_l", "stick_r", "stick_l_sides", "stick_l_updown", "stick_r_up", "stick_r_down"};
+        static_assert(PadA == 0 && PadLB == 4 && PadLT == 6 && PadLS == 8 && PadBack == 10 && PadUp == 12 &&
+                      PadDown == 13 && PadLeft == 14 && PadRight == 15 && kPs2StickLeft == kHostButtonCount);
+        if (host < 0 || host >= kPs2StickPicturesEnd)
+            return {};
+        return loadPicture(setName(style), "button_" + std::string(kNames[host]) + ".png", size);
+    }
+
+    Image drawHostGlyph(const SetStyle &style, int host, int size, const Font &font, float pillFill = 0.44f)
+    {
+        if (Image file = loadHostGlyph(style, host, size); file.data != nullptr)
+            return file;
         switch (host)
         {
         case PadA:
@@ -498,9 +766,22 @@ namespace
         case PadLS:
         case PadRS:
             return makeLabelDisc(style, style.stick[host - PadLS], {245, 245, 245, 255}, size, font);
+        case kPs2StickLeft:
+        case kPs2StickRight:
+        case kPs2StickLeftSides:
+        case kPs2StickLeftUpDown:
+        case kPs2StickRightUp:
+        case kPs2StickRightDown:
+            return makeLabelDisc(style, host == kPs2StickRight || host >= kPs2StickRightUp ? "R" : "L", {245, 245, 245, 255}, size, font);
         default: // host D-pad directions
             return makeArrow(host, size);
         }
+    }
+
+    Image makeHostGlyph(const SetStyle &style, int host, int size, const Font &font, float pillFill = 0.44f)
+    {
+        const std::string name = std::string(setName(style)) + " " + std::to_string(host) + (pillFill > 0.5f ? " cell" : "");
+        return remembered(name, size, [&] { return drawHostGlyph(style, host, size, font, pillFill); });
     }
 
     std::string bindingLabel(int action)
@@ -559,6 +840,8 @@ namespace
             for (size_t i = 0; i < tables.sheetCount; ++i)
                 for (size_t c = 0; c < tables.sheets[i].cellCount; ++c)
                     mixKeys(tables.sheets[i].cells[c].ps2Button);
+            for (const int action : helpCells(set))
+                mix(h, firstBinding(action));
             return h;
         }
         const int context = artContextValue();
@@ -567,6 +850,8 @@ namespace
         for (size_t i = 0; i < tables.sheetCount; ++i)
             for (size_t c = 0; c < tables.sheets[i].cellCount; ++c)
                 mix(h, hostButtonForPs2(tables.sheets[i].cells[c].ps2Button, context));
+        for (const int host : helpCells(set))
+            mix(h, host);
         return h;
     }
 } // namespace
@@ -604,9 +889,88 @@ std::string ps2PromptArtDirectory()
     return (ps2ConfigDirectory() / "prompts_rt").string();
 }
 
+int ps2PromptHelpSlot(const std::string &set, int wanted)
+{
+    const bool keyboard = set == "keyboard";
+    if (wanted < 0 || set.empty() || g_helpCellsDrawn.load(std::memory_order_acquire) != (keyboard ? 1 : 2) ||
+        (keyboard && wanted >= kActionCount))
+        return -1;
+    const std::string label = keyboard ? promptBindingName(firstBinding(wanted)) : std::string();
+    const std::lock_guard lock(g_drawnMutex);
+    for (size_t i = 0; i < g_drawnCells.size(); ++i)
+        if (keyboard ? !label.empty() && g_drawnLabels[i] == label : g_drawnCells[i] == wanted)
+            return static_cast<int>(i);
+    return -1;
+}
+
+int ps2PromptHelpDrawn()
+{
+    return g_helpCellsDrawn.load(std::memory_order_acquire) + 4 * g_drawnChanges.load(std::memory_order_acquire);
+}
+
+const Ps2PromptSheetCell *ps2PromptHelpCells(size_t &count)
+{
+    const Ps2PromptArtTables &tables = promptTables();
+    count = tables.sheetCount > 0 ? helpKeyCellCount() : 0;
+    return count > 0 ? tables.sheets[0].keyCells : nullptr;
+}
+
+namespace
+{
+    // The font a sheet's pictures are drawn into, as RGBA and at least 1024
+    // wide (the game's is 256 x 256): the one of a texture pack, the shipped
+    // one, or the game's own, captured. Kept until the file changes.
+    const Image &sheetBase(const char *fileName, const std::string &set)
+    {
+        struct Base
+        {
+            std::string path;
+            uint64_t stamp = 0;
+            Image image{};
+        };
+        static std::map<std::string, Base> s_bases;
+        std::error_code ec;
+        const std::string pack = ps2ModsTextureFile(fileName);
+        const fs::path shipped = fs::path(ps2PromptsDirectory()) / set / fileName;
+        const fs::path captured = fs::path(ps2PromptArtDirectory()) / "_base" / fileName;
+        const std::string own = (fs::exists(shipped, ec) ? shipped : captured).string();
+        Base &base = s_bases[fileName];
+        for (const std::string &path : {pack, own})
+        {
+            if (path.empty() || !fs::exists(path, ec))
+                continue; // not captured yet
+            const uint64_t stamp = gsrepl::stampForFile(path);
+            if (base.image.data != nullptr && base.path == path && base.stamp == stamp)
+                return base.image;
+            gsrepl::Image file;
+            std::string error;
+            std::vector<uint8_t> rgba;
+            uint32_t w = 0, h = 0;
+            const bool loaded = gsrepl::loadImage(path, file, error) && gsrepl::decodeRgba(file, rgba, w, h);
+            if (!loaded || w != h || w < 256u || w % 256u != 0u)
+            {
+                std::cerr << "[prompts] cannot draw into " << path << (error.empty() ? "" : ": " + error) << std::endl;
+                continue;
+            }
+            Image image = GenImageColor(static_cast<int>(w), static_cast<int>(h), BLANK);
+            std::memcpy(image.data, rgba.data(), rgba.size());
+            if (w < 1024u)
+                ImageResize(&image, 1024, 1024);
+            if (base.image.data != nullptr)
+                UnloadImage(base.image);
+            base = {path, stamp, image};
+            return base.image;
+        }
+        static const Image s_none{};
+        return s_none;
+    }
+} // namespace
+
 bool ps2PromptArtRefreshIfNeeded()
 {
     const std::string set = ps2CurrentPromptSet();
+    if (set.empty() || g_helpCellsDrawn.load(std::memory_order_relaxed) != (set == "keyboard" ? 1 : 2))
+        g_helpCellsDrawn.store(0, std::memory_order_release);
     if (set.empty())
         return false; // Original: nothing to do
     const Font &font = promptFont();
@@ -654,6 +1018,8 @@ bool ps2PromptArtRefreshIfNeeded()
             s_appliedSig = 0; // write the art again, now with the sheet
         }
         sig ^= s_sheetBaseSeen ? 0x5EE7ull : 0u;
+        for (size_t i = 0; i < tablesForSheets.sheetCount; ++i) // a texture pack switched on or off
+            sig = sig * 31u ^ std::hash<std::string>{}(ps2ModsTextureFile(tablesForSheets.sheets[i].fileName));
     }
     if (sig == s_appliedSig && set == s_appliedSet)
     {
@@ -675,6 +1041,7 @@ bool ps2PromptArtRefreshIfNeeded()
     if (++s_pendingFrames < debounce)
         return false;
 
+    const auto started = std::chrono::steady_clock::now();
     std::error_code ec;
     const fs::path outDir = fs::path(ps2PromptArtDirectory()) / set;
     fs::create_directories(outDir, ec);
@@ -716,46 +1083,83 @@ bool ps2PromptArtRefreshIfNeeded()
         if (img.data == nullptr)
             continue;
         toGsAlpha(img);
-        if (exportAtomically(img, outDir / t.fileName))
-            written.insert(fs::path(t.fileName));
+        if (exportAtomically(img, outDir / artFileName(t.fileName)))
+            written.insert(artFileName(t.fileName));
         UnloadImage(img);
     }
 
+    const std::vector<int> help = helpCells(set);
+    std::vector<std::string> helpLabels;
+    for (const int cell : help)
+        helpLabels.push_back(keyboard ? promptBindingName(firstBinding(cell)) : std::string());
+    // The game's letters may be narrower than their cells (cellWidth): a button
+    // is made that much lower to stay round. The low shoulder bars are made
+    // taller instead, to stay readable; the triggers keep the cell's height.
+    const auto shapeForCell = [&](Image cap, int host)
+    {
+        if (tables.cellWidth >= 1.0f || cap.data == nullptr || host == PadLT || host == PadRT)
+            return cap;
+        const bool bar = host == PadLB || host == PadRB;
+        const int w = cap.width, h = cap.height, scaled = static_cast<int>(std::lround(h * (bar ? 1.3f : tables.cellWidth)));
+        ImageResize(&cap, w, scaled);
+        ImageResizeCanvas(&cap, w, h, 0, (h - scaled) / 2, BLANK);
+        return cap;
+    };
+    size_t sheetsWritten = 0;
     for (size_t s = 0; s < tables.sheetCount; ++s)
     {
         const SheetArt &sheetArt = tables.sheets[s];
-        fs::path shipped = fs::path(ps2PromptsDirectory()) / set / sheetArt.fileName;
-        {
-            std::error_code ec;
-            if (!fs::exists(shipped, ec))
-                shipped = fs::path(ps2PromptArtDirectory()) / "_base" / sheetArt.fileName; // the game's own, captured
-        }
-        Image sheet = LoadImage(shipped.string().c_str());
+        // Copied: the font itself changes only with the mods.
+        Image sheet = ImageCopy(sheetBase(sheetArt.fileName, set));
         if (sheet.data == nullptr)
             continue;
-        for (size_t c = 0; c < sheetArt.cellCount; ++c)
+        const int scale = sheet.width / 256;
+        const auto drawCell = [&](const SheetCell &at, Image cap)
         {
-            const SheetCell &cell = sheetArt.cells[c];
-            Image cap = glyphFor(cell.ps2Button, 40, true);
-            if (cap.data == nullptr)
-                continue; // leave the cell as shipped
+            const SheetCell cell{at.x * scale, at.y * scale, at.w * scale, at.h * scale, at.ps2Button};
             ImageDrawRectangleRec(&sheet, {(float)cell.x, (float)cell.y, (float)cell.w, (float)cell.h}, BLANK);
             ImageResize(&cap, cell.w, cell.h);
             toGsAlpha(cap);
             ImageDraw(&sheet, cap, {0, 0, (float)cap.width, (float)cap.height},
                       {(float)cell.x, (float)cell.y, (float)cell.w, (float)cell.h}, WHITE);
             UnloadImage(cap);
+        };
+        for (size_t c = 0; c < sheetArt.cellCount; ++c)
+        {
+            Image cap = glyphFor(sheetArt.cells[c].ps2Button, std::max(40, sheetArt.cells[c].h * scale), true);
+            if (cap.data != nullptr) // else leave the cell as shipped
+                drawCell(sheetArt.cells[c],
+                         keyboard ? cap : shapeForCell(cap, hostButtonForPs2(sheetArt.cells[c].ps2Button, context)));
         }
-        if (exportAtomically(sheet, outDir / sheetArt.fileName))
-            written.insert(fs::path(sheetArt.fileName));
+        for (size_t c = 0; c < help.size() && c < sheetArt.keyCellCount; ++c)
+        {
+            const int size = std::max(40, sheetArt.keyCells[c].h * scale);
+            drawCell(sheetArt.keyCells[c], keyboard ? makeKeycap(bindingLabel(help[c]), size, font)
+                                                    : shapeForCell(makeHostGlyph(*style, help[c], size, font, 0.8f), help[c]));
+        }
+        if (exportAtomically(sheet, outDir / artFileName(sheetArt.fileName)))
+        {
+            written.insert(artFileName(sheetArt.fileName));
+            ++sheetsWritten;
+        }
         UnloadImage(sheet);
     }
+    {
+        const std::lock_guard lock(g_drawnMutex);
+        if (help != g_drawnCells || helpLabels != g_drawnLabels)
+            g_drawnChanges.fetch_add(1, std::memory_order_acq_rel);
+        g_drawnCells = help;
+        g_drawnLabels = helpLabels;
+    }
+    g_helpCellsDrawn.store(sheetsWritten == 0 || sheetsWritten != tables.sheetCount ? 0 : keyboard ? 1 : 2,
+                           std::memory_order_release);
     // The folder is authoritative: remove the others so dropped mappings fall
     // back to the shipped art instead of an outdated override. Last, so the
     // renderer never looks for one that is about to be written again.
     std::vector<fs::path> stale;
     for (const fs::directory_entry &entry : fs::directory_iterator(outDir, ec))
-        if (entry.is_regular_file(ec) && entry.path().extension() == ".png" && !written.contains(entry.path().filename()))
+        if (entry.is_regular_file(ec) && (entry.path().extension() == ".png" || entry.path().extension() == ".dds") &&
+            !written.contains(entry.path().filename()))
             stale.push_back(entry.path());
     for (const fs::path &path : stale)
         fs::remove(path, ec);
@@ -765,6 +1169,7 @@ bool ps2PromptArtRefreshIfNeeded()
     s_appliedContext = context;
     s_pendingFrames = 0;
     if (std::getenv("PS2X_PROMPT_TRACE") != nullptr)
-        std::cerr << "[prompts] runtime art written for " << set << " (" << outDir.string() << ")" << std::endl;
+        std::cerr << "[prompts] runtime art written for " << set << " (" << outDir.string() << ") in "
+                  << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() << " ms" << std::endl;
     return true;
 }

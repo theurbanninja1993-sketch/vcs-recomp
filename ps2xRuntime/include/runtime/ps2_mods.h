@@ -54,6 +54,10 @@ void ps2ModsRefreshButtonPromptsIfNeeded();
 // The resolved prompts folder name ("xbox", "keyboard", ...) for the
 // current ButtonPrompts setting and active device ("" = none).
 std::string ps2CurrentPromptSet();
+
+// The enabled mods' file that replaces the texture with this dump name ("" =
+// none), without the button prompts drawn on top. Host thread.
+std::string ps2ModsTextureFile(const std::string &dumpName);
 const std::vector<PS2ModInfo> &ps2Mods();
 // Enables / disables a mod (persisted in the settings) and re-applies.
 void ps2ModsSetEnabled(const std::string &name, bool enabled);

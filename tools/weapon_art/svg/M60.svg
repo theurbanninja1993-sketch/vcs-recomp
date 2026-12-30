@@ -1,0 +1,43 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-7.553 -136.553 212.107 212.107">
+  <title>M60</title>
+  <defs>
+    <g id="art" transform="rotate(-28)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <g transform="translate(61 23) scale(1.100 1.000)">
+        <path d="M0 0H20L19 8Q19 13 14 13H0Z" fill="#e7e6e3"/>
+        <path d="M3 2H17L16 8Q15 11 12 11H2Z" fill="#100f11"/>
+        <path d="M5 2H9Q7 7 11 10Q6 9 5 2Z" fill="#f5f4f2" stroke="none"/>
+      </g>
+      <path d="M47 25H65L59 36V46L61 49L46 50Q44 45 47 35L43 31Z" fill="#e7e6e3"/>
+      <ellipse cx="53" cy="36" rx="1.45" ry="1.45" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M52.275 36.725l1.45 -1.45" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <path d="M0 8L7 10L38 13L51 9H69V28H42L33 24Q20 23 13 31H0Z" fill="#f5f4f2"/>
+      <path d="M5 20H38L40 26L31 23L14 24L10 29H5Z" fill="#c5c3c0" stroke="none"/>
+      <path d="M5 10V30M38 14V25" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <rect x="97" y="12" width="111" height="6" rx="0.4" fill="#fff"/>
+      <rect x="190" y="11" width="19" height="8" rx="0.5" fill="#e7e6e3"/>
+      <rect x="145" y="18" width="34" height="6" rx="1" fill="#fff"/>
+      <path d="M173 13V1H177L184 13Z" fill="#fff"/>
+      <path d="M42 9H65V4H91L95 9H111V28H91L85 31H74V26H42Z" fill="#f5f4f2"/>
+      <rect x="72" y="11" width="21" height="6" rx="0.5" fill="#e7e6e3"/>
+      <path d="M48 14H60M45 22H87M98 13V23" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <path d="M81 4L84 -7H102L110 9H105L98 -3H88L86 4Z" fill="#fff"/>
+      <rect x="104" y="10" width="49" height="18" rx="2" fill="#e7e6e3"/>
+      <path d="M109 14l0 11" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M112.6 14l0 11" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M116.2 14l0 11" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M119.8 14l0 11" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M123.4 14l0 11" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M127 14l0 11" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M130.6 14l0 11" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M134.2 14l0 11" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M137.8 14l0 11" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M141.4 14l0 11" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M145 14l0 11" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M148.6 14l0 11" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <rect x="152" y="11" width="12" height="11" rx="1" fill="#fff"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="5.51"/>
+  <use xlink:href="#art" stroke-width="1.65"/>
+</svg>

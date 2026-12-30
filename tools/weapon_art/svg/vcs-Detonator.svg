@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-65.075 -9.742 127.484 127.484">
+  <title>vcs-Detonator</title>
+  <defs>
+    <g id="art" transform="rotate(34)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <rect x="28" y="-22" width="7" height="35" rx="1" fill="#fff"/>
+      <rect x="0" y="4" width="62" height="88" rx="2" fill="#e7e6e3"/>
+      <rect x="0" y="6" width="53" height="86" rx="1" fill="#f5f4f2"/>
+      <path d="M54 7L60 5M54 91L61 86" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <ellipse cx="26" cy="52" rx="17" ry="17" fill="#fff"/>
+      <ellipse cx="26" cy="21" rx="5" ry="5" fill="#e7e6e3"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.31"/>
+  <use xlink:href="#art" stroke-width="0.99"/>
+</svg>

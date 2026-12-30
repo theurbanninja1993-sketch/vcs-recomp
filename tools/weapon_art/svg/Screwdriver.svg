@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-14.424 -119.257 131.514 131.514">
+  <title>Screwdriver</title>
+  <defs>
+    <g id="art" transform="rotate(-46)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M39 -3H125L134 -5H149L153 -2V2L149 5H134L125 3H39Z" fill="#f5f4f2"/>
+      <path d="M40 0H152L148 4H134L125 2H40Z" fill="#c5c3c0" stroke="none"/>
+      <path d="M1 0Q1 -12 9 -13H53Q65 -7 71 -12L74 -14H78V14H74L71 12Q65 7 53 13H9Q1 12 1 0Z" fill="#e7e6e3"/>
+      <path d="M2 3H56L73 2V10Q66 5 51 12H10Q4 12 2 3Z" fill="#c5c3c0" stroke="none"/>
+      <path d="M74 -13V13" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <rect x="10" y="-9" width="44" height="3" rx="1.5" fill="#f5f4f2"/>
+      <rect x="10" y="3" width="44" height="3" rx="1.5" fill="#f5f4f2"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.42"/>
+  <use xlink:href="#art" stroke-width="1.03"/>
+</svg>

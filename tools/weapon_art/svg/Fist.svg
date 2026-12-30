@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="1.733 -15.434 109.534 109.534">
+  <title>Fist</title>
+  <defs>
+    <g id="art" transform="rotate(-6)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M6 44Q5 33 13 29Q18 17 28 18Q34 8 46 10Q56 -2 66 3Q75 9 80 18L91 38L98 47Q101 51 98 60L91 77Q88 83 80 84L55 87Q47 87 44 82Q38 87 30 87L19 86Q13 85 11 78L4 56Q2 48 6 44Z" fill="#fff"/>
+      <path d="M7 46Q14 73 23 75L38 78L46 73L53 77L51 81L41 81L33 86H20Q13 84 11 72L5 51Z" fill="#c5c3c0" stroke="none"/>
+      <path d="M15 44L26 69Q31 76 42 73L44 70Q35 70 31 65L20 51ZM31 32L44 58Q51 65 59 61L60 65L45 72L39 64ZM53 22L64 47Q70 55 82 51L78 57L60 63L59 55Z" fill="#e7e6e3" stroke="none"/>
+      <path d="M14 40L18 47L17 42Q27 70 32 71Q37 74 44 72L43 75Q31 78 26 69L17 50L17 54Z M29 30L33 35L32 29Q43 57 47 61Q50 65 59 63L57 66Q43 68 40 56L33 41L33 45Z M51 19L55 25L54 17Q63 41 67 50Q70 56 80 55L78 58Q65 61 61 48L55 31L55 34Z M76 20Q83 30 84 38L85 33Q86 51 82 54L85 55L80 56L77 52Q84 47 76 20Z" fill="#100f11" stroke="none"/>
+      <path d="M11 37Q11 32 14 29M24 23L26 19M43 16L46 11M29 69L37 67M46 60L54 57M47 62L52 61M66 51L74 49M21 77Q26 82 39 81" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <path d="M94 68L89 78Q86 83 79 83L54 87C41 89 37 73 49 67L69 58Q76 55 83 57" fill="#fff" stroke-width="1.9"/>
+      <path d="M48 84L72 79Q86 77 96 63L88 78L84 81L54 86Z" fill="#e7e6e3" stroke="none"/>
+      <path d="M47 84Q42 77 49 73Q53 70 59 71Q63 75 63 84M79 71Q82 75 81 78M82 72L84 76" fill="none" stroke="#100f11" stroke-width="1.1"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="2.85"/>
+  <use xlink:href="#art" stroke-width="0.85"/>
+</svg>

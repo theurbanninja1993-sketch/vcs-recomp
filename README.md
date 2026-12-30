@@ -16,11 +16,12 @@ before it was kept. The numbers in `docs/vcs-handoff.md` are measurements from
 real runs, and the things that did not work are written down there with the
 reason they were set aside.
 
-AI was also used for some artwork: the Custom Soundtracks logos on the radio
-wheel (`games/lcs/custom_logo.png`, `games/vcs/custom_logo.png`) and the
-weapon wheel's Modern icons (`games/vcs/weapon_icons/`, `games/lcs/weapon_icons/`) and the wheels' Modern
-name fonts (`games/*/name_font.png`, redrawn after the games' own fonts) were
-generated with Google Gemini, then cut out and resized. The weapon wheel can show the game's
+The wheels' Modern name fonts (`games/*/name_font.png`, redrawn after the
+games' own fonts) were generated with Google Gemini, then cut out and resized.
+Codex used earlier Gemini artwork as a reference to redraw the
+[Custom Soundtracks logos](tools/radio_art/) (`games/*/custom_logo.png`)
+and [Modern weapon icons](tools/weapon_art/) (`games/*/weapon_icons/`)
+as editable vectors. The weapon wheel can show the game's
 own icons instead (PC Options > Options > Gameplay > Icon style), and any
 of this art can be replaced with your own: see *Customising the art* below.
 The settings menu's backgrounds and heading letters (`games/*/menu/`,

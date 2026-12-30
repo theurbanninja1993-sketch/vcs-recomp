@@ -47,7 +47,11 @@ namespace gsrepl
         bool loadDds(const std::string &path, Image &out, std::string &error)
         {
             std::ifstream in(path, std::ios::binary);
-            std::vector<uint8_t> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            in.seekg(0, std::ios::end);
+            std::vector<uint8_t> file(in ? static_cast<size_t>(in.tellg()) : 0u);
+            in.seekg(0);
+            in.read(reinterpret_cast<char *>(file.data()), static_cast<std::streamsize>(file.size()));
+            file.resize(static_cast<size_t>(std::max<std::streamsize>(0, in.gcount())));
             if (file.size() < 128 || std::memcmp(file.data(), "DDS ", 4) != 0)
             {
                 error = "not a DDS file";

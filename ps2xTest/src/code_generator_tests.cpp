@@ -1805,6 +1805,44 @@ void register_code_generator_tests()
             t.IsTrue(generated.find("if (branch_taken_0x1200)") != std::string::npos, "should generate branch_taken variable and if for likely branch");
         });
 
+        tc.Run("sign branches test all 64 bits", [](TestCase &t) {
+            // Flags kept in a doubleword are tested with ld + bgez (bit 63); bit
+            // 31 of the same value must not matter.
+            struct Case { uint32_t opcode, rt; const char *expression; };
+            const Case cases[] = {
+                {OPCODE_BLEZ, 0, "GPR_S64(ctx, 3) <= 0"},
+                {OPCODE_BLEZL, 0, "GPR_S64(ctx, 3) <= 0"},
+                {OPCODE_BGTZ, 0, "GPR_S64(ctx, 3) > 0"},
+                {OPCODE_BGTZL, 0, "GPR_S64(ctx, 3) > 0"},
+                {OPCODE_REGIMM, REGIMM_BLTZ, "GPR_S64(ctx, 3) < 0"},
+                {OPCODE_REGIMM, REGIMM_BLTZL, "GPR_S64(ctx, 3) < 0"},
+                {OPCODE_REGIMM, REGIMM_BGEZ, "GPR_S64(ctx, 3) >= 0"},
+                {OPCODE_REGIMM, REGIMM_BGEZL, "GPR_S64(ctx, 3) >= 0"},
+            };
+            for (const Case &c : cases)
+            {
+                Function func;
+                func.name = "sign_branch";
+                func.start = 0x1200;
+                func.end = 0x1220;
+                func.isRecompiled = true;
+                func.isStub = false;
+
+                Instruction br{};
+                br.address = 0x1200;
+                br.opcode = c.opcode;
+                br.rs = 3;
+                br.rt = c.rt;
+                br.simmediate = 1;
+                br.isBranch = true;
+                br.hasDelaySlot = true;
+
+                CodeGenerator gen({}, {});
+                const std::string generated = gen.generateFunction(func, { br, makeNop(0x1204), makeNop(0x1208) }, false);
+                t.IsTrue(generated.find(c.expression) != std::string::npos, std::string("expected ") + c.expression);
+            }
+        });
+
         tc.Run("JR $31 returns through dynamic target without broad local switch", [](TestCase &t) {
             Function func;
             func.name = "jr_ra_return";

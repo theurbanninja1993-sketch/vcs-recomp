@@ -364,7 +364,14 @@ void EeScheduler::run()
             m_guestExecuting.store(true, std::memory_order_release);
             m_unwindByReturn = false;
             m_yieldedThreadId = 0;
+            m_checkpointWasDue = false;
+            const uint32_t entryPc = context.pc, entrySp = getRegU32(&context, 29);
             function(m_rdram, &context, &m_runtime);
+            // As PS2Runtime::guestCallReturned: a host handler that left the pc
+            // alone has returned. It starts here when a checkpoint was due just
+            // before its call; without this it would run again for ever.
+            if (context.pc == entryPc && !m_unwindByReturn && !m_checkpointWasDue && getRegU32(&context, 29) == entrySp)
+                context.pc = getRegU32(&context, 31);
             m_unwindByReturn = false;
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
@@ -429,6 +436,7 @@ void EeScheduler::postEvent(EeEvent event)
 bool EeScheduler::checkpointDueSlow(uint32_t cycles) noexcept
 {
     const bool due = checkpointDueChecks(cycles);
+    m_checkpointWasDue |= due;
     refreshFastCheckLimit();
     return due;
 }

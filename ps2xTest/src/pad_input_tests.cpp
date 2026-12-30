@@ -13,7 +13,8 @@
 
 namespace ps2_game_overrides::detail
 {
-    std::string lcsHelpButtonText(const std::string &entry, const std::string &original, const std::string &set, int context);
+    std::string helpButtonText(const std::string &entry, const std::string &original, const std::string &set, int context,
+                               std::string (*picture)(int slot) = nullptr);
 }
 
 
@@ -187,21 +188,32 @@ void register_pad_input_tests()
         tc.Run("LCS help texts name the player's own keys and buttons", [](TestCase &t)
                {
             namespace pc = ps2controls;
-            using ps2_game_overrides::detail::lcsHelpButtonText;
+            using ps2_game_overrides::detail::helpButtonText;
             PS2HostSettings &settings = ps2HostSettings();
             const PS2HostSettings before = settings;
             pc::defaultKeys(settings.keys);
             pc::presetGamepad(pc::GamepadLayout::Modern, settings.gamepadMap);
-            t.Equals(lcsHelpButtonText("C0VELL", "L2 button", "keyboard", pc::OnFoot), std::string("Q"), "look left");
-            t.Equals(lcsHelpButtonText("C0VEHN", "L3 button", "keyboard", pc::OnFoot), std::string("H"), "horn");
-            t.Equals(lcsHelpButtonText("C0VELB", "L2 button + R2 button", "keyboard", pc::InVehicle), std::string("C"), "behind");
-            t.Equals(lcsHelpButtonText("C0VESTR", "left analog stick", "keyboard", pc::InVehicle), std::string("A and D"), "steer");
-            t.Equals(lcsHelpButtonText("C0VEWEP", "~O~", "keyboard", pc::InVehicle), std::string("~O~"), "symbols stay");
-            t.Equals(lcsHelpButtonText("C0VELL", "L2 button", "", pc::InVehicle), std::string("L2 button"), "original prompts");
-            t.Equals(lcsHelpButtonText("C0VELL", "L2 button", "xbox", pc::OnFoot), std::string("X button"), "Modern, in vehicles");
-            t.Equals(lcsHelpButtonText("C0PDCWE", "L2 and R2 buttons", "xbox", pc::InVehicle), std::string("LB and RB buttons"), "on foot");
+            t.Equals(helpButtonText("C0VELL", "L2 button", "keyboard", pc::OnFoot), std::string("Q"), "look left");
+            t.Equals(helpButtonText("C0VEHN", "L3 button", "keyboard", pc::OnFoot), std::string("H"), "horn");
+            t.Equals(helpButtonText("C0VELB", "L2 button + R2 button", "keyboard", pc::InVehicle), std::string("C"), "behind");
+            t.Equals(helpButtonText("C0VESTR", "left analog stick", "keyboard", pc::InVehicle), std::string("A and D"), "steer");
+            t.Equals(helpButtonText("C0FLUP", "up directional button", "keyboard", pc::InVehicle), std::string("UP"), "raise the forks");
+            t.Equals(helpButtonText("C0FLDN", "down directional button", "keyboard", pc::InVehicle), std::string("DOWN"), "lower them");
+            t.Equals(helpButtonText("C0FLUP", "up directional button", "xbox", pc::InVehicle), std::string("up directional button"), "Classic: the D-pad");
+            settings.gamepadLayout = pc::GamepadLayout::Modern;
+            t.Equals(helpButtonText("C0FLUP", "up directional button", "xbox", pc::InVehicle), std::string("right analog stick up"), "Modern: the stick");
+            t.Equals(helpButtonText("C0VEWEP", "~O~", "keyboard", pc::InVehicle), std::string("~O~"), "symbols stay");
+            t.Equals(helpButtonText("C0VELL", "L2 button", "", pc::InVehicle), std::string("L2 button"), "original prompts");
+            t.Equals(helpButtonText("C0VELL", "L2 button", "xbox", pc::OnFoot), std::string("X button"), "Modern, in vehicles");
+            t.Equals(helpButtonText("C0PDCWE", "L2 and R2 buttons", "xbox", pc::InVehicle), std::string("LB and RB buttons"), "on foot");
+            t.Equals(helpButtonText("C0HERO", "L2 button and R2 button", "keyboard", pc::InVehicle), std::string("Q and E"), "helicopters");
+            t.Equals(helpButtonText("C0HERO", "Tasten L2 und R2", "keyboard", pc::InVehicle), std::string("Q / E"), "other languages: only keys");
+            t.Equals(helpButtonText("C0PDLOO", "rechter Analog-Regler", "keyboard", pc::OnFoot), std::string("rechter Analog-Regler"), "and no English words");
+            t.Equals(helpButtonText("C0PDLOO", "right analog stick", "xbox", pc::OnFoot), std::string("right analog stick"), "a stick without its picture");
+            t.Equals(helpButtonText("C0AMMOV", "left analog stick, or directional buttons", "xbox", pc::OnFoot),
+                     std::string("left analog stick, or directional buttons"), "and with more words");
             settings.keys[pc::Horn][0] = settings.keys[pc::Horn][1] = pc::kNone;
-            t.Equals(lcsHelpButtonText("C0VEHN", "L3 button", "keyboard", pc::OnFoot), std::string("L3 button"), "no key: as it was");
+            t.Equals(helpButtonText("C0VEHN", "L3 button", "keyboard", pc::OnFoot), std::string("L3 button"), "no key: as it was");
             settings = before;
         });
 
@@ -251,6 +263,8 @@ void register_pad_input_tests()
                 use.update(6.0, true, false, 0.0f, false);
                 t.IsTrue(use.update(7.0, false, true, 0.0f, false), "a click shows it");
             }
+            t.IsTrue(ps2ForkStick(0.0f, -1.0f) == 1 && ps2ForkStick(0.1f, 0.8f) == -1, "the forks up and down");
+            t.IsTrue(ps2ForkStick(0.9f, -0.5f) == 0 && ps2ForkStick(0.0f, 0.2f) == 0, "not while turning the camera");
             t.IsTrue(ps2StickHeld(0.0f, 0.3f) && ps2StickHeld(-0.2f, 0.0f), "pushed");
         });
 

@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-81.663 -15.996 155.325 155.325">
+  <title>Molotovs</title>
+  <defs>
+    <g id="art" transform="rotate(39)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M19 3H36L37 28Q38 31 46 35Q55 39 55 48V115Q54 120 28 120Q0 120 0 115V48Q1 38 10 34Q18 30 18 26Z" fill="#f5f4f2"/>
+      <path d="M28 5H35V28Q37 32 46 36Q54 40 54 49V115L39 118V49Q39 42 30 31Z" fill="#c5c3c0" stroke="none"/>
+      <rect x="16" y="1" width="23" height="7" rx="2" fill="#e7e6e3"/>
+      <path d="M0 57Q25 61 55 57V94Q26 99 0 94Z" fill="#fff"/>
+      <path d="M40 60L54 58V93L40 95Z" fill="#e7e6e3" stroke="none"/>
+      <path d="M21 0Q17 -24 35 -26Q47 -27 62 -9L91 9L85 17L100 30L76 30L67 35L49 1Q40 -12 35 1Z" fill="#fff"/>
+      <path d="M34 -2Q40 -19 61 6L88 29L78 28L66 32L47 1Q39 -9 34 -2Z" fill="#e7e6e3" stroke="none"/>
+      <path d="M49 -7L78 25M69 32L72 24" fill="none" stroke="#100f11" stroke-width="1.1"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="4.04"/>
+  <use xlink:href="#art" stroke-width="1.21"/>
+</svg>

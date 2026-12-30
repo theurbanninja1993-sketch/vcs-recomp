@@ -1,0 +1,36 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="4.595 -86.572 134.811 134.811">
+  <title>Combat Shotgun</title>
+  <defs>
+    <g id="art" transform="rotate(-34)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M2 19Q10 8 29 9L36 13V24Q26 25 23 34L21 43L23 47L20 50H5Q1 49 4 43L9 32Q13 25 3 28Q-2 27 2 19Z" fill="#f5f4f2"/>
+      <path d="M5 47L15 28L20 26L17 45Z" fill="#c5c3c0" stroke="none"/>
+      <ellipse cx="15" cy="21" rx="1.45" ry="1.45" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M14.275 21.725l1.45 -1.45" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <g transform="translate(24 22) scale(1.000 0.923)">
+        <path d="M0 0H20L19 8Q19 13 14 13H0Z" fill="#e7e6e3"/>
+        <path d="M3 2H17L16 8Q15 11 12 11H2Z" fill="#100f11"/>
+        <path d="M5 2H9Q7 7 11 10Q6 9 5 2Z" fill="#f5f4f2" stroke="none"/>
+      </g>
+      <rect x="63" y="8" width="86" height="7" rx="0.5" fill="#fff"/>
+      <rect x="65" y="15" width="80" height="6" rx="1" fill="#e7e6e3"/>
+      <rect x="137" y="14" width="4" height="8" rx="0.3" fill="#f5f4f2"/>
+      <path d="M137 8l3 -4h4v4Z" fill="#e7e6e3"/>
+      <path d="M92 13h34q2 0 2 4v6q0 3 -3 3h-32q-3 0 -3 -2v-9Z" fill="#f5f4f2"/>
+      <path d="M97 17l0 8" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M100.4 17l0 8" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M103.8 17l0 8" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M107.2 17l0 8" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M110.6 17l0 8" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M114 17l0 8" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M117.4 17l0 8" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M120.8 17l0 8" fill="none" stroke="#100f11" stroke-width="0.92"/>
+      <path d="M17 10l14 -3h39v17l-40 1l-7 3h-6Z" fill="#fff"/>
+      <rect x="40" y="11" width="22" height="5" rx="1" fill="#e7e6e3"/>
+      <path d="M32 22h32" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <path d="M118 10H142" fill="none" stroke="#100f11" stroke-width="1.1"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.51"/>
+  <use xlink:href="#art" stroke-width="1.05"/>
+</svg>

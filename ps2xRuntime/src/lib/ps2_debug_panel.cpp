@@ -2364,6 +2364,9 @@ namespace
             "Create / Share", "Options", "D-pad up", "D-pad down", "D-pad left", "D-pad right"};
         const InputDeviceKind device = activeInputDevice();
         const std::string set = ps2CurrentPromptSet();
+        // The Steam Controller and Steam Deck name these as PlayStation does.
+        if ((device == InputDeviceKind::Steam || set == "steam") && button >= ps2controls::PadLB && button <= ps2controls::PadRS)
+            return kPlayStation[button];
         const bool playStation = device == InputDeviceKind::DualSense || device == InputDeviceKind::DualShock || set == "dualsense" ||
                                  set == "dualshock";
         return playStation ? kPlayStation[button] : ps2controls::hostButtonName(button);
@@ -2383,7 +2386,7 @@ namespace
                 ImGui::SameLine(0.0f, 6.0f);
             promptPreviewImage(i, size);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", g_promptPreviewIsPad ? ps2controls::hostButtonName(i)
+                ImGui::SetTooltip("%s", g_promptPreviewIsPad ? padButtonLabel(i)
                                                              : ps2controls::actionName(kPreviewActions[i]));
         }
         ImGui::Spacing();
@@ -3121,6 +3124,8 @@ bool PS2DebugPanel::drawGamepadPage()
         changed = true;
     }
     menu::help("Modern, after GTA 6: the triggers drive and shoot, A / Cross is the handbrake, RB / R1 shoots from vehicles, X and B / Square and Circle look left and right there. Custom: your own, in the lists below.");
+    if (pc::forklift() != pc::kNone)
+        menu::info("In a forklift the right stick raises and lowers the forks (Classic: the D-pad).");
 
     if (ps2GyroSupported())
     {
@@ -3306,6 +3311,8 @@ bool PS2DebugPanel::drawKeyboardPage()
         {
             if (first == 0 && action >= pc::MenuAccept && action <= pc::SkipCutscene)
                 continue; // the menu keys have their own section
+            if (pc::forklift() == pc::kNone && (action == pc::ForkUp || action == pc::ForkDown))
+                continue; // Liberty City has none
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::AlignTextToFramePadding();

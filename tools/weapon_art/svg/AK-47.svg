@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="0.978 -112.522 170.711 170.711">
+  <title>AK-47</title>
+  <defs>
+    <g id="art" transform="rotate(-34)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M1 17L55 13V27H40L5 47L1 46Z" fill="#e7e6e3"/>
+      <path d="M4 42L40 24V26L5 46Z" fill="#c5c3c0" stroke="none"/>
+      <path d="M5 17V45M10 24L33 20" fill="none" stroke="#c5c3c0" stroke-width="1.1"/>
+      <g transform="translate(87 26)">
+        <path d="M0 0H18Q22 18 39 27L29 41Q8 30 0 0Z" fill="#e7e6e3"/>
+        <path d="M6 4Q13 25 31 35M11 4Q18 22 34 31M26 38L36 25" fill="none" stroke="#100f11" stroke-width="1.2"/>
+      </g>
+      <g transform="translate(55 28) scale(1 0.788)">
+        <path d="M1 -4H19L18 5Q12 5 11 13L9 27L11 30L10 33H-8L-7 29L-2 9Q0 3 -4 1Z" fill="#f5f4f2"/>
+        <path d="M12 6L16 6Q11 6 10 16L8 27L9 32H3Z" fill="#c5c3c0" stroke="none"/>
+        <path d="M-6 29H8" fill="none" stroke="#100f11" stroke-width="0.95"/>
+      </g>
+      <g transform="translate(69 26) scale(1.000 1.077)">
+        <path d="M0 0H20L19 8Q19 13 14 13H0Z" fill="#e7e6e3"/>
+        <path d="M3 2H17L16 8Q15 11 12 11H2Z" fill="#100f11"/>
+        <path d="M5 2H9Q7 7 11 10Q6 9 5 2Z" fill="#f5f4f2" stroke="none"/>
+      </g>
+      <path d="M42 13L56 9H92L100 14H122V26H98L92 31H80L77 27H43Z" fill="#fff"/>
+      <path d="M101 15L109 9H137V14L151 17V23H130L127 28H101Z" fill="#e7e6e3"/>
+      <path d="M129 17H168L172 7H175V17H181V22H129Z" fill="#fff"/>
+      <path d="M53 18H90M65 22L83 20M105 16H132M126 11V26M156 18V22M50 17V26" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <ellipse cx="59" cy="22" rx="1.45" ry="1.45" fill="#e7e6e3" stroke-width="0.85"/>
+      <path d="M58.275 22.725l1.45 -1.45" fill="none" stroke="#100f11" stroke-width="0.6"/>
+      <rect x="88" y="6" width="13" height="5" rx="1" fill="#e7e6e3"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="4.44"/>
+  <use xlink:href="#art" stroke-width="1.33"/>
+</svg>

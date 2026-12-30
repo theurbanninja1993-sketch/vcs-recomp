@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="8.291 -73.542 126.751 126.751">
+  <title>Stubby Shotgun</title>
+  <defs>
+    <g id="art" transform="rotate(-28)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <g transform="translate(26 20) scale(0.950 0.923)">
+        <path d="M0 0H20L19 8Q19 13 14 13H0Z" fill="#e7e6e3"/>
+        <path d="M3 2H17L16 8Q15 11 12 11H2Z" fill="#100f11"/>
+        <path d="M5 2H9Q7 7 11 10Q6 9 5 2Z" fill="#f5f4f2" stroke="none"/>
+      </g>
+      <path d="M1 32L19 13L37 9L39 22L27 26Q22 26 17 36L12 45Q-3 47 1 32Z" fill="#f5f4f2"/>
+      <path d="M2 38L9 35L17 25L26 22L17 32L11 43H4Z" fill="#c5c3c0" stroke="none"/>
+      <rect x="53" y="7" width="83" height="9" rx="0.3" fill="#fff"/>
+      <rect x="60" y="16" width="66" height="7" rx="0.8" fill="#e7e6e3"/>
+      <path d="M78 16H117L112 26H79Z" fill="#f5f4f2"/>
+      <path d="M18 14Q25 6 37 7H66V24H25Z" fill="#fff"/>
+      <rect x="39" y="11" width="19" height="5" rx="1" fill="#e7e6e3"/>
+      <path d="M82 23H111M123 9H134" fill="none" stroke="#100f11" stroke-width="1.1"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.3"/>
+  <use xlink:href="#art" stroke-width="0.99"/>
+</svg>

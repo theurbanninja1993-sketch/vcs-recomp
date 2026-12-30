@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-6.623 -25.623 132.246 132.246">
+  <title>Land Mines</title>
+  <defs>
+    <g id="art" transform="rotate(0)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M5 32L1 49C0 81 119 81 118 49L113 31Z" fill="#e7e6e3"/>
+      <ellipse cx="59" cy="31" rx="54" ry="23" fill="#f5f4f2"/>
+      <ellipse cx="59" cy="25" rx="25" ry="11" fill="#e7e6e3"/>
+      <ellipse cx="59" cy="21" rx="22" ry="8" fill="#fff"/>
+      <path d="M15 51Q20 33 35 41L25 55Z M103 51Q98 33 83 41L93 55Z" fill="#fff"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.44"/>
+  <use xlink:href="#art" stroke-width="1.03"/>
+</svg>

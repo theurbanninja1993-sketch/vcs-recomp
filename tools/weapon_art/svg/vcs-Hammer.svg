@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-14.310 -103.810 125.286 125.286">
+  <title>vcs-Hammer</title>
+  <defs>
+    <g id="art" transform="rotate(-43)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M0 -10L56 -7H113V7H56L0 10Z" fill="#fff"/>
+      <path d="M1 -10Q18 -11 58 -7V7Q18 11 1 10Q-2 0 1 -10Z" fill="#e7e6e3"/>
+      <path d="M2 4L106 2V6H58L2 9Z" fill="#c5c3c0" stroke="none"/>
+      <path d="M91 -6Q93 -22 73 -36Q103 -36 113 -12L114 11L110 15V21H93V15L89 11Z" fill="#fff"/>
+      <rect x="89" y="18" width="25" height="12" rx="1" fill="#e7e6e3"/>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.26"/>
+  <use xlink:href="#art" stroke-width="0.98"/>
+</svg>

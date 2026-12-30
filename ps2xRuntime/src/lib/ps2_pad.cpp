@@ -68,6 +68,34 @@ std::atomic<int> g_ps2PadMarks{0};
 int ps2PadTakeMarks() { return g_ps2PadMarks.exchange(0); }
 Ps2MapMouseHook g_ps2MapMouseHook = nullptr;
 bool (*g_ps2MapWantsCapture)() = nullptr;
+
+// PS2X_KEY_TEST=<key>:<first frame>:<last frame>;... (tests): keyboard keys, by
+// raylib's numbers, held down without a keyboard.
+static bool testKeyDown(int key)
+{
+    struct Hold
+    {
+        int key;
+        unsigned long long from, to;
+    };
+    static const std::vector<Hold> s_holds = []
+    {
+        std::vector<Hold> holds;
+        const char *at = std::getenv("PS2X_KEY_TEST");
+        for (Hold hold{}; at != nullptr && std::sscanf(at, "%d:%llu:%llu", &hold.key, &hold.from, &hold.to) == 3;)
+        {
+            holds.push_back(hold);
+            at = std::strchr(at, ';');
+            at = at != nullptr ? at + 1 : nullptr;
+        }
+        return holds;
+    }();
+    if (s_holds.empty())
+        return false;
+    const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+    return std::any_of(s_holds.begin(), s_holds.end(),
+                       [&](const Hold &hold) { return hold.key == key && frame >= hold.from && frame <= hold.to; });
+}
 void ps2SetMapMouseHook(Ps2MapMouseHook hook, bool (*wantsCapture)())
 {
     g_ps2MapMouseHook = hook;
@@ -980,7 +1008,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             s_lastStation = station;
         const bool key = s_keyHold.update(IsKeyDown(KEY_M), blocked, now, 0.0);
         const bool held = s_padHold.update(pad >= 0 && IsGamepadButtonDown(pad, GAMEPAD_BUTTON_LEFT_FACE_DOWN),
-                                           blocked, now, 0.75);
+                                           blocked || ps2controls::forklift() == 1, now, 0.75); // there it lowers the forks
         if (settings.radioOffEnabled && (key || held))
         {
             const bool off = !ps2MusicStationRadioOff();
@@ -1045,6 +1073,8 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     };
 
     const bool driving = m_vehicleProbe && m_rdram && m_vehicleProbe(m_rdram);
+    if (m_forkliftProbe)
+        ps2controls::setForklift(driving && m_forkliftProbe(m_rdram) ? 1 : 0);
     {
         static bool s_lastDrivingForHint = false;
         static bool s_testDone = false;
@@ -1205,6 +1235,15 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         float ly = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_Y);
         float rx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_X);
         float ry = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_Y);
+        // The forks are hard to reach with the D-pad while the left stick
+        // steers: outside the Classic layout the right one moves them too.
+        if (ps2controls::forklift() == 1 && context == ps2controls::InVehicle &&
+            settings.gamepadLayout != ps2controls::GamepadLayout::Classic)
+        {
+            if (const int fork = ps2ForkStick(rx, ry))
+                press(fork > 0 ? 4 : 6); // the PS2 pad's D-pad up, down
+            ry = 0.0f; // not the camera as well
+        }
         data[6] = static_cast<uint8_t>(128 + lx * 127);
         data[7] = static_cast<uint8_t>(128 + ly * 127);
         data[4] = static_cast<uint8_t>(128 + rx * 127);
@@ -1231,7 +1270,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                 return false;
             if (binding >= pc::kMouseBase)
                 return captured && IsMouseButtonDown(binding - pc::kMouseBase); // a click first captures the mouse
-            return !s_keysHeldByMenu && IsKeyDown(binding);
+            return !s_keysHeldByMenu && (IsKeyDown(binding) || testKeyDown(binding));
         };
         auto held = [&](int action)
         { return bindingDown(settings.keys[action][0]) || bindingDown(settings.keys[action][1]); };
@@ -1405,6 +1444,10 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                     moveY += 1.0f;
                 if (held(pc::VehicleLeanForward))
                     moveY -= 1.0f;
+                if (pc::forklift() == 1 && held(pc::ForkUp))
+                    press(Up);
+                if (pc::forklift() == 1 && held(pc::ForkDown))
+                    press(Down);
             }
             else
             {

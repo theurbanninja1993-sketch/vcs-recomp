@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="-68.768 -24.768 142.870 142.870">
+  <title>Detonator</title>
+  <defs>
+    <g id="art" transform="rotate(31)" stroke="#100f11" stroke-linejoin="round" stroke-linecap="round">
+      <rect x="28" y="-22" width="7" height="35" rx="1" fill="#fff"/>
+      <rect x="21" y="-33" width="21" height="22" rx="2" fill="#e7e6e3"/>
+      <rect x="0" y="4" width="62" height="88" rx="2" fill="#e7e6e3"/>
+      <rect x="0" y="6" width="53" height="86" rx="1" fill="#f5f4f2"/>
+      <path d="M54 7L60 5M54 91L61 86" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <path d="M1 67H60M1 86H60" fill="none" stroke="#100f11" stroke-width="1.1"/>
+      <ellipse cx="27" cy="38" rx="3.5" ry="3.5" fill="#100f11" stroke="none"/>
+      <g transform="rotate(0 27 38)">
+        <path d="M24 33L18 23Q27 18 36 23L30 33Z" fill="#100f11" stroke="none"/>
+      </g>
+      <g transform="rotate(120 27 38)">
+        <path d="M24 33L18 23Q27 18 36 23L30 33Z" fill="#100f11" stroke="none"/>
+      </g>
+      <g transform="rotate(240 27 38)">
+        <path d="M24 33L18 23Q27 18 36 23L30 33Z" fill="#100f11" stroke="none"/>
+      </g>
+    </g>
+  </defs>
+  <use xlink:href="#art" stroke-width="3.71"/>
+  <use xlink:href="#art" stroke-width="1.11"/>
+</svg>
