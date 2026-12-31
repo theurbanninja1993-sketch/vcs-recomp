@@ -6,16 +6,17 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-### 2026-12-31 Claude — achievements that unlocked by themselves (rules fixed, committed locally; owner to decide whether it goes into v0.1.22)
+### 2026-12-31 Claude — achievements that unlocked by themselves (rules fixed, in v0.1.22)
 - Owner's report: more RecompLauncher players have "Catch Me if You Can" (VCS 26) than "Soldier". The rule read 0x486752, which numbers the sound effects (0x1C59A0), not the stars; it held in 252 of 624 saved RAM dumps. Every version since the achievements came out has it. Now the player's own level, ped + 0x920 (0, 2, 4, 6, 0 with the cheats; LCS ped + 0x810 was right).
 - LCS 28 "Turf Accountant": the gang counts hold leftovers until the game sets them up; seen once in 462 logged runs, in a black start (fixed in this release). Each count now has to be under a million.
 - Checks: `ach/evald.py <vcs|lcs>` runs every memory rule over all dumps: no other rule holds where it should not. The dumps are early saves, so late-game rules are only shown not to fire too soon. Live: shooting does not unlock 26, level 6 does.
-- Open: wrong unlocks players already have stay, unless the set's version goes up with `recheck = 26`.
+- Owner decision: players keep the unlocks they have, so the set versions stay as they are and there is no `recheck` for 26.
 
 ### 2026-12-31 Claude — v0.1.22 of both games: owner OK to push and publish once the fresh installs pass
 - Tag `stories-v0.1.22` (this commit). Built by `make_release.sh` with the driver, setup window and speed profile of v0.1.21; work folder `rel0122` (`rel0122-all.sh`, results in `all.log`).
 - Contents since v0.1.21: LCS black start, overwritten game memory, aiming poses and walking, scope on mouse/right stick with W/S zoom, VCS shooting range, retry screen only after a failure, cheats straight from the menu, VCS indoor rain.
 - Not in it: the builder change in ps2x-launcher d49e29d (local, not released).
+- First set of downloads (`rel0122`, commit 58c9689): all four fresh installs built and played, 5 more Windows starts of each game under Wine, no faults. Remade in `rel0122b` for the two achievement rules; no code differs.
 - Owner 2026-12-31, played on Linux: mouse and controller feel good on the VCS shooting range, sniper zoom on W/S feels good.
 
 ### 2026-12-31 (Claude) — LCS black screen at startup: cause found and fixed (DONE on Linux and in the Windows builds under Wine, hidden runs; claim on `ps2xIOP/src/emulator` released; committed locally, not pushed)
