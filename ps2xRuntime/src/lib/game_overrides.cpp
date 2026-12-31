@@ -2647,6 +2647,75 @@ namespace
             spine.setUpper(rdram, Turn4::mix(spine.now[3], spine.walked().back() * spine.posed * spine.now[3], spine.amount));
     }
 
+    // Walking diagonally while facing the camera's way (kFootFaces). The games
+    // turn each thigh about its own length there, so a bent knee throws the
+    // shin out sideways. Here the hips turn part of the way and the whole legs
+    // the rest, both about the upright axis, and the chest stays in front.
+    struct FootTurn
+    {
+        float way = 0.0f; // of the legs, left positive, eased
+        uint64_t last = 0;
+        float amount = 0.0f; // less while the standing animation comes in
+        // quaternion: the thigh's the game is about to turn by `angle`.
+        // idle: the numbers of the standing animations.
+        bool thigh(uint8_t *rdram, uint32_t model, uint32_t quaternion, float angle, bool first, uint32_t idle, uint32_t idle2)
+        {
+            const auto valid = [](uint32_t p) { return p >= 0x00100000u && p + 0x400u <= PS2_RAM_SIZE; };
+            const uint32_t list = valid(model) ? vcsRead32(rdram, model + 0x18u) : 0u;
+            const uint32_t bones = valid(list) ? vcsRead32(rdram, list + 0x10u) : 0u;
+            uint32_t bone[4]; // root, hips, spine (the thighs hang from it), upper spine
+            Turn4 now[4], leg;
+            if (!valid(bones) || !valid(quaternion) || !std::isfinite(angle))
+                return false;
+            for (uint32_t b = 0; b < 4u; ++b)
+            {
+                if (!valid(bone[b] = vcsRead32(rdram, bones + b * 0x18u + 0x10u)))
+                    return false;
+                std::memcpy(&now[b], rdram + bone[b] + 8u, 16);
+            }
+            std::memcpy(&leg, rdram + quaternion, 16);
+            const auto upright = [](float a) { return Turn4{0.0f, 0.0f, std::sin(a * 0.5f), std::cos(a * 0.5f)}; };
+            const auto set = [&](uint32_t at, const Turn4 &q)
+            {
+                if (std::isfinite(q.x + q.y + q.z + q.w))
+                    std::memcpy(rdram + at, &q, 16);
+            };
+            if (first)
+            {
+                const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+                if (frame > last + 6u)
+                    way = 0.0f;
+                last = frame;
+                way += (angle - way) * 0.25f;
+                float standing = 0.0f;
+                uint32_t anim = vcsRead32(rdram, list);
+                for (int i = 0; i < 32 && valid(anim); ++i, anim = vcsRead32(rdram, anim))
+                    if (const uint32_t number = vcsRead32(rdram, anim + 0x30u) & 0xFFFFu; number == idle || number == idle2)
+                        standing = std::max(standing, vcsReadF(rdram, anim + 0x10u));
+                amount = way * std::clamp(1.0f - 2.0f * standing, 0.0f, 1.0f); // the game stops turning them at 0.5
+                const Turn4 above = now[0] * now[1], body = above * now[2];
+                set(bone[3] + 8u, body.back() * upright(-amount * (kHips - kChest)) * body * now[3]);
+                now[2] = above.back() * upright(amount * kHips) * body;
+                set(bone[2] + 8u, now[2]);
+            }
+            const Turn4 body = now[0] * now[1] * now[2];
+            set(quaternion, body.back() * upright(amount * (1.0f - kHips)) * body * leg);
+            return true;
+        }
+        static constexpr float kHips = 0.7f, kChest = 0.2f; // shares of the way
+    };
+    FootTurn g_footTurn;
+
+    // The side steps stay while the player comes to a halt.
+    bool footStopping(uint32_t group, uint32_t back, bool moving)
+    {
+        static uint64_t s_moved = 0;
+        const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+        if (moving)
+            s_moved = frame;
+        return !moving && group >= back && group < back + 6u && frame <= s_moved + 20u;
+    }
+
     // CPedIK::PointGunInDirection (ik, yaw, pitch): turns the upper spine from
     // where the aiming animation leaves it to the target, by 50 degrees at
     // most, counted from the body's heading. Made for a player who stands
@@ -2975,6 +3044,19 @@ namespace
         g_vcsOrigAimRoots(rdram, ctx, runtime);
     }
 
+    // RtQuatRotate, from the step that turns the thighs (0x1F249C, 0x1F24BC).
+    PS2Runtime::RecompiledFunction g_vcsOrigTurnBone = nullptr;
+    void vcsTurnBone(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // (quaternion, axis, how; degrees)
+    {
+        const uint32_t returnPc = getRegU32(ctx, 31);
+        if ((returnPc == 0x001F249Cu || returnPc == 0x001F24BCu) && footFacesCamera() && !vcsAiming(rdram, runtime))
+            if (const uint32_t ped = vcsPlayerPed(rdram);
+                ped != 0u && g_footTurn.thigh(rdram, vcsRead32(rdram, ped + 0x50u), getRegU32(ctx, 4), ctx->f[12] / 57.29578f,
+                                              returnPc == 0x001F249Cu, 6u, 0xD9u))
+                return vcsReturn(ctx, getRegU32(ctx, 4));
+        g_vcsOrigTurnBone(rdram, ctx, runtime);
+    }
+
     // CCam::Using3rdPersonMouseCam, asked by CPlayerPed::ProcessControl
     // (returns to 0x23141C; the walk that keeps facing the camera, taken
     // instead of the step that moves the target) and by the step that moves
@@ -3042,6 +3124,7 @@ namespace
         else if (g_vcsReapplyMoveAnims != nullptr && ped != 0u && ped == vcsPlayerPed(rdram) && footFacesCamera() &&
                  runtime->padBackend().movingInput())
         {
+            footStopping(0u, 0x35u, true);
             const int slot = static_cast<int8_t>(rdram[ped + 0x789u]);
             const uint32_t weapon = slot >= 0 ? vcsRead32(rdram, ped + 0x578u + static_cast<uint32_t>(slot) * 0x1Cu) : 0u;
             if (const uint32_t group = footSideSteps(vcsReadF(rdram, ped + 0xCA8u), 0x35u, weapon == 32u))
@@ -3053,6 +3136,8 @@ namespace
                 return;
             }
         }
+        else if (ped != 0u && ped == vcsPlayerPed(rdram) && footFacesCamera() && footStopping(vcsRead32(rdram, ped + 0x308u), 0x35u, false))
+            return vcsReturn(ctx, 0u);
         g_vcsOrigMoveGroup(rdram, ctx, runtime);
     }
 
@@ -5488,6 +5573,7 @@ namespace
                  {0x0040D478u, &g_vcsOrigCamNoRain, &vcsCamNoRain},
                  {0x00237048u, &g_vcsOrigChangeWeapon, &vcsChangeWeapon},
                  {0x00237818u, &g_vcsOrigMoveGroup, &vcsMoveGroup},
+                 {0x0024E468u, &g_vcsOrigTurnBone, &vcsTurnBone},
                  {0x001F24F0u, &g_vcsOrigWalkWay, &vcsWalkWay},
                  {0x001F1D38u, &g_vcsOrigWalkStep, &vcsWalkStep},
                  {0x002159A8u, &g_vcsOrigFindAnim, &vcsFindAnim},
@@ -10404,6 +10490,19 @@ namespace
         g_lcsOrigAimRoots(rdram, ctx, runtime);
     }
 
+    // RtQuatRotate, from the step that turns the thighs (0x1D5D00, 0x1D5D20).
+    PS2Runtime::RecompiledFunction g_lcsOrigTurnBone = nullptr;
+    void lcsTurnBone(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // (quaternion, axis, how; degrees)
+    {
+        const uint32_t returnPc = getRegU32(ctx, 31);
+        if ((returnPc == 0x001D5D00u || returnPc == 0x001D5D20u) && footFacesCamera() && !lcsAiming(rdram, runtime))
+            if (const uint32_t ped = lcsPlayerPed(rdram);
+                ped != 0u && g_footTurn.thigh(rdram, vcsRead32(rdram, ped + 0x50u), getRegU32(ctx, 4), ctx->f[12] / 57.29578f,
+                                              returnPc == 0x001D5D00u, 3u, 0xCCu))
+                return lcsReturn(ctx, getRegU32(ctx, 4));
+        g_lcsOrigTurnBone(rdram, ctx, runtime);
+    }
+
     // CCam::Using3rdPersonMouseCam, asked by CPlayerPed::ProcessControl
     // (returns to 0x347B10; the walk that keeps facing the camera) and by the
     // step that moves the ped (0x1D5A28; along the stick, not the heading).
@@ -10474,6 +10573,7 @@ namespace
         else if (g_lcsReapplyMoveAnims != nullptr && ped != 0u && ped == lcsPlayerPed(rdram) && footFacesCamera() &&
                  runtime->padBackend().movingInput())
         {
+            footStopping(0u, 0x36u, true);
             const int slot = static_cast<int8_t>(rdram[ped + 0x6B8u]);
             const uint32_t weapon = slot >= 0 ? vcsRead32(rdram, ped + 0x594u + static_cast<uint32_t>(slot) * 0x1Cu) : 0u;
             if (const uint32_t group = footSideSteps(lcsReadF(rdram, ped + 0xC74u), 0x36u, weapon == 30u))
@@ -10485,6 +10585,8 @@ namespace
                 return;
             }
         }
+        else if (ped != 0u && ped == lcsPlayerPed(rdram) && footFacesCamera() && footStopping(vcsRead32(rdram, ped + 0x2E8u), 0x36u, false))
+            return lcsReturn(ctx, 0u);
         g_lcsOrigMoveGroup(rdram, ctx, runtime);
     }
 
@@ -12955,6 +13057,7 @@ namespace
                  {0x00286F88u, &g_lcsOrigMouseCamera, &lcsMouseCamera},
                  {0x0034BE08u, &g_lcsOrigChangeWeapon, &lcsChangeWeapon},
                  {0x0034C518u, &g_lcsOrigMoveGroup, &lcsMoveGroup},
+                 {0x003330D8u, &g_lcsOrigTurnBone, &lcsTurnBone},
                  {0x001D5D58u, &g_lcsOrigWalkWay, &lcsWalkWay},
                  {0x001D5830u, &g_lcsOrigWalkStep, &lcsWalkStep},
                  {0x00146458u, &g_lcsOrigFindAnim, &lcsFindAnim},
