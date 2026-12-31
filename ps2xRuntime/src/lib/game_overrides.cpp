@@ -2286,6 +2286,8 @@ namespace
         return g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) <= aim.aimFrame + 8u; // else another camera took over
     }
 
+    void retryWatchTexts(PS2Runtime &runtime, uint32_t textGet); // below (mission retry)
+
     // The scope (camera modes sniper, camera, binoculars) turns with the left
     // stick, so also with the walking keys. Here the mouse (and motion) turn it
     // like the other views, and outside the Classic layout the right stick does.
@@ -2295,17 +2297,30 @@ namespace
         uint32_t rightX, rightY;                           // readers of the right stick
         uint32_t zoomIn, zoomOut, returnIn, returnOut;     // the zoom buttons' readers and their calls
         uint32_t pitch, yaw, fov;                          // in the camera
+        uint32_t rangeX, rangeY;                           // the stick readers' calls at the shooting range (0: none)
     };
     constexpr ScopeView kVcsScope{0x00297CB8u, 0x00286928u, 0x00286A20u, 0x00298054u, 0x00298074u,
-                                  0x00286AF0u, 0x00286B20u, 0x00286768u, 0x002867A8u, 0x00297F00u, 0x00297E98u, 0x78u, 0x7Cu, 0x134u};
+                                  0x00286AF0u, 0x00286B20u, 0x00286768u, 0x002867A8u, 0x00297F00u, 0x00297E98u, 0x78u, 0x7Cu, 0x134u,
+                                  0x00234434u, 0x00234450u};
     constexpr ScopeView kLcsScope{0x0027D440u, 0x00172408u, 0x00172498u, 0x0027D7B0u, 0x0027D7D0u,
-                                  0x00172568u, 0x00172588u, 0x00172228u, 0x00172298u, 0x0027D68Cu, 0x0027D630u, 0xE0u, 0xF0u, 0xE8u};
+                                  0x00172568u, 0x00172588u, 0x00172228u, 0x00172298u, 0x0027D68Cu, 0x0027D630u, 0xE0u, 0xF0u, 0xE8u, 0u, 0u};
     PS2Runtime::RecompiledFunction g_scopeCamera = nullptr, g_scopeStick[2] = {}, g_scopeRight[2] = {}, g_scopeZoom[2] = {};
+
+    // VCS, Phil's shooting range: the script (command 0x4D6) ties the player to
+    // the spot, always aiming (bit 53 of ped +0xCC8). The left stick moves the
+    // free aim's target; so do the mouse and the right stick (vcsRangeAim).
+    bool vcsAtShootingRange(const uint8_t *rdram)
+    {
+        const uint32_t ped = vcsPlayerPed(rdram);
+        return ped != 0u && (rdram[ped + 0xCC8u + 6u] & 0x20u) != 0u;
+    }
 
     template <const ScopeView &kView, int kAxis>
     void scopeStick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        if (getRegU32(ctx, 31) != (kAxis == 0 ? kView.returnX : kView.returnY))
+        const uint32_t caller = getRegU32(ctx, 31);
+        const bool range = kView.rangeX != 0u && caller == (kAxis == 0 ? kView.rangeX : kView.rangeY) && vcsAtShootingRange(rdram);
+        if (!range && caller != (kAxis == 0 ? kView.returnX : kView.returnY))
             return g_scopeStick[kAxis](rdram, ctx, runtime);
         if (ps2HostSettings().gamepadLayout != ps2controls::GamepadLayout::Classic)
             return g_scopeRight[kAxis](rdram, ctx, runtime); // (pad), returns to our caller
@@ -2854,11 +2869,43 @@ namespace
         g_vcsOrigCamNoRain(rdram, ctx, runtime);
     }
 
+    // At the shooting range the mouse (and motion) turn the target around the
+    // player like the other views, as far as the game's own step lets the stick
+    // (up and down: 50 and 110 degrees from straight up).
+    void vcsRangeAim(uint8_t *rdram, PS2Runtime *runtime)
+    {
+        float yaw = 0.0f, pitch = 0.0f;
+        const uint32_t ped = vcsPlayerPed(rdram), entity = vcsAimEntity(rdram, ped);
+        if (entity == 0u || !runtime->padBackend().consumeMouseLook(yaw, pitch) || (yaw == 0.0f && pitch == 0.0f))
+            return;
+        const float dx = vcsReadF(rdram, entity + 0x30u) - vcsReadF(rdram, ped + 0x30u),
+                    dy = vcsReadF(rdram, entity + 0x34u) - vcsReadF(rdram, ped + 0x34u),
+                    dz = vcsReadF(rdram, entity + 0x38u) - vcsReadF(rdram, ped + 0x38u);
+        const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (!std::isfinite(distance) || distance < 0.5f)
+            return;
+        constexpr float kDegree = 3.14159265f / 180.0f;
+        // Nor further round than 110 degrees from where the player stands facing.
+        const float facing = std::atan2(vcsReadF(rdram, ped + 0x14u), vcsReadF(rdram, ped + 0x10u));
+        const float aside = std::remainder(std::atan2(dy, dx) - facing, 360.0f * kDegree);
+        const float heading = facing + std::clamp(aside - yaw, std::min(aside, -109.9f * kDegree), std::max(aside, 109.9f * kDegree));
+        const float raised = std::asin(std::clamp(dz / distance, -1.0f, 1.0f));
+        const float height = std::clamp(raised + pitch, std::min(raised, -19.9f * kDegree), std::max(raised, 39.9f * kDegree));
+        const float point[3] = {vcsReadF(rdram, ped + 0x30u) + distance * std::cos(height) * std::cos(heading),
+                                vcsReadF(rdram, ped + 0x34u) + distance * std::cos(height) * std::sin(heading),
+                                vcsReadF(rdram, ped + 0x38u) + distance * std::sin(height)};
+        std::memcpy(rdram + entity + 0x30u, point, sizeof(point));
+    }
+
     // The step that moves the invisible target with the stick.
     void vcsMoveAimEntity(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (!vcsAimPose(rdram, runtime))
+        {
+            if (vcsAtShootingRange(rdram))
+                vcsRangeAim(rdram, runtime);
             return g_vcsOrigMoveAimEntity(rdram, ctx, runtime);
+        }
         vcsPlaceAimEntity(rdram);
         vcsReturn(ctx, 0u);
     }
@@ -5447,6 +5494,7 @@ namespace
             };
             storiesInstallCheats<0x002850D8u, 0x00283C60u, 0xA5u>(runtime);
             storiesInstallScope<kVcsScope>(runtime);
+            retryWatchTexts(runtime, 0x003FB1A8u);
             ps2CheatsRegister(kVcsCheats, static_cast<int>(sizeof(kVcsCheats) / sizeof(kVcsCheats[0])));
             // Weapon wheel: pink icons with cyan highlights on light segments
             // (the VCS Definitive Edition's colours).
@@ -11237,6 +11285,31 @@ namespace
         lcsCallGuest(rdram, ctx, runtime, game.equipFn, sp, {ped, equipped});
     }
 
+    // What the game's scripts say on the screen when a mission ends: their
+    // text's key, seen in CText::Get (VCS 0x3FB1A8, LCS 0x332E68). Side jobs
+    // (VCS: Phil's shooting range) never register as passed.
+    bool g_retryPassText = false, g_retryFailText = false;
+    PS2Runtime::RecompiledFunction g_retryTextGet = nullptr;
+    void retryTextGet(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t at = getRegU32(ctx, 5);
+        if (at >= 0x00100000u && at + 8u <= PS2_RAM_SIZE)
+        {
+            const char *const text = reinterpret_cast<const char *>(rdram + at);
+            const std::string_view key(text, strnlen(text, 8));
+            if (key == "M_PASS" || key == "M_PASSN" || key == "EM_PASS" || key == "RAMP_P" || key == "SRNG_W")
+                g_retryPassText = true;
+            else if (key == "M_FAIL" || key == "EM_FAIL" || key == "RAMP_F" || key == "SRNG_E0")
+                g_retryFailText = true;
+        }
+        g_retryTextGet(rdram, ctx, runtime);
+    }
+    void retryWatchTexts(PS2Runtime &runtime, uint32_t textGet)
+    {
+        if ((g_retryTextGet = runtime.lookupFunction(textGet)))
+            runtime.replaceFunction(textGet, &retryTextGet);
+    }
+
     // Mission retry, shared by the games: their addresses (RetryGame).
     uint64_t g_vcsRetrySaveMenuTick = 0;
     unsigned g_vcsRetryPassSerial = 0;
@@ -11318,7 +11391,7 @@ namespace
             }
             static unsigned s_lastPassSerial = 0;
             const bool vcs = g.playerPed == &vcsPlayerPed;
-            const bool passed = vcs && s_lastPassSerial != g_vcsRetryPassSerial;
+            const bool passed = (vcs && s_lastPassSerial != g_vcsRetryPassSerial) || std::exchange(g_retryPassText, false);
             if (vcs)
                 s_lastPassSerial = g_vcsRetryPassSerial;
             // LCS: the safehouse save icon's script sets the on-mission flag
@@ -11348,6 +11421,7 @@ namespace
             else if (on != 0u && s_wasOn == 0u && ped != 0u)
             {
                 s_startedAt = tick;
+                g_retryFailText = false;
                 s_lostInventory = false;
                 s_weaponDeadline = 0;
                 s_inventory.equipped = rdram[ped + g.weapons.equipped];
@@ -11566,6 +11640,11 @@ namespace
             {
                 if (key != s_keyAtStart || on != 0u || ped == 0u || (s_shortMission && !s_lostInventory))
                     s_promptAt = 0; // passed (or a new mission already): nothing to retry
+                else if (!g_retryFailText && !s_lostInventory && g_retryTextGet)
+                {
+                    s_promptAt = 0; // neither failed nor wasted or busted: a side job that just ended
+                    std::cerr << "[retry] vsync " << tick << ": ended without failing" << std::endl;
+                }
                 else
                 {
                     s_promptUntil = 1u; // the screen is up
@@ -12827,6 +12906,7 @@ namespace
             };
             storiesInstallCheats<0x00170A10u, 0x0016F030u, 0x91u>(runtime);
             storiesInstallScope<kLcsScope>(runtime);
+            retryWatchTexts(runtime, 0x00332E68u);
             ps2CheatsRegister(kLcsCheats, static_cast<int>(sizeof(kLcsCheats) / sizeof(kLcsCheats[0])));
             ps2RadioWheelRegister(wheel);
             ps2_stubs::setMemoryCardWriteGuard(&lcsCardWriteGuard);
