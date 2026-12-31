@@ -2480,8 +2480,23 @@ namespace
         return true;
     }
 
-    // After the model's animations were blended into its bones.
-    void storiesAimTurnSpine(uint8_t *rdram, uint32_t model, const AimAnim &kind)
+    // The aiming animation, if it runs: the bones up to the upper spine and, for
+    // one storiesAimFreeLegs changed, how it would turn the lower three.
+    struct AimSpine
+    {
+        uint32_t bone[4] = {}; // root, hips, spine, upper spine
+        Turn4 now[4];
+        Turn4 posed; // root * hips * spine
+        float amount = 0.0f;
+        bool freed = false; // else a one-armed one: the arm only, the body walks
+        Turn4 walked() const { return now[0] * now[1] * now[2]; }
+        void setUpper(uint8_t *rdram, const Turn4 &upper) const
+        {
+            if (std::isfinite(upper.x + upper.y + upper.z + upper.w))
+                std::memcpy(rdram + bone[3] + 8u, &upper, 16);
+        }
+    };
+    bool storiesAimSpine(const uint8_t *rdram, uint32_t model, const AimAnim &kind, AimSpine &out)
     {
         const auto valid = [](uint32_t p) { return p >= 0x00100000u && p + 0x400u <= PS2_RAM_SIZE; };
         const uint32_t list = valid(model) ? vcsRead32(rdram, model + 0x18u) : 0u;
@@ -2489,29 +2504,176 @@ namespace
         for (int i = 0; i < 32 && valid(anim); ++i, anim = vcsRead32(rdram, anim))
         {
             const uint32_t tracks = vcsRead32(rdram, anim + 0x1Cu);
-            if ((vcsRead32(rdram, anim + 0x30u) & 0xFFFFu) != kind.number || !valid(tracks) || anim != g_aimFreed.anim ||
-                vcsRead32(rdram, anim + 0x20u) != g_aimFreed.clip || vcsRead32(rdram, tracks + 0x14u) != 0u)
-                continue; // not one of storiesAimFreeLegs (the one-armed ones have no root track either)
+            if ((vcsRead32(rdram, anim + 0x30u) & 0xFFFFu) != kind.number || !valid(tracks) || vcsRead32(rdram, tracks + 0x14u) != 0u)
+                continue; // neither storiesAimFreeLegs' nor one-armed: those have no root track
+            out.freed = anim == g_aimFreed.anim && vcsRead32(rdram, anim + 0x20u) == g_aimFreed.clip;
+            if (!out.freed && g_aimTwoHanded)
+                continue;
             const uint32_t bones = vcsRead32(rdram, list + 0x10u);
-            uint32_t bone[4] = {}; // root, hips, spine, upper spine
             if (!valid(bones))
-                return;
+                return false;
             for (uint32_t b = 0; b < 4u; ++b)
-                if (!valid(bone[b] = vcsRead32(rdram, bones + b * 0x18u + 0x10u)))
-                    return;
-            Turn4 now[4], root, hips, spine;
-            for (int b = 0; b < 4; ++b)
-                std::memcpy(&now[b], rdram + bone[b] + 8u, 16);
-            const float time = vcsReadF(rdram, anim + 0x28u), amount = std::clamp(vcsReadF(rdram, anim + 0x10u), 0.0f, 1.0f);
+            {
+                if (!valid(out.bone[b] = vcsRead32(rdram, bones + b * 0x18u + 0x10u)))
+                    return false;
+                std::memcpy(&out.now[b], rdram + out.bone[b] + 8u, 16);
+            }
+            const float time = vcsReadF(rdram, anim + 0x28u);
+            out.amount = std::clamp(vcsReadF(rdram, anim + 0x10u), 0.0f, 1.0f);
+            if (!out.freed)
+                return true;
+            Turn4 root, hips, spine;
             if (!animTurnAt(rdram, g_aimFreed.root, time, root) || !animTurnAt(rdram, g_aimFreed.hips, time, hips) ||
                 !animTurnAt(rdram, g_aimFreed.spine, time, spine))
-                return;
-            const Turn4 full = (now[0] * now[1] * now[2]).back() * (root * hips * spine) * now[3];
-            const Turn4 upper = Turn4::mix(now[3], full, amount);
-            if (std::isfinite(upper.x + upper.y + upper.z + upper.w))
-                std::memcpy(rdram + bone[3] + 8u, &upper, 16);
-            return;
+                return false;
+            out.posed = root * hips * spine;
+            return true;
         }
+        return false;
+    }
+
+    // After the model's animations were blended into its bones.
+    void storiesAimTurnSpine(uint8_t *rdram, uint32_t model, const AimAnim &kind)
+    {
+        AimSpine spine;
+        if (storiesAimSpine(rdram, model, kind, spine) && spine.freed)
+            spine.setUpper(rdram, Turn4::mix(spine.now[3], spine.walked().back() * spine.posed * spine.now[3], spine.amount));
+    }
+
+    // CPedIK::PointGunInDirection (ik, yaw, pitch): turns the upper spine from
+    // where the aiming animation leaves it to the target, by 50 degrees at
+    // most, counted from the body's heading. Made for a player who stands
+    // facing it. So with the walk's legs it is asked as for that stance, and the
+    // upper body then gets the direction it found, whatever is below it.
+    // One-armed guns point with the arm, which reaches 5 degrees outwards only:
+    // there the walking upper body is turned to face the camera's way first.
+    struct AimIk
+    {
+        uint32_t ik, heading, hierarchy; // in the ped, in the ped, function (model)
+    };
+    constexpr AimIk kVcsAimIk{0x330u, 0x8E0u, 0x0019B478u};
+    constexpr AimIk kLcsAimIk{0x310u, 0x4E0u, 0x0017C760u};
+    void storiesPointGun(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t ped, const AimAnim &kind,
+                         const AimIk &at, float camera, PS2Runtime::RecompiledFunction original)
+    {
+        AimSpine spine;
+        static const PS2Runtime::RecompiledFunction s_hierarchyOf = runtime->lookupFunction(at.hierarchy);
+        if (s_hierarchyOf == nullptr || !storiesAimSpine(rdram, vcsRead32(rdram, ped + 0x50u), kind, spine))
+            return original(rdram, ctx, runtime);
+        runtime->eeScheduler().beginHostCall(); // whole: the bones are borrowed until it returns
+        const R5900Context saved = *ctx;
+        SET_GPR_U32(ctx, 4, vcsRead32(rdram, ped + 0x50u));
+        s_hierarchyOf(rdram, ctx, runtime);
+        const uint32_t hierarchy = getRegU32(ctx, 2);
+        *ctx = saved;
+        const uint32_t matrices = hierarchy >= 0x00100000u && hierarchy + 0x40u <= PS2_RAM_SIZE ? vcsRead32(rdram, hierarchy + 0x28u) : 0u;
+        const bool known = matrices >= 0x00100000u && matrices + 0x100u <= PS2_RAM_SIZE;
+
+        float front[2], heading, row[2] = {};
+        std::memcpy(front, rdram + ped + 0x10u, 8);
+        std::memcpy(&heading, rdram + ped + at.heading, 4);
+        // The body as it is drawn, not g_aimWalk.turn: that is a frame ahead of it.
+        const float turn = std::remainder(std::atan2(-front[0], front[1]) - camera, 6.2831853f);
+        if (!std::isfinite(turn))
+        {
+            runtime->eeScheduler().endHostCall();
+            return original(rdram, ctx, runtime);
+        }
+        const float facing[2] = {-std::sin(camera), std::cos(camera)};
+        const Turn4 walked = spine.walked();
+        // One-armed: the walk's own swing goes too (its third axis points sideways);
+        // it jumps where the forward walk changes to the back walk.
+        const Turn4 chest = walked * spine.now[3];
+        const float swing = std::atan2(2.0f * (chest.x * chest.z + chest.w * chest.y),
+                                       2.0f * (chest.w * chest.x - chest.y * chest.z)) + 1.5707963f; // 0 as when standing
+        const float undo = spine.freed ? turn : std::remainder(turn + swing, 6.2831853f) * spine.amount;
+        const Turn4 undoTurn{0.0f, 0.0f, std::sin(-0.5f * undo), std::cos(0.5f * undo)}; // about the body's upright axis
+        // The spine's third axis, which the step takes from the last frame's matrices.
+        float axisWorld[2] = {};
+        if (known)
+            std::memcpy(row, rdram + matrices + 0xA0u, 8);
+        if (spine.freed)
+        {
+            const Turn4 &p = spine.posed;
+            const float axis[2] = {2.0f * (p.x * p.z + p.w * p.y), 2.0f * (p.y * p.z - p.w * p.x)};
+            axisWorld[0] = facing[1] * axis[0] + facing[0] * axis[1];
+            axisWorld[1] = facing[1] * axis[1] - facing[0] * axis[0];
+            spine.setUpper(rdram, spine.posed.back() * walked * spine.now[3]);
+        }
+        else
+        {
+            const float c = std::cos(turn), s = std::sin(turn); // as seen from the camera's direction
+            axisWorld[0] = c * row[0] + s * row[1];
+            axisWorld[1] = c * row[1] - s * row[0];
+            spine.setUpper(rdram, walked.back() * undoTurn * walked * spine.now[3]);
+        }
+        if (known)
+            std::memcpy(rdram + matrices + 0xA0u, axisWorld, 8);
+        std::memcpy(rdram + ped + 0x10u, facing, 8);
+        std::memcpy(rdram + ped + at.heading, &camera, 4);
+
+        original(rdram, ctx, runtime);
+
+        if (spine.freed)
+        {
+            Turn4 upper;
+            std::memcpy(&upper, rdram + spine.bone[3] + 8u, 16);
+            spine.setUpper(rdram, walked.back() * undoTurn * spine.posed * upper);
+        }
+        std::memcpy(rdram + ped + 0x10u, front, 8);
+        std::memcpy(rdram + ped + at.heading, &heading, 4);
+        if (known)
+            std::memcpy(rdram + matrices + 0xA0u, row, 8);
+        runtime->eeScheduler().endHostCall();
+        static const bool s_trace = std::getenv("PS2X_AIM_TRACE") != nullptr;
+        if (s_trace)
+        {
+            float last[2] = {}; // the chest's third axis in the last frame drawn
+            if (known)
+                std::memcpy(last, rdram + matrices + 0xE0u, 8);
+            std::fprintf(stderr, "[aimlast] %.1f walk %.1f swing %.1f ", 57.29578f * std::remainder(std::atan2(last[0], -last[1]) - camera, 6.2831853f), 57.29578f * g_aimWalk.turn,
+                         57.29578f * swing);
+            std::fprintf(stderr, "[aimik] from %x ask %.1f %.1f body %.1f | turn %.0f yaw %.0f pitch %.0f axis %.2f %.2f was %.2f %.2f\n",
+                         getRegU32(&saved, 31), 57.29578f * saved.f[12], 57.29578f * saved.f[13], 57.29578f * heading, 57.29578f * turn,
+                         57.29578f * vcsReadF(rdram, ped + at.ik + 0xCu), 57.29578f * vcsReadF(rdram, ped + at.ik + 0x10u),
+                         axisWorld[0], axisWorld[1], row[0], row[1]);
+        }
+    }
+
+    // PS2X_AIM_TRACE=1: the player's animations and the upper body's turn at every step.
+    void storiesAimTrace(const uint8_t *rdram, uint32_t model, const AimAnim &kind, PS2Runtime *runtime, const char *when)
+    {
+        static const bool s_on = std::getenv("PS2X_AIM_TRACE") != nullptr;
+        const auto valid = [](uint32_t p) { return p >= 0x00100000u && p + 0x400u <= PS2_RAM_SIZE; };
+        const uint32_t list = s_on && valid(model) ? vcsRead32(rdram, model + 0x18u) : 0u;
+        const uint32_t bones = valid(list) ? vcsRead32(rdram, list + 0x10u) : 0u;
+        if (!valid(bones))
+            return;
+        Turn4 all;
+        float yaw[4] = {};
+        for (uint32_t b = 0; b < 4u; ++b)
+        {
+            const uint32_t bone = vcsRead32(rdram, bones + b * 0x18u + 0x10u);
+            Turn4 turn;
+            if (valid(bone))
+                std::memcpy(&turn, rdram + bone + 8u, 16);
+            all = all * turn;
+            yaw[b] = 57.29578f * std::atan2(2.0f * (all.w * all.z + all.x * all.y), 1.0f - 2.0f * (all.y * all.y + all.z * all.z));
+        }
+        std::string text;
+        uint32_t anim = vcsRead32(rdram, list);
+        for (int i = 0; i < 12 && valid(anim); ++i, anim = vcsRead32(rdram, anim))
+        {
+            const uint32_t number = vcsRead32(rdram, anim + 0x30u) & 0xFFFFu, tracks = vcsRead32(rdram, anim + 0x1Cu);
+            char part[120];
+            std::snprintf(part, sizeof(part), " | %x%s@%x f%x t%.3f a%.2f r%d", number, number == kind.number ? "*" : "", anim,
+                          vcsRead32(rdram, anim + 8u) & 0xFFFFu, vcsReadF(rdram, anim + 0x28u), vcsReadF(rdram, anim + 0x10u),
+                          valid(tracks) && vcsRead32(rdram, tracks + 0x14u) != 0u ? 1 : 0);
+            text += part;
+        }
+        std::fprintf(stderr, "[aimtrace] v=%llu %s turn %.0f yaw %.0f %.0f %.0f %.0f%s\n",
+                     (unsigned long long)runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed), when,
+                     57.29578f * g_aimWalk.turn, yaw[0], yaw[1], yaw[2], yaw[3], text.c_str());
     }
 
     // RpAnimBlendClumpUpdateAnimations (model, step).
@@ -2520,9 +2682,35 @@ namespace
     {
         const uint32_t model = getRegU32(ctx, 4), returnPc = getRegU32(ctx, 31);
         const uint32_t ped = g_vcsFreeAim.held ? vcsPlayerPed(rdram) : 0u;
+        if (ped != 0u && vcsRead32(rdram, ped + 0x50u) == model)
+            storiesAimTrace(rdram, model, kVcsAimAnim, runtime, "drawn"); // as the last frame left it
+        const bool ours = ped != 0u && vcsRead32(rdram, ped + 0x50u) == model;
+        if (ours)
+            runtime->eeScheduler().beginHostCall(); // whole: cut short, the turn below was missing for a frame
         g_vcsOrigUpdateAnims(rdram, ctx, runtime);
-        if (ped != 0u && ctx->pc == returnPc && vcsRead32(rdram, ped + 0x50u) == model)
+        if (ours)
+            runtime->eeScheduler().endHostCall();
+        if (ours && ctx->pc == returnPc)
+        {
+            storiesAimTrace(rdram, model, kVcsAimAnim, runtime, "before");
             storiesAimTurnSpine(rdram, model, kVcsAimAnim);
+            storiesAimTrace(rdram, model, kVcsAimAnim, runtime, "after");
+        }
+    }
+
+    float vcsAimHeading(const uint8_t *rdram)
+    {
+        const uint32_t cam = g_vcsFreeAim.pedCam;
+        return std::atan2(-vcsReadF(rdram, cam + 0x10u), vcsReadF(rdram, cam + 0x14u));
+    }
+
+    PS2Runtime::RecompiledFunction g_vcsOrigPointGun = nullptr;
+    void vcsPointGun(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ped = vcsPlayerPed(rdram);
+        if (ped == 0u || getRegU32(ctx, 4) != ped + kVcsAimIk.ik || !g_vcsFreeAim.held)
+            return g_vcsOrigPointGun(rdram, ctx, runtime);
+        storiesPointGun(rdram, ctx, runtime, ped, kVcsAimAnim, kVcsAimIk, vcsAimHeading(rdram), g_vcsOrigPointGun);
     }
 
     bool vcsAimPose(const uint8_t *rdram, PS2Runtime *runtime)
@@ -2673,12 +2861,6 @@ namespace
         g_vcsOrigChangeWeapon(rdram, ctx, runtime);
         if (target != 0u && ctx->pc == returnPc && vcsRead32(rdram, ped + 0x820u) == 0u)
             vcsWrite32(rdram, ped + 0x820u, target);
-    }
-
-    float vcsAimHeading(const uint8_t *rdram)
-    {
-        const uint32_t cam = g_vcsFreeAim.pedCam;
-        return std::atan2(-vcsReadF(rdram, cam + 0x10u), vcsReadF(rdram, cam + 0x14u));
     }
 
     // The player's walking animations (ped +0x308; playerback is 0x35), and
@@ -3073,7 +3255,11 @@ namespace
         SET_GPR_U32(ctx, 9, 1u);         // vehicles
         SET_GPR_U32(ctx, 10, peds ? 1u : 0u); // peds
         SET_GPR_U32(ctx, 11, 1u);        // objects
+        // Whole: cut short by a scheduler checkpoint it gave no hit, or one at
+        // 0,0,0, for a frame (the raised gun and the walls behind the camera).
+        runtime->eeScheduler().beginHostCall();
         s_lineOfSight(rdram, ctx, runtime);
+        runtime->eeScheduler().endHostCall();
         const bool blocked = (getRegU32(ctx, 2) & 0xFFu) != 0u;
         if (blocked)
             std::memcpy(hit, rdram + sp + 0x60u, 12);
@@ -5090,6 +5276,7 @@ namespace
                  {0x001F24F0u, &g_vcsOrigWalkWay, &vcsWalkWay},
                  {0x002159A8u, &g_vcsOrigFindAnim, &vcsFindAnim},
                  {0x00154D10u, &g_vcsOrigUpdateAnims, &vcsUpdateAnims},
+                 {0x002EE6F0u, &g_vcsOrigPointGun, &vcsPointGun},
                  {0x0023A420u, &g_vcsOrigFaceTarget, &vcsFaceTarget}})
             if ((*original = runtime.lookupFunction(address)))
                 runtime.replaceFunction(address, hook);
@@ -9328,7 +9515,11 @@ namespace
         SET_GPR_U32(ctx, 9, 1u);         // vehicles
         SET_GPR_U32(ctx, 10, peds ? 1u : 0u); // peds
         SET_GPR_U32(ctx, 11, 1u);        // objects
+        // Whole: cut short by a scheduler checkpoint it gave no hit, or one at
+        // 0,0,0, for a frame (the raised gun and the walls behind the camera).
+        runtime->eeScheduler().beginHostCall();
         s_lineOfSight(rdram, ctx, runtime);
+        runtime->eeScheduler().endHostCall();
         const bool blocked = (getRegU32(ctx, 2) & 0xFFu) != 0u;
         if (blocked)
             std::memcpy(hit, rdram + sp + 0x60u, 12);
@@ -10007,6 +10198,12 @@ namespace
             vcsWrite32(rdram, ped + 0x6BCu, target);
     }
 
+    float lcsAimHeading(const uint8_t *rdram)
+    {
+        const uint32_t cam = g_lcsFreeAim.pedCam;
+        return std::atan2(-lcsReadF(rdram, cam + kLcsCamVectors), lcsReadF(rdram, cam + kLcsCamVectors + 4u));
+    }
+
     // Picks the player's walking animations by weapon (ped +0x2E8; the back
     // walk of the PC games is still there, playerback 0x36), and the body's
     // turn while aiming (see AimWalk): after the step that faces the camera.
@@ -10019,9 +10216,7 @@ namespace
             g_aimWalk.step(lcsReadF(rdram, ped + 0xC74u));
             if (lcsAimPose(rdram, runtime) && g_aimTwoHanded)
                 storiesAimFreeLegs(rdram, vcsRead32(rdram, ped + 0x50u), kLcsAimAnim);
-            const uint32_t cam = g_lcsFreeAim.pedCam;
-            const float camera = std::atan2(-lcsReadF(rdram, cam + kLcsCamVectors), lcsReadF(rdram, cam + kLcsCamVectors + 4u));
-            if (const float heading = std::remainder(camera + g_aimWalk.turn, 6.2831853f); std::isfinite(heading))
+            if (const float heading = std::remainder(lcsAimHeading(rdram) + g_aimWalk.turn, 6.2831853f); std::isfinite(heading))
                 for (uint32_t off : {kLcsPedHeading, kLcsPedHeadingWanted})
                     lcsWriteF(rdram, ped + off, heading);
             if (g_aimWalk.back)
@@ -10060,9 +10255,28 @@ namespace
     {
         const uint32_t model = getRegU32(ctx, 4), returnPc = getRegU32(ctx, 31);
         const uint32_t ped = g_lcsFreeAim.held ? lcsPlayerPed(rdram) : 0u;
+        if (ped != 0u && vcsRead32(rdram, ped + 0x50u) == model)
+            storiesAimTrace(rdram, model, kLcsAimAnim, runtime, "drawn");
+        const bool ours = ped != 0u && vcsRead32(rdram, ped + 0x50u) == model;
+        if (ours)
+            runtime->eeScheduler().beginHostCall(); // whole: cut short, the turn below was missing for a frame
         g_lcsOrigUpdateAnims(rdram, ctx, runtime);
-        if (ped != 0u && ctx->pc == returnPc && vcsRead32(rdram, ped + 0x50u) == model)
+        if (ours)
+            runtime->eeScheduler().endHostCall();
+        if (ours && ctx->pc == returnPc)
+        {
             storiesAimTurnSpine(rdram, model, kLcsAimAnim);
+            storiesAimTrace(rdram, model, kLcsAimAnim, runtime, "after");
+        }
+    }
+
+    PS2Runtime::RecompiledFunction g_lcsOrigPointGun = nullptr;
+    void lcsPointGun(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ped = lcsPlayerPed(rdram);
+        if (ped == 0u || getRegU32(ctx, 4) != ped + kLcsAimIk.ik || !g_lcsFreeAim.held)
+            return g_lcsOrigPointGun(rdram, ctx, runtime);
+        storiesPointGun(rdram, ctx, runtime, ped, kLcsAimAnim, kLcsAimIk, lcsAimHeading(rdram), g_lcsOrigPointGun);
     }
 
     // The way walked: (ped, heading) plus the stick's angle (see vcsWalkWay).
@@ -12424,7 +12638,8 @@ namespace
                  {0x001D5D58u, &g_lcsOrigWalkWay, &lcsWalkWay},
                  {0x00146458u, &g_lcsOrigFindAnim, &lcsFindAnim},
                  {0x0034CC88u, &g_lcsOrigFaceTarget, &lcsFaceTarget},
-                 {0x0013FA48u, &g_lcsOrigUpdateAnims, &lcsUpdateAnims}})
+                 {0x0013FA48u, &g_lcsOrigUpdateAnims, &lcsUpdateAnims},
+                 {0x00270730u, &g_lcsOrigPointGun, &lcsPointGun}})
             if ((*original = runtime.lookupFunction(address)))
                 runtime.replaceFunction(address, hook);
         if ((g_lcsOrigSetMusicVolume = runtime.lookupFunction(0x00114D68u)))

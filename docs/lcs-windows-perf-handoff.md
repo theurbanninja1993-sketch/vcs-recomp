@@ -6,6 +6,13 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+### 2026-12-30 (Claude) — aiming: the gun stays on the crosshair whichever way the player walks (DONE on Linux in hidden runs, claim on `game_overrides.cpp` released; committed locally, not pushed; owner to try)
+
+- Owner: with the AK the upper body flickered for single frames, and walking back diagonally it pointed the wrong way. Two causes for the flicker: (1) our own crosshair ray (`vcsLineOfSightBlocked`, `lcsLineOfSightBlocked`) ran without `beginHostCall`, so a scheduler checkpoint could cut it short: no hit, or a hit at 0,0,0, for one frame. The same rays serve the camera's walls, and their point is the one shots are aimed at. (2) The model's animation update could be cut short too, so our turn of the spine was missing for a frame. Both now run whole.
+- Wrong direction: CPedIK::PointGunInDirection (VCS 0x2EE6F0, LCS 0x270730) counts from the body's heading and turns the waist 50 degrees at most. `storiesPointGun` asks it as for a player who faces the camera and then gives the upper spine that direction, whatever the walk does below it. One-armed guns: the arm reaches 5 degrees outwards only, so the chest is turned to the standing direction first.
+- Measured from the game's own drawn bone matrices while walking all eight ways one after the other (`timer/turns.sh`, legs turned -50..50): chest within about 4 degrees of its standing direction, both games, two-handed and one-armed; before, 9..114 degrees by direction. 478/478 unit tests. `PS2X_AIM_TRACE=1` logs it.
+- Not run: crouch, 30 fps, a real controller, Windows. For the open memory fault: abandoned rays were half-run game code; no evidence yet that they play a part.
+
 ### 2026-12-30 (Claude) — two-handed poses while walking, scope on mouse/right stick, interrupts wait for EI (DONE on Linux in hidden runs, claim released; committed locally, not pushed; owner to try)
 
 - Two-handed guns stay up while walking, both games. `storiesAimFreeLegs` makes the aiming animation (VCS 0xD6, LCS 0xC9) partial and takes out its root, hips and leg tracks, so the walk keeps the legs; the fade of the walk in SetPointGunAt (VCS 0x1D0198, LCS 0x1BA618) and the turn to the target (VCS 0x23A420, LCS 0x34CC88) are skipped; `storiesAimTurnSpine` runs after the model's animation update (VCS 0x154D10, LCS 0x13FA48) and puts the lost body turn into the spine. One-armed animations have no root track: only animations changed by us are corrected (without that the player lay flat).
