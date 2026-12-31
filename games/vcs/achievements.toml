@@ -299,8 +299,10 @@ event = catch-me-if-you-can
 description = Achieve a six-star wanted level.
 category = Stat
 points = 10
-# The stars plus two, checked against the HUD.
-trigger = 0xX4CD190=1131413504_0xH486752=8
+# The player's wanted level: 0, 2, 4, 6 with the "Raise wanted level" cheat, 0 with
+# "Never wanted". (Until v0.1.21 this read 0x486752, which numbers the sound effects
+# and is 8 all the time, so it unlocked in ordinary play.)
+trigger = 0xX4CD190=1131413504_I:0xX4E4910_0xX920=6
 
 [achievement]
 id = 27

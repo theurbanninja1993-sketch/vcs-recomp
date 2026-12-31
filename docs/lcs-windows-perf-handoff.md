@@ -6,6 +6,106 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+### 2026-12-31 Claude — achievements that unlocked by themselves (rules fixed, in v0.1.22)
+- Owner's report: more RecompLauncher players have "Catch Me if You Can" (VCS 26) than "Soldier". The rule read 0x486752, which numbers the sound effects (0x1C59A0), not the stars; it held in 252 of 624 saved RAM dumps. Every version since the achievements came out has it. Now the player's own level, ped + 0x920 (0, 2, 4, 6, 0 with the cheats; LCS ped + 0x810 was right).
+- LCS 28 "Turf Accountant": the gang counts hold leftovers until the game sets them up; seen once in 462 logged runs, in a black start (fixed in this release). Each count now has to be under a million.
+- Checks: `ach/evald.py <vcs|lcs>` runs every memory rule over all dumps: no other rule holds where it should not. The dumps are early saves, so late-game rules are only shown not to fire too soon. Live: shooting does not unlock 26, level 6 does.
+- Owner decision: players keep the unlocks they have, so the set versions stay as they are and there is no `recheck` for 26.
+
+### 2026-12-31 Claude — v0.1.22 of both games: owner OK to push and publish once the fresh installs pass
+- Tag `stories-v0.1.22` (this commit). Built by `make_release.sh` with the driver, setup window and speed profile of v0.1.21; work folder `rel0122` (`rel0122-all.sh`, results in `all.log`).
+- Contents since v0.1.21: LCS black start, overwritten game memory, aiming poses and walking, scope on mouse/right stick with W/S zoom, VCS shooting range, retry screen only after a failure, cheats straight from the menu, VCS indoor rain.
+- Not in it: the builder change in ps2x-launcher d49e29d (local, not released).
+- First set of downloads (`rel0122`, commit 58c9689): all four fresh installs built and played, 5 more Windows starts of each game under Wine, no faults. Remade in `rel0122b` for the two achievement rules; no code differs.
+- Owner 2026-12-31, played on Linux: mouse and controller feel good on the VCS shooting range, sniper zoom on W/S feels good.
+
+### 2026-12-31 (Claude) — LCS black screen at startup: cause found and fixed (DONE on Linux and in the Windows builds under Wine, hidden runs; claim on `ps2xIOP/src/emulator` released; committed locally, not pushed)
+
+- Cause: LCS loads its IOP modules twice (0x2D2528; it looks for a loaded module by file name, CDSTREAM.IRX calls itself `cdvd_stream`). Each copy registers its RPC server from a thread it starts. On a PS2 that thread runs before the load returns; here it waited for the next IOP time slice. When the EE's init call (sid 0x65686577, function 0, from 0x1F6A08) was faster, copy 1 got the reader thread; copy 2 then replaced the server and queued every later read for a reader it did not have. The game waits for ever for its 2 MB load at 0x2E5E20 (status 0xFA), after the title film.
+- Fix: `letNewThreadsStart` in `iop_emulator.cpp`: a module load runs the IOP until the new module's threads have run (at most 10 ms of IOP time). Generic, no game addresses. All published LCS versions have the fault; VCS loads CDSTREAM once and cannot get it.
+- Evidence: caught with `PS2X_IOP_RAM_DUMP`: reader thread in copy 1 (entry 0x1815C) in the black run, in copy 2 (0x4D55C) in every good one. Timing forced with a private build: old behaviour 5 of 5 black with the same picture and the same EE thread state as the natural ones, with the fix 5 of 5 in game. Unit test in `iop_emulator_tests.cpp` fails without the fix. Natural starts with rest and evicted files (the way that gave 1 black of 5 before): 55 of 55 in game (`timer/soak3.out` and one batch before it). 479/479 unit tests. VCS 2 of 2 starts. Sound output of both games (`PS2X_AUDIO_DUMP`) at the same level as before.
+- Windows builds of both games with this fix, under Wine: built through the setup window; 6 of 6 recorded starts of each game in game, own log and picture each, no faults (`rel0122t/starts2.sh`, `st2/`). An earlier batch of 12 had 6 starts cut off by a 100 s limit: the launch was compiling newly seen VU1 programs first (up to 42 s, fewer each time; as designed). Not run: real Windows.
+- Test tools: `timer/cold3.sh <tag>` (rest, files evicted, five starts), `timer/hunt4.sh`, `timer/lag.sh`.
+
+### 2026-12-31 (Claude) — memory overwritten in LCS: cause found and fixed; VCS shooting range aiming; retry prompt after a pass (DONE on Linux in hidden runs, claims on `ee_scheduler.h`, `EeScheduler.cpp`, `game_overrides.cpp` released; committed locally, not pushed; owner to try)
+
+- **v0.1.21 as published has this fault.** Its start-up fix (9613899) returned any function that stopped at the pc it was entered at. Game code does that too: LCS 0x202D80, a switch case in a drawing loop, was sent to the stale $ra 0x202AD0. Happened in 2 of 190 saved runs, and in both the "[world] list astray at 202ad0" line came next. Now only addresses bound with `bindAddressHandler` are returned (`EeScheduler::addHostHandler`). New unit test; 479/479.
+- The rare black start in LCS is NOT this fault: it came back in 3 of 5 starts with the memory fix in (an earlier line here said 25 of 25 clean; that was wrong). See the entry above.
+- Player report (VCS v0.1.21): no mouse or right stick at Phil's shooting range. The range moves its own target with the left stick (step 0x2343E0). Mouse and motion now turn the target (`vcsRangeAim`), within the game's limits (110 degrees to either side of the player's front, 40 up and 20 down); right stick in Modern/Custom, left stick in Classic, walking keys no longer aim. Stick up looks down, as in the scope and normal aiming (the game's invert setting). Measured from RAM dumps (`timer/rn.py`) in the real range: mouse, right stick (Modern), left stick (Classic) turn the aim, A/W do not, shots use ammo. `mkr2.py` starts the mission in its room; owner's script `range.sh` (test3).
+- Player report: the retry screen came after a passed mission. The range never registers a pass. The retry now goes by the scripts' texts (CText::Get VCS 0x3FB1A8, LCS 0x332E68) and needs a failure text or wasted/busted. Run in VCS: range failed = asks, all rounds passed = no question, wasted = asks after the hospital scene. LCS with a test script: failed = asks, passed = no, ended without either = no; wasted not run.
+- Test tools: `timer/range2.sh`, `mkr.py`, `mkl.py` (LCS script poke; LCS script struct: ip +0x18, 0x21C each). Pad script names for the left stick are sleft/sright/sup/sdown.
+- Not run: Windows, a real mouse or controller at the range.
+
+### 2026-12-30 (Claude) — aiming with long guns: side steps on the diagonals (DONE on Linux in hidden runs, claim on `game_overrides.cpp` released; committed locally, not pushed; owner to try)
+
+- Owner: back left is fine, front left and back right still twist. The games turn the thighs and the walk by one angle (50 degrees at most, else none). Now they are apart: `AimWalk::walkedWay` hands the ped's step (VCS 0x1F1D38, LCS 0x1D5830) the thighs' way, `moved` then sets the step to the stick's way. With long guns the legs turn right 105 degrees at most: front left = back walk (body -90, as left), back right = forward walk (body -65, like right); the feet slide by 30 degrees there. One-armed guns as before.
+- Measured: moves exactly along the stick in all eight directions, chest locked, both games. Front left is 4.49 a second now (back walk; was 5.02). Pictures natural, 478/478 unit tests. Not run: crouch, 30 fps, real controller, Windows. Test switches: `PS2X_AIM_TRACE`.
+
+### 2026-12-30 (Claude) — aiming with long guns: no wound-up waist; the view no longer turns while strafing (DONE on Linux in hidden runs, claim on `game_overrides.cpp` released; committed locally, not pushed; owner to try)
+
+- Owner: the waist twists far too much in some directions with the AK. A long gun is held with the chest some 60 degrees to the right, so legs turned left are over 100 degrees from it: walking left and back right (and, less, forward left). `AimWalk::step` now picks the walk for long guns by that: left = back walk turned right (body -90), back right = forward walk turned right (body -95). Other directions and one-armed guns as before. Left is as fast as walking back (4.49 against 5.03 a second to the right).
+- Found with it, in both games: the view turned by itself while strafing (0.34 degrees a frame at 50 degrees of body turn). The follow camera reads the front in the player's matrix, not only the heading we hid: `AimStraightFront` hides both while it runs. Measured: camera still within 1-2 degrees, walking directions exact (`timer/hips.py`).
+- The chest stays locked while the walk changes (`turns.sh`, within about 2 degrees). 478/478 unit tests. Not run: crouch, 30 fps, real controller, Windows.
+
+### 2026-12-30 (Claude) — aiming: the gun stays on the crosshair whichever way the player walks (DONE on Linux in hidden runs, claim on `game_overrides.cpp` released; committed locally, not pushed; owner to try)
+
+- Owner: with the AK the upper body flickered for single frames, and walking back diagonally it pointed the wrong way. Two causes for the flicker: (1) our own crosshair ray (`vcsLineOfSightBlocked`, `lcsLineOfSightBlocked`) ran without `beginHostCall`, so a scheduler checkpoint could cut it short: no hit, or a hit at 0,0,0, for one frame. The same rays serve the camera's walls, and their point is the one shots are aimed at. (2) The model's animation update could be cut short too, so our turn of the spine was missing for a frame. Both now run whole.
+- Wrong direction: CPedIK::PointGunInDirection (VCS 0x2EE6F0, LCS 0x270730) counts from the body's heading and turns the waist 50 degrees at most. `storiesPointGun` asks it as for a player who faces the camera and then gives the upper spine that direction, whatever the walk does below it. One-armed guns: the arm reaches 5 degrees outwards only, so the chest is turned to the standing direction first.
+- Measured from the game's own drawn bone matrices while walking all eight ways one after the other (`timer/turns.sh`, legs turned -50..50): chest within about 4 degrees of its standing direction, both games, two-handed and one-armed; before, 9..114 degrees by direction. 478/478 unit tests. `PS2X_AIM_TRACE=1` logs it.
+- Not run: crouch, 30 fps, a real controller, Windows. For the open memory fault: abandoned rays were half-run game code; no evidence yet that they play a part.
+
+### 2026-12-30 (Claude) — two-handed poses while walking, scope on mouse/right stick, interrupts wait for EI (DONE on Linux in hidden runs, claim released; committed locally, not pushed; owner to try)
+
+- Two-handed guns stay up while walking, both games. `storiesAimFreeLegs` makes the aiming animation (VCS 0xD6, LCS 0xC9) partial and takes out its root, hips and leg tracks, so the walk keeps the legs; the fade of the walk in SetPointGunAt (VCS 0x1D0198, LCS 0x1BA618) and the turn to the target (VCS 0x23A420, LCS 0x34CC88) are skipped; `storiesAimTurnSpine` runs after the model's animation update (VCS 0x154D10, LCS 0x13FA48) and puts the lost body turn into the spine. One-armed animations have no root track: only animations changed by us are corrected (without that the player lay flat).
+- Diagonal back: the back walk no longer turns the hips.
+- Scope (VCS 0x297CB8, LCS 0x27D440): mouse and gyro turn it, slower when zoomed in; the walking keys do not; Modern/Custom: right stick; Classic: left stick as on the PS2. Stick up looks down, as in normal aiming (the games' own invert setting applies).
+- Scheduler: interrupt handlers, and thread switches from events and the time slice, now wait while the running guest thread has interrupts off (COP0 Status). Before, the timer handler could run inside the SDK's timer list edit and an alarm could be lost. NOT the cause of the LCS black start (corrected 2026-12-30 17:50): with this change in, two of three LCS starts right after a build stayed black after the title movie (`timer/bad-start-1750f`, `-1750h`). DelayThread 0x37E2B0 is also what the game's polling loops sleep in, so the main thread there says little. Tried without a repeat: pausing the process, evicting the program file, slow disc reads (`timer/stallrun.sh`, `slowrun.sh`). `PS2X_TIMER_STATE=<vsync>` prints the timers, timer 2's last events and the threads; pose2.sh sets it and a RAM dump for every LCS run, to catch the next one. NEW 18:20: memory gets overwritten in BOTH games at random (LCS 16:35 and 17:56, VCS 18:04, v0.1.21-based builds): the display list runs over its buffer and the interrupt callback table (LCS 0x60E540), then wild reads / a jump to 0x3000xxxx, VCS freezes. In LCS the world loop 0x2007B0 (0x202A60) walks sector pieces (0x50 bytes) past the end of the pass (`!=` test); which value goes wrong first is unknown. `lcsSphereSeen` logs `[world] list astray` and ends the pass. Evidence `timer/bad-start-1756f`, `timer/bad-freeze-1804g`. PC memory fault not excluded (this board had a data fabric reset on 12-26). 19:05: the LCS BLACK START looks like a different fault: two caught at 18:20/18:21 (`timer/bad-start-1820`, `-1821`) have no wild access. The EE asks CDSTREAM.IRX for one large block (lsn 0x1E6FB1, 0x2077A7 bytes), status stays 0xFA = queued, not taken by the reader thread (IOP module offset 0xB5C; waits on semaphore 0x6D60). Tried without reproducing it: first VBlank at 34 different times (`PS2X_FIRST_VBLANK_US`), 8 starts on 4 CPUs, memory limits 400-1400 MB, both games side by side: about 190 clean LCS starts after 18:21. NOT the cause: IOP time debt (about 10 VBlanks only). Recorder for the next one: `PS2X_IOP_RAM_DUMP=<file>` (IOP memory every 2 s, thread list with semaphores in the log). `lcsSphereSeen` has not triggered yet; VCS has no such check. Very likely also the wild start in the older entry below (`bad-start-1635`), not proven. A thread that stays off for 20000 checkpoints gets its interrupts anyway. New unit test fails without the change; 478/478 (run from the repo root).
+- Hidden runs: VCS pistol, SMG, shotgun, rifle, heavy gun and LCS shotgun, rifle walking in all directions (`timer/walk4.sh`, `walk5.sh`); scope in both games with mouse, D key, right stick, Classic left stick; 18 LCS starts since the scheduler change, none bad.
+- Not run: Windows, a real mouse or controller in the scope, crouch, 30 fps, long sessions, a speed comparison of the scheduler change.
+
+### 2026-12-30 (Claude) — black screen at startup: scheduler fix; v0.1.21 rebuilt (fix DONE, release waits for the owner)
+
+- A checkpoint due right before a call leaves the call to the EE dispatcher. Host
+  handlers (`bindAddressHandler`, e.g. VCS `sceCdSearchFile` 0x44E180) leave the
+  pc alone; `callGuest` allows for that, the dispatcher did not and ran the
+  handler for ever. Old bug: every published version has it, both games.
+- Seen in the finished v0.1.21 Windows VCS build under Wine: black, stuck at
+  `\\AUDIO\\SET6\\SFX60_PS.SDT`. Old program 4 of 4 starts stuck, fixed 0 of 4,
+  run in pairs. New unit test; 477/477.
+- The local tag stories-v0.1.21 was moved to this fix (never pushed); the aiming
+  poses sit on top of it and are not in the release. Packages: rel0121b.
+- Shakedown and Boomshine start under Wine in the Windows build.
+
+### 2026-12-30 (Claude) — v0.1.21 PUBLISHED (both games); aiming poses: side and diagonal steps; cheats without button presses (claim released)
+
+Owner's OK; stories/tag at 9613899, main 74e042ae, release 28aad345; downloads compared with sha.txt. The poses and the rain fix are NOT in it (local commits). Owner: walking sideways and diagonally looks strange with the poses. Diagonals: our side steps started at 45 degrees, but the games turn the hips up to 50 degrees with the forward/back walk; limits of 50/130 were not enough: the straight side run itself kicks the legs sideways. Now (`AimWalk`, both games) no side groups at all: forward or back walk, hips turned by the game, the body turned by the rest, walking direction and camera corrected for that turn. Pictures in both games (hidden runs, `timer/pose/lcs-f1,f2 vcs-e3,g41`): plain run turned to the way walked, camera and path straight. Seen, not changed: walking back lowers the long guns (the game's back walk). Owner's try pending; crouch, 30 fps, Windows not run.
+
+Cheats (owner: with our menu inside the pause menu the played button combos went into the pause menu): a chosen or typed cheat now goes straight into the game's own per-button cheat check (VCS 0x283C60 from 0x2850D8, LCS 0x16F030 from 0x170A10), which is not called while paused. No presses are played any more; the game still counts the cheat (+1000), so achievements stay blocked. Checked in hidden runs: from play and, 3 of 3 per game, chosen while paused: counter stays 0 in the pause menu, 1000 after it closes (`timer/batch5.sh`).
+
+OPEN FAILURE (LCS; still open, see the interrupts entry above): in one batch right after a build (16:35) two of two LCS starts went wrong: one stayed black after the title movie, the other got wild reads and a call to 0x300002bf just after the autosave return (memory overwritten from 0x1000 up; also a false achievement). Before any aiming or cheat code acts. Not seen again in 38 later LCS starts (16 of them the program from 14:44): eight at once on two cores each, with and without the disc files in the cache (`timer/soak.sh`, `cold.py`), and the same batch three more times. No hardware or GPU errors in the kernel log. Evidence kept: `timer/bad-start-1635`. Watch for it.
+
+### 2026-12-30 (Claude) — VCS: rain splashes on cars indoors (DONE on Linux in hidden runs, claim released; after the v0.1.21 tag)
+
+Owner saw rain splashes on the forklift inside the Boomshine Blowout warehouse. Original game bug (also at 30 fps): the rain checks the time cycle's interior value (+0x3378) as well as the zone flags, the car splashes and the rain-on-car sound only the zone flags (0 there). Hook on 0x40D478 for those two callers. LCS uses the same flags for both and needs nothing. Checked with rain forced on: specks on the forklift gone (`timer/rainrun.sh`), splashes on a truck outdoors unchanged (`timer/rainout.sh`). The sound was not listened to; Windows not run.
+
+### 2026-12-30 (Claude) — aiming poses in free aim, both games (DONE on Linux in hidden runs, claim released; owner to try)
+
+- For the update after v0.1.21 (owner's request); not in the local tag stories-v0.1.21.
+- How: the game's own free aim (its invisible target) runs under ours; the target
+  is kept on the crosshair point (at least 2 m past the player), camera and
+  crosshair stay ours. One-handed guns stay raised while walking, two-handed guns
+  are carried and raised on stopping; side/back steps use the lock-on walk.
+- Snipers and now also the rocket launcher are left out of free aim (own sights).
+  VCS: the sniper slot is 8, not 7 as the code had it, so the heavy guns (7) aim now.
+- A bump or landing left the game's aim "on" with an idle player who never raised
+  the gun again; `aimPoseDropped` releases it after 15 vsyncs.
+- Checked: guns of the weapon cheats in both games, weapon change while aiming,
+  walking, falling, dying; entering a vehicle in LCS. Unit tests 476/476.
+  Not checked: a real controller, 30 fps, cutscene start while aiming, crouching,
+  VCS vehicle entry, Windows.
+- `PS2X_NO_AIM_POSE=1` turns it off. With `PS2X_PAD_SCRIPT_CLOCK=vsync` the key,
+  free-aim and fake-mouse test hooks now count guest vsyncs too.
+
 ### 2026-12-30 (Claude) — our own controller buttons; VCS missions that ran twice as fast at 60 fps (DONE on Linux, claim released)
 
 - Buttons: `tools/prompt_art/make_prompts.py` draws all five controller sets

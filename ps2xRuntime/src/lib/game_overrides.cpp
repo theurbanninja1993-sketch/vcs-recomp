@@ -211,7 +211,10 @@ namespace ps2_game_overrides
             return false;
         }
 
-        return runtime.replaceFunction(address, resolved.value());
+        if (!runtime.replaceFunction(address, resolved.value()))
+            return false;
+        runtime.eeScheduler().addHostHandler(address);
+        return true;
     }
 
     void applyMatching(PS2Runtime &runtime,
@@ -702,8 +705,9 @@ namespace
 
     // Free aim applies on foot with a gun. The current weapon slot is the
     // signed byte at ped+0x789 (weapons at ped+0x574, 0x1C each, type at +4).
-    // Slots 3-6 and 8: handgun, shotgun, SMG, assault rifle, heavy. The sniper
-    // rifle (7) keeps its scope, and melee / thrown keep the lock-on.
+    // Slots 3-7: handgun, shotgun, SMG, assault rifle, heavy. The sniper rifles
+    // (slot 8, types 30 and 31) and the rocket launcher (32) keep their own
+    // sights, and melee / thrown keep the lock-on.
     bool vcsFreeAimWeapon(const uint8_t *rdram)
     {
         if (rdram == nullptr || vcsPlayerInVehicle(rdram) || vcsInCutscene(rdram))
@@ -712,11 +716,11 @@ namespace
         if (ped == 0u)
             return false;
         const int slot = static_cast<int8_t>(rdram[ped + 0x789u]);
-        if (slot < 3 || slot > 8 || slot == 7)
+        if (slot < 3 || slot > 7)
             return false;
         uint32_t type = 0;
         std::memcpy(&type, rdram + ped + 0x574u + static_cast<uint32_t>(slot) * 0x1Cu + 4u, 4);
-        return type != 0u;
+        return type != 0u && type != 32u;
     }
 
     // The current in-vehicle radio station: 0..8 = the nine real stations,
@@ -2058,6 +2062,28 @@ namespace
     //    that point (vcsLineOfSightHook): spread (the shotgun's pellets) is
     //    kept, and the shot can go up or down, which the PS2 game never did
     //    without a target.
+    // Where the raised gun points: the crosshair point, but at least 2 m past
+    // the player. Something between the camera and the player would otherwise
+    // have the arms turned backwards.
+    void aimPosePoint(const uint8_t *rdram, uint32_t ped, const float *source, const float *front, float length,
+                      const float *aimPoint, float *posePoint)
+    {
+        std::memcpy(posePoint, aimPoint, 12);
+        if (ped == 0u)
+            return;
+        float at[3], aimed = 0.0f, player = 0.0f;
+        std::memcpy(at, rdram + ped + 0x30u, 12);
+        for (int i = 0; i < 3; ++i)
+        {
+            aimed += (aimPoint[i] - source[i]) * front[i] / length;
+            player += (at[i] - source[i]) * front[i] / length;
+        }
+        if (!(aimed < player + 2.0f) || !std::isfinite(player))
+            return;
+        for (int i = 0; i < 3; ++i)
+            posePoint[i] = source[i] + front[i] / length * (player + 2.0f);
+    }
+
     struct VcsFreeAim
     {
         bool held = false;        // aiming this camera update
@@ -2066,6 +2092,7 @@ namespace
         bool pending = false; // the view of that update is still to be moved
         bool aimValid = false;
         float aimPoint[3] = {};   // where the crosshair ray meets the world (or its far end)
+        float posePoint[3] = {};  // the same for the raised gun (see aimPosePoint)
         uint64_t aimFrame = 0;
         // The shoulder offset's undo: the camera position (+0x20, copy +0x50)
         // before and after the offset. The on-foot camera eases its position
@@ -2089,6 +2116,70 @@ namespace
         aim.offsetCam = 0u;
     }
 
+    // Walking while aiming: the player goes where the stick points, the gun to
+    // the crosshair. Both games turn the thighs up to 50 degrees towards the way
+    // walked, with the forward or the back walk; the body takes the rest here.
+    // (Their side steps, playerleft / playerright, kick the legs sideways.)
+    struct AimWalk
+    {
+        float turn = 0.0f; // of the body, from the camera's heading
+        float legs = 0.0f; // of the thighs, from the body
+        bool back = false;
+        float way = 0.0f;  // walked this update (the world's), see walkedWay
+        bool walked = false;
+        void stand()
+        {
+            turn *= 0.7f;
+            legs *= 0.7f;
+        }
+        // angle: of the stick, 0 forward, left positive. A long gun is held with
+        // the chest some 60 degrees to the right: legs turned left wind the
+        // waist up, and so do legs turned far right. So to the left they walk
+        // backwards, to the back right forwards, and on those diagonals they
+        // stay turned right and step a little sideways.
+        void step(float angle, bool longGun)
+        {
+            constexpr float kDegree = 0.017453293f;
+            const float slack = (back ? -8.0f : 8.0f) * kDegree;
+            back = longGun ? angle > 30.0f * kDegree + slack || angle < -155.0f * kDegree - slack
+                           : std::abs(angle) > 107.0f * kDegree + slack;
+            float steps = !back ? angle : angle > 0.0f ? angle - 180.0f * kDegree : angle + 180.0f * kDegree;
+            if (longGun)
+                steps = std::max(steps, -105.0f * kDegree);
+            // The back walk crosses the legs when the thighs are turned: all of it is the body's.
+            const float thighs = !back ? std::clamp(steps * 0.45f, -40.0f * kDegree, 40.0f * kDegree)
+                                       : longGun ? std::min(steps + 90.0f * kDegree, 0.0f) : 0.0f;
+            turn += (steps - thighs - turn) * 0.25f;
+            legs += (thighs - legs) * 0.25f;
+        }
+        // The game turns the thighs (50 degrees at most) and the walk together,
+        // by the way walked: it gets the thighs' way, and moved() sets the walk.
+        float walkedWay(float stickWay, float heading)
+        {
+            way = stickWay;
+            walked = true;
+            return std::remainder(heading + legs + (back ? 3.1415927f : 0.0f), 6.2831853f);
+        }
+        void moved(uint8_t *rdram, uint32_t speed)
+        {
+            float v[2];
+            std::memcpy(v, rdram + speed, 8);
+            const float length = std::sqrt(v[0] * v[0] + v[1] * v[1]);
+            if (walked && std::isfinite(length + way))
+            {
+                v[0] = -std::sin(way) * length;
+                v[1] = std::cos(way) * length;
+                std::memcpy(rdram + speed, v, 8);
+            }
+            walked = false;
+        }
+    };
+    AimWalk g_aimWalk; // one game per program
+
+    bool vcsAimPose(const uint8_t *rdram, PS2Runtime *runtime);
+    uint32_t vcsAimEntity(const uint8_t *rdram, uint32_t ped);
+    float vcsReadF(const uint8_t *rdram, uint32_t address);
+
     void vcsFreeAimPedCam(uint8_t *rdram, PS2Runtime *runtime, uint32_t cam)
     {
         VcsFreeAim &aim = g_vcsFreeAim;
@@ -2107,12 +2198,24 @@ namespace
                              runtime->padBackend().freeAimHeld() ? 1 : 0, vcsFreeAimWeapon(rdram) ? 1 : 0);
             s_lastHeld = aim.held;
         }
+        if (!aim.held)
+            g_aimWalk = {};
         if (!aim.held || cam < 0x00100000u || cam + 0x80u > PS2_RAM_SIZE)
             return;
-        // Standing: face the camera. Moving: the game turns the ped towards
-        // the stick as usual (it has no strafe outside its lock-on, and
-        // overriding the heading there just fought the turn); shots still
-        // follow the crosshair within 90 degrees of where the ped faces.
+        if (static uint64_t s_next = 0; s_log && g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) >= s_next)
+        {
+            s_next = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) + 10u;
+            const uint32_t p = vcsPlayerPed(rdram);
+            std::fprintf(stderr, "[freeaim] v=%llu pose %d moving %d state %u move %u target 0x%x slot %d group 0x%x heading %.2f -> %.2f camera %.2f at %.2f %.2f\n",
+                         (unsigned long long)runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed),
+                         vcsAimPose(rdram, runtime) ? 1 : 0, runtime->padBackend().movingInput() ? 1 : 0,
+                         vcsRead32(rdram, p + 0x8C4u), vcsRead32(rdram, p + 0x8D4u), vcsAimEntity(rdram, p),
+                         static_cast<int8_t>(rdram[p + 0x789u]), vcsRead32(rdram, p + 0x308u),
+                         vcsReadF(rdram, p + 0x8E0u), vcsReadF(rdram, p + 0x8E4u),
+                         std::atan2(-vcsReadF(rdram, cam + 0x10u), vcsReadF(rdram, cam + 0x14u)),
+                         vcsReadF(rdram, p + 0x30u), vcsReadF(rdram, p + 0x34u));
+        }
+        // Face the camera (walking: see vcsMouseCamera).
         if (runtime->padBackend().movingInput())
             return;
         uint32_t ped = 0;
@@ -2125,7 +2228,8 @@ namespace
         std::memcpy(front, rdram + cam + 0x10u, 12);
         if (!(std::fabs(front[0]) + std::fabs(front[1]) > 1e-4f))
             return;
-        const float heading = std::atan2(-front[0], front[1]);
+        g_aimWalk.stand();
+        const float heading = std::remainder(std::atan2(-front[0], front[1]) + g_aimWalk.turn, 6.2831853f);
         if (std::isfinite(heading))
             for (uint32_t off : {0x8E0u, 0x8E4u})
                 std::memcpy(rdram + ped + off, &heading, 4);
@@ -2163,6 +2267,813 @@ namespace
         }
     }
 
+    // The aiming pose, as in LCS (see lcsAiming): the game's own free aim, with
+    // its invisible target (ped +0xCF8, "point gun at" +0x820, on: bit 51 of
+    // +0xCC8) kept on our crosshair, and our camera.
+    float vcsReadF(const uint8_t *rdram, uint32_t address)
+    {
+        float v;
+        std::memcpy(&v, rdram + address, 4);
+        return v;
+    }
+
+    bool vcsAiming(const uint8_t *rdram, PS2Runtime *runtime)
+    {
+        static const bool s_off = std::getenv("PS2X_NO_AIM_POSE") != nullptr;
+        const VcsFreeAim &aim = g_vcsFreeAim;
+        if (s_off || !aim.held || !aim.aimValid || !runtime->padBackend().freeAimHeld() || !vcsFreeAimWeapon(rdram))
+            return false;
+        return g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) <= aim.aimFrame + 8u; // else another camera took over
+    }
+
+    void retryWatchTexts(PS2Runtime &runtime, uint32_t textGet); // below (mission retry)
+
+    // The scope (camera modes sniper, camera, binoculars) turns with the left
+    // stick, so also with the walking keys. Here the mouse (and motion) turn it
+    // like the other views, and outside the Classic layout the right stick does.
+    struct ScopeView
+    {
+        uint32_t camera, stickX, stickY, returnX, returnY; // the view, its two stick readers and their calls
+        uint32_t rightX, rightY;                           // readers of the right stick
+        uint32_t zoomIn, zoomOut, returnIn, returnOut;     // the zoom buttons' readers and their calls
+        uint32_t pitch, yaw, fov;                          // in the camera
+        uint32_t rangeX, rangeY;                           // the stick readers' calls at the shooting range (0: none)
+    };
+    constexpr ScopeView kVcsScope{0x00297CB8u, 0x00286928u, 0x00286A20u, 0x00298054u, 0x00298074u,
+                                  0x00286AF0u, 0x00286B20u, 0x00286768u, 0x002867A8u, 0x00297F00u, 0x00297E98u, 0x78u, 0x7Cu, 0x134u,
+                                  0x00234434u, 0x00234450u};
+    constexpr ScopeView kLcsScope{0x0027D440u, 0x00172408u, 0x00172498u, 0x0027D7B0u, 0x0027D7D0u,
+                                  0x00172568u, 0x00172588u, 0x00172228u, 0x00172298u, 0x0027D68Cu, 0x0027D630u, 0xE0u, 0xF0u, 0xE8u, 0u, 0u};
+    PS2Runtime::RecompiledFunction g_scopeCamera = nullptr, g_scopeStick[2] = {}, g_scopeRight[2] = {}, g_scopeZoom[2] = {};
+
+    // VCS, Phil's shooting range: the script (command 0x4D6) ties the player to
+    // the spot, always aiming (bit 53 of ped +0xCC8). The left stick moves the
+    // free aim's target; so do the mouse and the right stick (vcsRangeAim).
+    bool vcsAtShootingRange(const uint8_t *rdram)
+    {
+        const uint32_t ped = vcsPlayerPed(rdram);
+        return ped != 0u && (rdram[ped + 0xCC8u + 6u] & 0x20u) != 0u;
+    }
+
+    template <const ScopeView &kView, int kAxis>
+    void scopeStick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t caller = getRegU32(ctx, 31);
+        const bool range = kView.rangeX != 0u && caller == (kAxis == 0 ? kView.rangeX : kView.rangeY) && vcsAtShootingRange(rdram);
+        if (!range && caller != (kAxis == 0 ? kView.returnX : kView.returnY))
+            return g_scopeStick[kAxis](rdram, ctx, runtime);
+        if (ps2HostSettings().gamepadLayout != ps2controls::GamepadLayout::Classic)
+            return g_scopeRight[kAxis](rdram, ctx, runtime); // (pad), returns to our caller
+        if (runtime->padBackend().movingKeys())
+        {
+            setReturnU32(ctx, 0u);
+            ctx->pc = getRegU32(ctx, 31);
+            return;
+        }
+        g_scopeStick[kAxis](rdram, ctx, runtime);
+    }
+
+    // The keys to walk forward and back also zoom in and out.
+    template <const ScopeView &kView, bool kIn>
+    void scopeZoom(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const int keys = runtime->padBackend().forwardKeys();
+        if (getRegU32(ctx, 31) == (kIn ? kView.returnIn : kView.returnOut) && keys != 0)
+        {
+            setReturnU32(ctx, (keys > 0) == kIn ? 1u : 0u);
+            ctx->pc = getRegU32(ctx, 31);
+            return;
+        }
+        g_scopeZoom[kIn ? 0 : 1](rdram, ctx, runtime);
+    }
+
+    template <const ScopeView &kView>
+    void scopeCamera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        float yaw = 0.0f, pitch = 0.0f;
+        const uint32_t cam = getRegU32(ctx, 4);
+        if (runtime->padBackend().consumeMouseLook(yaw, pitch) && cam >= 0x00100000u && cam + 0x240u <= PS2_RAM_SIZE)
+        {
+            const float zoom = std::clamp(vcsReadF(rdram, cam + kView.fov) / 70.0f, 0.05f, 1.0f); // slower when zoomed in
+            const float turned = vcsReadF(rdram, cam + kView.yaw) - yaw * zoom, raised = vcsReadF(rdram, cam + kView.pitch) + pitch * zoom;
+            if (std::isfinite(turned) && std::isfinite(raised)) // the game keeps both in range
+            {
+                std::memcpy(rdram + cam + kView.yaw, &turned, 4);
+                std::memcpy(rdram + cam + kView.pitch, &raised, 4);
+            }
+        }
+        g_scopeCamera(rdram, ctx, runtime);
+    }
+
+    template <const ScopeView &kView>
+    void storiesInstallScope(PS2Runtime &runtime)
+    {
+        if ((g_scopeCamera = runtime.lookupFunction(kView.camera)))
+            runtime.replaceFunction(kView.camera, &scopeCamera<kView>);
+        if ((g_scopeZoom[0] = runtime.lookupFunction(kView.zoomIn)))
+            runtime.replaceFunction(kView.zoomIn, &scopeZoom<kView, true>);
+        if ((g_scopeZoom[1] = runtime.lookupFunction(kView.zoomOut)))
+            runtime.replaceFunction(kView.zoomOut, &scopeZoom<kView, false>);
+        g_scopeRight[0] = runtime.lookupFunction(kView.rightX);
+        g_scopeRight[1] = runtime.lookupFunction(kView.rightY);
+        g_scopeStick[0] = runtime.lookupFunction(kView.stickX);
+        g_scopeStick[1] = runtime.lookupFunction(kView.stickY);
+        if (!g_scopeRight[0] || !g_scopeRight[1] || !g_scopeStick[0] || !g_scopeStick[1])
+            return;
+        runtime.replaceFunction(kView.stickX, &scopeStick<kView, 0>);
+        runtime.replaceFunction(kView.stickY, &scopeStick<kView, 1>);
+    }
+
+    // CPad's step that turns this frame's button presses into letters for the
+    // cheat check (VCS 0x2850D8, LCS 0x170A10; not called while the game is
+    // paused). A waiting cheat goes in whole: its letters into the pad's
+    // history (newest first), the last one through the game's own check.
+    PS2Runtime::RecompiledFunction g_storiesOrigCheatKeys = nullptr, g_storiesCheatCheck = nullptr;
+    template <uint32_t kHistory>
+    void storiesCheatKeys(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t history = getRegU32(ctx, 4) + kHistory;
+        const std::string letters = history + 16u <= PS2_RAM_SIZE ? ps2CheatsTake() : std::string();
+        if (letters.size() < 2u || letters.size() > 10u)
+            return g_storiesOrigCheatKeys(rdram, ctx, runtime);
+        for (size_t i = 0; i + 1u < letters.size(); ++i)
+            rdram[history + i] = static_cast<uint8_t>(letters[letters.size() - 2u - i]);
+        SET_GPR_U32(ctx, 5, static_cast<uint8_t>(letters.back()));
+        g_storiesCheatCheck(rdram, ctx, runtime); // (pad, letter), returns to our caller
+    }
+
+    template <uint32_t kKeys, uint32_t kCheck, uint32_t kHistory>
+    void storiesInstallCheats(PS2Runtime &runtime)
+    {
+        g_storiesCheatCheck = runtime.lookupFunction(kCheck);
+        if (g_storiesCheatCheck != nullptr && (g_storiesOrigCheatKeys = runtime.lookupFunction(kKeys)))
+            runtime.replaceFunction(kKeys, &storiesCheatKeys<kHistory>);
+    }
+
+    // Something else can end the pose while the button is held (a bump, a
+    // landing): the player then stands idle (state 1) with the game's own free
+    // aim still on, and would not raise the gun again. True after a moment of
+    // that, until the game has switched its aim off: the button counts as
+    // released, and the next frame starts over.
+    bool aimPoseDropped(PS2Runtime *runtime, uint32_t state, bool ownAim)
+    {
+        static uint64_t s_idleSince = 0; // one game per program
+        const uint64_t now = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+        if (!ownAim || state != 1u || runtime->padBackend().movingInput())
+        {
+            s_idleSince = 0;
+            return false;
+        }
+        if (s_idleSince == 0u)
+            s_idleSince = now;
+        return now > s_idleSince + 15u;
+    }
+
+    // The one-armed guns' aiming animation only moves the arm, so the player can
+    // walk with it. The two-handed one moves the whole body. For walking, its
+    // tracks for the root, the hips, the spine and the legs are taken out and it is marked
+    // as partial (0x10, like the one-armed ones): the walk keeps those bones.
+    // Both games: animations are a list at (model +0x18), each with flags (+8),
+    // a record per bone (+0x1C) naming its track (+0x14; VCS also +0x1C for
+    // packed ones) and its number (+0x30).
+    bool g_aimTwoHanded = false;
+    struct AimAnim
+    {
+        uint32_t number, bones, legs, recordSize; // the legs are the last bones, from `legs`
+        bool secondTrack;
+    };
+    constexpr AimAnim kVcsAimAnim{0xD6u, 25u, 17u, 0x20u, true};
+    constexpr AimAnim kLcsAimAnim{0xC9u, 24u, 16u, 0x1Cu, false};
+    struct
+    {
+        uint32_t anim = 0u, clip = 0u, root = 0u, hips = 0u, spine = 0u; // the animation changed last, and the tracks taken out
+    } g_aimFreed;
+    void storiesAimFreeLegs(uint8_t *rdram, uint32_t model, const AimAnim &kind)
+    {
+        const auto valid = [](uint32_t p) { return p >= 0x00100000u && p + 0x400u <= PS2_RAM_SIZE; };
+        uint32_t list = valid(model) ? vcsRead32(rdram, model + 0x18u) : 0u;
+        uint32_t anim = valid(list) ? vcsRead32(rdram, list) : 0u;
+        for (int i = 0; i < 32 && valid(anim); ++i, anim = vcsRead32(rdram, anim))
+        {
+            if ((vcsRead32(rdram, anim + 0x30u) & 0xFFFFu) != kind.number)
+                continue;
+            const uint32_t bones = vcsRead32(rdram, anim + 0x18u) & 0xFFFFu, tracks = vcsRead32(rdram, anim + 0x1Cu);
+            if (bones != kind.bones || !valid(tracks))
+                continue; // not a person
+            if (const uint32_t root = vcsRead32(rdram, tracks + 0x14u), hips = vcsRead32(rdram, tracks + kind.recordSize + 0x14u),
+                               spine = vcsRead32(rdram, tracks + 2u * kind.recordSize + 0x14u);
+                valid(root) && valid(hips) && valid(spine))
+                g_aimFreed = {anim, vcsRead32(rdram, anim + 0x20u), root, hips, spine};
+            vcsWrite32(rdram, anim + 8u, vcsRead32(rdram, anim + 8u) | 0x10u);
+            for (uint32_t bone = 0u; bone < kind.bones; bone = bone == 2u ? kind.legs : bone + 1u)
+            {
+                vcsWrite32(rdram, tracks + bone * kind.recordSize + 0x14u, 0u);
+                if (kind.secondTrack)
+                    vcsWrite32(rdram, tracks + bone * kind.recordSize + 0x1Cu, 0u);
+            }
+        }
+    }
+
+    // The body's own turn (carrying a rifle it stands side-on) is in the root,
+    // which now is the walk's: the bone above the spine takes the difference,
+    // so that the upper body faces as in the aiming animation. Not the spine
+    // itself: the thighs hang from it.
+    struct Turn4
+    {
+        float x = 0.0f, y = 0.0f, z = 0.0f, w = 1.0f;
+        Turn4 operator*(const Turn4 &b) const
+        {
+            return {w * b.x + x * b.w + y * b.z - z * b.y, w * b.y - x * b.z + y * b.w + z * b.x,
+                    w * b.z + x * b.y - y * b.x + z * b.w, w * b.w - x * b.x - y * b.y - z * b.z};
+        }
+        Turn4 back() const { return {-x, -y, -z, w}; }
+        static Turn4 mix(const Turn4 &a, Turn4 b, float t)
+        {
+            const float side = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0.0f ? -1.0f : 1.0f;
+            Turn4 q{a.x + (side * b.x - a.x) * t, a.y + (side * b.y - a.y) * t, a.z + (side * b.z - a.z) * t, a.w + (side * b.w - a.w) * t};
+            const float length = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+            if (!(length > 1e-4f))
+                return a;
+            return {q.x / length, q.y / length, q.z / length, q.w / length};
+        }
+    };
+
+    float halfFloat(const uint8_t *p)
+    {
+        uint16_t h = 0;
+        std::memcpy(&h, p, 2);
+        const int exponent = (h >> 10) & 31, fraction = h & 1023;
+        const float v = exponent == 0 ? std::ldexp(static_cast<float>(fraction), -24)
+                                      : std::ldexp(static_cast<float>(1024 + fraction), exponent - 25);
+        return (h & 0x8000u) != 0u ? -v : v;
+    }
+
+    // A packed track at a time: {flags (1 turn, 2 place, VCS 8 / LCS 0x10 packed), count},
+    // keys; each key is a turn and the time since the last, as half floats.
+    bool animTurnAt(const uint8_t *rdram, uint32_t track, float time, Turn4 &out)
+    {
+        const uint32_t head = vcsRead32(rdram, track), keys = vcsRead32(rdram, track + 4u);
+        const uint32_t count = head >> 16, size = (head & 2u) != 0u ? 16u : 10u;
+        if ((head & 1u) == 0u || (head & 0x18u) == 0u || count == 0u || count > 512u || keys < 0x00100000u || keys + count * size > PS2_RAM_SIZE)
+            return false;
+        const auto key = [&](uint32_t i)
+        {
+            const uint8_t *k = rdram + keys + i * size;
+            return Turn4{halfFloat(k), halfFloat(k + 2), halfFloat(k + 4), halfFloat(k + 6)};
+        };
+        out = key(0);
+        for (uint32_t i = 1; i < count; ++i)
+        {
+            const float step = halfFloat(rdram + keys + i * size + 8u);
+            if (time <= step)
+            {
+                out = Turn4::mix(key(i - 1u), key(i), step > 0.0f ? std::clamp(time / step, 0.0f, 1.0f) : 1.0f);
+                return true;
+            }
+            time -= step;
+            out = key(i);
+        }
+        return true;
+    }
+
+    // The aiming animation, if it runs: the bones up to the upper spine and, for
+    // one storiesAimFreeLegs changed, how it would turn the lower three.
+    struct AimSpine
+    {
+        uint32_t bone[4] = {}; // root, hips, spine, upper spine
+        Turn4 now[4];
+        Turn4 posed; // root * hips * spine
+        float amount = 0.0f;
+        bool freed = false; // else a one-armed one: the arm only, the body walks
+        Turn4 walked() const { return now[0] * now[1] * now[2]; }
+        void setUpper(uint8_t *rdram, const Turn4 &upper) const
+        {
+            if (std::isfinite(upper.x + upper.y + upper.z + upper.w))
+                std::memcpy(rdram + bone[3] + 8u, &upper, 16);
+        }
+    };
+    bool storiesAimSpine(const uint8_t *rdram, uint32_t model, const AimAnim &kind, AimSpine &out)
+    {
+        const auto valid = [](uint32_t p) { return p >= 0x00100000u && p + 0x400u <= PS2_RAM_SIZE; };
+        const uint32_t list = valid(model) ? vcsRead32(rdram, model + 0x18u) : 0u;
+        uint32_t anim = valid(list) ? vcsRead32(rdram, list) : 0u;
+        for (int i = 0; i < 32 && valid(anim); ++i, anim = vcsRead32(rdram, anim))
+        {
+            const uint32_t tracks = vcsRead32(rdram, anim + 0x1Cu);
+            if ((vcsRead32(rdram, anim + 0x30u) & 0xFFFFu) != kind.number || !valid(tracks) || vcsRead32(rdram, tracks + 0x14u) != 0u)
+                continue; // neither storiesAimFreeLegs' nor one-armed: those have no root track
+            out.freed = anim == g_aimFreed.anim && vcsRead32(rdram, anim + 0x20u) == g_aimFreed.clip;
+            if (!out.freed && g_aimTwoHanded)
+                continue;
+            const uint32_t bones = vcsRead32(rdram, list + 0x10u);
+            if (!valid(bones))
+                return false;
+            for (uint32_t b = 0; b < 4u; ++b)
+            {
+                if (!valid(out.bone[b] = vcsRead32(rdram, bones + b * 0x18u + 0x10u)))
+                    return false;
+                std::memcpy(&out.now[b], rdram + out.bone[b] + 8u, 16);
+            }
+            const float time = vcsReadF(rdram, anim + 0x28u);
+            out.amount = std::clamp(vcsReadF(rdram, anim + 0x10u), 0.0f, 1.0f);
+            if (!out.freed)
+                return true;
+            Turn4 root, hips, spine;
+            if (!animTurnAt(rdram, g_aimFreed.root, time, root) || !animTurnAt(rdram, g_aimFreed.hips, time, hips) ||
+                !animTurnAt(rdram, g_aimFreed.spine, time, spine))
+                return false;
+            out.posed = root * hips * spine;
+            return true;
+        }
+        return false;
+    }
+
+    // After the model's animations were blended into its bones.
+    void storiesAimTurnSpine(uint8_t *rdram, uint32_t model, const AimAnim &kind)
+    {
+        AimSpine spine;
+        if (storiesAimSpine(rdram, model, kind, spine) && spine.freed)
+            spine.setUpper(rdram, Turn4::mix(spine.now[3], spine.walked().back() * spine.posed * spine.now[3], spine.amount));
+    }
+
+    // CPedIK::PointGunInDirection (ik, yaw, pitch): turns the upper spine from
+    // where the aiming animation leaves it to the target, by 50 degrees at
+    // most, counted from the body's heading. Made for a player who stands
+    // facing it. So with the walk's legs it is asked as for that stance, and the
+    // upper body then gets the direction it found, whatever is below it.
+    // One-armed guns point with the arm, which reaches 5 degrees outwards only:
+    // there the walking upper body is turned to face the camera's way first.
+    struct AimIk
+    {
+        uint32_t ik, heading, hierarchy; // in the ped, in the ped, function (model)
+    };
+    constexpr AimIk kVcsAimIk{0x330u, 0x8E0u, 0x0019B478u};
+    constexpr AimIk kLcsAimIk{0x310u, 0x4E0u, 0x0017C760u};
+    void storiesPointGun(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t ped, const AimAnim &kind,
+                         const AimIk &at, float camera, PS2Runtime::RecompiledFunction original)
+    {
+        AimSpine spine;
+        static const PS2Runtime::RecompiledFunction s_hierarchyOf = runtime->lookupFunction(at.hierarchy);
+        if (s_hierarchyOf == nullptr || !storiesAimSpine(rdram, vcsRead32(rdram, ped + 0x50u), kind, spine))
+            return original(rdram, ctx, runtime);
+        runtime->eeScheduler().beginHostCall(); // whole: the bones are borrowed until it returns
+        const R5900Context saved = *ctx;
+        SET_GPR_U32(ctx, 4, vcsRead32(rdram, ped + 0x50u));
+        s_hierarchyOf(rdram, ctx, runtime);
+        const uint32_t hierarchy = getRegU32(ctx, 2);
+        *ctx = saved;
+        const uint32_t matrices = hierarchy >= 0x00100000u && hierarchy + 0x40u <= PS2_RAM_SIZE ? vcsRead32(rdram, hierarchy + 0x28u) : 0u;
+        const bool known = matrices >= 0x00100000u && matrices + 0x100u <= PS2_RAM_SIZE;
+
+        float front[2], heading, row[2] = {};
+        std::memcpy(front, rdram + ped + 0x10u, 8);
+        std::memcpy(&heading, rdram + ped + at.heading, 4);
+        // The body as it is drawn, not g_aimWalk.turn: that is a frame ahead of it.
+        const float turn = std::remainder(std::atan2(-front[0], front[1]) - camera, 6.2831853f);
+        if (!std::isfinite(turn))
+        {
+            runtime->eeScheduler().endHostCall();
+            return original(rdram, ctx, runtime);
+        }
+        const float facing[2] = {-std::sin(camera), std::cos(camera)};
+        const Turn4 walked = spine.walked();
+        // One-armed: the walk's own swing goes too (its third axis points sideways);
+        // it jumps where the forward walk changes to the back walk.
+        const Turn4 chest = walked * spine.now[3];
+        const float swing = std::atan2(2.0f * (chest.x * chest.z + chest.w * chest.y),
+                                       2.0f * (chest.w * chest.x - chest.y * chest.z)) + 1.5707963f; // 0 as when standing
+        const float undo = spine.freed ? turn : std::remainder(turn + swing, 6.2831853f) * spine.amount;
+        const Turn4 undoTurn{0.0f, 0.0f, std::sin(-0.5f * undo), std::cos(0.5f * undo)}; // about the body's upright axis
+        // The spine's third axis, which the step takes from the last frame's matrices.
+        float axisWorld[2] = {};
+        if (known)
+            std::memcpy(row, rdram + matrices + 0xA0u, 8);
+        if (spine.freed)
+        {
+            const Turn4 &p = spine.posed;
+            const float axis[2] = {2.0f * (p.x * p.z + p.w * p.y), 2.0f * (p.y * p.z - p.w * p.x)};
+            axisWorld[0] = facing[1] * axis[0] + facing[0] * axis[1];
+            axisWorld[1] = facing[1] * axis[1] - facing[0] * axis[0];
+            spine.setUpper(rdram, spine.posed.back() * walked * spine.now[3]);
+        }
+        else
+        {
+            const float c = std::cos(turn), s = std::sin(turn); // as seen from the camera's direction
+            axisWorld[0] = c * row[0] + s * row[1];
+            axisWorld[1] = c * row[1] - s * row[0];
+            spine.setUpper(rdram, walked.back() * undoTurn * walked * spine.now[3]);
+        }
+        if (known)
+            std::memcpy(rdram + matrices + 0xA0u, axisWorld, 8);
+        std::memcpy(rdram + ped + 0x10u, facing, 8);
+        std::memcpy(rdram + ped + at.heading, &camera, 4);
+
+        original(rdram, ctx, runtime);
+
+        if (spine.freed)
+        {
+            Turn4 upper;
+            std::memcpy(&upper, rdram + spine.bone[3] + 8u, 16);
+            spine.setUpper(rdram, walked.back() * undoTurn * spine.posed * upper);
+        }
+        std::memcpy(rdram + ped + 0x10u, front, 8);
+        std::memcpy(rdram + ped + at.heading, &heading, 4);
+        if (known)
+            std::memcpy(rdram + matrices + 0xA0u, row, 8);
+        runtime->eeScheduler().endHostCall();
+        static const bool s_trace = std::getenv("PS2X_AIM_TRACE") != nullptr;
+        if (s_trace)
+        {
+            float last[2] = {}; // the chest's third axis in the last frame drawn
+            if (known)
+            {
+                std::memcpy(last, rdram + matrices + 0xE0u, 8);
+                const float *m = reinterpret_cast<const float *>(rdram + matrices + 0x40u), *at = reinterpret_cast<const float *>(rdram + ped + 0x30u);
+                std::fprintf(stderr, "[aimhips] axes %.2f %.2f %.2f / %.2f %.2f %.2f / %.2f %.2f %.2f camera %.3f at %.3f %.3f\n", m[0], m[1], m[2], m[4], m[5],
+                             m[6], m[8], m[9], m[10], camera, at[0], at[1]);
+            }
+            std::fprintf(stderr, "[aimlast] %.1f walk %.1f swing %.1f ", 57.29578f * std::remainder(std::atan2(last[0], -last[1]) - camera, 6.2831853f), 57.29578f * g_aimWalk.turn,
+                         57.29578f * swing);
+            std::fprintf(stderr, "[aimik] from %x ask %.1f %.1f body %.1f | turn %.0f yaw %.0f pitch %.0f axis %.2f %.2f was %.2f %.2f\n",
+                         getRegU32(&saved, 31), 57.29578f * saved.f[12], 57.29578f * saved.f[13], 57.29578f * heading, 57.29578f * turn,
+                         57.29578f * vcsReadF(rdram, ped + at.ik + 0xCu), 57.29578f * vcsReadF(rdram, ped + at.ik + 0x10u),
+                         axisWorld[0], axisWorld[1], row[0], row[1]);
+        }
+    }
+
+    // PS2X_AIM_TRACE=1: the player's animations and the upper body's turn at every step.
+    void storiesAimTrace(const uint8_t *rdram, uint32_t model, const AimAnim &kind, PS2Runtime *runtime, const char *when)
+    {
+        static const bool s_on = std::getenv("PS2X_AIM_TRACE") != nullptr;
+        const auto valid = [](uint32_t p) { return p >= 0x00100000u && p + 0x400u <= PS2_RAM_SIZE; };
+        const uint32_t list = s_on && valid(model) ? vcsRead32(rdram, model + 0x18u) : 0u;
+        const uint32_t bones = valid(list) ? vcsRead32(rdram, list + 0x10u) : 0u;
+        if (!valid(bones))
+            return;
+        Turn4 all;
+        float yaw[4] = {};
+        for (uint32_t b = 0; b < 4u; ++b)
+        {
+            const uint32_t bone = vcsRead32(rdram, bones + b * 0x18u + 0x10u);
+            Turn4 turn;
+            if (valid(bone))
+                std::memcpy(&turn, rdram + bone + 8u, 16);
+            all = all * turn;
+            yaw[b] = 57.29578f * std::atan2(2.0f * (all.w * all.z + all.x * all.y), 1.0f - 2.0f * (all.y * all.y + all.z * all.z));
+        }
+        std::string text;
+        uint32_t anim = vcsRead32(rdram, list);
+        for (int i = 0; i < 12 && valid(anim); ++i, anim = vcsRead32(rdram, anim))
+        {
+            const uint32_t number = vcsRead32(rdram, anim + 0x30u) & 0xFFFFu, tracks = vcsRead32(rdram, anim + 0x1Cu);
+            char part[120];
+            std::snprintf(part, sizeof(part), " | %x%s@%x f%x t%.3f a%.2f r%d", number, number == kind.number ? "*" : "", anim,
+                          vcsRead32(rdram, anim + 8u) & 0xFFFFu, vcsReadF(rdram, anim + 0x28u), vcsReadF(rdram, anim + 0x10u),
+                          valid(tracks) && vcsRead32(rdram, tracks + 0x14u) != 0u ? 1 : 0);
+            text += part;
+        }
+        std::fprintf(stderr, "[aimtrace] v=%llu %s turn %.0f yaw %.0f %.0f %.0f %.0f%s\n",
+                     (unsigned long long)runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed), when,
+                     57.29578f * g_aimWalk.turn, yaw[0], yaw[1], yaw[2], yaw[3], text.c_str());
+    }
+
+    // RpAnimBlendClumpUpdateAnimations (model, step).
+    PS2Runtime::RecompiledFunction g_vcsOrigUpdateAnims = nullptr;
+    void vcsUpdateAnims(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t model = getRegU32(ctx, 4), returnPc = getRegU32(ctx, 31);
+        const uint32_t ped = g_vcsFreeAim.held ? vcsPlayerPed(rdram) : 0u;
+        if (ped != 0u && vcsRead32(rdram, ped + 0x50u) == model)
+            storiesAimTrace(rdram, model, kVcsAimAnim, runtime, "drawn"); // as the last frame left it
+        const bool ours = ped != 0u && vcsRead32(rdram, ped + 0x50u) == model;
+        if (ours)
+            runtime->eeScheduler().beginHostCall(); // whole: cut short, the turn below was missing for a frame
+        g_vcsOrigUpdateAnims(rdram, ctx, runtime);
+        if (ours)
+            runtime->eeScheduler().endHostCall();
+        if (ours && ctx->pc == returnPc)
+        {
+            storiesAimTrace(rdram, model, kVcsAimAnim, runtime, "before");
+            storiesAimTurnSpine(rdram, model, kVcsAimAnim);
+            storiesAimTrace(rdram, model, kVcsAimAnim, runtime, "after");
+        }
+    }
+
+    float vcsAimHeading(const uint8_t *rdram)
+    {
+        const uint32_t cam = g_vcsFreeAim.pedCam;
+        return std::atan2(-vcsReadF(rdram, cam + 0x10u), vcsReadF(rdram, cam + 0x14u));
+    }
+
+    PS2Runtime::RecompiledFunction g_vcsOrigPointGun = nullptr;
+    void vcsPointGun(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ped = vcsPlayerPed(rdram);
+        if (ped == 0u || getRegU32(ctx, 4) != ped + kVcsAimIk.ik || !g_vcsFreeAim.held)
+            return g_vcsOrigPointGun(rdram, ctx, runtime);
+        storiesPointGun(rdram, ctx, runtime, ped, kVcsAimAnim, kVcsAimIk, vcsAimHeading(rdram), g_vcsOrigPointGun);
+    }
+
+    bool vcsAimPose(const uint8_t *rdram, PS2Runtime *runtime)
+    {
+        if (!vcsAiming(rdram, runtime))
+            return false;
+        const uint32_t ped = vcsPlayerPed(rdram);
+        const int slot = static_cast<int8_t>(rdram[ped + 0x789u]);
+        if (static_cast<int8_t>(rdram[ped + 0xCC8u]) != slot)
+            return false; // changing weapons: lower this one first
+        if (aimPoseDropped(runtime, vcsRead32(rdram, ped + 0x8C4u), (vcsRead32(rdram, ped + 0xCCCu) & 0x00080000u) != 0u))
+            return false;
+        // CWeaponInfo::GetWeaponInfo (0x407120): 0x70 bytes each, flags first:
+        // 0x40 = can be aimed, 0x80 = with one arm.
+        const uint32_t type = vcsRead32(rdram, ped + 0x578u + static_cast<uint32_t>(slot) * 0x1Cu);
+        const uint32_t table = vcsRead32(rdram, 0x00712770u);
+        if (table < 0x00100000u || table + 8u > PS2_RAM_SIZE)
+            return false;
+        const uint32_t info = vcsRead32(rdram, table + 4u) + type * 0x70u;
+        if (info < 0x00100000u || info + 0x70u > PS2_RAM_SIZE)
+            return false;
+        const uint32_t flags = vcsRead32(rdram, info);
+        g_aimTwoHanded = (flags & 0x80u) == 0u;
+        return (flags & 0x40u) != 0u;
+    }
+
+    // The invisible target, 0 when it is not what the player aims at.
+    uint32_t vcsAimEntity(const uint8_t *rdram, uint32_t ped)
+    {
+        const uint32_t entity = vcsRead32(rdram, ped + 0xCF8u);
+        const bool valid = entity >= 0x00100000u && entity + 0x40u <= PS2_RAM_SIZE &&
+                           vcsRead32(rdram, ped + 0x820u) == entity && (vcsRead32(rdram, ped + 0xCCCu) & 0x00080000u) != 0u;
+        return valid ? entity : 0u;
+    }
+
+    PS2Runtime::RecompiledFunction g_vcsOrigTargetHeld = nullptr, g_vcsOrigFreeAimTap = nullptr,
+                                   g_vcsOrigWeaponCamera = nullptr, g_vcsOrigMoveAimEntity = nullptr,
+                                   g_vcsOrigAimMarks = nullptr, g_vcsOrigAimRoots = nullptr,
+                                   g_vcsOrigMouseCamera = nullptr, g_vcsOrigMoveGroup = nullptr,
+                                   g_vcsOrigChangeWeapon = nullptr, g_vcsReapplyMoveAnims = nullptr;
+
+    void vcsReturn(R5900Context *ctx, uint32_t value)
+    {
+        setReturnU32(ctx, value);
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    void vcsPlaceAimEntity(uint8_t *rdram)
+    {
+        if (const uint32_t entity = vcsAimEntity(rdram, vcsPlayerPed(rdram)))
+            std::memcpy(rdram + entity + 0x30u, g_vcsFreeAim.posePoint, 12);
+    }
+
+    void vcsTargetHeld(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (vcsAimPose(rdram, runtime))
+            return vcsReturn(ctx, 1u);
+        g_vcsOrigTargetHeld(rdram, ctx, runtime);
+    }
+
+    void vcsFreeAimTap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (vcsAimPose(rdram, runtime))
+            return vcsReturn(ctx, 1u);
+        g_vcsOrigFreeAimTap(rdram, ctx, runtime);
+    }
+
+    // CCamera::SetNewPlayerWeaponMode: the lock-on camera from ProcessPlayerWeapon.
+    void vcsWeaponCamera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (getRegU32(ctx, 31) == 0x0023699Cu && vcsAimPose(rdram, runtime))
+            return vcsReturn(ctx, 0u);
+        g_vcsOrigWeaponCamera(rdram, ctx, runtime);
+    }
+
+    PS2Runtime::RecompiledFunction g_vcsOrigCamNoRain = nullptr;
+
+    // CCullZones::CamNoRain. The rain itself also stays out of interiors that
+    // only the time cycle marks (value +0x3378, e.g. the warehouse in
+    // Boomshine Blowout), but the splashes on cars (0x143994) and the sound of
+    // rain on a car (0x1B758C) ask for the zone flag alone.
+    void vcsCamNoRain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ra = getRegU32(ctx, 31);
+        if (ra == 0x00143994u || ra == 0x001B758Cu)
+        {
+            uint32_t timeCycle = 0;
+            std::memcpy(&timeCycle, rdram + 0x00486838u, 4);
+            float interior = 0.0f;
+            if (timeCycle != 0u)
+                std::memcpy(&interior, rdram + ((timeCycle + 0x3378u) & PS2_RAM_MASK), 4);
+            if (interior > 0.0f)
+                return vcsReturn(ctx, 1u);
+        }
+        g_vcsOrigCamNoRain(rdram, ctx, runtime);
+    }
+
+    // At the shooting range the mouse (and motion) turn the target around the
+    // player like the other views, as far as the game's own step lets the stick
+    // (up and down: 50 and 110 degrees from straight up).
+    void vcsRangeAim(uint8_t *rdram, PS2Runtime *runtime)
+    {
+        float yaw = 0.0f, pitch = 0.0f;
+        const uint32_t ped = vcsPlayerPed(rdram), entity = vcsAimEntity(rdram, ped);
+        if (entity == 0u || !runtime->padBackend().consumeMouseLook(yaw, pitch) || (yaw == 0.0f && pitch == 0.0f))
+            return;
+        const float dx = vcsReadF(rdram, entity + 0x30u) - vcsReadF(rdram, ped + 0x30u),
+                    dy = vcsReadF(rdram, entity + 0x34u) - vcsReadF(rdram, ped + 0x34u),
+                    dz = vcsReadF(rdram, entity + 0x38u) - vcsReadF(rdram, ped + 0x38u);
+        const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (!std::isfinite(distance) || distance < 0.5f)
+            return;
+        constexpr float kDegree = 3.14159265f / 180.0f;
+        // Nor further round than 110 degrees from where the player stands facing.
+        const float facing = std::atan2(vcsReadF(rdram, ped + 0x14u), vcsReadF(rdram, ped + 0x10u));
+        const float aside = std::remainder(std::atan2(dy, dx) - facing, 360.0f * kDegree);
+        const float heading = facing + std::clamp(aside - yaw, std::min(aside, -109.9f * kDegree), std::max(aside, 109.9f * kDegree));
+        const float raised = std::asin(std::clamp(dz / distance, -1.0f, 1.0f));
+        const float height = std::clamp(raised + pitch, std::min(raised, -19.9f * kDegree), std::max(raised, 39.9f * kDegree));
+        const float point[3] = {vcsReadF(rdram, ped + 0x30u) + distance * std::cos(height) * std::cos(heading),
+                                vcsReadF(rdram, ped + 0x34u) + distance * std::cos(height) * std::sin(heading),
+                                vcsReadF(rdram, ped + 0x38u) + distance * std::sin(height)};
+        std::memcpy(rdram + entity + 0x30u, point, sizeof(point));
+    }
+
+    // The step that moves the invisible target with the stick.
+    void vcsMoveAimEntity(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (!vcsAimPose(rdram, runtime))
+        {
+            if (vcsAtShootingRange(rdram))
+                vcsRangeAim(rdram, runtime);
+            return g_vcsOrigMoveAimEntity(rdram, ctx, runtime);
+        }
+        vcsPlaceAimEntity(rdram);
+        vcsReturn(ctx, 0u);
+    }
+
+    void vcsAimMarks(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (vcsAimPose(rdram, runtime))
+            return vcsReturn(ctx, 0u);
+        g_vcsOrigAimMarks(rdram, ctx, runtime);
+    }
+
+    void vcsAimRoots(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (vcsAimPose(rdram, runtime))
+            return vcsReturn(ctx, 0u);
+        g_vcsOrigAimRoots(rdram, ctx, runtime);
+    }
+
+    // CCam::Using3rdPersonMouseCam, asked by CPlayerPed::ProcessControl
+    // (returns to 0x23141C; the walk that keeps facing the camera, taken
+    // instead of the step that moves the target) and by the step that moves
+    // the ped (0x1F21F4).
+    void vcsMouseCamera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t returnPc = getRegU32(ctx, 31);
+        if ((returnPc == 0x0023141Cu || returnPc == 0x001F21F4u) && vcsAiming(rdram, runtime))
+        {
+            vcsPlaceAimEntity(rdram);
+            return vcsReturn(ctx, 1u);
+        }
+        g_vcsOrigMouseCamera(rdram, ctx, runtime);
+    }
+
+    // Picking another weapon does nothing while there is a target, or its
+    // button is still held from one (0x486F78): it does not see ours.
+    void vcsChangeWeapon(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ped = getRegU32(ctx, 4), returnPc = getRegU32(ctx, 31);
+        const uint32_t target = ped != 0u && ped == vcsPlayerPed(rdram) && vcsAimPose(rdram, runtime)
+                                    ? vcsAimEntity(rdram, ped) : 0u;
+        if (target != 0u)
+        {
+            vcsWrite32(rdram, ped + 0x820u, 0u);
+            vcsWrite32(rdram, 0x00486F78u, 0u);
+        }
+        g_vcsOrigChangeWeapon(rdram, ctx, runtime);
+        if (target != 0u && ctx->pc == returnPc && vcsRead32(rdram, ped + 0x820u) == 0u)
+            vcsWrite32(rdram, ped + 0x820u, target);
+    }
+
+    // The player's walking animations (ped +0x308; playerback is 0x35), and
+    // the body's turn: after the step that faces the camera (0x2339D0).
+    void vcsMoveGroup(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ped = getRegU32(ctx, 4);
+        if (g_vcsReapplyMoveAnims != nullptr && ped != 0u && ped == vcsPlayerPed(rdram) &&
+            runtime->padBackend().movingInput() && vcsAiming(rdram, runtime))
+        {
+            g_aimWalk.step(vcsReadF(rdram, ped + 0xCA8u), g_aimTwoHanded);
+            if (vcsAimPose(rdram, runtime) && g_aimTwoHanded)
+                storiesAimFreeLegs(rdram, vcsRead32(rdram, ped + 0x50u), kVcsAimAnim);
+            if (const float heading = std::remainder(vcsAimHeading(rdram) + g_aimWalk.turn, 6.2831853f); std::isfinite(heading))
+                for (uint32_t off : {0x8E0u, 0x8E4u})
+                    std::memcpy(rdram + ped + off, &heading, 4);
+            if (g_aimWalk.back)
+            {
+                if (vcsRead32(rdram, ped + 0x308u) == 0x35u)
+                    return vcsReturn(ctx, 0u);
+                vcsWrite32(rdram, ped + 0x308u, 0x35u);
+                g_vcsReapplyMoveAnims(rdram, ctx, runtime); // (ped), returns to our caller
+                return;
+            }
+        }
+        g_vcsOrigMoveGroup(rdram, ctx, runtime);
+    }
+
+    // CPed::SetPointGunAt fades the walk out for two-handed guns: it asks for
+    // each walking animation (returns to 0x1D0418) and finds none here.
+    PS2Runtime::RecompiledFunction g_vcsOrigFindAnim = nullptr, g_vcsOrigFaceTarget = nullptr;
+    void vcsFindAnim(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (getRegU32(ctx, 31) == 0x001D0418u && getRegU32(ctx, 4) == vcsPlayerPed(rdram) &&
+            runtime->padBackend().movingInput() && vcsAimPose(rdram, runtime))
+            return vcsReturn(ctx, 0u);
+        g_vcsOrigFindAnim(rdram, ctx, runtime);
+    }
+
+    // With a two-handed gun the game turns the player to the target.
+    void vcsFaceTarget(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (getRegU32(ctx, 4) == vcsPlayerPed(rdram) && vcsAimPose(rdram, runtime))
+            return vcsReturn(ctx, 0u);
+        g_vcsOrigFaceTarget(rdram, ctx, runtime);
+    }
+
+    // The way walked: (ped, heading) plus the stick's angle. The stick counts
+    // from the camera, not from the turned body.
+    PS2Runtime::RecompiledFunction g_vcsOrigWalkWay = nullptr;
+    void vcsWalkWay(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t returnPc = getRegU32(ctx, 31);
+        const float heading = ctx->f[12];
+        const bool ours = returnPc == 0x001F2228u && getRegU32(ctx, 4) == vcsPlayerPed(rdram) && vcsAiming(rdram, runtime);
+        if (ours)
+            ctx->f[12] -= g_aimWalk.turn;
+        g_vcsOrigWalkWay(rdram, ctx, runtime);
+        if (ours && ctx->pc == returnPc)
+            ctx->f[0] = g_aimWalk.walkedWay(ctx->f[0], heading);
+    }
+
+    // The ped's step from its walking animation (0x1F1D38, asks the above).
+    PS2Runtime::RecompiledFunction g_vcsOrigWalkStep = nullptr;
+    void vcsWalkStep(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ped = getRegU32(ctx, 4);
+        if (ped == 0u || ped != vcsPlayerPed(rdram) || !vcsAiming(rdram, runtime))
+            return g_vcsOrigWalkStep(rdram, ctx, runtime);
+        g_aimWalk.walked = false;
+        runtime->eeScheduler().beginHostCall(); // whole: the step is put right after it
+        g_vcsOrigWalkStep(rdram, ctx, runtime);
+        runtime->eeScheduler().endHostCall();
+        g_aimWalk.moved(rdram, ped + 0x794u);
+    }
+
+    // The follow camera settles behind the front in the player's matrix (+0x10),
+    // so our turn of the body swung the view round, half a degree a frame. It
+    // sees the straight front while it runs.
+    struct AimStraightFront
+    {
+        float turned[2], straight[2];
+        void hide(uint8_t *rdram, uint32_t ped, float heading)
+        {
+            std::memcpy(turned, rdram + ped + 0x10u, 8);
+            straight[0] = -std::sin(heading);
+            straight[1] = std::cos(heading);
+            std::memcpy(rdram + ped + 0x10u, straight, 8);
+        }
+        void show(uint8_t *rdram, uint32_t ped) const
+        {
+            if (std::memcmp(rdram + ped + 0x10u, straight, 8) == 0)
+                std::memcpy(rdram + ped + 0x10u, turned, 8);
+        }
+    };
+
+    // The camera takes the player's steps while aiming (see lcsAimCarryCam).
+    void vcsAimCarryCam(uint8_t *rdram, PS2Runtime *runtime, uint32_t cam)
+    {
+        static float s_at[3] = {};
+        static bool s_known = false;
+        const uint32_t ped = vcsPlayerPed(rdram);
+        if (ped == 0u || cam < 0x00100000u || cam + 0x240u > PS2_RAM_SIZE || vcsRead32(rdram, cam + 0x70u) != ped)
+        {
+            s_known = false;
+            return;
+        }
+        float at[3];
+        std::memcpy(at, rdram + ped + 0x30u, 12);
+        const float dx = at[0] - s_at[0], dy = at[1] - s_at[1];
+        if (s_known && vcsAiming(rdram, runtime) && dx * dx + dy * dy < 1.0f) // (not a teleport)
+            for (uint32_t offset : {0x220u, 0x230u}) // where the mode was, for its next angle
+            {
+                const float moved[2] = {vcsReadF(rdram, cam + offset) + dx, vcsReadF(rdram, cam + offset + 4u) + dy};
+                std::memcpy(rdram + cam + offset, moved, 8);
+            }
+        std::memcpy(s_at, at, 12);
+        s_known = std::isfinite(at[0] + at[1]);
+    }
+
     void vcsForgetVehicleView();
 
     void vcsFollowPedCam(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -2172,7 +3083,25 @@ namespace
         vcsFreeAimUndoOffset(rdram);
         vcsForgetVehicleView();
         const uint32_t cam = getRegU32(ctx, 4);
+        vcsAimCarryCam(rdram, runtime, cam);
+        // The camera follows the player's heading: not our turn of the body.
+        const uint32_t ped = vcsPlayerPed(rdram);
+        float turned = 0.0f, straight = 0.0f;
+        AimStraightFront front;
+        const bool hide = ped != 0u && std::abs(g_aimWalk.turn) > 0.001f && vcsAiming(rdram, runtime);
+        if (hide)
+        {
+            turned = vcsReadF(rdram, ped + 0x8E0u);
+            straight = std::remainder(turned - g_aimWalk.turn, 6.2831853f);
+            ctx->f[12] -= g_aimWalk.turn; // the same, as the direction to settle behind
+            std::memcpy(rdram + ped + 0x8E0u, &straight, 4);
+            front.hide(rdram, ped, straight);
+        }
         vcsRunCameraWithMouse(g_vcsOrigFollowPedCam, rdram, ctx, runtime);
+        if (hide)
+            front.show(rdram, ped);
+        if (hide && vcsReadF(rdram, ped + 0x8E0u) == straight)
+            std::memcpy(rdram + ped + 0x8E0u, &turned, 4);
         vcsFreeAimPedCam(rdram, runtime, cam);
     }
 
@@ -2462,7 +3391,11 @@ namespace
         SET_GPR_U32(ctx, 9, 1u);         // vehicles
         SET_GPR_U32(ctx, 10, peds ? 1u : 0u); // peds
         SET_GPR_U32(ctx, 11, 1u);        // objects
+        // Whole: cut short by a scheduler checkpoint it gave no hit, or one at
+        // 0,0,0, for a frame (the raised gun and the walls behind the camera).
+        runtime->eeScheduler().beginHostCall();
         s_lineOfSight(rdram, ctx, runtime);
+        runtime->eeScheduler().endHostCall();
         const bool blocked = (getRegU32(ctx, 2) & 0xFFu) != 0u;
         if (blocked)
             std::memcpy(hit, rdram + sp + 0x60u, 12);
@@ -4107,6 +5040,7 @@ namespace
             far[i] = source[i] + front[i] / length * kReach;
         const bool blocked = vcsLineOfSightBlocked(rdram, ctx, runtime, source, far, vcsPlayerPed(rdram), hit, true);
         std::memcpy(aim.aimPoint, blocked ? hit : far, sizeof(aim.aimPoint));
+        aimPosePoint(rdram, vcsPlayerPed(rdram), source, front, length, aim.aimPoint, aim.posePoint);
         aim.aimValid = true;
         aim.aimFrame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
     }
@@ -4149,6 +5083,10 @@ namespace
         std::memcpy(from, rdram + p1, 12);
         std::memcpy(to, rdram + p2, 12);
         std::memcpy(facing, rdram + ped + 0x10u, 12); // the ped matrix's forward
+        // In the aiming pose the shot is made at the invisible target instead.
+        if (const uint32_t entity = vcsAimEntity(rdram, ped))
+            for (uint32_t i = 0; i < 3u; ++i)
+                facing[i] = vcsReadF(rdram, entity + 0x30u + i * 4u) - from[i];
         auto normalize = [](float v[3])
         {
             const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
@@ -4458,6 +5396,27 @@ namespace
         if ((g_vcsOrigLineOfSight = runtime.lookupFunction(0x001908C0u)))
             runtime.replaceFunction(0x001908C0u, &vcsLineOfSightHook);
         runtime.padBackend().setFreeAimProbe(&vcsFreeAimWeapon, runtime.memory().getRDRAM());
+        g_vcsReapplyMoveAnims = runtime.lookupFunction(0x00231A80u);
+        for (const auto &[address, original, hook] :
+             std::initializer_list<std::tuple<uint32_t, PS2Runtime::RecompiledFunction *, PS2Runtime::RecompiledFunction>>{
+                 {0x002864A8u, &g_vcsOrigTargetHeld, &vcsTargetHeld},
+                 {0x00286E30u, &g_vcsOrigFreeAimTap, &vcsFreeAimTap},
+                 {0x0037C488u, &g_vcsOrigWeaponCamera, &vcsWeaponCamera},
+                 {0x002343E0u, &g_vcsOrigMoveAimEntity, &vcsMoveAimEntity},
+                 {0x00319058u, &g_vcsOrigAimMarks, &vcsAimMarks},
+                 {0x0023A538u, &g_vcsOrigAimRoots, &vcsAimRoots},
+                 {0x002A2E30u, &g_vcsOrigMouseCamera, &vcsMouseCamera},
+                 {0x0040D478u, &g_vcsOrigCamNoRain, &vcsCamNoRain},
+                 {0x00237048u, &g_vcsOrigChangeWeapon, &vcsChangeWeapon},
+                 {0x00237818u, &g_vcsOrigMoveGroup, &vcsMoveGroup},
+                 {0x001F24F0u, &g_vcsOrigWalkWay, &vcsWalkWay},
+                 {0x001F1D38u, &g_vcsOrigWalkStep, &vcsWalkStep},
+                 {0x002159A8u, &g_vcsOrigFindAnim, &vcsFindAnim},
+                 {0x00154D10u, &g_vcsOrigUpdateAnims, &vcsUpdateAnims},
+                 {0x002EE6F0u, &g_vcsOrigPointGun, &vcsPointGun},
+                 {0x0023A420u, &g_vcsOrigFaceTarget, &vcsFaceTarget}})
+            if ((*original = runtime.lookupFunction(address)))
+                runtime.replaceFunction(address, hook);
 
         runtime.padBackend().setVehicleProbe(&vcsPlayerInVehicle, runtime.memory().getRDRAM());
         runtime.padBackend().setForkliftProbe(&vcsPlayerInForklift);
@@ -4533,6 +5492,9 @@ namespace
                 {"Pedestrian gets in your vehicle", "HOPIN", "down,up,right,l1,l1,square,up,l1"},
                 {"Commit suicide", "ICANTTAKEITANYMORE", "right,right,circle,circle,l1,r1,down,cross"},
             };
+            storiesInstallCheats<0x002850D8u, 0x00283C60u, 0xA5u>(runtime);
+            storiesInstallScope<kVcsScope>(runtime);
+            retryWatchTexts(runtime, 0x003FB1A8u);
             ps2CheatsRegister(kVcsCheats, static_cast<int>(sizeof(kVcsCheats) / sizeof(kVcsCheats[0])));
             // Weapon wheel: pink icons with cyan highlights on light segments
             // (the VCS Definitive Edition's colours).
@@ -8093,6 +9055,59 @@ namespace
     // every entry is treated as cause 2, so VBlank end counts too.
     PS2Runtime::RecompiledFunction g_lcsOrigVBlankCounter = nullptr;
 
+    // The world's drawing loops (cWorldStream, 0x2007B0) walk a sector's pieces,
+    // 0x50 bytes each, until the pointer equals the end of the pass. When the two
+    // do not belong together the loop runs through all of memory and its display
+    // list over the game's data. Seen a few times (cause unknown): end the pass.
+    PS2Runtime::RecompiledFunction g_lcsOrigSphereSeen = nullptr;
+    void lcsSphereSeen(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t from = getRegU32(ctx, 31);
+        if (from >= 0x002007B0u && from < 0x00203250u)
+        {
+            const auto astray = [](uint32_t at, uint32_t end)
+            { return at >= end || (end - at) % 0x50u != 0u || end - at > 0x50u * 8192u; };
+            const uint32_t at = getRegU32(ctx, 17), end = getRegU32(ctx, 21);
+            const bool two = from < 0x00202600u; // these loops merge two sectors' lists: s2 to s4, too
+            const uint32_t at2 = getRegU32(ctx, 18), end2 = getRegU32(ctx, 20);
+            const bool bad = at != end && astray(at, end), bad2 = two && at2 != end2 && astray(at2, end2);
+            if (bad || bad2)
+            {
+                static uint32_t s_said = 0u;
+                if (s_said++ < 8u)
+                {
+                    const uint32_t world = getRegU32(ctx, 19);
+                    std::fprintf(stderr, "[world] list astray at %x: s1 %x s5 %x, s2 %x s4 %x, world %x:", from, at, end, at2, end2, world);
+                    for (uint32_t off = 0x14u; off < 0x90u && world < PS2_RAM_SIZE - 0x100u; off += 4u)
+                        std::fprintf(stderr, " %x", vcsRead32(rdram, world + off));
+                    for (uint32_t off : {0x24u, 0x54u})
+                        if (const uint32_t res = world < PS2_RAM_SIZE - 0x100u ? vcsRead32(rdram, world + off) : 0u; res != 0u && res < PS2_RAM_SIZE - 0x100u)
+                            if (const uint32_t table = vcsRead32(rdram, res); table != 0u && table < PS2_RAM_SIZE - 0x100u)
+                            {
+                                std::fprintf(stderr, "\n[world] +%x resource %x table %x:", off, res, table);
+                                for (uint32_t k = 0; k < 14u; ++k)
+                                    std::fprintf(stderr, " %x", vcsRead32(rdram, table + 4u * k));
+                            }
+                    std::fprintf(stderr, "\n");
+                    if (std::getenv("PS2X_TIMER_STATE") != nullptr && s_said == 1u)
+                        if (FILE *file = std::fopen("ram_astray.bin", "wb"))
+                        {
+                            std::fwrite(rdram, 1, PS2_GUEST_RAM_SIZE, file);
+                            std::fclose(file);
+                        }
+                }
+                if (bad)
+                    SET_GPR_U32(ctx, 17, end - 0x50u);
+                if (bad2)
+                    SET_GPR_U32(ctx, 18, end2 - 0x50u);
+                SET_GPR_U32(ctx, 2, 0u);
+                ctx->pc = from;
+                return;
+            }
+        }
+        g_lcsOrigSphereSeen(rdram, ctx, runtime);
+    }
+
     void lcsVBlankCounter60(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         static const bool s_trace = std::getenv("PS2X_LCS_60FPS_TRACE") != nullptr;
@@ -8381,6 +9396,9 @@ namespace
     void lcsFreeAimUndoOffset(uint8_t *rdram);
     void lcsFreeAimPedCam(uint8_t *rdram, PS2Runtime *runtime, uint32_t cam);
 
+    void lcsAimCarryCam(uint8_t *rdram, PS2Runtime *runtime, uint32_t cam, uint32_t ped);
+    bool lcsAiming(const uint8_t *rdram, PS2Runtime *runtime);
+
     void lcsForgetVehicleView();
 
     void lcsFollowPed(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -8456,7 +9474,25 @@ namespace
             }
             s_pitchHeld = holdPitch;
         }
+        if (camOk && pedOk)
+            lcsAimCarryCam(rdram, runtime, cam, ped);
+        // The camera follows the player's heading: not our turn of the body.
+        float turned = 0.0f, straight = 0.0f;
+        AimStraightFront front;
+        const bool hide = camOk && pedOk && std::abs(g_aimWalk.turn) > 0.001f && lcsAiming(rdram, runtime);
+        if (hide)
+        {
+            turned = lcsReadF(rdram, ped + kLcsPedHeading);
+            straight = std::remainder(turned - g_aimWalk.turn, 6.2831853f);
+            ctx->f[12] -= g_aimWalk.turn; // the same, as the direction to settle behind
+            lcsWriteF(rdram, ped + kLcsPedHeading, straight);
+            front.hide(rdram, ped, straight);
+        }
         g_lcsOrigFollowPed(rdram, ctx, runtime);
+        if (hide)
+            front.show(rdram, ped);
+        if (hide && lcsReadF(rdram, ped + kLcsPedHeading) == straight)
+            lcsWriteF(rdram, ped + kLcsPedHeading, turned);
         if (camOk)
             lcsFreeAimPedCam(rdram, runtime, cam);
 
@@ -8621,7 +9657,11 @@ namespace
         SET_GPR_U32(ctx, 9, 1u);         // vehicles
         SET_GPR_U32(ctx, 10, peds ? 1u : 0u); // peds
         SET_GPR_U32(ctx, 11, 1u);        // objects
+        // Whole: cut short by a scheduler checkpoint it gave no hit, or one at
+        // 0,0,0, for a frame (the raised gun and the walls behind the camera).
+        runtime->eeScheduler().beginHostCall();
         s_lineOfSight(rdram, ctx, runtime);
+        runtime->eeScheduler().endHostCall();
         const bool blocked = (getRegU32(ctx, 2) & 0xFFu) != 0u;
         if (blocked)
             std::memcpy(hit, rdram + sp + 0x60u, 12);
@@ -8924,6 +9964,7 @@ namespace
         bool pending = false; // the view of that update is still to be moved
         bool aimValid = false;
         float aimPoint[3] = {};   // where the crosshair ray meets the world (or its far end)
+        float posePoint[3] = {};  // the same for the raised gun (see aimPosePoint)
         uint64_t aimFrame = 0;
         uint32_t offsetCam = 0;   // the shoulder offset's undo (Front, Source, copy, Up)
         float original[4][3] = {};
@@ -8943,8 +9984,8 @@ namespace
     bool lcsFreeAimWeapon(const uint8_t *rdram)
     {
         // Guns only: handgun (3), shotgun (4), SMG (5), rifle (6) and heavy (7)
-        // slots; not melee / thrown, and not the sniper slot (8 in LCS - the
-        // reverse of VCS's 7/8), which keeps its own scope. The weapon type is
+        // slots; not melee / thrown, and not the sniper slot (8) or the rocket
+        // launcher (type 30), which keep their own sights. The weapon type is
         // the first word of each 0x1C-byte weapon (weapon cheat: 17, 19, 22, 27,
         // 31 in slots 3..7, 28 = sniper in slot 8).
         const uint32_t ped = lcsPlayerPed(rdram);
@@ -8953,7 +9994,8 @@ namespace
         const int slot = static_cast<int8_t>(rdram[ped + 0x6B8u]);
         if (slot < 3 || slot > 7)
             return false;
-        return vcsRead32(rdram, ped + 0x594u + static_cast<uint32_t>(slot) * 0x1Cu) != 0u;
+        const uint32_t type = vcsRead32(rdram, ped + 0x594u + static_cast<uint32_t>(slot) * 0x1Cu);
+        return type != 0u && type != 30u;
     }
 
     void lcsFreeAimUndoOffset(uint8_t *rdram)
@@ -8969,6 +10011,8 @@ namespace
         }
         aim.offsetCam = 0u;
     }
+
+    bool lcsAimPose(const uint8_t *rdram, PS2Runtime *runtime);
 
     void lcsFreeAimPedCam(uint8_t *rdram, PS2Runtime *runtime, uint32_t cam)
     {
@@ -8988,8 +10032,21 @@ namespace
                              runtime->padBackend().freeAimHeld() ? 1 : 0, lcsFreeAimWeapon(rdram) ? 1 : 0);
             s_lastHeld = aim.held;
         }
-        // Standing: face the camera. Moving: the game turns the ped towards the
-        // stick as usual; shots still follow the crosshair within 90 degrees.
+        if (static uint64_t s_next = 0; s_log && aim.held && g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) >= s_next)
+        {
+            s_next = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) + 10u;
+            const uint32_t p = lcsPlayerPed(rdram);
+            std::fprintf(stderr, "[freeaim] v=%llu pose %d moving %d state %u move %u target 0x%x own %u heading %.2f -> %.2f camera %.2f at %.2f %.2f\n",
+                         (unsigned long long)runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed),
+                         lcsAimPose(rdram, runtime) ? 1 : 0, runtime->padBackend().movingInput() ? 1 : 0,
+                         vcsRead32(rdram, p + 0x34Cu), vcsRead32(rdram, p + 0x354u), vcsRead32(rdram, p + 0x6BCu),
+                         vcsRead32(rdram, p + 0xCBCu) * 100u + static_cast<int8_t>(rdram[p + 0x6B8u]), lcsReadF(rdram, p + kLcsPedHeading), lcsReadF(rdram, p + kLcsPedHeadingWanted),
+                         std::atan2(-lcsReadF(rdram, cam + kLcsCamVectors), lcsReadF(rdram, cam + kLcsCamVectors + 4u)),
+                         lcsReadF(rdram, p + 0x30u), lcsReadF(rdram, p + 0x34u));
+        }
+        if (!aim.held)
+            g_aimWalk = {};
+        // Face the camera (walking: see lcsMouseCamera).
         if (!aim.held || runtime->padBackend().movingInput())
             return;
         const uint32_t ped = lcsPlayerPed(rdram);
@@ -8998,7 +10055,8 @@ namespace
         const float fx = lcsReadF(rdram, cam + kLcsCamVectors), fy = lcsReadF(rdram, cam + kLcsCamVectors + 4u);
         if (!(std::fabs(fx) + std::fabs(fy) > 1e-4f))
             return;
-        const float heading = std::atan2(-fx, fy); // headings point along (-sin h, cos h)
+        g_aimWalk.stand();
+        const float heading = std::remainder(std::atan2(-fx, fy) + g_aimWalk.turn, 6.2831853f); // headings point along (-sin h, cos h)
         if (std::isfinite(heading))
             for (uint32_t off : {kLcsPedHeading, kLcsPedHeadingWanted})
                 lcsWriteF(rdram, ped + off, heading);
@@ -9055,6 +10113,7 @@ namespace
             far[i] = source[i] + front[i] / length * kReach;
         const bool blocked = lcsLineOfSightBlocked(rdram, ctx, runtime, source, far, lcsPlayerPed(rdram), hit, true);
         std::memcpy(aim.aimPoint, blocked ? hit : far, sizeof(aim.aimPoint));
+        aimPosePoint(rdram, lcsPlayerPed(rdram), source, front, length, aim.aimPoint, aim.posePoint);
         aim.aimValid = true;
         aim.aimFrame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
     }
@@ -9093,6 +10152,12 @@ namespace
         std::memcpy(from, rdram + p1, 12);
         std::memcpy(to, rdram + p2, 12);
         std::memcpy(facing, rdram + ped + 0x10u, 12); // the ped matrix's forward
+        // In the aiming pose the shot is made at the aim entity instead.
+        const uint32_t entity = vcsRead32(rdram, ped + 0xCC0u);
+        if (vcsRead32(rdram, ped + 0xCBCu) != 0u && entity >= 0x00100000u && entity + 0x40u <= PS2_RAM_SIZE &&
+            vcsRead32(rdram, ped + 0x6BCu) == entity)
+            for (uint32_t i = 0; i < 3u; ++i)
+                facing[i] = lcsReadF(rdram, entity + 0x30u + i * 4u) - from[i];
         auto normalize = [](float v[3])
         {
             const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
@@ -9123,6 +10188,265 @@ namespace
             std::fprintf(stderr, "[freeaim] f=%llu shot from=(%.2f,%.2f,%.2f) to=(%.2f,%.2f,%.2f) -> (%.2f,%.2f,%.2f) aim=(%.2f,%.2f,%.2f)\n",
                          (unsigned long long)frame, from[0], from[1], from[2], to[0], to[1], to[2], out[0], out[1], out[2],
                          aim.aimPoint[0], aim.aimPoint[1], aim.aimPoint[2]);
+    }
+
+    // The aiming pose. LCS has a free aim of its own (a tap while targeting):
+    // the player's "point gun at" entity (+0x6BC) is then an invisible one
+    // (+0xCC0), +0xCBC is set, and the game raises the gun in that weapon's own
+    // pose, tilts the arms at the entity, and shoots at it. Our free aim turns
+    // that mode on, keeps the entity on the crosshair, and keeps our camera.
+    // Two-handed guns root the player in this mode, so they are held ready
+    // while the player walks, and raised again when they stop.
+    bool lcsAiming(const uint8_t *rdram, PS2Runtime *runtime)
+    {
+        static const bool s_off = std::getenv("PS2X_NO_AIM_POSE") != nullptr;
+        const LcsFreeAim &aim = g_lcsFreeAim;
+        if (s_off || !aim.held || !aim.aimValid || !runtime->padBackend().freeAimHeld() || !lcsFreeAimWeapon(rdram))
+            return false;
+        if (g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) > aim.aimFrame + 8u)
+            return false; // another camera took over
+        return lcsPlayerPed(rdram) != 0u;
+    }
+
+    bool lcsAimPose(const uint8_t *rdram, PS2Runtime *runtime)
+    {
+        if (!lcsAiming(rdram, runtime))
+            return false;
+        const uint32_t ped = lcsPlayerPed(rdram);
+        if (rdram[ped + 0xB64u] != rdram[ped + 0x6B8u])
+            return false; // changing weapons: lower this one first
+        if (aimPoseDropped(runtime, vcsRead32(rdram, ped + 0x34Cu), vcsRead32(rdram, ped + 0xCBCu) != 0u))
+            return false;
+        // CWeaponInfo::GetWeaponInfo (0x34F2F0): 0x70 bytes each; +0x6C flags,
+        // 0x80 = aims with one arm.
+        const int slot = static_cast<int8_t>(rdram[ped + 0x6B8u]);
+        const uint32_t type = vcsRead32(rdram, ped + 0x594u + static_cast<uint32_t>(slot) * 0x1Cu);
+        const uint32_t info = vcsRead32(rdram, vcsRead32(rdram, 0x003D9B48u) + 4u) + type * 0x70u;
+        if (info < 0x00100000u || info + 0x70u > PS2_RAM_SIZE)
+            return false;
+        const uint32_t flags = vcsRead32(rdram, info + 0x6Cu); // 0x40: can be aimed at all (not the rocket launcher)
+        g_aimTwoHanded = (flags & 0x80u) == 0u;
+        return (flags & 0x40u) != 0u;
+    }
+
+    // The follow camera is dragged along behind the player, so a step to the
+    // side swings the view (and the crosshair) round. While aiming the
+    // camera takes the player's steps instead: only the player turns the view.
+    void lcsAimCarryCam(uint8_t *rdram, PS2Runtime *runtime, uint32_t cam, uint32_t ped)
+    {
+        static float s_at[3] = {};
+        static bool s_known = false;
+        float at[3];
+        std::memcpy(at, rdram + ped + 0x30u, 12);
+        const float dx = at[0] - s_at[0], dy = at[1] - s_at[1];
+        if (s_known && lcsAiming(rdram, runtime) && dx * dx + dy * dy < 1.0f) // (not a teleport)
+            for (uint32_t offset : {0x220u, 0x230u}) // where the mode was, for its next angle
+            {
+                lcsWriteF(rdram, cam + offset, lcsReadF(rdram, cam + offset) + dx);
+                lcsWriteF(rdram, cam + offset + 4u, lcsReadF(rdram, cam + offset + 4u) + dy);
+            }
+        std::memcpy(s_at, at, 12);
+        s_known = std::isfinite(at[0] + at[1]);
+    }
+
+    PS2Runtime::RecompiledFunction g_lcsOrigTargetHeld = nullptr, g_lcsOrigFreeAimTap = nullptr,
+                                   g_lcsOrigWeaponCamera = nullptr, g_lcsOrigMoveAimEntity = nullptr,
+                                   g_lcsOrigAimMarks = nullptr, g_lcsOrigAimRoots = nullptr,
+                                   g_lcsOrigMouseCamera = nullptr, g_lcsOrigMoveGroup = nullptr,
+                                   g_lcsOrigChangeWeapon = nullptr,
+                                   g_lcsReapplyMoveAnims = nullptr;
+
+    void lcsReturn(R5900Context *ctx, uint32_t value)
+    {
+        setReturnU32(ctx, value);
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    void lcsTargetHeld(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (lcsAimPose(rdram, runtime))
+            return lcsReturn(ctx, 1u);
+        g_lcsOrigTargetHeld(rdram, ctx, runtime);
+    }
+
+    void lcsFreeAimTap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (lcsAimPose(rdram, runtime))
+            return lcsReturn(ctx, 1u);
+        g_lcsOrigFreeAimTap(rdram, ctx, runtime);
+    }
+
+    // CCamera::SetNewPlayerWeaponMode: the lock-on camera from ProcessPlayerWeapon.
+    void lcsWeaponCamera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (getRegU32(ctx, 31) == 0x0034BB48u && lcsAimPose(rdram, runtime))
+            return lcsReturn(ctx, 0u);
+        g_lcsOrigWeaponCamera(rdram, ctx, runtime);
+    }
+
+    // The step that moves the invisible entity with the stick.
+    void lcsMoveAimEntity(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (!lcsAimPose(rdram, runtime))
+            return g_lcsOrigMoveAimEntity(rdram, ctx, runtime);
+        const uint32_t ped = getRegU32(ctx, 4);
+        const uint32_t entity = ped + 0xCC4u <= PS2_RAM_SIZE ? vcsRead32(rdram, ped + 0xCC0u) : 0u;
+        if (entity >= 0x00100000u && entity + 0x40u <= PS2_RAM_SIZE)
+            std::memcpy(rdram + entity + 0x30u, g_lcsFreeAim.posePoint, 12);
+        lcsReturn(ctx, 0u);
+    }
+
+    // CWeaponEffects::Render: the lock-on mark; the crosshair is ours.
+    void lcsAimMarks(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (lcsAimPose(rdram, runtime))
+            return lcsReturn(ctx, 0u);
+        g_lcsOrigAimMarks(rdram, ctx, runtime);
+    }
+
+    // "The stick does not move the player" while its own free aim is on.
+    void lcsAimRoots(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (lcsAimPose(rdram, runtime))
+            return lcsReturn(ctx, 0u);
+        g_lcsOrigAimRoots(rdram, ctx, runtime);
+    }
+
+    // CCam::Using3rdPersonMouseCam, asked by CPlayerPed::ProcessControl
+    // (returns to 0x347B10; the walk that keeps facing the camera) and by the
+    // step that moves the ped (0x1D5A28; along the stick, not the heading).
+    void lcsMouseCamera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if ((getRegU32(ctx, 31) == 0x00347B10u || getRegU32(ctx, 31) == 0x001D5A28u) && lcsAiming(rdram, runtime))
+            return lcsReturn(ctx, 1u);
+        g_lcsOrigMouseCamera(rdram, ctx, runtime);
+    }
+
+    // The step that picks another weapon does nothing while there is a target
+    // (or its button is still held from one, $gp+0x2144): it does not see ours.
+    void lcsChangeWeapon(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ped = getRegU32(ctx, 4), returnPc = getRegU32(ctx, 31);
+        const uint32_t target = ped != 0u && ped == lcsPlayerPed(rdram) && lcsAimPose(rdram, runtime)
+                                    ? vcsRead32(rdram, ped + 0x6BCu) : 0u;
+        const bool ours = target != 0u && target == vcsRead32(rdram, ped + 0xCC0u);
+        if (ours)
+        {
+            vcsWrite32(rdram, ped + 0x6BCu, 0u);
+            vcsWrite32(rdram, getRegU32(ctx, 28) + 0x2144u, 0u);
+        }
+        g_lcsOrigChangeWeapon(rdram, ctx, runtime);
+        if (ours && ctx->pc == returnPc && vcsRead32(rdram, ped + 0x6BCu) == 0u)
+            vcsWrite32(rdram, ped + 0x6BCu, target);
+    }
+
+    float lcsAimHeading(const uint8_t *rdram)
+    {
+        const uint32_t cam = g_lcsFreeAim.pedCam;
+        return std::atan2(-lcsReadF(rdram, cam + kLcsCamVectors), lcsReadF(rdram, cam + kLcsCamVectors + 4u));
+    }
+
+    // Picks the player's walking animations by weapon (ped +0x2E8; the back
+    // walk of the PC games is still there, playerback 0x36), and the body's
+    // turn while aiming (see AimWalk): after the step that faces the camera.
+    void lcsMoveGroup(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ped = getRegU32(ctx, 4);
+        if (g_lcsReapplyMoveAnims != nullptr && ped != 0u && ped == lcsPlayerPed(rdram) &&
+            runtime->padBackend().movingInput() && lcsAiming(rdram, runtime))
+        {
+            g_aimWalk.step(lcsReadF(rdram, ped + 0xC74u), g_aimTwoHanded);
+            if (lcsAimPose(rdram, runtime) && g_aimTwoHanded)
+                storiesAimFreeLegs(rdram, vcsRead32(rdram, ped + 0x50u), kLcsAimAnim);
+            if (const float heading = std::remainder(lcsAimHeading(rdram) + g_aimWalk.turn, 6.2831853f); std::isfinite(heading))
+                for (uint32_t off : {kLcsPedHeading, kLcsPedHeadingWanted})
+                    lcsWriteF(rdram, ped + off, heading);
+            if (g_aimWalk.back)
+            {
+                if (vcsRead32(rdram, ped + 0x2E8u) == 0x36u)
+                    return lcsReturn(ctx, 0u);
+                vcsWrite32(rdram, ped + 0x2E8u, 0x36u);
+                g_lcsReapplyMoveAnims(rdram, ctx, runtime); // (ped), returns to our caller
+                return;
+            }
+        }
+        g_lcsOrigMoveGroup(rdram, ctx, runtime);
+    }
+
+    // Walking with a two-handed gun up (see vcsFindAnim, vcsFaceTarget and
+    // vcsUpdateAnims): the walk is not faded out, the player is not turned to
+    // the target, and the spine makes up for the walk's hips.
+    PS2Runtime::RecompiledFunction g_lcsOrigFindAnim = nullptr, g_lcsOrigFaceTarget = nullptr, g_lcsOrigUpdateAnims = nullptr;
+    void lcsFindAnim(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // (model, number)
+    {
+        if (getRegU32(ctx, 31) == 0x001BA794u && runtime->padBackend().movingInput())
+            if (const uint32_t ped = lcsPlayerPed(rdram);
+                ped != 0u && vcsRead32(rdram, ped + 0x50u) == getRegU32(ctx, 4) && lcsAimPose(rdram, runtime))
+                return lcsReturn(ctx, 0u);
+        g_lcsOrigFindAnim(rdram, ctx, runtime);
+    }
+
+    void lcsFaceTarget(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (getRegU32(ctx, 4) == lcsPlayerPed(rdram) && lcsAimPose(rdram, runtime))
+            return lcsReturn(ctx, 0u);
+        g_lcsOrigFaceTarget(rdram, ctx, runtime);
+    }
+
+    void lcsUpdateAnims(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t model = getRegU32(ctx, 4), returnPc = getRegU32(ctx, 31);
+        const uint32_t ped = g_lcsFreeAim.held ? lcsPlayerPed(rdram) : 0u;
+        if (ped != 0u && vcsRead32(rdram, ped + 0x50u) == model)
+            storiesAimTrace(rdram, model, kLcsAimAnim, runtime, "drawn");
+        const bool ours = ped != 0u && vcsRead32(rdram, ped + 0x50u) == model;
+        if (ours)
+            runtime->eeScheduler().beginHostCall(); // whole: cut short, the turn below was missing for a frame
+        g_lcsOrigUpdateAnims(rdram, ctx, runtime);
+        if (ours)
+            runtime->eeScheduler().endHostCall();
+        if (ours && ctx->pc == returnPc)
+        {
+            storiesAimTurnSpine(rdram, model, kLcsAimAnim);
+            storiesAimTrace(rdram, model, kLcsAimAnim, runtime, "after");
+        }
+    }
+
+    PS2Runtime::RecompiledFunction g_lcsOrigPointGun = nullptr;
+    void lcsPointGun(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ped = lcsPlayerPed(rdram);
+        if (ped == 0u || getRegU32(ctx, 4) != ped + kLcsAimIk.ik || !g_lcsFreeAim.held)
+            return g_lcsOrigPointGun(rdram, ctx, runtime);
+        storiesPointGun(rdram, ctx, runtime, ped, kLcsAimAnim, kLcsAimIk, lcsAimHeading(rdram), g_lcsOrigPointGun);
+    }
+
+    // The way walked: (ped, heading) plus the stick's angle (see vcsWalkWay).
+    PS2Runtime::RecompiledFunction g_lcsOrigWalkWay = nullptr;
+    void lcsWalkWay(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t returnPc = getRegU32(ctx, 31);
+        const float heading = ctx->f[12];
+        const bool ours = returnPc == 0x001D5A5Cu && getRegU32(ctx, 4) == lcsPlayerPed(rdram) && lcsAiming(rdram, runtime);
+        if (ours)
+            ctx->f[12] -= g_aimWalk.turn;
+        g_lcsOrigWalkWay(rdram, ctx, runtime);
+        if (ours && ctx->pc == returnPc)
+            ctx->f[0] = g_aimWalk.walkedWay(ctx->f[0], heading);
+    }
+
+    // The ped's step from its walking animation (0x1D5830, asks the above).
+    PS2Runtime::RecompiledFunction g_lcsOrigWalkStep = nullptr;
+    void lcsWalkStep(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ped = getRegU32(ctx, 4);
+        if (ped == 0u || ped != lcsPlayerPed(rdram) || !lcsAiming(rdram, runtime))
+            return g_lcsOrigWalkStep(rdram, ctx, runtime);
+        g_aimWalk.walked = false;
+        runtime->eeScheduler().beginHostCall(); // whole: the step is put right after it
+        g_lcsOrigWalkStep(rdram, ctx, runtime);
+        runtime->eeScheduler().endHostCall();
+        g_aimWalk.moved(rdram, ped + 0x4D8u);
     }
 
     void lcsLineOfSightHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -9961,6 +11285,31 @@ namespace
         lcsCallGuest(rdram, ctx, runtime, game.equipFn, sp, {ped, equipped});
     }
 
+    // What the game's scripts say on the screen when a mission ends: their
+    // text's key, seen in CText::Get (VCS 0x3FB1A8, LCS 0x332E68). Side jobs
+    // (VCS: Phil's shooting range) never register as passed.
+    bool g_retryPassText = false, g_retryFailText = false;
+    PS2Runtime::RecompiledFunction g_retryTextGet = nullptr;
+    void retryTextGet(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t at = getRegU32(ctx, 5);
+        if (at >= 0x00100000u && at + 8u <= PS2_RAM_SIZE)
+        {
+            const char *const text = reinterpret_cast<const char *>(rdram + at);
+            const std::string_view key(text, strnlen(text, 8));
+            if (key == "M_PASS" || key == "M_PASSN" || key == "EM_PASS" || key == "RAMP_P" || key == "SRNG_W")
+                g_retryPassText = true;
+            else if (key == "M_FAIL" || key == "EM_FAIL" || key == "RAMP_F" || key == "SRNG_E0")
+                g_retryFailText = true;
+        }
+        g_retryTextGet(rdram, ctx, runtime);
+    }
+    void retryWatchTexts(PS2Runtime &runtime, uint32_t textGet)
+    {
+        if ((g_retryTextGet = runtime.lookupFunction(textGet)))
+            runtime.replaceFunction(textGet, &retryTextGet);
+    }
+
     // Mission retry, shared by the games: their addresses (RetryGame).
     uint64_t g_vcsRetrySaveMenuTick = 0;
     unsigned g_vcsRetryPassSerial = 0;
@@ -10042,7 +11391,7 @@ namespace
             }
             static unsigned s_lastPassSerial = 0;
             const bool vcs = g.playerPed == &vcsPlayerPed;
-            const bool passed = vcs && s_lastPassSerial != g_vcsRetryPassSerial;
+            const bool passed = (vcs && s_lastPassSerial != g_vcsRetryPassSerial) || std::exchange(g_retryPassText, false);
             if (vcs)
                 s_lastPassSerial = g_vcsRetryPassSerial;
             // LCS: the safehouse save icon's script sets the on-mission flag
@@ -10072,6 +11421,7 @@ namespace
             else if (on != 0u && s_wasOn == 0u && ped != 0u)
             {
                 s_startedAt = tick;
+                g_retryFailText = false;
                 s_lostInventory = false;
                 s_weaponDeadline = 0;
                 s_inventory.equipped = rdram[ped + g.weapons.equipped];
@@ -10290,6 +11640,11 @@ namespace
             {
                 if (key != s_keyAtStart || on != 0u || ped == 0u || (s_shortMission && !s_lostInventory))
                     s_promptAt = 0; // passed (or a new mission already): nothing to retry
+                else if (!g_retryFailText && !s_lostInventory && g_retryTextGet)
+                {
+                    s_promptAt = 0; // neither failed nor wasted or busted: a side job that just ended
+                    std::cerr << "[retry] vsync " << tick << ": ended without failing" << std::endl;
+                }
                 else
                 {
                     s_promptUntil = 1u; // the screen is up
@@ -11460,6 +12815,26 @@ namespace
         if ((g_lcsOrigLineOfSight = runtime.lookupFunction(kLcsLineOfSight)))
             runtime.replaceFunction(kLcsLineOfSight, &lcsLineOfSightHook);
         runtime.padBackend().setFreeAimProbe(&lcsFreeAimWeapon, runtime.memory().getRDRAM());
+        g_lcsReapplyMoveAnims = runtime.lookupFunction(0x00348060u);
+        for (const auto &[address, original, hook] :
+             std::initializer_list<std::tuple<uint32_t, PS2Runtime::RecompiledFunction *, PS2Runtime::RecompiledFunction>>{
+                 {0x00171F20u, &g_lcsOrigTargetHeld, &lcsTargetHeld},
+                 {0x001727A8u, &g_lcsOrigFreeAimTap, &lcsFreeAimTap},
+                 {0x002930F0u, &g_lcsOrigWeaponCamera, &lcsWeaponCamera},
+                 {0x0034A4A0u, &g_lcsOrigMoveAimEntity, &lcsMoveAimEntity},
+                 {0x002B6250u, &g_lcsOrigAimMarks, &lcsAimMarks},
+                 {0x0034CD68u, &g_lcsOrigAimRoots, &lcsAimRoots},
+                 {0x00286F88u, &g_lcsOrigMouseCamera, &lcsMouseCamera},
+                 {0x0034BE08u, &g_lcsOrigChangeWeapon, &lcsChangeWeapon},
+                 {0x0034C518u, &g_lcsOrigMoveGroup, &lcsMoveGroup},
+                 {0x001D5D58u, &g_lcsOrigWalkWay, &lcsWalkWay},
+                 {0x001D5830u, &g_lcsOrigWalkStep, &lcsWalkStep},
+                 {0x00146458u, &g_lcsOrigFindAnim, &lcsFindAnim},
+                 {0x0034CC88u, &g_lcsOrigFaceTarget, &lcsFaceTarget},
+                 {0x0013FA48u, &g_lcsOrigUpdateAnims, &lcsUpdateAnims},
+                 {0x00270730u, &g_lcsOrigPointGun, &lcsPointGun}})
+            if ((*original = runtime.lookupFunction(address)))
+                runtime.replaceFunction(address, hook);
         if ((g_lcsOrigSetMusicVolume = runtime.lookupFunction(0x00114D68u)))
             runtime.replaceFunction(0x00114D68u, &lcsSetMusicVolume);
         if ((g_lcsOrigNextStationPressed = runtime.lookupFunction(0x00171D28u)))
@@ -11529,6 +12904,9 @@ namespace
                 {"Commit suicide", "ICANTTAKEITANYMORE", "l1,down,left,r1,cross,circle,up,triangle"},
                 {"Game credits", "CREDITS", "l1,r1,l1,r1,up,down,l1,r1"},
             };
+            storiesInstallCheats<0x00170A10u, 0x0016F030u, 0x91u>(runtime);
+            storiesInstallScope<kLcsScope>(runtime);
+            retryWatchTexts(runtime, 0x00332E68u);
             ps2CheatsRegister(kLcsCheats, static_cast<int>(sizeof(kLcsCheats) / sizeof(kLcsCheats[0])));
             ps2RadioWheelRegister(wheel);
             ps2_stubs::setMemoryCardWriteGuard(&lcsCardWriteGuard);
@@ -11710,6 +13088,8 @@ namespace
         if (g_lcsOrigMovieFinished)
             runtime.replaceFunction(0x002B6BF8u, &lcsMovieFinished);
         // Always installed; the wrapper itself follows the "60 FPS" setting.
+        if ((g_lcsOrigSphereSeen = runtime.lookupFunction(0x00298CB8u)))
+            runtime.replaceFunction(0x00298CB8u, &lcsSphereSeen);
         {
             const auto handler = runtime.lookupFunction(0x002D92B0u);
             if (handler != &lcsVBlankCounter60)

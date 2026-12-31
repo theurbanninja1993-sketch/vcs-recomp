@@ -328,6 +328,48 @@ namespace
         scheduler.waitSemaphore(g_testSemaphoreId);
     }
 
+    // As the SDK's alarm code: a timer interrupt comes due while the thread has
+    // interrupts off for its list edit; it must wait for EI (when it did not,
+    // the list lost the alarm and the thread slept for ever).
+    bool g_maskedRanInside = false;
+    void schedulerMaskedMain(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        static uint32_t s_checks = 0u;
+        if (g_dispatchTrace.empty())
+        {
+            g_dispatchTrace.push_back(1);
+            s_checks = 0u;
+            g_maskedRanInside = false;
+            scheduler.addIrqHandler(false, 11u, kTimer2HandlerPc, true, 0u, 0u, 0u);
+            ctx->cop0_status &= ~0x10000u; // DI
+            PS2Memory &memory = runtime->memory();
+            memory.writeIORegister(kTimer2Count, 0u);
+            memory.writeIORegister(kTimer2Compare, 8u);
+            memory.writeIORegister(kTimer2Mode,
+                                   kTimerModeBusClockDiv256 | kTimerModeCue | kTimerModeCmpe | kTimerModeEquf);
+        }
+        while (s_checks < 4000u)
+        {
+            ++s_checks;
+            if (scheduler.checkpointDue(64u))
+                return; // resumed here: the pc still names this function
+            g_maskedRanInside = g_maskedRanInside || g_dispatchTrace.size() > 1u;
+        }
+        ctx->cop0_status |= 0x10000u; // EI
+        for (; g_dispatchTrace.size() == 1u && s_checks < 4100u; ++s_checks)
+            if (scheduler.checkpointDue(64u))
+                return;
+        runtime->requestStop();
+        ctx->pc = 0u;
+    }
+
+    void schedulerMaskedHandler(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        g_dispatchTrace.push_back(2);
+        ctx->pc = 0u;
+    }
+
     void schedulerTimer2Resume(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
     {
         g_dispatchTrace.push_back(3);
@@ -510,6 +552,7 @@ void register_ps2_runtime_interrupt_tests()
             static int s_handlerRuns = 0, s_returns = 0;
             s_handlerRuns = s_returns = 0;
             TestEnv env;
+            env.runtime.eeScheduler().addHostHandler(kHandlerPc);
             env.runtime.registerFunction(kHandlerPc, [](uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
             {
                 setRegU32(*ctx, 2, 1u);
@@ -529,6 +572,36 @@ void register_ps2_runtime_interrupt_tests()
             env.runtime.eeScheduler().run();
             t.Equals(s_handlerRuns, 1, "the handler should run once");
             t.Equals(s_returns, 1, "the caller should go on after it");
+        });
+
+        tc.Run("a generated function that stops at its entry pc goes on there, not at $ra", [](TestCase &t)
+        {
+            // A switch in a loop that takes the same case twice: each jump leaves
+            // to the dispatcher with the pc the function was entered at.
+            constexpr uint32_t kCasePc = 0x00310000u, kStaleReturnPc = 0x00310100u;
+            static int s_rounds = 0, s_returns = 0;
+            s_rounds = s_returns = 0;
+            TestEnv env;
+            env.runtime.registerFunction(kCasePc, [](uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                if (++s_rounds < 3)
+                    return; // the pc is the case's again
+                ctx->pc = 0u;
+                runtime->requestStop();
+            });
+            env.runtime.registerFunction(kStaleReturnPc, [](uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                ++s_returns;
+                ctx->pc = 0u;
+                runtime->requestStop();
+            });
+            R5900Context mainContext{};
+            mainContext.pc = kCasePc;
+            setRegU32(mainContext, 31, kStaleReturnPc);
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().run();
+            t.Equals(s_rounds, 3, "the loop should run to its end");
+            t.Equals(s_returns, 0, "nothing should return to the old $ra");
         });
 
         tc.Run("VBlank deadline resumes the waiter and publishes flag tick and FIELD atomically", [](TestCase &t)
@@ -733,6 +806,29 @@ void register_ps2_runtime_interrupt_tests()
                      "Timer2 flow should run wait, interrupt handler, then the resumed thread");
             t.Equals(g_resumedResult, g_testSemaphoreId,
                      "the Timer2 handler should hand the semaphore directly to the waiter");
+        });
+
+        tc.Run("an interrupt waits while the running thread has interrupts off", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            env.runtime.registerFunction(kTimer2WaitPc, schedulerMaskedMain);
+            env.runtime.registerFunction(kTimer2HandlerPc, schedulerMaskedHandler);
+            g_dispatchTrace.clear();
+            R5900Context mainContext{};
+            mainContext.pc = kTimer2WaitPc;
+            std::atomic<bool> done{false};
+            std::thread gameThread([&]()
+            {
+                env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+                env.runtime.eeScheduler().run();
+                done.store(true, std::memory_order_release);
+            });
+            if (!waitUntil([&]() { return done.load(std::memory_order_acquire); }, std::chrono::milliseconds(2000)))
+                env.runtime.requestStop();
+            gameThread.join();
+            t.IsFalse(g_maskedRanInside, "the handler must not run between DI and EI");
+            t.IsTrue(g_dispatchTrace == std::vector<int>({1, 2}), "the handler runs once interrupts are back on");
         });
 
         tc.Run("scheduler stop wakes an idle VSync wait without a timeout", [](TestCase &t)

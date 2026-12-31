@@ -17,6 +17,7 @@
 #include "imports/iop_vblank.h"
 #include "iop_emulator_const.h"
 
+#include <cstdio>
 #include <algorithm>
 #include <cstdlib>
 #include <cctype>
@@ -676,18 +677,30 @@ namespace ps2x::iop::detail
         }
 
         // PS2X_IOP_THREADS: dump IOP thread states every ten emulated seconds.
+        // PS2X_IOP_RAM_DUMP=<file>: every two, and the IOP's memory with them
+        // (the file holds the latest).
         void dumpThreadsIfDue()
         {
             static const bool s_enabled = std::getenv("PS2X_IOP_THREADS") != nullptr;
-            if (!s_enabled || totalCycles < nextThreadDumpCycle)
+            static const char *const s_ramPath = std::getenv("PS2X_IOP_RAM_DUMP");
+            if ((!s_enabled && s_ramPath == nullptr) || totalCycles < nextThreadDumpCycle)
                 return;
-            nextThreadDumpCycle = totalCycles + 10ull * 36'864'000ull;
+            nextThreadDumpCycle = totalCycles + (s_ramPath != nullptr ? 2ull : 10ull) * 36'864'000ull;
+            if (s_ramPath != nullptr)
+                if (std::FILE *file = std::fopen(s_ramPath, "wb"))
+                {
+                    const auto ram = memory.ram();
+                    (void)std::fwrite(ram.data(), 1u, ram.size(), file);
+                    std::fclose(file);
+                }
             std::ostringstream out;
             out << "[iop:threads] t=" << totalCycles / 36'864'000ull << "s";
             for (const IopThread *thread : kernel.threadsInOrder())
                 out << " | id=" << thread->id << " st=" << static_cast<int>(thread->state) << " pc=0x" << std::hex
                     << thread->cpu.pc << " entry=0x" << thread->entry << std::dec << " wait=" << thread->waitId
-                    << " prio=" << thread->priority;
+                    << " prio=" << thread->priority << " wake=" << thread->wakeupCount << " ra=0x" << std::hex << thread->cpu.gpr[31] << std::dec;
+            out << " | semaphores" << kernel.describeSemaphores() << " | interrupts " << memory.interruptControl()
+                << " cycle " << totalCycles << " drive busy until " << cdvd.completionCycle() << " callbacks " << pendingGuestCallbacks.size();
             log(LogLevel::Info, out.str());
         }
 
@@ -736,6 +749,21 @@ namespace ps2x::iop::detail
                     ++totalCycles;
             }
             return true;
+        }
+
+        // On the console the threads an IRX starts run before the load returns
+        // to the EE: they have a higher priority than the loader. Without this
+        // they waited for the next IOP time slice, and the EE could be faster.
+        // LCS loads CDSTREAM.IRX twice; when its init call came before the
+        // second copy had registered its RPC server, the first copy got the
+        // reader thread and the second all later requests: black screen.
+        void letNewThreadsStart(uint32_t base, uint32_t size)
+        {
+            if (kernel.hasCurrentThread())
+                return;
+            const uint64_t limit = totalCycles + kIopClockHz / 100u; // 10 ms, for a thread that never waits
+            (void)runNestedUntil([this, base, size, limit]
+                                 { return totalCycles >= limit || !kernel.hasReadyThreadInRange(base, size); });
         }
 
         // Runs the SPU2 up to the current IOP cycle (one stereo frame per 768
@@ -813,6 +841,7 @@ namespace ps2x::iop::detail
                 }
             }
             const uint32_t startResult = callFunction(module.entry, argumentSize, args, 0u, 0u, module.gp);
+            letNewThreadsStart(module.base, module.size);
             if (args)
                 freeAllocation(args);
             module.resident = startResult == 0u || startResult == 2u;
