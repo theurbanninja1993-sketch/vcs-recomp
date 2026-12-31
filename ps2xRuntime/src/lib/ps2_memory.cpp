@@ -529,6 +529,31 @@ bool PS2Memory::initialize(size_t ramSize)
 void PS2Memory::resetEeTimers() noexcept
 {
     m_eeTimers = {};
+    if (std::getenv("PS2X_TIMER_STATE") != nullptr)
+        m_eeTimerTrace.resize(192);
+}
+
+void PS2Memory::traceEeTimer(char what, uint32_t value) noexcept
+{
+    if (m_eeTimerTrace.empty())
+        return;
+    const EeTimer &timer = m_eeTimers[2];
+    m_eeTimerTrace[m_eeTimerTraceNext++ % m_eeTimerTrace.size()] = {m_eeTimerCycles, value, timer.count, timer.mode, timer.compare, what};
+}
+
+void PS2Memory::printEeTimers() const
+{
+    for (size_t i = 0; i < m_eeTimers.size(); ++i)
+        std::fprintf(stderr, "[timers] T%zu count %04x mode %03x compare %04x pending %u/%u\n", i, m_eeTimers[i].count, m_eeTimers[i].mode,
+                     m_eeTimers[i].compare, m_eeTimers[i].pendingCompare, m_eeTimers[i].pendingOverflow);
+    const uint64_t size = m_eeTimerTrace.size();
+    for (uint64_t i = m_eeTimerTraceNext > size ? m_eeTimerTraceNext - size : 0u; i < m_eeTimerTraceNext; ++i)
+    {
+        const EeTimerTrace &e = m_eeTimerTrace[i % size];
+        std::fprintf(stderr, "[timers] %llu %c %x: count %04x mode %03x compare %04x\n", (unsigned long long)e.cycle, e.what, e.value, e.count,
+                     e.mode, e.compare);
+    }
+    std::fprintf(stderr, "[timers] now %llu\n", (unsigned long long)m_eeTimerCycles);
 }
 
 std::atomic<uint64_t> g_eeTimerCountReads[4];
@@ -546,6 +571,7 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
     constexpr uint32_t kGifFqcMask = 0x1F000000u;
     m_ioRegisters[kGifStat] &= ~kGifFqcMask;
 
+    m_eeTimerCycles += eeCycles;
     uint32_t interruptMask = 0u;
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
     {
@@ -629,6 +655,8 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
             interruptMask |= 1u << index;
         }
     }
+    if ((interruptMask & 4u) != 0u)
+        traceEeTimer('I', static_cast<uint32_t>(eeCycles));
     return interruptMask;
 }
 
@@ -1715,10 +1743,14 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                 timer.pendingCompare = 0u;
                 timer.pendingOverflow = 0u;
             }
+            if (timerIndex == 2u)
+                traceEeTimer('m', value);
             break;
         }
         case kEeTimerCompareOffset:
             timer.compare = value & 0xFFFFu;
+            if (timerIndex == 2u)
+                traceEeTimer('c', value);
             break;
         case kEeTimerHoldOffset:
             timer.hold = value & 0xFFFFu;

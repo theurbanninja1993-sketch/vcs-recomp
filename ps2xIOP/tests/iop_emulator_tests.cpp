@@ -260,6 +260,88 @@ namespace
                     importTable, sizeof(importTable));
     }
 
+    // Its entry only starts a thread; the thread registers the RPC server.
+    void writeThreadedRpcServerIrx(TestHost &host, uint32_t address, uint32_t sid)
+    {
+        constexpr uint32_t codeOffset = 0x100u;
+        constexpr uint32_t loadAddress = 0x00010000u;
+        constexpr uint32_t threadOffset = 0x40u;
+        constexpr uint32_t threadImports = 0xA0u;
+        constexpr uint32_t rpcImports = 0xD0u;
+        constexpr uint32_t descriptorOffset = 0x100u;
+        const auto jal = [](uint32_t offset)
+        { return 0x0C000000u | (((loadAddress + offset) >> 2u) & 0x03FFFFFFu); };
+
+        ElfHeader header{};
+        header.ident[0] = 0x7Fu; header.ident[1] = 'E'; header.ident[2] = 'L'; header.ident[3] = 'F';
+        header.ident[4] = 1u; header.ident[5] = 1u; header.ident[6] = 1u;
+        header.type = 2u; header.machine = 8u; header.version = 1u;
+        header.entry = loadAddress; header.phoff = sizeof(ElfHeader);
+        header.ehsize = sizeof(ElfHeader); header.phentsize = sizeof(ProgramHeader); header.phnum = 1u;
+
+        ProgramHeader program{};
+        program.type = 1u; program.offset = codeOffset; program.vaddr = loadAddress; program.paddr = loadAddress;
+        program.filesz = 0x120u; program.memsz = 0x500u; program.flags = 7u; program.align = 4u;
+
+        const uint32_t entry[] = {
+            0x27BDFFE0u,              // addiu sp, sp, -0x20
+            0xAFBF001Cu,              // sw    ra, 0x1c(sp)
+            0x3C040001u,              // lui   a0, 1
+            jal(threadImports + 20u), // jal   CreateThread
+            0x34840000u | descriptorOffset, // ori a0, a0, descriptor
+            0x00402021u,              // addu  a0, v0, zero
+            jal(threadImports + 28u), // jal   StartThread
+            0x00002821u,              // addu  a1, zero, zero
+            0x8FBF001Cu,              // lw    ra, 0x1c(sp)
+            0x00001021u,              // addu  v0, zero, zero
+            0x03E00008u,              // jr    ra
+            0x27BD0020u,              // addiu sp, sp, 0x20
+        };
+        const uint32_t thread[] = {
+            0x27BDFFE0u,                            // addiu sp, sp, -0x20
+            0xAFBF001Cu,                            // sw    ra, 0x1c(sp)
+            0x3C040001u,                            // lui   a0, 1
+            0x34840200u,                            // ori   a0, a0, 0x200 (server data)
+            0x3C050000u | ((sid >> 16u) & 0xFFFFu), // lui   a1, SID upper
+            0x34A50000u | (sid & 0xFFFFu),          // ori   a1, a1, SID lower
+            0x3C060001u,                            // lui   a2, 1
+            0x34C60300u,                            // ori   a2, a2, 0x300 (server function)
+            0x3C070001u,                            // lui   a3, 1
+            0x34E70400u,                            // ori   a3, a3, 0x400 (server buffer)
+            0xAFA00010u,                            // sw    zero, 0x10(sp)
+            0xAFA00014u,                            // sw    zero, 0x14(sp)
+            jal(rpcImports + 20u),                  // jal   sceSifRegisterRpc
+            0xAFA00018u,                            // sw    zero, 0x18(sp)
+            0x8FBF001Cu,                            // lw    ra, 0x1c(sp)
+            0x03E00008u,                            // jr    ra
+            0x27BD0020u,                            // addiu sp, sp, 0x20
+        };
+        const uint32_t threadTable[] = {
+            0x41E00000u, 0u, 0x00000101u,
+            0x61626874u, 0x00006573u, // "thba" "se"
+            0x03E00008u, 0x24000004u, // CreateThread
+            0x03E00008u, 0x24000006u, // StartThread
+            0u, 0u,
+        };
+        const uint32_t rpcTable[] = {
+            0x41E00000u, 0u, 0x00000101u,
+            0x63666973u, 0x0000646Du, // "sifc" "md"
+            0x03E00008u, 0x24000011u, // sceSifRegisterRpc
+            0u, 0u,
+        };
+        const uint32_t descriptor[] = {0x02000000u, 0u, loadAddress + threadOffset, 0x800u, 0x2Fu};
+
+        std::fill(host.guest.begin() + address, host.guest.end(), 0u);
+        uint8_t *file = host.guest.data() + address;
+        std::memcpy(file, &header, sizeof(header));
+        std::memcpy(file + sizeof(header), &program, sizeof(program));
+        std::memcpy(file + codeOffset, entry, sizeof(entry));
+        std::memcpy(file + codeOffset + threadOffset, thread, sizeof(thread));
+        std::memcpy(file + codeOffset + threadImports, threadTable, sizeof(threadTable));
+        std::memcpy(file + codeOffset + rpcImports, rpcTable, sizeof(rpcTable));
+        std::memcpy(file + codeOffset + descriptorOffset, descriptor, sizeof(descriptor));
+    }
+
     void writeRelocatableRpcServerIrx(TestHost &host, uint32_t address)
     {
         constexpr uint32_t codeOffset = 0x100u;
@@ -938,6 +1020,16 @@ int main()
     iop.reset();
     if (!expect(!iop.canBindRpc(rpcSid),
                 "IOP reset did not remove the registered RPC server")) return 1;
+
+    // The EE may call the server as soon as the load returns, with no IOP time
+    // in between: its thread must have registered it by then.
+    writeThreadedRpcServerIrx(host, 0x100u, rpcSid);
+    const ModuleLoadResult threadedModule = iop.loadModuleBuffer(0x100u);
+    if (!expect(threadedModule.handled && threadedModule.startResult == 0,
+                "Threaded RPC server IRX did not start")) return 1;
+    if (!expect(iop.canBindRpc(rpcSid),
+                "A thread started by an IRX did not run before the load returned")) return 1;
+    iop.reset();
 
     constexpr uint32_t lotrSoundSid = 0x00012345u;
     writeRpcServerIrx(host, 0x100u, lotrSoundSid);

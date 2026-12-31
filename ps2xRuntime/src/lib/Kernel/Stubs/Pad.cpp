@@ -431,10 +431,8 @@ namespace ps2_stubs
 
             if (port == 0)
             {
-                // PS2X_PAD_SCRIPT, and a cheat combo from F2 > Cheats or a typed word.
-                const uint32_t scripted =
-                    scriptedPadButtonsDown(runtime) |
-                    ps2CheatsInjectedButtons(runtime ? runtime->memory().gs().vsyncTick.load(std::memory_order_acquire) : 0u);
+                ps2CheatsTestStep(runtime ? runtime->memory().gs().vsyncTick.load(std::memory_order_acquire) : 0u);
+                const uint32_t scripted = scriptedPadButtonsDown(runtime); // PS2X_PAD_SCRIPT
                 state.buttons = static_cast<uint16_t>(state.buttons & ~scripted);
                 // Pressed fully: a game reading the pad in pressure mode
                 // (VCS) sees a 0-pressure press as no press.

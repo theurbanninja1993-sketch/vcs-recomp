@@ -3365,7 +3365,7 @@ bool PS2DebugPanel::drawGameplayPage()
     changed |= menu::toggle("Free aim", &settings.freeAim);
     menu::help("On foot with a gun, the aim button aims where the camera looks (crosshair) instead of locking on. Keyboard "
                "and mouse and the Modern/Custom gamepad layouts; the Classic layout keeps the PS2 lock-on. The sniper rifle "
-               "keeps its scope.");
+               "keeps its scope: look with the mouse or the right stick, zoom with W and S.");
     changed |= menu::toggle("Mission retry", &settings.missionRetry);
     menu::help("When a mission fails (also wasted / busted), a screen asks whether to retry it. Confirm takes you back to the "
                "mission's start marker and the game starts it again from the beginning. It appears once you can move again "
@@ -3539,7 +3539,7 @@ bool PS2DebugPanel::drawCheatsPage()
     PS2HostSettings &settings = ps2HostSettings();
     bool changed = false;
     if (ps2CheatsBusy())
-        menu::warn("A cheat is waiting: close the menu to enter it.");
+        menu::warn("A cheat is waiting: it happens when you are back in the game.");
     changed |= menu::toggle("Type cheat words on the keyboard", &settings.typedCheats);
     menu::help("Type a cheat's word while playing, as on PC.");
     menu::section("Cheats");
@@ -3552,9 +3552,8 @@ bool PS2DebugPanel::drawCheatsPage()
         if (menu::action(cheat->name, cheat->word))
             ps2CheatsActivate(i);
         ImGui::PopID();
-        menu::help("Goes in when you close this menu: the game's own button combo is entered for you, so it works wherever the "
-                   "combo would - during play, not in menus or cutscenes. As on the console, cheats are noted in the game's "
-                   "stats, and some cannot be undone until you reload.");
+        menu::help("Happens as soon as you are back in the game. As on the console, cheats are noted in the game's stats, and some "
+                   "cannot be undone until you reload.");
     }
     return changed;
 }

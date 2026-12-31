@@ -71,6 +71,19 @@ bool (*g_ps2MapWantsCapture)() = nullptr;
 
 // PS2X_KEY_TEST=<key>:<first frame>:<last frame>;... (tests): keyboard keys, by
 // raylib's numbers, held down without a keyboard.
+extern std::atomic<uint64_t> g_ps2VBlankHostTick;
+// The clock of the scripted tests here: presented frames, or guest fields as
+// the pad script's with PS2X_PAD_SCRIPT_CLOCK=vsync.
+static uint64_t testFrame()
+{
+    static const bool s_vsync = []()
+    {
+        const char *clock = std::getenv("PS2X_PAD_SCRIPT_CLOCK");
+        return clock != nullptr && std::strcmp(clock, "vsync") == 0;
+    }();
+    return s_vsync ? g_ps2VBlankHostTick.load(std::memory_order_relaxed)
+                   : g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+}
 static bool testKeyDown(int key)
 {
     struct Hold
@@ -92,7 +105,7 @@ static bool testKeyDown(int key)
     }();
     if (s_holds.empty())
         return false;
-    const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+    const uint64_t frame = testFrame();
     return std::any_of(s_holds.begin(), s_holds.end(),
                        [&](const Hold &hold) { return hold.key == key && frame >= hold.from && frame <= hold.to; });
 }
@@ -1471,6 +1484,8 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             }
             moving = moving || moveX != 0.0f || moveY != 0.0f;
         }
+        m_movingKeys.store(moveX != 0.0f || moveY != 0.0f, std::memory_order_relaxed);
+        m_forwardKeys.store(moveY < 0.0f ? 1 : moveY > 0.0f ? -1 : 0, std::memory_order_relaxed);
         if (moveX != 0.0f)
             data[6] = static_cast<uint8_t>(128 + moveX * 127);
         if (moveY != 0.0f)
@@ -1524,7 +1539,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                 std::sscanf(env, "%llu-%llu", &from, &to);
             return std::make_pair(static_cast<uint64_t>(from), static_cast<uint64_t>(to));
         }();
-        const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+        const uint64_t frame = testFrame();
         if (freeAimAllowed && frame >= s_test.first && frame < s_test.second)
             freeAimHeld = true;
     }
@@ -1676,7 +1691,7 @@ bool PSPadBackend::applyFakeMouse(float &yaw, float &pitch)
     static float s_yaw = 0.0f, s_pitch = 0.0f;
     static unsigned long long s_from = 0, s_to = ~0ull; // optional presented-frame window
     static const bool s_parsed = std::sscanf(s_env, "%f,%f,%llu,%llu", &s_yaw, &s_pitch, &s_from, &s_to) >= 1;
-    const uint64_t frame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed);
+    const uint64_t frame = testFrame();
     if (!s_parsed)
         return false;
     if (frame < s_from || frame >= s_to)

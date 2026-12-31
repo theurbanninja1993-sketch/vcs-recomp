@@ -2,11 +2,13 @@
 
 // Cheats without the controller combo: the settings panel's Cheats tab
 // activates a cheat with a click, and typing its word on the keyboard (like
-// the PC GTAs) does the same. Either way the runtime plays the game's own PS2
-// button combo into the pad, so the game itself checks it, applies it and
-// shows "Cheat activated". No game code is changed.
+// the PC GTAs) does the same. Either way the game's own cheat check gets the
+// whole combo at once (no button presses, so nothing else reacts to them), and
+// the game applies it and shows "Cheat activated". It only checks while it is
+// not paused, so a cheat chosen from a menu happens on the way out.
 
 #include <cstdint>
+#include <string>
 
 struct Ps2Cheat
 {
@@ -21,9 +23,9 @@ void ps2CheatsRegister(const Ps2Cheat *cheats, int count);
 int ps2CheatsCount();
 const Ps2Cheat *ps2CheatsAt(int index);
 
-// Any thread: queue a cheat's combo (after any already queued).
+// Any thread: queue a cheat (after any already queued).
 void ps2CheatsActivate(int index);
-// Whether a combo is being played right now.
+// Whether a cheat is waiting.
 bool ps2CheatsBusy();
 
 // Window thread, once per frame while the game has the keyboard: watches the
@@ -37,6 +39,10 @@ void ps2CheatsTypedKeys();
 // otherwise send the game different buttons.
 void ps2CheatsHostButtons(uint32_t classicButtonsDown);
 
-// Pad read (Kernel/Stubs/Pad.cpp): the buttons the queued combo holds down
-// now (PS2 pad bits, as PS2X_PAD_SCRIPT), stepped on the guest VBlank clock.
-uint32_t ps2CheatsInjectedButtons(uint64_t vsyncTick);
+// Game thread, where the game checks the pad for cheats: the next waiting
+// cheat as the game's letters (T C X S U D L R, 1 = L1, 2 = R1; oldest first),
+// empty when there is none or our menu is open.
+std::string ps2CheatsTake();
+
+// Pad read (Kernel/Stubs/Pad.cpp): PS2X_CHEAT_TEST, on the guest VBlank clock.
+void ps2CheatsTestStep(uint64_t vsyncTick);

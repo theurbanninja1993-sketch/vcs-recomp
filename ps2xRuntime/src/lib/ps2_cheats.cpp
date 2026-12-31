@@ -21,14 +21,8 @@ namespace
     const Ps2Cheat *g_cheats = nullptr;
     int g_count = 0;
 
-    // The combo being played: one entry per button, each held for kDown
-    // VBlanks and released for kUp before the next (the games read the pad
-    // at 30 fps, so every press must last more than one of their frames).
-    constexpr uint64_t kDown = 6, kUp = 6;
     std::mutex g_mutex;
-    std::deque<uint32_t> g_queue;
-    uint64_t g_stepStart = 0;
-    bool g_stepDown = false;
+    std::deque<int> g_queue; // cheats waiting for the game to take them
 
     uint32_t buttonBit(const std::string &name)
     {
@@ -65,20 +59,7 @@ void ps2CheatsActivate(int index)
     if (cheat == nullptr)
         return;
     std::lock_guard<std::mutex> lock(g_mutex);
-    std::string combo = cheat->combo, name;
-    for (size_t i = 0; i <= combo.size(); ++i)
-    {
-        const char c = i < combo.size() ? combo[i] : ',';
-        if (c == ',')
-        {
-            if (const uint32_t bit = buttonBit(name))
-                g_queue.push_back(bit);
-            name.clear();
-        }
-        else if (c != ' ')
-            name += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    g_queue.push_back(0u); // a gap before the next cheat
+    g_queue.push_back(index);
     std::cerr << "[cheats] " << cheat->name << std::endl;
 }
 
@@ -90,7 +71,7 @@ bool ps2CheatsBusy()
 
 extern std::atomic<bool> g_ps2DumpRamRequest; // ps2_pad.cpp (F8)
 
-uint32_t ps2CheatsInjectedButtons(uint64_t vsyncTick)
+void ps2CheatsTestStep(uint64_t vsyncTick)
 {
     // PS2X_CHEAT_TEST=<vsync>:<index>[,...] (scripted tests): activate cheat
     // <index> at that VBlank, with a RAM snapshot (as F8) 60 VBlanks before
@@ -131,7 +112,7 @@ uint32_t ps2CheatsInjectedButtons(uint64_t vsyncTick)
             else if (step.stage == 1 && vsyncTick >= step.at)
             {
                 ps2CheatsActivate(step.index);
-                step.at = vsyncTick + 240; // after its 8 buttons (~100 VBlanks)
+                step.at = vsyncTick + 240;
                 step.stage = 2;
             }
             else if (step.stage == 2 && vsyncTick >= step.at)
@@ -141,35 +122,37 @@ uint32_t ps2CheatsInjectedButtons(uint64_t vsyncTick)
             }
         }
     }
+}
+
+std::string ps2CheatsTake()
+{
+    // Not behind our own menu: the cheat should happen in view.
+    if (g_ps2SettingsMenuOpen.load(std::memory_order_relaxed))
+        return {};
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_queue.empty())
-        return 0u;
-    // Held while the settings menu is open: activated there, it goes in once
-    // the menu closes, in view.
-    if (g_ps2SettingsMenuOpen.load(std::memory_order_relaxed))
+        return {};
+    const Ps2Cheat *cheat = ps2CheatsAt(g_queue.front());
+    g_queue.pop_front();
+    // The games' own letters for the buttons.
+    static const std::pair<const char *, char> kLetters[] = {
+        {"up", 'U'}, {"down", 'D'}, {"left", 'L'}, {"right", 'R'}, {"triangle", 'T'},
+        {"circle", 'C'}, {"cross", 'X'}, {"square", 'S'}, {"l1", '1'}, {"r1", '2'}};
+    std::string letters, name;
+    for (const char *c = cheat->combo;; ++c)
     {
-        g_stepStart = 0;
-        return 0u;
+        if (*c != ',' && *c != '\0')
+        {
+            name += *c;
+            continue;
+        }
+        for (const auto &[button, letter] : kLetters)
+            if (name == button)
+                letters += letter;
+        name.clear();
+        if (*c == '\0')
+            return letters;
     }
-    if (g_stepStart == 0 || vsyncTick < g_stepStart)
-    {
-        g_stepStart = vsyncTick;
-        g_stepDown = true;
-    }
-    if (g_stepDown && vsyncTick - g_stepStart >= kDown)
-    {
-        g_stepDown = false;
-        g_stepStart = vsyncTick;
-    }
-    else if (!g_stepDown && vsyncTick - g_stepStart >= kUp)
-    {
-        g_queue.pop_front();
-        g_stepStart = g_queue.empty() ? 0 : vsyncTick;
-        g_stepDown = true;
-        if (g_queue.empty())
-            return 0u;
-    }
-    return g_stepDown ? g_queue.front() : 0u;
 }
 
 void ps2CheatsHostButtons(uint32_t classicButtonsDown)

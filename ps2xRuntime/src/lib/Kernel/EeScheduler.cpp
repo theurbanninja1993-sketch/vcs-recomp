@@ -170,6 +170,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_currentThreadId = 0;
     m_rescheduleRequested = false;
     m_timeSliceExpired = false;
+    m_interruptsHeld = false;
+    m_heldChecks = 0u;
     m_insideInterrupt = false;
     m_pendingEeTimerInterrupts = 0u;
     m_eeCycle = 0u;
@@ -209,8 +211,13 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     main.status = EeThreadStatus::Ready;
     m_threads.emplace(main.id, std::move(main));
     m_readyQueues[0].push_back(kMainThreadId);
+    // PS2X_FIRST_VBLANK_US: test hook, when the first VBlank comes. How far the
+    // game gets before it depends on the machine.
+    const char *firstVBlank = std::getenv("PS2X_FIRST_VBLANK_US");
     scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
-                  std::chrono::steady_clock::now() + kVBlankPeriod,
+                  std::chrono::steady_clock::now() +
+                      (firstVBlank ? std::chrono::microseconds(std::strtoll(firstVBlank, nullptr, 10))
+                                   : std::chrono::duration_cast<std::chrono::microseconds>(kVBlankPeriod)),
                   EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshot();
 }
@@ -320,7 +327,7 @@ void EeScheduler::run()
             continue;
         }
 
-        if (!m_pendingInvocations.empty() && running->invocations.empty())
+        if (!m_pendingInvocations.empty() && running->invocations.empty() && !holdInterrupts())
         {
             GuestInvocation invocation = std::move(m_pendingInvocations.front());
             m_pendingInvocations.pop_front();
@@ -364,13 +371,14 @@ void EeScheduler::run()
             m_guestExecuting.store(true, std::memory_order_release);
             m_unwindByReturn = false;
             m_yieldedThreadId = 0;
-            m_checkpointWasDue = false;
-            const uint32_t entryPc = context.pc, entrySp = getRegU32(&context, 29);
+            const uint32_t entryPc = context.pc;
             function(m_rdram, &context, &m_runtime);
             // As PS2Runtime::guestCallReturned: a host handler that left the pc
             // alone has returned. It starts here when a checkpoint was due just
-            // before its call; without this it would run again for ever.
-            if (context.pc == entryPc && !m_unwindByReturn && !m_checkpointWasDue && getRegU32(&context, 29) == entrySp)
+            // before its call; without this it would run again for ever. Never a
+            // generated function: those stop at their entry pc in mid-loop, and
+            // returning from there overwrote game memory (v0.1.21).
+            if (context.pc == entryPc && !m_unwindByReturn && isHostHandler(entryPc))
                 context.pc = getRegU32(&context, 31);
             m_unwindByReturn = false;
             m_guestExecuting.store(false, std::memory_order_release);
@@ -391,7 +399,7 @@ void EeScheduler::run()
         }
 
         processPendingEvents();
-        if (m_rescheduleRequested && m_currentThreadId != 0)
+        if (m_rescheduleRequested && m_currentThreadId != 0 && !holdInterrupts())
         {
             GuestThread *preempted = currentThread();
             assert(preempted != nullptr);
@@ -436,7 +444,6 @@ void EeScheduler::postEvent(EeEvent event)
 bool EeScheduler::checkpointDueSlow(uint32_t cycles) noexcept
 {
     const bool due = checkpointDueChecks(cycles);
-    m_checkpointWasDue |= due;
     refreshFastCheckLimit();
     return due;
 }
@@ -447,13 +454,34 @@ bool EeScheduler::checkpointDueSlow(uint32_t cycles) noexcept
 // Executor only. Other threads store 0 after raising a flag or moving the
 // deadline (seq_cst, as here): whichever store lands last, the re-reads below
 // see their change, so the limit cannot stay above a new deadline.
+bool EeScheduler::holdInterrupts() noexcept
+{
+    constexpr uint32_t kInterruptsOn = 0x00010001u; // COP0 Status: EIE | IE
+    const GuestThread *running = currentThread();
+    if (running == nullptr || !running->invocations.empty())
+    {
+        m_interruptsHeld = false;
+        return false;
+    }
+    if ((running->context.cop0_status & kInterruptsOn) == kInterruptsOn)
+    {
+        m_interruptsHeld = false;
+        m_heldChecks = 0u;
+        return false;
+    }
+    m_interruptsHeld = m_heldChecks < kMaxHeldChecks;
+    if (m_interruptsHeld)
+        m_fastCheckLimit.store(0u, std::memory_order_seq_cst);
+    return m_interruptsHeld;
+}
+
 void EeScheduler::refreshFastCheckLimit() noexcept
 {
     const uint64_t nextDeadline = m_nextDeadlineCycle.load(std::memory_order_seq_cst);
     uint64_t limit = std::min(m_lastSyncCycle + kSyncQuantum, m_sliceEndCycle);
     if (nextDeadline != 0u)
         limit = std::min(limit, nextDeadline);
-    if (m_hostCallDepth != 0u)
+    if (m_hostCallDepth != 0u || m_interruptsHeld)
         limit = 0u;
     m_fastCheckLimit.store(limit, std::memory_order_seq_cst);
     if (m_checkpointPending.load(std::memory_order_seq_cst) || m_stopRequested.load(std::memory_order_seq_cst) ||
@@ -466,6 +494,16 @@ bool EeScheduler::checkpointDueChecks(uint32_t cycles) noexcept
     accountCycles(cycles);
     if (m_hostCallDepth != 0u)
         return false; // see beginHostCall
+
+    if (m_interruptsHeld)
+    {
+        ++m_heldChecks;
+        if (!holdInterrupts())
+        {
+            m_checkpointPending.store(true, std::memory_order_release);
+            return true;
+        }
+    }
 
     if (m_checkpointPending.load(std::memory_order_acquire) ||
         m_stopRequested.load(std::memory_order_acquire))
@@ -488,6 +526,8 @@ bool EeScheduler::checkpointDueChecks(uint32_t cycles) noexcept
     const GuestThread *running = currentThread();
     if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
     {
+        if (holdInterrupts())
+            return false;
         m_rescheduleRequested = true;
         g_rescheduleReason = "checkpointDue@387";
         m_timeSliceExpired = true;
@@ -2227,6 +2267,8 @@ void EeScheduler::applyPendingPreemption()
     }
     GuestThread *self = currentThread();
     assert(self != nullptr);
+    if (holdInterrupts())
+        return;
     enqueueReady(*self, !m_timeSliceExpired);
     m_currentThreadId = 0;
     m_rescheduleRequested = false;
@@ -2253,6 +2295,8 @@ void EeScheduler::processPendingEvents()
     {
         if ((timerInterrupts & (1u << timer)) != 0u)
         {
+            if (timer == 2u)
+                m_runtime.memory().traceEeTimer('D', m_enabledIntcMask);
             dispatchIrq(false, 9u + timer);
         }
     }
@@ -2457,6 +2501,17 @@ void EeScheduler::processEvent(const EeEvent &event)
         m_runtime.advanceIopVBlank();
         ++m_vsyncTick;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+        // PS2X_TIMER_STATE=<tick>: the EE timers, their last events and the threads at that VBlank.
+        if (static const uint64_t s_state = std::getenv("PS2X_TIMER_STATE") ? std::strtoull(std::getenv("PS2X_TIMER_STATE"), nullptr, 10) : 0u;
+            s_state != 0u && m_vsyncTick == s_state)
+        {
+            m_runtime.memory().printEeTimers();
+            std::fprintf(stderr, "[timers] running %d, waiting interrupts %zu, masks %x %x\n", m_currentThreadId, m_pendingInvocations.size(),
+                         m_enabledIntcMask, m_enabledDmacMask);
+            for (const auto &[id, thread] : m_threads)
+                std::fprintf(stderr, "[timers] thread %d status %d pc %x ra %x sp %x cop0 %x calls %zu\n", id, (int)thread.status, thread.context.pc,
+                             getRegU32(&thread.context, 31), getRegU32(&thread.context, 29), thread.context.cop0_status, thread.invocations.size());
+        }
         // PS2X_DUMP_RAM_VSYNC=<tick>[,<tick>...]: write EE RAM at an exact guest
         // VBlank. PS2X_DUMP_RAM_FRAME only runs on the presentation path, which
         // headless runs never take, so A/B memory probes had no deterministic

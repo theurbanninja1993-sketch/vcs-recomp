@@ -305,6 +305,22 @@ public:
         return checkpointDueSlow(cycles);
     }
     void accountCycles(uint32_t cycles) noexcept;
+    // Guest addresses bound to a syscall or library handler of the host. Those
+    // leave the pc alone when they return; the dispatcher has to know, because a
+    // generated function can stop at the pc it was entered at half way through a
+    // loop (a switch that takes the same case again).
+    void addHostHandler(uint32_t address)
+    {
+        if (!isHostHandler(address))
+            m_hostHandlers.push_back(address);
+    }
+    [[nodiscard]] bool isHostHandler(uint32_t address) const noexcept
+    {
+        for (const uint32_t handler : m_hostHandlers)
+            if (handler == address)
+                return true;
+        return false;
+    }
     // Steps the EE timers and the IOP by every cycle since the last sync.
     void syncTimersAndIop() noexcept;
     // What checkpointDue's inline test reads and writes, for PS2Runtime's copy
@@ -445,6 +461,9 @@ private:
     bool checkpointDueSlow(uint32_t cycles) noexcept;
     bool checkpointDueChecks(uint32_t cycles) noexcept;
     void refreshFastCheckLimit() noexcept;
+    // The running thread has interrupts switched off (DI): interrupts, and
+    // the thread switches they and the time slice bring, wait for its EI.
+    [[nodiscard]] bool holdInterrupts() noexcept;
     // Guest dispatch accounts 8-32 cycles at a time; the EE timers and the IOP
     // are stepped every this many (~14 us).
     static constexpr uint64_t kSyncQuantum = 4096u;
@@ -486,10 +505,15 @@ private:
     int m_currentThreadId = 0;
     bool m_rescheduleRequested = false;
     bool m_unwindByReturn = false;
-    bool m_checkpointWasDue = false; // since the dispatcher entered the running function
+    std::vector<uint32_t> m_hostHandlers; // a handful; kept by reset()
     int m_yieldedThreadId = 0; // thread that just rotated itself out (for transferIfRequested)
     bool m_timeSliceExpired = false;
     bool m_insideInterrupt = false;
+    bool m_interruptsHeld = false; // something waits for the running thread's EI
+    // Checkpoints passed while holding. The games' DI sections are a few dozen
+    // instructions; a thread that stays off longer gets its interrupts anyway.
+    uint32_t m_heldChecks = 0;
+    static constexpr uint32_t kMaxHeldChecks = 20000u;
     uint32_t m_pendingEeTimerInterrupts = 0;
     uint64_t m_eeCycle = 0;
     // checkpointDue's inline test: below this cycle nothing can be due. Set by

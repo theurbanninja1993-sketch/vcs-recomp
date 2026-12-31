@@ -472,6 +472,14 @@ namespace ps2x::iop::detail
         }
     }
 
+    std::string IopKernel::describeSemaphores() const
+    {
+        std::string text;
+        for (const auto &[id, semaphore] : m_semaphores)
+            text += " " + std::to_string(id) + ":" + std::to_string(semaphore.current) + "/" + std::to_string(semaphore.maximum);
+        return text;
+    }
+
     void IopKernel::wakeOneSemaphore(int id)
     {
         IopThread *best = nullptr;
@@ -780,6 +788,14 @@ namespace ps2x::iop::detail
             thread = m_threads.erase(thread);
         }
         rebuildThreadOrder();
+    }
+
+    bool IopKernel::hasReadyThreadInRange(uint32_t base, uint32_t size) const
+    {
+        return std::any_of(m_threadOrder.begin(), m_threadOrder.end(), [base, size](const IopThread *thread)
+                           {
+                               const uint32_t entry = IopMemory::physicalAddress(thread->entry);
+                               return thread->state == IopThreadState::Ready && entry >= base && entry < base + size; });
     }
 
     void IopKernel::terminateThreadsInRange(uint32_t base, uint32_t size)

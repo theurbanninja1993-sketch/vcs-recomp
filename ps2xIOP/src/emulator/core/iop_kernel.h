@@ -2,6 +2,7 @@
 
 #include "iop_cpu.h"
 
+#include <string>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -67,6 +68,7 @@ namespace ps2x::iop::detail
 
         void sleepCurrent(IopCpuState &cpu);
         void delayCurrentUntil(uint64_t wakeCycle, IopCpuState &cpu);
+        [[nodiscard]] std::string describeSemaphores() const; // for the thread dump
         [[nodiscard]] bool hasCurrentThread() const noexcept { return m_currentThread != nullptr; }
 
         [[nodiscard]] IopThread *beginNextReady(uint64_t currentCycle);
@@ -75,6 +77,8 @@ namespace ps2x::iop::detail
         void endTimeslice(IopThread &thread, uint32_t returnSentinel);
         void cleanupDeadThreads();
         void terminateThreadsInRange(uint32_t base, uint32_t size);
+        // A thread whose entry lies in the range could run now.
+        [[nodiscard]] bool hasReadyThreadInRange(uint32_t base, uint32_t size) const;
 
         [[nodiscard]] size_t threadCount() const noexcept { return m_threads.size(); }
 
