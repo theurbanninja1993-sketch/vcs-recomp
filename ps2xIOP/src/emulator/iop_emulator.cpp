@@ -751,6 +751,21 @@ namespace ps2x::iop::detail
             return true;
         }
 
+        // On the console the threads an IRX starts run before the load returns
+        // to the EE: they have a higher priority than the loader. Without this
+        // they waited for the next IOP time slice, and the EE could be faster.
+        // LCS loads CDSTREAM.IRX twice; when its init call came before the
+        // second copy had registered its RPC server, the first copy got the
+        // reader thread and the second all later requests: black screen.
+        void letNewThreadsStart(uint32_t base, uint32_t size)
+        {
+            if (kernel.hasCurrentThread())
+                return;
+            const uint64_t limit = totalCycles + kIopClockHz / 100u; // 10 ms, for a thread that never waits
+            (void)runNestedUntil([this, base, size, limit]
+                                 { return totalCycles >= limit || !kernel.hasReadyThreadInRange(base, size); });
+        }
+
         // Runs the SPU2 up to the current IOP cycle (one stereo frame per 768
         // cycles) and queues the interrupts it raised.
         void advanceSpu()
@@ -826,6 +841,7 @@ namespace ps2x::iop::detail
                 }
             }
             const uint32_t startResult = callFunction(module.entry, argumentSize, args, 0u, 0u, module.gp);
+            letNewThreadsStart(module.base, module.size);
             if (args)
                 freeAllocation(args);
             module.resident = startResult == 0u || startResult == 2u;

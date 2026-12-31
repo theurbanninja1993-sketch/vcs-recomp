@@ -790,6 +790,14 @@ namespace ps2x::iop::detail
         rebuildThreadOrder();
     }
 
+    bool IopKernel::hasReadyThreadInRange(uint32_t base, uint32_t size) const
+    {
+        return std::any_of(m_threadOrder.begin(), m_threadOrder.end(), [base, size](const IopThread *thread)
+                           {
+                               const uint32_t entry = IopMemory::physicalAddress(thread->entry);
+                               return thread->state == IopThreadState::Ready && entry >= base && entry < base + size; });
+    }
+
     void IopKernel::terminateThreadsInRange(uint32_t base, uint32_t size)
     {
         for (auto &[id, thread] : m_threads)

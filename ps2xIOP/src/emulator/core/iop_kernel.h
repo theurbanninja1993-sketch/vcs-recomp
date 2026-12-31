@@ -77,6 +77,8 @@ namespace ps2x::iop::detail
         void endTimeslice(IopThread &thread, uint32_t returnSentinel);
         void cleanupDeadThreads();
         void terminateThreadsInRange(uint32_t base, uint32_t size);
+        // A thread whose entry lies in the range could run now.
+        [[nodiscard]] bool hasReadyThreadInRange(uint32_t base, uint32_t size) const;
 
         [[nodiscard]] size_t threadCount() const noexcept { return m_threads.size(); }
 
