@@ -6,6 +6,11 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+### 2026-12-30 (Claude) — aiming with long guns: side steps on the diagonals (DONE on Linux in hidden runs, claim on `game_overrides.cpp` released; committed locally, not pushed; owner to try)
+
+- Owner: back left is fine, front left and back right still twist. The games turn the thighs and the walk by one angle (50 degrees at most, else none). Now they are apart: `AimWalk::walkedWay` hands the ped's step (VCS 0x1F1D38, LCS 0x1D5830) the thighs' way, `moved` then sets the step to the stick's way. With long guns the legs turn right 105 degrees at most: front left = back walk (body -90, as left), back right = forward walk (body -65, like right); the feet slide by 30 degrees there. One-armed guns as before.
+- Measured: moves exactly along the stick in all eight directions, chest locked, both games. Front left is 4.49 a second now (back walk; was 5.02). Pictures natural, 478/478 unit tests. Not run: crouch, 30 fps, real controller, Windows. Test switches: `PS2X_AIM_TRACE`.
+
 ### 2026-12-30 (Claude) — aiming with long guns: no wound-up waist; the view no longer turns while strafing (DONE on Linux in hidden runs, claim on `game_overrides.cpp` released; committed locally, not pushed; owner to try)
 
 - Owner: the waist twists far too much in some directions with the AK. A long gun is held with the chest some 60 degrees to the right, so legs turned left are over 100 degrees from it: walking left and back right (and, less, forward left). `AimWalk::step` now picks the walk for long guns by that: left = back walk turned right (body -90), back right = forward walk turned right (body -95). Other directions and one-armed guns as before. Left is as fast as walking back (4.49 against 5.03 a second to the right).

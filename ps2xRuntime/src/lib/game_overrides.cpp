@@ -2113,29 +2113,62 @@ namespace
         aim.offsetCam = 0u;
     }
 
-    // Walking while aiming: the feet go where the stick points, the gun to the
-    // crosshair. Both games turn the hips up to 50 degrees towards the way
+    // Walking while aiming: the player goes where the stick points, the gun to
+    // the crosshair. Both games turn the thighs up to 50 degrees towards the way
     // walked, with the forward or the back walk; the body takes the rest here.
     // (Their side steps, playerleft / playerright, kick the legs sideways.)
     struct AimWalk
     {
         float turn = 0.0f; // of the body, from the camera's heading
+        float legs = 0.0f; // of the thighs, from the body
         bool back = false;
-        void stand() { turn *= 0.7f; }
+        float way = 0.0f;  // walked this update (the world's), see walkedWay
+        bool walked = false;
+        void stand()
+        {
+            turn *= 0.7f;
+            legs *= 0.7f;
+        }
         // angle: of the stick, 0 forward, left positive. A long gun is held with
         // the chest some 60 degrees to the right: legs turned left wind the
-        // waist up. So to the left they walk backwards, turned right, and to the
-        // back right they walk forwards.
+        // waist up, and so do legs turned far right. So to the left they walk
+        // backwards, to the back right forwards, and on those diagonals they
+        // stay turned right and step a little sideways.
         void step(float angle, bool longGun)
         {
             constexpr float kDegree = 0.017453293f;
             const float slack = (back ? -8.0f : 8.0f) * kDegree;
-            back = longGun ? angle > 65.0f * kDegree + slack || angle < -155.0f * kDegree - slack
+            back = longGun ? angle > 30.0f * kDegree + slack || angle < -155.0f * kDegree - slack
                            : std::abs(angle) > 107.0f * kDegree + slack;
-            const float way = !back ? angle : angle > 0.0f ? angle - 180.0f * kDegree : angle + 180.0f * kDegree;
-            // The back walk crosses the legs when the hips are turned: all of it is the body's.
-            const float hips = back ? 0.0f : std::clamp(way * 0.45f, -40.0f * kDegree, 40.0f * kDegree);
-            turn += (way - hips - turn) * 0.25f;
+            float steps = !back ? angle : angle > 0.0f ? angle - 180.0f * kDegree : angle + 180.0f * kDegree;
+            if (longGun)
+                steps = std::max(steps, -105.0f * kDegree);
+            // The back walk crosses the legs when the thighs are turned: all of it is the body's.
+            const float thighs = !back ? std::clamp(steps * 0.45f, -40.0f * kDegree, 40.0f * kDegree)
+                                       : longGun ? std::min(steps + 90.0f * kDegree, 0.0f) : 0.0f;
+            turn += (steps - thighs - turn) * 0.25f;
+            legs += (thighs - legs) * 0.25f;
+        }
+        // The game turns the thighs (50 degrees at most) and the walk together,
+        // by the way walked: it gets the thighs' way, and moved() sets the walk.
+        float walkedWay(float stickWay, float heading)
+        {
+            way = stickWay;
+            walked = true;
+            return std::remainder(heading + legs + (back ? 3.1415927f : 0.0f), 6.2831853f);
+        }
+        void moved(uint8_t *rdram, uint32_t speed)
+        {
+            float v[2];
+            std::memcpy(v, rdram + speed, 8);
+            const float length = std::sqrt(v[0] * v[0] + v[1] * v[1]);
+            if (walked && std::isfinite(length + way))
+            {
+                v[0] = -std::sin(way) * length;
+                v[1] = std::cos(way) * length;
+                std::memcpy(rdram + speed, v, 8);
+            }
+            walked = false;
         }
     };
     AimWalk g_aimWalk; // one game per program
@@ -2923,9 +2956,28 @@ namespace
     PS2Runtime::RecompiledFunction g_vcsOrigWalkWay = nullptr;
     void vcsWalkWay(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        if (getRegU32(ctx, 31) == 0x001F2228u && getRegU32(ctx, 4) == vcsPlayerPed(rdram) && vcsAiming(rdram, runtime))
+        const uint32_t returnPc = getRegU32(ctx, 31);
+        const float heading = ctx->f[12];
+        const bool ours = returnPc == 0x001F2228u && getRegU32(ctx, 4) == vcsPlayerPed(rdram) && vcsAiming(rdram, runtime);
+        if (ours)
             ctx->f[12] -= g_aimWalk.turn;
         g_vcsOrigWalkWay(rdram, ctx, runtime);
+        if (ours && ctx->pc == returnPc)
+            ctx->f[0] = g_aimWalk.walkedWay(ctx->f[0], heading);
+    }
+
+    // The ped's step from its walking animation (0x1F1D38, asks the above).
+    PS2Runtime::RecompiledFunction g_vcsOrigWalkStep = nullptr;
+    void vcsWalkStep(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ped = getRegU32(ctx, 4);
+        if (ped == 0u || ped != vcsPlayerPed(rdram) || !vcsAiming(rdram, runtime))
+            return g_vcsOrigWalkStep(rdram, ctx, runtime);
+        g_aimWalk.walked = false;
+        runtime->eeScheduler().beginHostCall(); // whole: the step is put right after it
+        g_vcsOrigWalkStep(rdram, ctx, runtime);
+        runtime->eeScheduler().endHostCall();
+        g_aimWalk.moved(rdram, ped + 0x794u);
     }
 
     // The follow camera settles behind the front in the player's matrix (+0x10),
@@ -5308,6 +5360,7 @@ namespace
                  {0x00237048u, &g_vcsOrigChangeWeapon, &vcsChangeWeapon},
                  {0x00237818u, &g_vcsOrigMoveGroup, &vcsMoveGroup},
                  {0x001F24F0u, &g_vcsOrigWalkWay, &vcsWalkWay},
+                 {0x001F1D38u, &g_vcsOrigWalkStep, &vcsWalkStep},
                  {0x002159A8u, &g_vcsOrigFindAnim, &vcsFindAnim},
                  {0x00154D10u, &g_vcsOrigUpdateAnims, &vcsUpdateAnims},
                  {0x002EE6F0u, &g_vcsOrigPointGun, &vcsPointGun},
@@ -10321,9 +10374,28 @@ namespace
     PS2Runtime::RecompiledFunction g_lcsOrigWalkWay = nullptr;
     void lcsWalkWay(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        if (getRegU32(ctx, 31) == 0x001D5A5Cu && getRegU32(ctx, 4) == lcsPlayerPed(rdram) && lcsAiming(rdram, runtime))
+        const uint32_t returnPc = getRegU32(ctx, 31);
+        const float heading = ctx->f[12];
+        const bool ours = returnPc == 0x001D5A5Cu && getRegU32(ctx, 4) == lcsPlayerPed(rdram) && lcsAiming(rdram, runtime);
+        if (ours)
             ctx->f[12] -= g_aimWalk.turn;
         g_lcsOrigWalkWay(rdram, ctx, runtime);
+        if (ours && ctx->pc == returnPc)
+            ctx->f[0] = g_aimWalk.walkedWay(ctx->f[0], heading);
+    }
+
+    // The ped's step from its walking animation (0x1D5830, asks the above).
+    PS2Runtime::RecompiledFunction g_lcsOrigWalkStep = nullptr;
+    void lcsWalkStep(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ped = getRegU32(ctx, 4);
+        if (ped == 0u || ped != lcsPlayerPed(rdram) || !lcsAiming(rdram, runtime))
+            return g_lcsOrigWalkStep(rdram, ctx, runtime);
+        g_aimWalk.walked = false;
+        runtime->eeScheduler().beginHostCall(); // whole: the step is put right after it
+        g_lcsOrigWalkStep(rdram, ctx, runtime);
+        runtime->eeScheduler().endHostCall();
+        g_aimWalk.moved(rdram, ped + 0x4D8u);
     }
 
     void lcsLineOfSightHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -12674,6 +12746,7 @@ namespace
                  {0x0034BE08u, &g_lcsOrigChangeWeapon, &lcsChangeWeapon},
                  {0x0034C518u, &g_lcsOrigMoveGroup, &lcsMoveGroup},
                  {0x001D5D58u, &g_lcsOrigWalkWay, &lcsWalkWay},
+                 {0x001D5830u, &g_lcsOrigWalkStep, &lcsWalkStep},
                  {0x00146458u, &g_lcsOrigFindAnim, &lcsFindAnim},
                  {0x0034CC88u, &g_lcsOrigFaceTarget, &lcsFaceTarget},
                  {0x0013FA48u, &g_lcsOrigUpdateAnims, &lcsUpdateAnims},
