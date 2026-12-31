@@ -211,7 +211,10 @@ namespace ps2_game_overrides
             return false;
         }
 
-        return runtime.replaceFunction(address, resolved.value());
+        if (!runtime.replaceFunction(address, resolved.value()))
+            return false;
+        runtime.eeScheduler().addHostHandler(address);
+        return true;
     }
 
     void applyMatching(PS2Runtime &runtime,

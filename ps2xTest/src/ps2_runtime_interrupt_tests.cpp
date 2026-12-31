@@ -552,6 +552,7 @@ void register_ps2_runtime_interrupt_tests()
             static int s_handlerRuns = 0, s_returns = 0;
             s_handlerRuns = s_returns = 0;
             TestEnv env;
+            env.runtime.eeScheduler().addHostHandler(kHandlerPc);
             env.runtime.registerFunction(kHandlerPc, [](uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
             {
                 setRegU32(*ctx, 2, 1u);
@@ -571,6 +572,36 @@ void register_ps2_runtime_interrupt_tests()
             env.runtime.eeScheduler().run();
             t.Equals(s_handlerRuns, 1, "the handler should run once");
             t.Equals(s_returns, 1, "the caller should go on after it");
+        });
+
+        tc.Run("a generated function that stops at its entry pc goes on there, not at $ra", [](TestCase &t)
+        {
+            // A switch in a loop that takes the same case twice: each jump leaves
+            // to the dispatcher with the pc the function was entered at.
+            constexpr uint32_t kCasePc = 0x00310000u, kStaleReturnPc = 0x00310100u;
+            static int s_rounds = 0, s_returns = 0;
+            s_rounds = s_returns = 0;
+            TestEnv env;
+            env.runtime.registerFunction(kCasePc, [](uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                if (++s_rounds < 3)
+                    return; // the pc is the case's again
+                ctx->pc = 0u;
+                runtime->requestStop();
+            });
+            env.runtime.registerFunction(kStaleReturnPc, [](uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                ++s_returns;
+                ctx->pc = 0u;
+                runtime->requestStop();
+            });
+            R5900Context mainContext{};
+            mainContext.pc = kCasePc;
+            setRegU32(mainContext, 31, kStaleReturnPc);
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().run();
+            t.Equals(s_rounds, 3, "the loop should run to its end");
+            t.Equals(s_returns, 0, "nothing should return to the old $ra");
         });
 
         tc.Run("VBlank deadline resumes the waiter and publishes flag tick and FIELD atomically", [](TestCase &t)

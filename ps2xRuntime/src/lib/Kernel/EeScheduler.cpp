@@ -371,21 +371,15 @@ void EeScheduler::run()
             m_guestExecuting.store(true, std::memory_order_release);
             m_unwindByReturn = false;
             m_yieldedThreadId = 0;
-            m_checkpointWasDue = false;
-            const uint32_t entryPc = context.pc, entrySp = getRegU32(&context, 29);
+            const uint32_t entryPc = context.pc;
             function(m_rdram, &context, &m_runtime);
             // As PS2Runtime::guestCallReturned: a host handler that left the pc
             // alone has returned. It starts here when a checkpoint was due just
-            // before its call; without this it would run again for ever.
-            if (context.pc == entryPc && !m_unwindByReturn && !m_checkpointWasDue && getRegU32(&context, 29) == entrySp)
-            {
-                static const bool s_log = std::getenv("PS2X_TIMER_STATE") != nullptr;
-                if (s_log)
-                    std::fprintf(stderr, "[returned] %x to %x v0 %x a0 %x sp %x vsync %llu thread %d calls %zu\n", entryPc, getRegU32(&context, 31),
-                                 getRegU32(&context, 2), getRegU32(&context, 4), entrySp, (unsigned long long)m_vsyncTick, m_currentThreadId,
-                                 running->invocations.size());
+            // before its call; without this it would run again for ever. Never a
+            // generated function: those stop at their entry pc in mid-loop, and
+            // returning from there overwrote game memory (v0.1.21).
+            if (context.pc == entryPc && !m_unwindByReturn && isHostHandler(entryPc))
                 context.pc = getRegU32(&context, 31);
-            }
             m_unwindByReturn = false;
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
@@ -450,7 +444,6 @@ void EeScheduler::postEvent(EeEvent event)
 bool EeScheduler::checkpointDueSlow(uint32_t cycles) noexcept
 {
     const bool due = checkpointDueChecks(cycles);
-    m_checkpointWasDue |= due;
     refreshFastCheckLimit();
     return due;
 }
