@@ -6,6 +6,12 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+### 2026-12-30 (Claude) — aiming with long guns: no wound-up waist; the view no longer turns while strafing (DONE on Linux in hidden runs, claim on `game_overrides.cpp` released; committed locally, not pushed; owner to try)
+
+- Owner: the waist twists far too much in some directions with the AK. A long gun is held with the chest some 60 degrees to the right, so legs turned left are over 100 degrees from it: walking left and back right (and, less, forward left). `AimWalk::step` now picks the walk for long guns by that: left = back walk turned right (body -90), back right = forward walk turned right (body -95). Other directions and one-armed guns as before. Left is as fast as walking back (4.49 against 5.03 a second to the right).
+- Found with it, in both games: the view turned by itself while strafing (0.34 degrees a frame at 50 degrees of body turn). The follow camera reads the front in the player's matrix, not only the heading we hid: `AimStraightFront` hides both while it runs. Measured: camera still within 1-2 degrees, walking directions exact (`timer/hips.py`).
+- The chest stays locked while the walk changes (`turns.sh`, within about 2 degrees). 478/478 unit tests. Not run: crouch, 30 fps, real controller, Windows.
+
 ### 2026-12-30 (Claude) — aiming: the gun stays on the crosshair whichever way the player walks (DONE on Linux in hidden runs, claim on `game_overrides.cpp` released; committed locally, not pushed; owner to try)
 
 - Owner: with the AK the upper body flickered for single frames, and walking back diagonally it pointed the wrong way. Two causes for the flicker: (1) our own crosshair ray (`vcsLineOfSightBlocked`, `lcsLineOfSightBlocked`) ran without `beginHostCall`, so a scheduler checkpoint could cut it short: no hit, or a hit at 0,0,0, for one frame. The same rays serve the camera's walls, and their point is the one shots are aimed at. (2) The model's animation update could be cut short too, so our turn of the spine was missing for a frame. Both now run whole.

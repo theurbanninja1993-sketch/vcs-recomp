@@ -2122,11 +2122,16 @@ namespace
         float turn = 0.0f; // of the body, from the camera's heading
         bool back = false;
         void stand() { turn *= 0.7f; }
-        // angle: of the stick, 0 forward, left positive.
-        void step(float angle)
+        // angle: of the stick, 0 forward, left positive. A long gun is held with
+        // the chest some 60 degrees to the right: legs turned left wind the
+        // waist up. So to the left they walk backwards, turned right, and to the
+        // back right they walk forwards.
+        void step(float angle, bool longGun)
         {
             constexpr float kDegree = 0.017453293f;
-            back = std::abs(angle) > (back ? 100.0f : 115.0f) * kDegree;
+            const float slack = (back ? -8.0f : 8.0f) * kDegree;
+            back = longGun ? angle > 65.0f * kDegree + slack || angle < -155.0f * kDegree - slack
+                           : std::abs(angle) > 107.0f * kDegree + slack;
             const float way = !back ? angle : angle > 0.0f ? angle - 180.0f * kDegree : angle + 180.0f * kDegree;
             // The back walk crosses the legs when the hips are turned: all of it is the body's.
             const float hips = back ? 0.0f : std::clamp(way * 0.45f, -40.0f * kDegree, 40.0f * kDegree);
@@ -2630,7 +2635,12 @@ namespace
         {
             float last[2] = {}; // the chest's third axis in the last frame drawn
             if (known)
+            {
                 std::memcpy(last, rdram + matrices + 0xE0u, 8);
+                const float *m = reinterpret_cast<const float *>(rdram + matrices + 0x40u), *at = reinterpret_cast<const float *>(rdram + ped + 0x30u);
+                std::fprintf(stderr, "[aimhips] axes %.2f %.2f %.2f / %.2f %.2f %.2f / %.2f %.2f %.2f camera %.3f at %.3f %.3f\n", m[0], m[1], m[2], m[4], m[5],
+                             m[6], m[8], m[9], m[10], camera, at[0], at[1]);
+            }
             std::fprintf(stderr, "[aimlast] %.1f walk %.1f swing %.1f ", 57.29578f * std::remainder(std::atan2(last[0], -last[1]) - camera, 6.2831853f), 57.29578f * g_aimWalk.turn,
                          57.29578f * swing);
             std::fprintf(stderr, "[aimik] from %x ask %.1f %.1f body %.1f | turn %.0f yaw %.0f pitch %.0f axis %.2f %.2f was %.2f %.2f\n",
@@ -2871,7 +2881,7 @@ namespace
         if (g_vcsReapplyMoveAnims != nullptr && ped != 0u && ped == vcsPlayerPed(rdram) &&
             runtime->padBackend().movingInput() && vcsAiming(rdram, runtime))
         {
-            g_aimWalk.step(vcsReadF(rdram, ped + 0xCA8u));
+            g_aimWalk.step(vcsReadF(rdram, ped + 0xCA8u), g_aimTwoHanded);
             if (vcsAimPose(rdram, runtime) && g_aimTwoHanded)
                 storiesAimFreeLegs(rdram, vcsRead32(rdram, ped + 0x50u), kVcsAimAnim);
             if (const float heading = std::remainder(vcsAimHeading(rdram) + g_aimWalk.turn, 6.2831853f); std::isfinite(heading))
@@ -2918,6 +2928,26 @@ namespace
         g_vcsOrigWalkWay(rdram, ctx, runtime);
     }
 
+    // The follow camera settles behind the front in the player's matrix (+0x10),
+    // so our turn of the body swung the view round, half a degree a frame. It
+    // sees the straight front while it runs.
+    struct AimStraightFront
+    {
+        float turned[2], straight[2];
+        void hide(uint8_t *rdram, uint32_t ped, float heading)
+        {
+            std::memcpy(turned, rdram + ped + 0x10u, 8);
+            straight[0] = -std::sin(heading);
+            straight[1] = std::cos(heading);
+            std::memcpy(rdram + ped + 0x10u, straight, 8);
+        }
+        void show(uint8_t *rdram, uint32_t ped) const
+        {
+            if (std::memcmp(rdram + ped + 0x10u, straight, 8) == 0)
+                std::memcpy(rdram + ped + 0x10u, turned, 8);
+        }
+    };
+
     // The camera takes the player's steps while aiming (see lcsAimCarryCam).
     void vcsAimCarryCam(uint8_t *rdram, PS2Runtime *runtime, uint32_t cam)
     {
@@ -2955,6 +2985,7 @@ namespace
         // The camera follows the player's heading: not our turn of the body.
         const uint32_t ped = vcsPlayerPed(rdram);
         float turned = 0.0f, straight = 0.0f;
+        AimStraightFront front;
         const bool hide = ped != 0u && std::abs(g_aimWalk.turn) > 0.001f && vcsAiming(rdram, runtime);
         if (hide)
         {
@@ -2962,8 +2993,11 @@ namespace
             straight = std::remainder(turned - g_aimWalk.turn, 6.2831853f);
             ctx->f[12] -= g_aimWalk.turn; // the same, as the direction to settle behind
             std::memcpy(rdram + ped + 0x8E0u, &straight, 4);
+            front.hide(rdram, ped, straight);
         }
         vcsRunCameraWithMouse(g_vcsOrigFollowPedCam, rdram, ctx, runtime);
+        if (hide)
+            front.show(rdram, ped);
         if (hide && vcsReadF(rdram, ped + 0x8E0u) == straight)
             std::memcpy(rdram + ped + 0x8E0u, &turned, 4);
         vcsFreeAimPedCam(rdram, runtime, cam);
@@ -9340,6 +9374,7 @@ namespace
             lcsAimCarryCam(rdram, runtime, cam, ped);
         // The camera follows the player's heading: not our turn of the body.
         float turned = 0.0f, straight = 0.0f;
+        AimStraightFront front;
         const bool hide = camOk && pedOk && std::abs(g_aimWalk.turn) > 0.001f && lcsAiming(rdram, runtime);
         if (hide)
         {
@@ -9347,8 +9382,11 @@ namespace
             straight = std::remainder(turned - g_aimWalk.turn, 6.2831853f);
             ctx->f[12] -= g_aimWalk.turn; // the same, as the direction to settle behind
             lcsWriteF(rdram, ped + kLcsPedHeading, straight);
+            front.hide(rdram, ped, straight);
         }
         g_lcsOrigFollowPed(rdram, ctx, runtime);
+        if (hide)
+            front.show(rdram, ped);
         if (hide && lcsReadF(rdram, ped + kLcsPedHeading) == straight)
             lcsWriteF(rdram, ped + kLcsPedHeading, turned);
         if (camOk)
@@ -10213,7 +10251,7 @@ namespace
         if (g_lcsReapplyMoveAnims != nullptr && ped != 0u && ped == lcsPlayerPed(rdram) &&
             runtime->padBackend().movingInput() && lcsAiming(rdram, runtime))
         {
-            g_aimWalk.step(lcsReadF(rdram, ped + 0xC74u));
+            g_aimWalk.step(lcsReadF(rdram, ped + 0xC74u), g_aimTwoHanded);
             if (lcsAimPose(rdram, runtime) && g_aimTwoHanded)
                 storiesAimFreeLegs(rdram, vcsRead32(rdram, ped + 0x50u), kLcsAimAnim);
             if (const float heading = std::remainder(lcsAimHeading(rdram) + g_aimWalk.turn, 6.2831853f); std::isfinite(heading))
