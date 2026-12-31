@@ -22,6 +22,7 @@ namespace
     Ps2RadioWheelGame g_game;
     std::atomic<bool> g_registered{false};
     std::atomic<int> g_choice{-1};
+    std::atomic<bool> g_available{true}; // the vehicle has a radio
     std::atomic<bool> g_tapRequest{false};
 
     // Station icons: decoded images handed over by the game side (any
@@ -642,10 +643,16 @@ int ps2RadioWheelCurrent()
     return g_registered && g_game.current ? g_game.current() : -1;
 }
 
+void ps2RadioWheelSetAvailable(bool available)
+{
+    g_available.store(available, std::memory_order_relaxed);
+}
+
 void ps2RadioWheelScroll(int steps, bool mayOpen)
 {
     if (steps == 0)
         return;
+    mayOpen = mayOpen && g_available.load(std::memory_order_relaxed);
     if (g_state == State::Idle && mayOpen && ps2HostSettings().radioWheel && g_registered)
     {
         g_state = State::Open;
@@ -678,7 +685,7 @@ bool ps2RadioWheelFilterL1(bool l1Down, bool driving, float stickX, float stickY
         return false;
     }
     const bool enabled = ps2HostSettings().radioWheel && g_registered.load(std::memory_order_acquire);
-    if (!enabled || !driving)
+    if (!enabled || !driving || !g_available.load(std::memory_order_relaxed))
     {
         // Leaving the vehicle (or switching the option off) closes the wheel
         // without tuning; a press being held back is let through.

@@ -2976,8 +2976,8 @@ bool PS2DebugPanel::drawGraphicsPage()
         }
         menu::help("Higher looks sharper but needs a faster graphics card. 3x is great for 1080p and 1440p displays, 4x for 4K.");
     }
-    changed |= menu::toggle("Fix tree transparency (experimental)", &settings.fixTreeTransparency);
-    menu::help("May reduce performance on some hardware.");
+    changed |= menu::toggle("Complete trees", &settings.fixTreeTransparency);
+    menu::help("Off: the see-through parts of leaves cut pieces off the trees and the sky behind them. Slightly faster.");
     ImGui::EndDisabled();
     changed |= menu::toggle("Smooth scaling", &settings.smoothFiltering);
     menu::help("Softens the picture when it is stretched to the window. Off: hard pixels.");
@@ -3020,9 +3020,18 @@ bool PS2DebugPanel::drawGraphicsPage()
         menu::help("With a longer draw distance: 100% is as hazy as the original game, 0% nearly clear. The haze hides far "
                    "parts of the city that the game leaves out.");
     }
-    changed |= menu::slider("Cars and pedestrians", &settings.trafficDistance, 1.0f, 3.0f, "%.1fx");
-    menu::help("How far away cars and pedestrians appear (Ultra uses at least 2x). At 3x the streets close by are emptier: "
-               "the games allow only so many.");
+    {
+        // Ultra and High fidelity use 2x at least (storiesTrafficDistance).
+        const float least = settings.noPopIn ? 2.0f : 1.0f;
+        float traffic = std::max(settings.trafficDistance, least);
+        if (menu::slider("Cars and pedestrians", &traffic, least, 3.0f, "%.1fx"))
+        {
+            settings.trafficDistance = traffic;
+            changed = true;
+        }
+    }
+    menu::help("How far away cars and pedestrians appear. There are not more of them: the games allow only so many, so at 3x "
+               "the streets close by are emptier. Ultra and High fidelity start at 2x.");
     changed |= menu::toggle("Prefer high-detail models", &settings.preferHighDetailModels);
     menu::help("Draws world objects with their most detailed model at any distance. Can increase CPU and GPU load.");
 
@@ -3273,13 +3282,17 @@ bool PS2DebugPanel::drawKeyboardPage()
     menu::section("Mouse");
     changed |= menu::slider("Sensitivity", &settings.mouseSensitivity, 0.05f, 5.0f, "%.2f", true);
     changed |= menu::toggle("Invert vertical look", &settings.mouseInvertY);
-    changed |= menu::toggle("Player turns with the camera while moving", &settings.mouseTurnsPlayer);
-    menu::help("On: no skid stop when the mouse turns you while running (pressing back still skids).");
-    const char *const vehicleCameras[] = {"Natural", "Quick centering", "Stays at its angle", "Free"};
-    changed |= menu::choice("Camera in vehicles", &settings.mouseVehicleCamera, vehicleCameras, 4);
-    menu::help("With the mouse. Natural: points where you aim it while the vehicle turns, then drifts back behind it as you drive, like "
-               "San Andreas on PC. Quick centering: turns with the vehicle and goes back after a moment. Stays at its angle: turns with "
-               "the vehicle and never goes back. Free: keeps its direction and never goes back.");
+    const char *const footCameras[] = {"Stories", "GTA III and Vice City", "San Andreas"};
+    changed |= menu::choice("Camera on foot", &settings.footCamera, footCameras, 3);
+    menu::help("Stories: you face the way you walk, and turning the camera turns you with it at once. GTA III and Vice City: you always "
+               "face where the camera looks while walking, and step sideways and backwards. San Andreas: you face the way you walk and "
+               "turn there on your own feet.");
+    const char *const vehicleCameras[] = {"San Andreas", "Quick centering", "Stays at its angle", "Free", "GTA III and Vice City"};
+    changed |= menu::choice("Camera in vehicles", &settings.mouseVehicleCamera, vehicleCameras, 5);
+    menu::help("With the mouse. San Andreas: points where you aim it while the vehicle turns, then drifts back behind it as you drive. "
+               "Quick centering: turns with the vehicle and goes back after a moment. Stays at its angle: turns with the vehicle and "
+               "never goes back. Free: keeps its direction and never goes back. GTA III and Vice City: always behind the vehicle, "
+               "the mouse does not turn it; use the look left / right keys.");
     menu::info("Drive-bys: look to the side with the mouse and hold fire, or hold the look left / right key. The mouse wheel "
                "cycles weapons, or radio stations in a vehicle. Left Alt releases the mouse.");
 

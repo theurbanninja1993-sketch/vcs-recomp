@@ -428,7 +428,7 @@ void ps2HostSettingsLoad()
             s.mouseSensitivity = std::clamp(std::strtof(v, nullptr), 0.05f, 20.0f);
         else if (key == "internal_scale")
             s.internalScale = std::clamp(std::atoi(v), 0, 4); // 0 = Auto
-        else if (key == "fix_tree_transparency")
+        else if (key == "tree_transparency") // was fix_tree_transparency, off unless asked for
             s.fixTreeTransparency = std::atoi(v) != 0;
         else if (key == "renderer")
             s.renderer = rendererFromName(value);
@@ -477,9 +477,11 @@ void ps2HostSettingsLoad()
         else if (key == "haze")
             s.haze = std::clamp(std::strtof(v, nullptr), 0.0f, 1.0f);
         else if (key == "mouse_vehicle_camera")
-            s.mouseVehicleCamera = std::clamp(std::atoi(v), 0, 3);
-        else if (key == "mouse_turns_player")
-            s.mouseTurnsPlayer = std::atoi(v) != 0;
+            s.mouseVehicleCamera = std::clamp(std::atoi(v), 0, 4);
+        else if (key == "foot_camera")
+            s.footCamera = std::clamp(std::atoi(v), 0, 2);
+        else if (key == "mouse_turns_player" && std::atoi(v) == 0) // up to v0.1.22
+            s.footCamera = 2;
         else if (key == "free_aim")
             s.freeAim = std::atoi(v) != 0;
         else if (key == "gyro")
@@ -914,7 +916,7 @@ void ps2HostSettingsSave()
         << "internal_scale=" << s.internalScale << "\n"
         << "vsync=" << (s.vsync ? 1 : 0) << "\n"
         << "pnach_cheats=" << (s.pnachCheats ? 1 : 0) << "\n"
-        << "fix_tree_transparency=" << (s.fixTreeTransparency ? 1 : 0) << "\n"
+        << "tree_transparency=" << (s.fixTreeTransparency ? 1 : 0) << "\n"
         << "renderer=" << rendererName(s.renderer) << "\n"
         << "flicker_filter=" << (s.flickerFilter ? 1 : 0) << "\n"
         << "vsync=" << (s.vsync ? 1 : 0) << "\n"
@@ -935,7 +937,7 @@ void ps2HostSettingsSave()
         << "mouse_sensitivity=" << s.mouseSensitivity << "\n"
         << "mouse_invert_y=" << (s.mouseInvertY ? 1 : 0) << "\n"
         << "mouse_vehicle_camera=" << s.mouseVehicleCamera << "\n"
-        << "mouse_turns_player=" << (s.mouseTurnsPlayer ? 1 : 0) << "\n"
+        << "foot_camera=" << s.footCamera << "\n"
         << "free_aim=" << (s.freeAim ? 1 : 0) << "\n"
         << "gyro=" << static_cast<int>(s.gyro) << "\n"
         << "gyro_sensitivity=" << s.gyroSensitivity << "\n"

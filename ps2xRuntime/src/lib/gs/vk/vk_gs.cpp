@@ -190,7 +190,7 @@ namespace gsvk
             Vertex o{};
             o.x = v.x - ofx;
             o.y = v.y - ofy;
-            o.z = static_cast<uint32_t>(std::clamp(v.z + 0.5, 0.0, 4294967295.0));
+            o.z = static_cast<float>(std::clamp(v.z, 0.0, 4294967295.0));
             o.rgba = colorSource.r | (colorSource.g << 8) | (colorSource.b << 16) |
                      (static_cast<uint32_t>(colorSource.a) << 24);
             if (state.prim.fst)
@@ -282,9 +282,9 @@ namespace gsvk
         {
             uint32_t rgba;
             std::memcpy(&rgba, &v->r, 4);
-            const __m128d z = _mm_min_sd(_mm_max_sd(_mm_add_sd(_mm_load_sd(&v->z), _mm_set_sd(0.5)), _mm_setzero_pd()),
-                                         _mm_set_sd(4294967295.0));
-            const uint64_t zColor = static_cast<uint32_t>(_mm_cvttsd_si64(z)) | (static_cast<uint64_t>(rgba) << 32);
+            const __m128d z = _mm_min_sd(_mm_max_sd(_mm_load_sd(&v->z), _mm_setzero_pd()), _mm_set_sd(4294967295.0));
+            const uint64_t zColor = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_castps_si128(_mm_cvtsd_ss(_mm_setzero_ps(), z)))) |
+                                    (static_cast<uint64_t>(rgba) << 32);
             const __m128 xy = _mm_sub_ps(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(&v->x))), offset);
             _mm_storeu_si128(reinterpret_cast<__m128i *>(&to->x),
                              _mm_unpacklo_epi64(_mm_castps_si128(xy), _mm_cvtsi64_si128(static_cast<long long>(zColor))));
@@ -698,7 +698,7 @@ namespace gsvk
             const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
             const VkVertexInputAttributeDescription attributes[] = {
                 {0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, x)},
-                {1, 0, VK_FORMAT_R32_UINT, offsetof(Vertex, z)},
+                {1, 0, VK_FORMAT_R32_SFLOAT, offsetof(Vertex, z)},
                 {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, rgba)},
                 {3, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, s)},
                 {4, 0, VK_FORMAT_R32_SFLOAT, offsetof(Vertex, fog)},

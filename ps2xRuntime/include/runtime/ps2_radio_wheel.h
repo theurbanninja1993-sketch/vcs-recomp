@@ -30,6 +30,9 @@ constexpr int kRadioWheelOff = 1001;
 
 // Game thread, at startup.
 void ps2RadioWheelRegister(const Ps2RadioWheelGame &game);
+// Game thread: whether the vehicle has a radio at all. Without one the wheel
+// stays shut and L1 is the game's.
+void ps2RadioWheelSetAvailable(bool available);
 // Game thread, once per frame: the entry the player chose since the last
 // call (station index, kRadioWheelCustom or kRadioWheelOff), or -1.
 int ps2RadioWheelTakeChoice();

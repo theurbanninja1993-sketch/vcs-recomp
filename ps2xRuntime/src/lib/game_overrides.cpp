@@ -489,13 +489,47 @@ namespace
     }
 
     // What the vehicle camera does with the mouse (settings).
-    enum VehicleCameraMode { kCameraNatural = 0, kCameraCentres = 1, kCameraKeepsAngle = 2, kCameraKeepsDirection = 3 };
+    enum VehicleCameraMode
+    {
+        kCameraNatural = 0,        // San Andreas
+        kCameraCentres = 1,
+        kCameraKeepsAngle = 2,
+        kCameraKeepsDirection = 3,
+        kCameraFixed = 4           // GTA III and Vice City: the mouse does not turn it
+    };
     int vehicleCameraMode()
     {
         // The two that never go back need the mouse to undo them: not for a
         // player who picked up a controller meanwhile.
         const int chosen = ps2HostSettings().mouseVehicleCamera;
         return chosen >= kCameraKeepsAngle && ps2InputDeviceKind() != PS2InputDevice::Keyboard ? kCameraNatural : chosen;
+    }
+
+    // How the player walks with the camera (settings).
+    enum FootCamera
+    {
+        kFootTurnsAlong = 0, // turns by what the mouse turns the camera
+        kFootFaces = 1,      // GTA III and Vice City: faces where the camera looks, steps sideways and backwards
+        kFootFree = 2        // San Andreas: the camera is free, the player faces the way they walk
+    };
+    // Both games still have the walk of the PC versions for kFootFaces, side and
+    // back steps included; only the answer that the mouse turns the camera and
+    // the choice of the steps are gone. This is the frame it was last used in.
+    uint64_t g_footFacesFrame = 0;
+    bool footFacesCamera()
+    {
+        return g_footFacesFrame != 0u && ps2HostSettings().footCamera == kFootFaces &&
+               g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) <= g_footFacesFrame + 4u;
+    }
+    // The steps for a way walked, 0 forward, left positive; 0: the usual ones.
+    // back: the first of the groups playerback, -left, -right and the same for
+    // the rocket launcher. (50 and 130 degrees, as in Vice City.)
+    uint32_t footSideSteps(float way, uint32_t back, bool rocketLauncher)
+    {
+        const float turned = std::fabs(way) * 57.29578f;
+        if (!(turned >= 50.0f))
+            return 0u;
+        return back + (rocketLauncher ? 3u : 0u) + (turned > 130.0f ? 0u : way > 0.0f ? 1u : 2u);
     }
 
     // A camera rising beside a wall turns from its own direction to the one down
@@ -541,8 +575,13 @@ namespace
             {
                 active = false;
                 yaw = after;
-                // A glance with the look keys: back to the angle that was chosen.
-                if (after == 0.0f && vehicleCameraMode() != kCameraCentres)
+                // A glance with the look keys: the two that never go back return to
+                // the angle that was chosen, the others look ahead again (San
+                // Andreas resets its camera when the key is let go).
+                const int mode = vehicleCameraMode();
+                if (mode == kCameraFixed)
+                    yaw = 0.0f;
+                else if (after == 0.0f && (mode == kCameraKeepsAngle || mode == kCameraKeepsDirection))
                     yaw = restYaw, pitch = restPitch;
                 idleUpdates = 0;
             }
@@ -632,6 +671,18 @@ namespace
             }
         }
     };
+
+    // Emergency vehicles and the like have no radio (the game's own list,
+    // 0x18BA10): silence there, no Custom Soundtracks either.
+    bool vcsVehicleHasRadio(const uint8_t *rdram, uint32_t vehicle)
+    {
+        int16_t model = 0;
+        std::memcpy(&model, rdram + vehicle + 0x56u, 2);
+        for (const int16_t without : {-992, 191, 193, 194, 207, 219, 227, 234, 261, 275, 279})
+            if (model == without)
+                return false;
+        return true;
+    }
 
     // Helicopters and planes turn with the look buttons; the fire truck and
     // the Rhino have guns of their own. Vehicle: model info +0x160 (kind flags
@@ -1995,7 +2046,7 @@ namespace
                 writeF(0x7Cu, std::remainder(readF(0x7Cu) + missing, 6.2831853f));
             }
         }
-        if (apply && ps2HostSettings().mouseTurnsPlayer && runtime->padBackend().movingInput())
+        if (apply && ps2HostSettings().footCamera != kFootFree && runtime->padBackend().movingInput())
         {
             // Movement is camera-relative: a fast mouse turn swings the
             // wanted heading away from the player's and the game answers a
@@ -2936,6 +2987,15 @@ namespace
             vcsPlaceAimEntity(rdram);
             return vcsReturn(ctx, 1u);
         }
+        // The style of GTA III and Vice City: the on-foot camera (mode 4), nobody targeted.
+        const uint32_t cam = getRegU32(ctx, 4), ped = vcsPlayerPed(rdram);
+        if ((returnPc == 0x0023141Cu || returnPc == 0x001F21F4u) && ps2HostSettings().footCamera == kFootFaces && ped != 0u &&
+            cam + 2u <= PS2_RAM_SIZE && static_cast<int16_t>(vcsRead32(rdram, cam & ~3u)) == 4 && vcsRead32(rdram, ped + 0x820u) == 0u)
+        {
+            if (returnPc == 0x0023141Cu)
+                g_footFacesFrame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) + 1u;
+            return vcsReturn(ctx, 1u);
+        }
         g_vcsOrigMouseCamera(rdram, ctx, runtime);
     }
 
@@ -2976,6 +3036,20 @@ namespace
                     return vcsReturn(ctx, 0u);
                 vcsWrite32(rdram, ped + 0x308u, 0x35u);
                 g_vcsReapplyMoveAnims(rdram, ctx, runtime); // (ped), returns to our caller
+                return;
+            }
+        }
+        else if (g_vcsReapplyMoveAnims != nullptr && ped != 0u && ped == vcsPlayerPed(rdram) && footFacesCamera() &&
+                 runtime->padBackend().movingInput())
+        {
+            const int slot = static_cast<int8_t>(rdram[ped + 0x789u]);
+            const uint32_t weapon = slot >= 0 ? vcsRead32(rdram, ped + 0x578u + static_cast<uint32_t>(slot) * 0x1Cu) : 0u;
+            if (const uint32_t group = footSideSteps(vcsReadF(rdram, ped + 0xCA8u), 0x35u, weapon == 32u))
+            {
+                if (vcsRead32(rdram, ped + 0x308u) == group)
+                    return vcsReturn(ctx, 0u);
+                vcsWrite32(rdram, ped + 0x308u, group);
+                g_vcsReapplyMoveAnims(rdram, ctx, runtime);
                 return;
             }
         }
@@ -3050,7 +3124,8 @@ namespace
         }
     };
 
-    // The camera takes the player's steps while aiming (see lcsAimCarryCam).
+    // The camera takes the player's steps while aiming, or in the style of Vice
+    // City (see lcsAimCarryCam).
     void vcsAimCarryCam(uint8_t *rdram, PS2Runtime *runtime, uint32_t cam)
     {
         static float s_at[3] = {};
@@ -3064,7 +3139,7 @@ namespace
         float at[3];
         std::memcpy(at, rdram + ped + 0x30u, 12);
         const float dx = at[0] - s_at[0], dy = at[1] - s_at[1];
-        if (s_known && vcsAiming(rdram, runtime) && dx * dx + dy * dy < 1.0f) // (not a teleport)
+        if (s_known && (vcsAiming(rdram, runtime) || footFacesCamera()) && dx * dx + dy * dy < 1.0f) // (not a teleport)
             for (uint32_t offset : {0x220u, 0x230u}) // where the mode was, for its next angle
             {
                 const float moved[2] = {vcsReadF(rdram, cam + offset) + dx, vcsReadF(rdram, cam + offset + 4u) + dy};
@@ -3239,7 +3314,7 @@ namespace
         {
             // A new vehicle-camera stretch starts straight; one that only paused goes
             // on as it was, unless the camera would centre itself anyway.
-            if (mode == kCameraCentres || vehicle == 0u || vehicle != look.vehicle)
+            if (mode == kCameraCentres || mode == kCameraFixed || vehicle == 0u || vehicle != look.vehicle)
             {
                 look.yaw = look.pitch = 0.0f;
                 look.view.restart();
@@ -3255,6 +3330,8 @@ namespace
         const bool sideViews = vcsVehicleHasSideViews(rdram, vehicle);
         if (look.side.update(runtime->padBackend(), sideViews, look.yaw, look.pitch, look.idleUpdates))
             ; // the game's own side view
+        else if (mode == kCameraFixed)
+            look.yaw = look.pitch = 0.0f;
         else if (captured && (yaw != 0.0f || pitch != 0.0f))
         {
             look.yaw = std::remainder(look.yaw + yaw, 6.2831853f);
@@ -4910,6 +4987,8 @@ namespace
             }
         }
         radioWheelTimeScale(rdram, 0x004CD168u);
+        const uint32_t radioVehicle = findPlayerVehicle(rdram);
+        ps2RadioWheelSetAvailable(radioVehicle == 0u || vcsVehicleHasRadio(rdram, radioVehicle));
         // The wheel's press has registered once the pending step (0x48613C,
         // +1 per L1 press) is set: replace it with chosen - current. The game
         // previews (station + step) in its pop-up while it waits to apply
@@ -5637,8 +5716,9 @@ namespace
                                 {
                                     uint32_t cutscene = 0;
                                     std::memcpy(&cutscene, rdram + 0x006F4D14u, 4);
-                                    return g_vcsRadioStation.load(std::memory_order_relaxed) == 9u &&
-                                           vcsPlayerInVehicle(rdram) && rdram[0x004CD2ACu] == 0u && cutscene == 0u;
+                                    const uint32_t vehicle = findPlayerVehicle(rdram);
+                                    return g_vcsRadioStation.load(std::memory_order_relaxed) == 9u && vehicle != 0u &&
+                                           vcsVehicleHasRadio(rdram, vehicle) && rdram[0x004CD2ACu] == 0u && cutscene == 0u;
                                 });
 
         g_vcsOrigMovieFinished = runtime.lookupFunction(0x0031A6A8u);
@@ -6130,6 +6210,16 @@ namespace
         }
         if (type < 1u || type > 3u)
             return false;
+        // A full ambulance: the patients still waiting keep their markers, but the
+        // next stop is the hospital (a coordinate). Vehicle: model +0x58, passengers
+        // +0x21C, seats for them +0x220 (what the paramedic script compares).
+        if (type == 2u && playerVehicle != 0u)
+        {
+            int16_t model = 0;
+            std::memcpy(&model, rdram + playerVehicle + 0x58u, 2);
+            if (model == 147 && rdram[playerVehicle + 0x21Cu] >= rdram[playerVehicle + 0x220u])
+                return false;
+        }
         const uint32_t gp = getRegU32(ctx, 28);
         static const uint32_t kPoolOff[4] = {0, 0x1404u, 0x1408u, 0x13F8u};
         static const uint32_t kGetAt[4] = {0, 0x00111FF8u, 0x00112068u, 0x00112030u};
@@ -9503,7 +9593,7 @@ namespace
         // the old facing, and a fast turn swings the wanted heading far enough
         // for the game to answer with a skid stop.
         const float vx = lcsReadF(rdram, ped + 0x70u), vy = lcsReadF(rdram, ped + 0x74u);
-        if (apply && yaw != 0.0f && vx * vx + vy * vy > 0.0001f && ps2HostSettings().mouseTurnsPlayer)
+        if (apply && yaw != 0.0f && vx * vx + vy * vy > 0.0001f && ps2HostSettings().footCamera != kFootFree)
             for (uint32_t off : {kLcsPedHeading, kLcsPedHeadingWanted})
             {
                 const float heading = lcsReadF(rdram, ped + off);
@@ -9897,7 +9987,7 @@ namespace
         if (now > look.frame + 4u)
         {
             // As in VCS: a new stretch starts straight, a paused one may go on.
-            if (mode == kCameraCentres || vehicle == 0u || vehicle != look.vehicle)
+            if (mode == kCameraCentres || mode == kCameraFixed || vehicle == 0u || vehicle != look.vehicle)
             {
                 look.yaw = look.pitch = 0.0f;
                 look.view.restart();
@@ -9913,6 +10003,8 @@ namespace
         const bool sideViews = lcsVehicleHasSideViews(rdram, vehicle);
         if (look.side.update(runtime->padBackend(), sideViews, look.yaw, look.pitch, look.idleUpdates))
             ; // the game's own side view
+        else if (mode == kCameraFixed)
+            look.yaw = look.pitch = 0.0f;
         else if (captured && (yaw != 0.0f || pitch != 0.0f) && std::isfinite(yaw + pitch))
         {
             look.yaw = std::remainder(look.yaw + yaw, 6.2831853f);
@@ -10239,7 +10331,7 @@ namespace
         float at[3];
         std::memcpy(at, rdram + ped + 0x30u, 12);
         const float dx = at[0] - s_at[0], dy = at[1] - s_at[1];
-        if (s_known && lcsAiming(rdram, runtime) && dx * dx + dy * dy < 1.0f) // (not a teleport)
+        if (s_known && (lcsAiming(rdram, runtime) || footFacesCamera()) && dx * dx + dy * dy < 1.0f) // (not a teleport)
             for (uint32_t offset : {0x220u, 0x230u}) // where the mode was, for its next angle
             {
                 lcsWriteF(rdram, cam + offset, lcsReadF(rdram, cam + offset) + dx);
@@ -10319,6 +10411,15 @@ namespace
     {
         if ((getRegU32(ctx, 31) == 0x00347B10u || getRegU32(ctx, 31) == 0x001D5A28u) && lcsAiming(rdram, runtime))
             return lcsReturn(ctx, 1u);
+        // As in vcsMouseCamera.
+        const uint32_t cam = getRegU32(ctx, 4), returnPc = getRegU32(ctx, 31), ped = lcsPlayerPed(rdram);
+        if ((returnPc == 0x00347B10u || returnPc == 0x001D5A28u) && ps2HostSettings().footCamera == kFootFaces && ped != 0u &&
+            cam + 0x44u <= PS2_RAM_SIZE && static_cast<int16_t>(vcsRead32(rdram, cam + 0x40u)) == 4 && vcsRead32(rdram, ped + 0x6BCu) == 0u)
+        {
+            if (returnPc == 0x00347B10u)
+                g_footFacesFrame = g_ps2PresentedFrameCounter.load(std::memory_order_relaxed) + 1u;
+            return lcsReturn(ctx, 1u);
+        }
         g_lcsOrigMouseCamera(rdram, ctx, runtime);
     }
 
@@ -10367,6 +10468,20 @@ namespace
                     return lcsReturn(ctx, 0u);
                 vcsWrite32(rdram, ped + 0x2E8u, 0x36u);
                 g_lcsReapplyMoveAnims(rdram, ctx, runtime); // (ped), returns to our caller
+                return;
+            }
+        }
+        else if (g_lcsReapplyMoveAnims != nullptr && ped != 0u && ped == lcsPlayerPed(rdram) && footFacesCamera() &&
+                 runtime->padBackend().movingInput())
+        {
+            const int slot = static_cast<int8_t>(rdram[ped + 0x6B8u]);
+            const uint32_t weapon = slot >= 0 ? vcsRead32(rdram, ped + 0x594u + static_cast<uint32_t>(slot) * 0x1Cu) : 0u;
+            if (const uint32_t group = footSideSteps(lcsReadF(rdram, ped + 0xC74u), 0x36u, weapon == 30u))
+            {
+                if (vcsRead32(rdram, ped + 0x2E8u) == group)
+                    return lcsReturn(ctx, 0u);
+                vcsWrite32(rdram, ped + 0x2E8u, group);
+                g_lcsReapplyMoveAnims(rdram, ctx, runtime);
                 return;
             }
         }
@@ -10641,6 +10756,17 @@ namespace
         };
         const uint32_t ped = read32(0x00408E40u + rdram[0x003D9BC8u] * 0x190u);
         return read32(ped + 0x534u);
+    }
+
+    // As in Vice City: the game's list (0x16A298).
+    bool lcsVehicleHasRadio(const uint8_t *rdram, uint32_t vehicle)
+    {
+        int16_t model = 0;
+        std::memcpy(&model, rdram + vehicle + 0x58u, 2);
+        for (const int16_t without : {-982, 138, 147, 148, 157, 158, 196})
+            if (model == without)
+                return false;
+        return true;
     }
 
     uint32_t lcsRadioOffNameAddr(uint8_t *rdram)
@@ -12325,6 +12451,7 @@ namespace
         }
         const uint32_t vehicle = lcsPlayerVehicle(rdram);
         const bool valid = vehicle >= 0x00100000u && vehicle + kLcsRadioField < PS2_RAM_SIZE;
+        ps2RadioWheelSetAvailable(!valid || lcsVehicleHasRadio(rdram, vehicle));
         const uint32_t station = valid ? rdram[vehicle + kLcsRadioField] : 0xFFu;
         const uint32_t previous = g_lcsRadioStation.exchange(station, std::memory_order_relaxed);
         // Always on, few and short: the owner heard the radio stop and the log
@@ -12807,8 +12934,9 @@ namespace
                                 {
                                     uint32_t cutscene = 0;
                                     std::memcpy(&cutscene, rdram + kLcsCutsceneRunning, 4);
-                                    return g_lcsRadioStation.load(std::memory_order_relaxed) == kLcsSilentSlot &&
-                                           lcsPlayerVehicle(rdram) != 0u && rdram[kLcsPauseMenuOpen] == 0u &&
+                                    const uint32_t vehicle = lcsPlayerVehicle(rdram);
+                                    return g_lcsRadioStation.load(std::memory_order_relaxed) == kLcsSilentSlot && vehicle != 0u &&
+                                           lcsVehicleHasRadio(rdram, vehicle) && rdram[kLcsPauseMenuOpen] == 0u &&
                                            cutscene == 0u;
                                 });
         // Free aim: shots at ProcessLineOfSight; "aimable gun on foot" for the pad.
