@@ -10,6 +10,7 @@ VCS Windows port. Updated as work lands; newest state first.
 
 - Under `/mnt/2TBSSD/tmp/claude-vcs`: `timer/pose` except `range-m`; pictures, logs and RAM dumps in `perf` (recordings, scripts, `bin`, `kbmsave` kept); the test installs of v0.1.20, v0.1.21 and the second v0.1.22 set (`rel0122/inst` kept); `wintest`, `gps-vcs-src/build`, `rl-update-test`, `lcs-save-mouse`, `test-0112`, `upd-repro`, `lcstest`, `rel0116t-dist`, `stops-win`, `stops-linux`, `setupwin`, `m1cam`, `camopt`; both `try-next/*test2*` copies. Also `try-v0.1.18/earlier` and the duplicate `/mnt/2TBSSD/tmp/lcs.iso` (use the copy in Roms).
 - **Codex:** the run scripts in `vcs-map-target-port`, `vcs-viceport-prop-check`, `stories-distance-6x`, `stories-world-lod-check` and `stories-vcs-freeze-check` default to the deleted `gps-vcs-src/build/ps2xRuntime/ps2EntryRunner`. Set `VCS_RUNNER` (`VCS_FREEZE_RUNNER` for `capture-vcs-freeze.sh`) to a current build. `signs/run*.sh`, `try-next.sh`, `timer/gbrun*.sh` and `pgo/diff/mk.sh` also name deleted folders.
+- The deleted `m1cam` also held test scripts still needed. Rebuilt from the session transcript: `run.sh`, `pair.sh`, `winpair.sh`, `vk.sh`, `vkhot.sh`, `vktor.sh`, `vkb.sh`, `winb.sh` (syntax checked, NOT run; see `m1cam/README.txt`: they need a current build, and `tor.bin` must be recorded again before Vulkan replay checks).
 - `ach/evald.py` now has only the dumps in `timer/*/` and `range-m`; make new ones before the next achievement audit.
 
 ### 2026-12-31 Claude — achievements that unlocked by themselves (rules fixed, in v0.1.22)
