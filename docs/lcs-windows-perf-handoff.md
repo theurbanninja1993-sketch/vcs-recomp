@@ -6,12 +6,12 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
-### 2026-12-31 (Claude) — LCS black screen at startup: cause found and fixed (DONE on Linux in hidden runs, claim on `ps2xIOP/src/emulator` released; committed locally, not pushed)
+### 2026-12-31 (Claude) — LCS black screen at startup: cause found and fixed (DONE on Linux and in the Windows builds under Wine, hidden runs; claim on `ps2xIOP/src/emulator` released; committed locally, not pushed)
 
 - Cause: LCS loads its IOP modules twice (0x2D2528; it looks for a loaded module by file name, CDSTREAM.IRX calls itself `cdvd_stream`). Each copy registers its RPC server from a thread it starts. On a PS2 that thread runs before the load returns; here it waited for the next IOP time slice. When the EE's init call (sid 0x65686577, function 0, from 0x1F6A08) was faster, copy 1 got the reader thread; copy 2 then replaced the server and queued every later read for a reader it did not have. The game waits for ever for its 2 MB load at 0x2E5E20 (status 0xFA), after the title film.
 - Fix: `letNewThreadsStart` in `iop_emulator.cpp`: a module load runs the IOP until the new module's threads have run (at most 10 ms of IOP time). Generic, no game addresses. All published LCS versions have the fault; VCS loads CDSTREAM once and cannot get it.
 - Evidence: caught with `PS2X_IOP_RAM_DUMP`: reader thread in copy 1 (entry 0x1815C) in the black run, in copy 2 (0x4D55C) in every good one. Timing forced with a private build: old behaviour 5 of 5 black with the same picture and the same EE thread state as the natural ones, with the fix 5 of 5 in game. Unit test in `iop_emulator_tests.cpp` fails without the fix. Natural starts with rest and evicted files (the way that gave 1 black of 5 before): 55 of 55 in game (`timer/soak3.out` and one batch before it). 479/479 unit tests. VCS 2 of 2 starts. Sound output of both games (`PS2X_AUDIO_DUMP`) at the same level as before.
-- Not run: Windows with this fix.
+- Windows builds of both games with this fix, under Wine: built through the setup window; 6 of 6 recorded starts of each game in game, own log and picture each, no faults (`rel0122t/starts2.sh`, `st2/`). An earlier batch of 12 had 6 starts cut off by a 100 s limit: the launch was compiling newly seen VU1 programs first (up to 42 s, fewer each time; as designed). Not run: real Windows.
 - Test tools: `timer/cold3.sh <tag>` (rest, files evicted, five starts), `timer/hunt4.sh`, `timer/lag.sh`.
 
 ### 2026-12-31 (Claude) — memory overwritten in LCS: cause found and fixed; VCS shooting range aiming; retry prompt after a pass (DONE on Linux in hidden runs, claims on `ee_scheduler.h`, `EeScheduler.cpp`, `game_overrides.cpp` released; committed locally, not pushed; owner to try)
