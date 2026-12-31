@@ -6,6 +6,12 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+### 2026-12-31 Claude — old test files deleted (owner OK, 211 GB freed)
+
+- Under `/mnt/2TBSSD/tmp/claude-vcs`: `timer/pose` except `range-m`; pictures, logs and RAM dumps in `perf` (recordings, scripts, `bin`, `kbmsave` kept); the test installs of v0.1.20, v0.1.21 and the second v0.1.22 set (`rel0122/inst` kept); `wintest`, `gps-vcs-src/build`, `rl-update-test`, `lcs-save-mouse`, `test-0112`, `upd-repro`, `lcstest`, `rel0116t-dist`, `stops-win`, `stops-linux`, `setupwin`, `m1cam`, `camopt`; both `try-next/*test2*` copies. Also `try-v0.1.18/earlier` and the duplicate `/mnt/2TBSSD/tmp/lcs.iso` (use the copy in Roms).
+- **Codex:** the run scripts in `vcs-map-target-port`, `vcs-viceport-prop-check`, `stories-distance-6x`, `stories-world-lod-check` and `stories-vcs-freeze-check` default to the deleted `gps-vcs-src/build/ps2xRuntime/ps2EntryRunner`. Set `VCS_RUNNER` (`VCS_FREEZE_RUNNER` for `capture-vcs-freeze.sh`) to a current build. `signs/run*.sh`, `try-next.sh`, `timer/gbrun*.sh` and `pgo/diff/mk.sh` also name deleted folders.
+- `ach/evald.py` now has only the dumps in `timer/*/` and `range-m`; make new ones before the next achievement audit.
+
 ### 2026-12-31 Claude — achievements that unlocked by themselves (rules fixed, in v0.1.22)
 - Owner's report: more RecompLauncher players have "Catch Me if You Can" (VCS 26) than "Soldier". The rule read 0x486752, which numbers the sound effects (0x1C59A0), not the stars; it held in 252 of 624 saved RAM dumps. Every version since the achievements came out has it. Now the player's own level, ped + 0x920 (0, 2, 4, 6, 0 with the cheats; LCS ped + 0x810 was right).
 - LCS 28 "Turf Accountant": the gang counts hold leftovers until the game sets them up; seen once in 462 logged runs, in a black start (fixed in this release). Each count now has to be under a million.
