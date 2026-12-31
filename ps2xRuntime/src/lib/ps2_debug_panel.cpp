@@ -3365,7 +3365,7 @@ bool PS2DebugPanel::drawGameplayPage()
     changed |= menu::toggle("Free aim", &settings.freeAim);
     menu::help("On foot with a gun, the aim button aims where the camera looks (crosshair) instead of locking on. Keyboard "
                "and mouse and the Modern/Custom gamepad layouts; the Classic layout keeps the PS2 lock-on. The sniper rifle "
-               "keeps its scope: look with the mouse or the right stick.");
+               "keeps its scope: look with the mouse or the right stick, zoom with W and S.");
     changed |= menu::toggle("Mission retry", &settings.missionRetry);
     menu::help("When a mission fails (also wasted / busted), a screen asks whether to retry it. Confirm takes you back to the "
                "mission's start marker and the game starts it again from the beginning. It appears once you can move again "

@@ -2252,13 +2252,14 @@ namespace
     {
         uint32_t camera, stickX, stickY, returnX, returnY; // the view, its two stick readers and their calls
         uint32_t rightX, rightY;                           // readers of the right stick
+        uint32_t zoomIn, zoomOut, returnIn, returnOut;     // the zoom buttons' readers and their calls
         uint32_t pitch, yaw, fov;                          // in the camera
     };
     constexpr ScopeView kVcsScope{0x00297CB8u, 0x00286928u, 0x00286A20u, 0x00298054u, 0x00298074u,
-                                  0x00286AF0u, 0x00286B20u, 0x78u, 0x7Cu, 0x134u};
+                                  0x00286AF0u, 0x00286B20u, 0x00286768u, 0x002867A8u, 0x00297F00u, 0x00297E98u, 0x78u, 0x7Cu, 0x134u};
     constexpr ScopeView kLcsScope{0x0027D440u, 0x00172408u, 0x00172498u, 0x0027D7B0u, 0x0027D7D0u,
-                                  0x00172568u, 0x00172588u, 0xE0u, 0xF0u, 0xE8u};
-    PS2Runtime::RecompiledFunction g_scopeCamera = nullptr, g_scopeStick[2] = {}, g_scopeRight[2] = {};
+                                  0x00172568u, 0x00172588u, 0x00172228u, 0x00172298u, 0x0027D68Cu, 0x0027D630u, 0xE0u, 0xF0u, 0xE8u};
+    PS2Runtime::RecompiledFunction g_scopeCamera = nullptr, g_scopeStick[2] = {}, g_scopeRight[2] = {}, g_scopeZoom[2] = {};
 
     template <const ScopeView &kView, int kAxis>
     void scopeStick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -2274,6 +2275,20 @@ namespace
             return;
         }
         g_scopeStick[kAxis](rdram, ctx, runtime);
+    }
+
+    // The keys to walk forward and back also zoom in and out.
+    template <const ScopeView &kView, bool kIn>
+    void scopeZoom(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const int keys = runtime->padBackend().forwardKeys();
+        if (getRegU32(ctx, 31) == (kIn ? kView.returnIn : kView.returnOut) && keys != 0)
+        {
+            setReturnU32(ctx, (keys > 0) == kIn ? 1u : 0u);
+            ctx->pc = getRegU32(ctx, 31);
+            return;
+        }
+        g_scopeZoom[kIn ? 0 : 1](rdram, ctx, runtime);
     }
 
     template <const ScopeView &kView>
@@ -2299,6 +2314,10 @@ namespace
     {
         if ((g_scopeCamera = runtime.lookupFunction(kView.camera)))
             runtime.replaceFunction(kView.camera, &scopeCamera<kView>);
+        if ((g_scopeZoom[0] = runtime.lookupFunction(kView.zoomIn)))
+            runtime.replaceFunction(kView.zoomIn, &scopeZoom<kView, true>);
+        if ((g_scopeZoom[1] = runtime.lookupFunction(kView.zoomOut)))
+            runtime.replaceFunction(kView.zoomOut, &scopeZoom<kView, false>);
         g_scopeRight[0] = runtime.lookupFunction(kView.rightX);
         g_scopeRight[1] = runtime.lookupFunction(kView.rightY);
         g_scopeStick[0] = runtime.lookupFunction(kView.stickX);
@@ -2356,7 +2375,7 @@ namespace
 
     // The one-armed guns' aiming animation only moves the arm, so the player can
     // walk with it. The two-handed one moves the whole body. For walking, its
-    // tracks for the root, the hips and the legs are taken out and it is marked
+    // tracks for the root, the hips, the spine and the legs are taken out and it is marked
     // as partial (0x10, like the one-armed ones): the walk keeps those bones.
     // Both games: animations are a list at (model +0x18), each with flags (+8),
     // a record per bone (+0x1C) naming its track (+0x14; VCS also +0x1C for
@@ -2371,7 +2390,7 @@ namespace
     constexpr AimAnim kLcsAimAnim{0xC9u, 24u, 16u, 0x1Cu, false};
     struct
     {
-        uint32_t anim = 0u, clip = 0u, root = 0u, hips = 0u; // the animation changed last, and the tracks taken out
+        uint32_t anim = 0u, clip = 0u, root = 0u, hips = 0u, spine = 0u; // the animation changed last, and the tracks taken out
     } g_aimFreed;
     void storiesAimFreeLegs(uint8_t *rdram, uint32_t model, const AimAnim &kind)
     {
@@ -2385,11 +2404,12 @@ namespace
             const uint32_t bones = vcsRead32(rdram, anim + 0x18u) & 0xFFFFu, tracks = vcsRead32(rdram, anim + 0x1Cu);
             if (bones != kind.bones || !valid(tracks))
                 continue; // not a person
-            if (const uint32_t root = vcsRead32(rdram, tracks + 0x14u), hips = vcsRead32(rdram, tracks + kind.recordSize + 0x14u);
-                valid(root) && valid(hips))
-                g_aimFreed = {anim, vcsRead32(rdram, anim + 0x20u), root, hips};
+            if (const uint32_t root = vcsRead32(rdram, tracks + 0x14u), hips = vcsRead32(rdram, tracks + kind.recordSize + 0x14u),
+                               spine = vcsRead32(rdram, tracks + 2u * kind.recordSize + 0x14u);
+                valid(root) && valid(hips) && valid(spine))
+                g_aimFreed = {anim, vcsRead32(rdram, anim + 0x20u), root, hips, spine};
             vcsWrite32(rdram, anim + 8u, vcsRead32(rdram, anim + 8u) | 0x10u);
-            for (uint32_t bone = 0u; bone < kind.bones; bone = bone == 1u ? kind.legs : bone + 1u)
+            for (uint32_t bone = 0u; bone < kind.bones; bone = bone == 2u ? kind.legs : bone + 1u)
             {
                 vcsWrite32(rdram, tracks + bone * kind.recordSize + 0x14u, 0u);
                 if (kind.secondTrack)
@@ -2399,8 +2419,9 @@ namespace
     }
 
     // The body's own turn (carrying a rifle it stands side-on) is in the root,
-    // which now is the walk's: the spine takes the difference, so that the
-    // upper body faces as in the aiming animation.
+    // which now is the walk's: the bone above the spine takes the difference,
+    // so that the upper body faces as in the aiming animation. Not the spine
+    // itself: the thighs hang from it.
     struct Turn4
     {
         float x = 0.0f, y = 0.0f, z = 0.0f, w = 1.0f;
@@ -2472,22 +2493,23 @@ namespace
                 vcsRead32(rdram, anim + 0x20u) != g_aimFreed.clip || vcsRead32(rdram, tracks + 0x14u) != 0u)
                 continue; // not one of storiesAimFreeLegs (the one-armed ones have no root track either)
             const uint32_t bones = vcsRead32(rdram, list + 0x10u);
-            uint32_t bone[3] = {}; // root, hips, spine
+            uint32_t bone[4] = {}; // root, hips, spine, upper spine
             if (!valid(bones))
                 return;
-            for (uint32_t b = 0; b < 3u; ++b)
+            for (uint32_t b = 0; b < 4u; ++b)
                 if (!valid(bone[b] = vcsRead32(rdram, bones + b * 0x18u + 0x10u)))
                     return;
-            Turn4 now[3], root, hips;
-            for (int b = 0; b < 3; ++b)
+            Turn4 now[4], root, hips, spine;
+            for (int b = 0; b < 4; ++b)
                 std::memcpy(&now[b], rdram + bone[b] + 8u, 16);
             const float time = vcsReadF(rdram, anim + 0x28u), amount = std::clamp(vcsReadF(rdram, anim + 0x10u), 0.0f, 1.0f);
-            if (!animTurnAt(rdram, g_aimFreed.root, time, root) || !animTurnAt(rdram, g_aimFreed.hips, time, hips))
+            if (!animTurnAt(rdram, g_aimFreed.root, time, root) || !animTurnAt(rdram, g_aimFreed.hips, time, hips) ||
+                !animTurnAt(rdram, g_aimFreed.spine, time, spine))
                 return;
-            const Turn4 full = (now[0] * now[1]).back() * (root * hips) * now[2];
-            const Turn4 spine = Turn4::mix(now[2], full, amount);
-            if (std::isfinite(spine.x + spine.y + spine.z + spine.w))
-                std::memcpy(rdram + bone[2] + 8u, &spine, 16);
+            const Turn4 full = (now[0] * now[1] * now[2]).back() * (root * hips * spine) * now[3];
+            const Turn4 upper = Turn4::mix(now[3], full, amount);
+            if (std::isfinite(upper.x + upper.y + upper.z + upper.w))
+                std::memcpy(rdram + bone[3] + 8u, &upper, 16);
             return;
         }
     }
@@ -8708,6 +8730,59 @@ namespace
     // every entry is treated as cause 2, so VBlank end counts too.
     PS2Runtime::RecompiledFunction g_lcsOrigVBlankCounter = nullptr;
 
+    // The world's drawing loops (cWorldStream, 0x2007B0) walk a sector's pieces,
+    // 0x50 bytes each, until the pointer equals the end of the pass. When the two
+    // do not belong together the loop runs through all of memory and its display
+    // list over the game's data. Seen a few times (cause unknown): end the pass.
+    PS2Runtime::RecompiledFunction g_lcsOrigSphereSeen = nullptr;
+    void lcsSphereSeen(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t from = getRegU32(ctx, 31);
+        if (from >= 0x002007B0u && from < 0x00203250u)
+        {
+            const auto astray = [](uint32_t at, uint32_t end)
+            { return at >= end || (end - at) % 0x50u != 0u || end - at > 0x50u * 8192u; };
+            const uint32_t at = getRegU32(ctx, 17), end = getRegU32(ctx, 21);
+            const bool two = from < 0x00202600u; // these loops merge two sectors' lists: s2 to s4, too
+            const uint32_t at2 = getRegU32(ctx, 18), end2 = getRegU32(ctx, 20);
+            const bool bad = at != end && astray(at, end), bad2 = two && at2 != end2 && astray(at2, end2);
+            if (bad || bad2)
+            {
+                static uint32_t s_said = 0u;
+                if (s_said++ < 8u)
+                {
+                    const uint32_t world = getRegU32(ctx, 19);
+                    std::fprintf(stderr, "[world] list astray at %x: s1 %x s5 %x, s2 %x s4 %x, world %x:", from, at, end, at2, end2, world);
+                    for (uint32_t off = 0x14u; off < 0x90u && world < PS2_RAM_SIZE - 0x100u; off += 4u)
+                        std::fprintf(stderr, " %x", vcsRead32(rdram, world + off));
+                    for (uint32_t off : {0x24u, 0x54u})
+                        if (const uint32_t res = world < PS2_RAM_SIZE - 0x100u ? vcsRead32(rdram, world + off) : 0u; res != 0u && res < PS2_RAM_SIZE - 0x100u)
+                            if (const uint32_t table = vcsRead32(rdram, res); table != 0u && table < PS2_RAM_SIZE - 0x100u)
+                            {
+                                std::fprintf(stderr, "\n[world] +%x resource %x table %x:", off, res, table);
+                                for (uint32_t k = 0; k < 14u; ++k)
+                                    std::fprintf(stderr, " %x", vcsRead32(rdram, table + 4u * k));
+                            }
+                    std::fprintf(stderr, "\n");
+                    if (std::getenv("PS2X_TIMER_STATE") != nullptr && s_said == 1u)
+                        if (FILE *file = std::fopen("ram_astray.bin", "wb"))
+                        {
+                            std::fwrite(rdram, 1, PS2_GUEST_RAM_SIZE, file);
+                            std::fclose(file);
+                        }
+                }
+                if (bad)
+                    SET_GPR_U32(ctx, 17, end - 0x50u);
+                if (bad2)
+                    SET_GPR_U32(ctx, 18, end2 - 0x50u);
+                SET_GPR_U32(ctx, 2, 0u);
+                ctx->pc = from;
+                return;
+            }
+        }
+        g_lcsOrigSphereSeen(rdram, ctx, runtime);
+    }
+
     void lcsVBlankCounter60(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         static const bool s_trace = std::getenv("PS2X_LCS_60FPS_TRACE") != nullptr;
@@ -12604,6 +12679,8 @@ namespace
         if (g_lcsOrigMovieFinished)
             runtime.replaceFunction(0x002B6BF8u, &lcsMovieFinished);
         // Always installed; the wrapper itself follows the "60 FPS" setting.
+        if ((g_lcsOrigSphereSeen = runtime.lookupFunction(0x00298CB8u)))
+            runtime.replaceFunction(0x00298CB8u, &lcsSphereSeen);
         {
             const auto handler = runtime.lookupFunction(0x002D92B0u);
             if (handler != &lcsVBlankCounter60)

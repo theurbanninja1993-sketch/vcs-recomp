@@ -211,8 +211,13 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     main.status = EeThreadStatus::Ready;
     m_threads.emplace(main.id, std::move(main));
     m_readyQueues[0].push_back(kMainThreadId);
+    // PS2X_FIRST_VBLANK_US: test hook, when the first VBlank comes. How far the
+    // game gets before it depends on the machine.
+    const char *firstVBlank = std::getenv("PS2X_FIRST_VBLANK_US");
     scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
-                  std::chrono::steady_clock::now() + kVBlankPeriod,
+                  std::chrono::steady_clock::now() +
+                      (firstVBlank ? std::chrono::microseconds(std::strtoll(firstVBlank, nullptr, 10))
+                                   : std::chrono::duration_cast<std::chrono::microseconds>(kVBlankPeriod)),
                   EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshot();
 }
@@ -373,7 +378,14 @@ void EeScheduler::run()
             // alone has returned. It starts here when a checkpoint was due just
             // before its call; without this it would run again for ever.
             if (context.pc == entryPc && !m_unwindByReturn && !m_checkpointWasDue && getRegU32(&context, 29) == entrySp)
+            {
+                static const bool s_log = std::getenv("PS2X_TIMER_STATE") != nullptr;
+                if (s_log)
+                    std::fprintf(stderr, "[returned] %x to %x v0 %x a0 %x sp %x vsync %llu thread %d calls %zu\n", entryPc, getRegU32(&context, 31),
+                                 getRegU32(&context, 2), getRegU32(&context, 4), entrySp, (unsigned long long)m_vsyncTick, m_currentThreadId,
+                                 running->invocations.size());
                 context.pc = getRegU32(&context, 31);
+            }
             m_unwindByReturn = false;
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
@@ -2290,6 +2302,8 @@ void EeScheduler::processPendingEvents()
     {
         if ((timerInterrupts & (1u << timer)) != 0u)
         {
+            if (timer == 2u)
+                m_runtime.memory().traceEeTimer('D', m_enabledIntcMask);
             dispatchIrq(false, 9u + timer);
         }
     }
@@ -2494,6 +2508,17 @@ void EeScheduler::processEvent(const EeEvent &event)
         m_runtime.advanceIopVBlank();
         ++m_vsyncTick;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+        // PS2X_TIMER_STATE=<tick>: the EE timers, their last events and the threads at that VBlank.
+        if (static const uint64_t s_state = std::getenv("PS2X_TIMER_STATE") ? std::strtoull(std::getenv("PS2X_TIMER_STATE"), nullptr, 10) : 0u;
+            s_state != 0u && m_vsyncTick == s_state)
+        {
+            m_runtime.memory().printEeTimers();
+            std::fprintf(stderr, "[timers] running %d, waiting interrupts %zu, masks %x %x\n", m_currentThreadId, m_pendingInvocations.size(),
+                         m_enabledIntcMask, m_enabledDmacMask);
+            for (const auto &[id, thread] : m_threads)
+                std::fprintf(stderr, "[timers] thread %d status %d pc %x ra %x sp %x cop0 %x calls %zu\n", id, (int)thread.status, thread.context.pc,
+                             getRegU32(&thread.context, 31), getRegU32(&thread.context, 29), thread.context.cop0_status, thread.invocations.size());
+        }
         // PS2X_DUMP_RAM_VSYNC=<tick>[,<tick>...]: write EE RAM at an exact guest
         // VBlank. PS2X_DUMP_RAM_FRAME only runs on the presentation path, which
         // headless runs never take, so A/B memory probes had no deterministic

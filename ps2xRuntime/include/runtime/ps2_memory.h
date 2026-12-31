@@ -374,6 +374,9 @@ public:
     uint32_t advanceEeTimers(uint64_t eeCycles) noexcept;
     [[nodiscard]] uint64_t cyclesUntilNextEeTimerInterrupt() const noexcept;
     void resetEeTimers() noexcept;
+    // Diagnostics (PS2X_TIMER_STATE): the timers and what last happened to timer 2.
+    void printEeTimers() const;
+    void traceEeTimer(char what, uint32_t value) noexcept;
 
     using GifPacketCallback = std::function<void(const uint8_t *, uint32_t)>;
     void setGifPacketCallback(GifPacketCallback cb) { m_gifPacketCallback = std::move(cb); }
@@ -729,6 +732,14 @@ public:
     };
 
     std::array<EeTimer, 4> m_eeTimers{};
+    struct EeTimerTrace
+    {
+        uint64_t cycle;
+        uint32_t value, count, mode, compare;
+        char what;
+    };
+    std::vector<EeTimerTrace> m_eeTimerTrace; // a ring, empty unless asked for
+    uint64_t m_eeTimerCycles = 0, m_eeTimerTraceNext = 0;
     bool tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr);
     void completeDmacChannel(uint32_t channelBase, uint32_t cause);
     void queueCompletedDmacCause(uint32_t cause);

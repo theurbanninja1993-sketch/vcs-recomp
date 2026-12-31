@@ -472,6 +472,14 @@ namespace ps2x::iop::detail
         }
     }
 
+    std::string IopKernel::describeSemaphores() const
+    {
+        std::string text;
+        for (const auto &[id, semaphore] : m_semaphores)
+            text += " " + std::to_string(id) + ":" + std::to_string(semaphore.current) + "/" + std::to_string(semaphore.maximum);
+        return text;
+    }
+
     void IopKernel::wakeOneSemaphore(int id)
     {
         IopThread *best = nullptr;
