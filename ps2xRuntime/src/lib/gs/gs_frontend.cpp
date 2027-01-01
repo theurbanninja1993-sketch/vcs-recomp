@@ -1639,22 +1639,36 @@ bool GS::tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeByt
     return true;
 }
 
-// Surfaces that lie exactly on each other (the two faces of a sign, a second layer
-// of light) count on equal depths: ZTST GEQUAL then shows the one drawn last. The
-// Stories games' VU1 programs work a corner out in one step, but in two where
-// triangles may leave the view, and the two round differently: the same corner comes
-// out a depth step or two apart, now and then also a sixteenth of a pixel, and the
-// layer below shows, flickering as the camera turns. So a corner that falls that
-// close to an earlier one of the picture is taken for the same and gets its place.
+// Depth in sixteenths of a step. The Stories games' VU1 programs turn a corner's
+// place and depth to fixed point in one go, so an XYZF2 has four bits of depth
+// below the lowest the GS takes. A PS2 drops them; far away, a sign's two faces
+// are a step or two apart and flicker. The GPU renderers compare the depth with
+// them (the CPU rasterizer cuts to steps, as a PS2).
+//
+// Surfaces that lie exactly on each other (a second layer of light, some signs)
+// count on equal depths: ZTST GEQUAL then shows the one drawn last. The VU1
+// programs work a corner out in one step, but in two where triangles may leave the
+// view, and the two round differently: the same corner comes out some sixteenths of
+// a step apart, now and then also a sixteenth of a pixel, and the layer below
+// shows, flickering as the camera turns. So a corner that falls that close to an
+// earlier one of the picture is taken for the same and gets its place.
 //
 // A corner in one number: x in bits 0-15, y in 17-32 (sixteenths of a pixel), the
-// depth in 34-57, so that one subtraction compares all three.
+// depth in 34-61, so that one subtraction compares all three.
 static constexpr uint64_t kCornerOne = 1ull | (1ull << 17); // a sixteenth each way
-static constexpr uint64_t kCornerBias = kCornerOne | (2ull << 34);
+static constexpr uint64_t kCornerBias = kCornerOne | (3ull << 34);
 static constexpr uint64_t kCornerRoom = 3ull | (3ull << 17) | (7ull << 34);
-static const bool s_settleCorners = std::getenv("PS2X_GS_RAW_DEPTH") == nullptr; // for comparing
+static const bool s_settleCorners = std::getenv("PS2X_GS_RAW_DEPTH") == nullptr; // off: a PS2's depth, for comparing
 
-// Returns the earlier corner within a sixteenth of a pixel and two depth steps, or this one.
+// An XYZF2's depth. Large ones (the HUD, the sky) have no use for the fraction,
+// and a float no room.
+__attribute__((always_inline)) static inline uint32_t cornerDepth(uint32_t word)
+{
+    const uint32_t depth = word & 0x0FFFFFFFu;
+    return depth & (depth < (1u << 24) && s_settleCorners ? ~0u : ~15u);
+}
+
+// Returns the earlier corner within a sixteenth of a pixel and three sixteenths of a depth step, or this one.
 __attribute__((always_inline)) inline uint64_t GS::settleCorner(uint64_t corner, bool on)
 {
     // Slots by the pixel (one in 16 of the few that moved sideways
@@ -1665,8 +1679,8 @@ __attribute__((always_inline)) inline uint64_t GS::settleCorner(uint64_t corner,
     const uint64_t biased = corner + kCornerBias;
     const auto same = [&](uint64_t earlier)
     {
-        const uint64_t apart = biased - earlier; // 0-2, 0-2 and 0-4 when close enough
-        return (apart & ~kCornerRoom) == 0u && ((apart + kCornerOne + (3ull << 34)) & ~kCornerRoom) == 0u && on;
+        const uint64_t apart = biased - earlier; // 0-2, 0-2 and 0-6 when close enough
+        return (apart & ~kCornerRoom) == 0u && ((apart + kCornerOne + (1ull << 34)) & ~kCornerRoom) == 0u && on;
     };
     if (same(seen[0]))
         return seen[0];
@@ -1714,14 +1728,14 @@ uint32_t GS::processPackedStRgbaqXyzf2(const uint8_t *data, uint32_t offset, uin
         const uint8_t b = static_cast<uint8_t>(colorHi & 0xFF), a = static_cast<uint8_t>((colorHi >> 32) & 0xFF);
         setCurrentColor(static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) | (static_cast<uint32_t>(b) << 16) |
                         (static_cast<uint32_t>(a) << 24));
-        const uint64_t corner = settleCorner((xyzLo & 0xFFFFu) | ((xyzLo >> 32 & 0xFFFFu) << 17) | ((xyzHi >> 4 & 0xFFFFFFu) << 34), s_settleCorners);
+        const uint64_t corner = settleCorner((xyzLo & 0xFFFFu) | ((xyzLo >> 32 & 0xFFFFu) << 17) | (static_cast<uint64_t>(cornerDepth(static_cast<uint32_t>(xyzHi))) << 34), s_settleCorners);
         const uint16_t x = static_cast<uint16_t>(corner);
         const uint16_t y = static_cast<uint16_t>(corner >> 17);
-        const uint32_t z = static_cast<uint32_t>(corner >> 34);
+        const double z = static_cast<double>(static_cast<uint32_t>(corner >> 34)) / 16.0;
         const uint8_t f = static_cast<uint8_t>((xyzHi >> 36) & 0xFF);
         const bool adk = ((xyzHi >> 47) & 1) != 0;
         storeQueuedVertex(m_vtxQueue[m_vtxCount % kMaxVerts], static_cast<float>(x) / 16.0f, static_cast<float>(y) / 16.0f,
-                          static_cast<float>(z), r, g, b, a, q, s, t, m_curU, m_curV, f);
+                          z, r, g, b, a, q, s, t, m_curU, m_curV, f);
         vertexKick(!adk);
     }
     return offset;
@@ -1734,6 +1748,7 @@ uint32_t GS::processPackedStRgbaqXyzf2(const uint8_t *data, uint32_t offset, uin
 void GS::stageStripVertices(const uint8_t *qw, uint32_t count)
 {
     const bool settle = s_settleCorners;
+    const __m128d sixteenthStep = _mm_set1_pd(1.0 / 16.0);
     const __m128 sixteenth = _mm_set1_ps(1.0f / 16.0f), one = _mm_set1_ps(1.0f), none = _mm_setzero_ps();
     const __m128 onlyQ = _mm_castsi128_ps(_mm_setr_epi32(0, -1, 0, 0));
     const __m128i colorBytes = _mm_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
@@ -1763,7 +1778,7 @@ void GS::stageStripVertices(const uint8_t *qw, uint32_t count)
         const uint32_t high = static_cast<uint32_t>(_mm_extract_epi32(xyzf, 3));
 
         const uint64_t place = static_cast<uint64_t>(_mm_cvtsi128_si64(xyzf));
-        const uint64_t depth = (static_cast<uint32_t>(_mm_extract_epi32(xyzf, 2)) >> 4) & 0xFFFFFFu;
+        const uint64_t depth = cornerDepth(static_cast<uint32_t>(_mm_extract_epi32(xyzf, 2)));
         const uint64_t corner = settleCorner((place & 0xFFFFu) | ((place >> 32 & 0xFFFFu) << 17) | (depth << 34), settle);
         const __m128i settled = _mm_cvtsi64_si128(static_cast<long long>((corner & 0xFFFFu) | ((corner >> 17 & 0xFFFFu) << 32)));
         const __m128 xy = _mm_mul_ps(_mm_cvtepi32_ps(settled), sixteenth);
@@ -1774,7 +1789,7 @@ void GS::stageStripVertices(const uint8_t *qw, uint32_t count)
 
         auto *to = reinterpret_cast<unsigned char *>(&m_stage->vertices[corners]); // as storeQueuedVertex
         _mm_storeu_si128(reinterpret_cast<__m128i *>(to),
-                         _mm_unpacklo_epi64(_mm_castps_si128(xy), _mm_castpd_si128(_mm_cvtepi32_pd(z))));
+                         _mm_unpacklo_epi64(_mm_castps_si128(xy), _mm_castpd_si128(_mm_mul_pd(_mm_cvtepi32_pd(z), sixteenthStep))));
         _mm_storeu_si128(reinterpret_cast<__m128i *>(to + 16),
                          _mm_blend_epi16(_mm_castps_si128(middle), _mm_shuffle_epi8(color, colorBytes), 0x03));
         std::memcpy(to + 32, &tail, 8);

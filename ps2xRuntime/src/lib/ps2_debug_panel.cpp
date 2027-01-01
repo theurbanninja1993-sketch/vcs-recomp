@@ -11,6 +11,7 @@
 #include "runtime/ps2_weapon_wheel.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_host_settings.h"
+#include "runtime/ps2_crosshair.h"
 #include "runtime/ps2_pad.h"
 #include "runtime/ps2_prompt_art.h"
 #include "runtime/ps2_music_station.h"
@@ -2391,6 +2392,59 @@ namespace
         }
         ImGui::Spacing();
     }
+
+    // Every crosshair in its real size, the chosen one framed, the others fainter.
+    bool drawCrosshairPreview(int &chosen, float size)
+    {
+        struct
+        {
+            ImDrawList *draw;
+            float alpha;
+            ImU32 shade(bool outline) const { return ImGui::GetColorU32(outline ? ImVec4(0, 0, 0, 0.6f * alpha) : ImVec4(1, 1, 1, 0.92f * alpha)); }
+            void disc(float x, float y, float r, bool outline) { draw->AddCircleFilled(ImVec2(x, y), r, shade(outline)); }
+            void rect(float x0, float y0, float x1, float y1, bool outline) { draw->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), shade(outline)); }
+            void line(float x0, float y0, float x1, float y1, float w, bool outline)
+            {
+                draw->PathLineTo(ImVec2(x0, y0)); // (AddLine would shift it by half a pixel)
+                draw->PathLineTo(ImVec2(x1, y1));
+                draw->PathStroke(shade(outline), 0, w);
+            }
+            void ring(float x, float y, float inner, float outer, float from, float to, bool outline)
+            {
+                const bool whole = to - from >= 360.0f;
+                draw->PathArcTo(ImVec2(x, y), (inner + outer) * 0.5f, from * DEG2RAD, to * DEG2RAD, whole ? 72 : 24);
+                if (whole)
+                    draw->_Path.pop_back(); // closed below
+                draw->PathStroke(shade(outline), whole ? ImDrawFlags_Closed : 0, outer - inner);
+            }
+        } canvas{ImGui::GetWindowDrawList(), 1.0f};
+        const float unit = std::max(1.0f, static_cast<float>(GetScreenHeight()) / 480.0f);
+        const float cell = std::round(std::max(30.0f, 26.0f * size) * unit);
+        const int before = chosen;
+        const int perRow = std::max(1, static_cast<int>((ImGui::GetContentRegionAvail().x + 4.0f) / (cell + 4.0f)));
+        for (int i = 0; i < kPs2CrosshairCount; ++i)
+        {
+            if (i % perRow != 0)
+                ImGui::SameLine(0.0f, 4.0f);
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            ImGui::Dummy(ImVec2(cell, cell));
+            const bool hovered = ImGui::IsItemHovered();
+            if (hovered)
+                ImGui::SetTooltip("%s", kPs2Crosshairs[i]);
+            if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+                chosen = i;
+            if (chosen == i && i != before)
+                ps2menu::sound(ps2menu::Cue::Select);
+            // On a dark tile: the menu of VCS is light.
+            const ImVec2 end(at.x + cell, at.y + cell);
+            canvas.draw->AddRectFilled(at, end, IM_COL32(40, 44, 52, 235), 2.0f * unit);
+            if (i == before)
+                canvas.draw->AddRect(at, end, ImGui::GetColorU32(ImGuiCol_CheckMark), 2.0f * unit, 0, 1.5f * unit);
+            canvas.alpha = i == before || hovered ? 1.0f : 0.6f;
+            ps2DrawCrosshair(canvas, i, at.x + cell * 0.5f, at.y + cell * 0.5f, unit * size);
+        }
+        return chosen != before;
+    }
 }
 
 void PS2DebugPanel::draw(PS2Runtime &runtime)
@@ -2424,9 +2478,19 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
     if (!settingsOpen)
         m_menuShown = false; // opens at its first page again
     const std::vector<Ps2AchievementPopup> popups = ps2AchievementsPopups();
+    static bool s_drewLastFrame = false;
     if (!m_visible && !settingsOpen && !showHint && !showTrack && popups.empty())
     {
+        s_drewLastFrame = false;
         return;
+    }
+    // Keys and buttons are only passed on while something is drawn. Those let go
+    // in between would count as held: the Esc that closed the menu then also
+    // answered the next question with "Cancel", as soon as it opened.
+    if (!std::exchange(s_drewLastFrame, true))
+    {
+        ImGui::GetIO().ClearInputKeys();
+        ImGui::GetIO().ClearInputMouse();
     }
 
     // The runtime draws the settings menu's cursor.
@@ -2976,8 +3040,8 @@ bool PS2DebugPanel::drawGraphicsPage()
         }
         menu::help("Higher looks sharper but needs a faster graphics card. 3x is great for 1080p and 1440p displays, 4x for 4K.");
     }
-    changed |= menu::toggle("Fix tree transparency (experimental)", &settings.fixTreeTransparency);
-    menu::help("May reduce performance on some hardware.");
+    changed |= menu::toggle("Complete trees", &settings.fixTreeTransparency);
+    menu::help("Off: the see-through parts of leaves cut pieces off the trees and the sky behind them. Slightly faster.");
     ImGui::EndDisabled();
     changed |= menu::toggle("Smooth scaling", &settings.smoothFiltering);
     menu::help("Softens the picture when it is stretched to the window. Off: hard pixels.");
@@ -3020,9 +3084,18 @@ bool PS2DebugPanel::drawGraphicsPage()
         menu::help("With a longer draw distance: 100% is as hazy as the original game, 0% nearly clear. The haze hides far "
                    "parts of the city that the game leaves out.");
     }
-    changed |= menu::slider("Cars and pedestrians", &settings.trafficDistance, 1.0f, 3.0f, "%.1fx");
-    menu::help("How far away cars and pedestrians appear (Ultra uses at least 2x). At 3x the streets close by are emptier: "
-               "the games allow only so many.");
+    {
+        // Ultra and High fidelity use 2x at least (storiesTrafficDistance).
+        const float least = settings.noPopIn ? 2.0f : 1.0f;
+        float traffic = std::max(settings.trafficDistance, least);
+        if (menu::slider("Cars and pedestrians", &traffic, least, 3.0f, "%.1fx"))
+        {
+            settings.trafficDistance = traffic;
+            changed = true;
+        }
+    }
+    menu::help("How far away cars and pedestrians appear. There are not more of them: the games allow only so many, so at 3x "
+               "the streets close by are emptier. Ultra and High fidelity start at 2x.");
     changed |= menu::toggle("Prefer high-detail models", &settings.preferHighDetailModels);
     menu::help("Draws world objects with their most detailed model at any distance. Can increase CPU and GPU load.");
 
@@ -3273,13 +3346,17 @@ bool PS2DebugPanel::drawKeyboardPage()
     menu::section("Mouse");
     changed |= menu::slider("Sensitivity", &settings.mouseSensitivity, 0.05f, 5.0f, "%.2f", true);
     changed |= menu::toggle("Invert vertical look", &settings.mouseInvertY);
-    changed |= menu::toggle("Player turns with the camera while moving", &settings.mouseTurnsPlayer);
-    menu::help("On: no skid stop when the mouse turns you while running (pressing back still skids).");
-    const char *const vehicleCameras[] = {"Natural", "Quick centering", "Stays at its angle", "Free"};
-    changed |= menu::choice("Camera in vehicles", &settings.mouseVehicleCamera, vehicleCameras, 4);
-    menu::help("With the mouse. Natural: points where you aim it while the vehicle turns, then drifts back behind it as you drive, like "
-               "San Andreas on PC. Quick centering: turns with the vehicle and goes back after a moment. Stays at its angle: turns with "
-               "the vehicle and never goes back. Free: keeps its direction and never goes back.");
+    const char *const footCameras[] = {"Stories", "GTA III and Vice City", "San Andreas"};
+    changed |= menu::choice("Camera on foot", &settings.footCamera, footCameras, 3);
+    menu::help("Stories: you face the way you walk, and turning the camera turns you with it at once. GTA III and Vice City: you always "
+               "face where the camera looks while walking, and step sideways and backwards. San Andreas: you face the way you walk and "
+               "turn there on your own feet.");
+    const char *const vehicleCameras[] = {"San Andreas", "Quick centering", "Stays at its angle", "Free", "GTA III and Vice City"};
+    changed |= menu::choice("Camera in vehicles", &settings.mouseVehicleCamera, vehicleCameras, 5);
+    menu::help("With the mouse. San Andreas: points where you aim it while the vehicle turns, then drifts back behind it as you drive. "
+               "Quick centering: turns with the vehicle and goes back after a moment. Stays at its angle: turns with the vehicle and "
+               "never goes back. Free: keeps its direction and never goes back. GTA III and Vice City: always behind the vehicle, "
+               "the mouse does not turn it; use the look left / right keys.");
     menu::info("Drive-bys: look to the side with the mouse and hold fire, or hold the look left / right key. The mouse wheel "
                "cycles weapons, or radio stations in a vehicle. Left Alt releases the mouse.");
 
@@ -3299,7 +3376,7 @@ bool PS2DebugPanel::drawKeyboardPage()
             changed = true;
         }
     }
-    const auto keyTable = [&](const char *id, int first, int last)
+    const auto keyTable = [&](const char *id, int first, int last, int extra = pc::kNone)
     {
         if (!ImGui::BeginTable(id, 3, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_PadOuterX))
             return;
@@ -3307,9 +3384,10 @@ bool PS2DebugPanel::drawKeyboardPage()
         ImGui::TableSetupColumn("Key");
         ImGui::TableSetupColumn("Alternate");
         ImGui::TableHeadersRow();
-        for (int action = first; action <= last; ++action)
+        for (int at = first; at <= last + (extra != pc::kNone ? 1 : 0); ++at)
         {
-            if (first == 0 && action >= pc::MenuAccept && action <= pc::SkipCutscene)
+            const int action = at <= last ? at : extra;
+            if (first == 0 && ((action >= pc::MenuAccept && action <= pc::SkipCutscene) || action == pc::MapLegend))
                 continue; // the menu keys have their own section
             if (pc::forklift() == pc::kNone && (action == pc::ForkUp || action == pc::ForkDown))
                 continue; // Liberty City has none
@@ -3343,9 +3421,9 @@ bool PS2DebugPanel::drawKeyboardPage()
     menu::info("Choose a binding, then press a key or mouse button. A right click clears it.");
     keyTable("keys", 0, pc::kActionCount - 1);
     menu::section("Menu keys");
-    menu::info("For the game's own menus, apart from the keys above. The wheel zooms the map; Backspace goes back "
-               "and opens the map legend. Skip cutscene works during cutscenes only.");
-    keyTable("menu-keys", pc::MenuAccept, pc::SkipCutscene);
+    menu::info("For the game's own menus, apart from the keys above. On the map the wheel zooms, a left click "
+               "sets the target and a right click shows or hides the legend. Skip cutscene works during cutscenes only.");
+    keyTable("menu-keys", pc::MenuAccept, pc::SkipCutscene, pc::MapLegend);
     if (menu::action("Restore the default keys"))
     {
         pc::defaultKeys(settings.keys);
@@ -3365,7 +3443,18 @@ bool PS2DebugPanel::drawGameplayPage()
     changed |= menu::toggle("Free aim", &settings.freeAim);
     menu::help("On foot with a gun, the aim button aims where the camera looks (crosshair) instead of locking on. Keyboard "
                "and mouse and the Modern/Custom gamepad layouts; the Classic layout keeps the PS2 lock-on. The sniper rifle "
-               "keeps its scope: look with the mouse or the right stick, zoom with W and S.");
+               "keeps its scope: look with the mouse or the right stick, zoom with W and S or the mouse wheel.");
+    if (settings.freeAim)
+    {
+        changed |= menu::choice("Crosshair", &settings.crosshair, kPs2Crosshairs, kPs2CrosshairCount);
+        menu::help("What marks the point aimed at. Vice City is like the one of the PC version. Below: all of them, in the size "
+                   "they have in the game; click one to pick it.");
+        changed |= menu::slider("Crosshair size", &settings.crosshairSize, 0.5f, 3.0f, "%.1fx");
+        menu::help("1.0x is the normal size. It also grows with the picture, so it looks the same at every resolution.");
+        menu::beginPlain("crosshair-preview");
+        changed |= drawCrosshairPreview(settings.crosshair, settings.crosshairSize);
+        menu::endPlain();
+    }
     changed |= menu::toggle("Mission retry", &settings.missionRetry);
     menu::help("When a mission fails (also wasted / busted), a screen asks whether to retry it. Confirm takes you back to the "
                "mission's start marker and the game starts it again from the beginning. It appears once you can move again "
@@ -3419,7 +3508,8 @@ bool PS2DebugPanel::drawGameplayPage()
             settings.scrollOpensWheel = scrollMode == 0;
             changed = true;
         }
-        menu::help("On foot. In a vehicle the mouse wheel opens the radio wheel.");
+        menu::help("On foot. In a vehicle the mouse wheel opens the radio wheel, or changes the station while that is off; "
+                   "in a scope or the camera it zooms.");
     }
     int iconColour = 0, iconHighlight = 0;
     bool defaultTwoTone = false;
@@ -3671,7 +3761,7 @@ bool PS2DebugPanel::drawAchievementsPage(PS2Runtime &runtime)
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Keep", size) || ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight))
+        if (ImGui::Button("Keep", size) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
             ImGui::CloseCurrentPopup();
         ImGui::SetItemDefaultFocus();
         ImGui::EndPopup();
@@ -3885,7 +3975,7 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Cancel", size) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+        if (ImGui::Button("Cancel", size) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
             ImGui::CloseCurrentPopup();
         ImGui::SetItemDefaultFocus();
         ImGui::EndPopup();

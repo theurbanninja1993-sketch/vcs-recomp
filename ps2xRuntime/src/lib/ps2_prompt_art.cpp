@@ -21,8 +21,11 @@
 
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_mods.h"
+#include "runtime/ps2_pad.h"
 
 #include "raylib.h"
+
+#include "ps2_prompt_font.inc"
 
 #include <algorithm>
 #include <atomic>
@@ -224,7 +227,8 @@ namespace
     }
 
     // Keyboard: the action whose bound key each PS2 button's keycap shows.
-    int keyboardActionFor(int ps2Button)
+    // (The fonts' cells keep the menus' keys on the map: nothing there uses them.)
+    int keyboardActionFor(int ps2Button, bool cell = false)
     {
         // In the game's menus the keyboard uses the fixed menu actions, not
         // the gameplay bindings.
@@ -232,7 +236,7 @@ namespace
         {
             switch (ps2Button)
             {
-            case 14: return MenuAccept; // Cross
+            case 14: return !cell && ps2MapOpen() ? ps2controls::mapLegendPrompt() : MenuAccept; // Cross
             case 13:
             case 12: return MenuBack; // Circle / Triangle
             case 4: return MenuUp;
@@ -426,15 +430,6 @@ namespace
     {
         static const Font s_font = []()
         {
-            static const char *kPaths[] = {
-                "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/TTF/DejaVuSans.ttf",
-                "C:/Windows/Fonts/segoeuib.ttf",
-                "C:/Windows/Fonts/arialbd.ttf",
-                "C:/Windows/Fonts/segoeui.ttf",
-            };
             Font none{};
             if (!IsWindowReady())
                 return none; // raylib not initialised yet
@@ -445,13 +440,11 @@ namespace
                 codepoints[count++] = c;
             for (int c = 0x2190; c <= 0x2193; ++c)
                 codepoints[count++] = c;
-            for (const char *path : kPaths)
-                if (FileExists(path))
-                {
-                    Font font = LoadFontEx(path, promptArtSize(), codepoints, count);
-                    if (font.texture.id != 0)
-                        return font;
-                }
+            // Our own: systems keep theirs in different places, or have none.
+            const Font font = LoadFontFromMemory(".ttf", kPromptFont, static_cast<int>(sizeof(kPromptFont)), promptArtSize(),
+                                                 codepoints, count);
+            if (font.texture.id != 0)
+                return font;
             return none;
         }();
         return s_font;
@@ -828,18 +821,18 @@ namespace
         const Ps2PromptArtTables &tables = promptTables();
         if (set == "keyboard")
         {
-            auto mixKeys = [&h](int ps2Button)
+            auto mixKeys = [&h](int ps2Button, bool cell)
             {
-                const int action = keyboardActionFor(ps2Button);
+                const int action = keyboardActionFor(ps2Button, cell);
                 for (int k = 0; k < 2; ++k)
                     mix(h, action != kNone ? ps2HostSettings().keys[action][k] : kNone);
             };
             mix(h, currentContext() == Menus); // the mouse prompts below
             for (size_t i = 0; i < tables.textureCount; ++i)
-                mixKeys(tables.textures[i].ps2Button);
+                mixKeys(tables.textures[i].ps2Button, false);
             for (size_t i = 0; i < tables.sheetCount; ++i)
                 for (size_t c = 0; c < tables.sheets[i].cellCount; ++c)
-                    mixKeys(tables.sheets[i].cells[c].ps2Button);
+                    mixKeys(tables.sheets[i].cells[c].ps2Button, true);
             for (const int action : helpCells(set))
                 mix(h, firstBinding(action));
             return h;
@@ -1061,7 +1054,7 @@ bool ps2PromptArtRefreshIfNeeded()
             // The map target: the mouse's left button (Space works too).
             if (ps2Button == 15 && ps2controls::currentContext() == ps2controls::Menus)
                 return makeKeycap("LMB", size, font);
-            return makeKeycap(bindingLabel(keyboardActionFor(ps2Button)), size, font);
+            return makeKeycap(bindingLabel(keyboardActionFor(ps2Button, cell)), size, font);
         }
         const int host = hostButtonForPs2(ps2Button, context);
         if (host == kNone)

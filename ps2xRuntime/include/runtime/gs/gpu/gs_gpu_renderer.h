@@ -238,7 +238,7 @@ namespace gsgpu
         struct Vertex
         {
             float x, y;
-            uint32_t z;
+            float z; // GS depth steps, with a fraction where the game gave one
             uint32_t rgba;
             float s, t, q;
             float fog;

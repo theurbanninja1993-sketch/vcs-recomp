@@ -524,7 +524,7 @@ layout(std140, binding = 0) uniform DrawParams
 
         const char *kVertexShader = R"(#version 450 core
 layout(location = 0) in vec2 a_pos;
-layout(location = 1) in uint a_z;
+layout(location = 1) in float a_z;
 layout(location = 2) in vec4 a_color;
 layout(location = 3) in vec3 a_stq;
 layout(location = 4) in float a_fog;
@@ -535,7 +535,7 @@ noperspective out float v_fog;
 void main()
 {
     vec2 ndc = a_pos / u_targetSize * 2.0 - 1.0;
-    gl_Position = vec4(ndc, float(a_z) * (1.0 / 4294967296.0), 1.0);
+    gl_Position = vec4(ndc, a_z * (1.0 / 4294967296.0), 1.0);
     v_color = a_color;
     v_stq = a_stq;
     v_fog = a_fog;
@@ -1202,7 +1202,7 @@ void main()
     if (u_buffer.w != 0u)
     {
         double d = double(t.r) * 4294967296.0LF;
-        value = d >= 4294967295.0LF ? 0xFFFFFFFFu : uint(floor(d + 0.5LF));
+        value = d >= 4294967295.0LF ? 0xFFFFFFFFu : uint(floor(d + 0.0625LF));
     }
     else
     {
@@ -1716,7 +1716,7 @@ void main()
         gl.glEnableVertexArrayAttrib(m_vao, 0);
         gl.glVertexArrayAttribFormat(m_vao, 0, 2, GL_FLOAT, GL_FALSE, offsetof(Vertex, x));
         gl.glEnableVertexArrayAttrib(m_vao, 1);
-        gl.glVertexArrayAttribIFormat(m_vao, 1, 1, GL_UNSIGNED_INT, offsetof(Vertex, z));
+        gl.glVertexArrayAttribFormat(m_vao, 1, 1, GL_FLOAT, GL_FALSE, offsetof(Vertex, z));
         gl.glEnableVertexArrayAttrib(m_vao, 2);
         gl.glVertexArrayAttribFormat(m_vao, 2, 4, GL_UNSIGNED_BYTE, GL_TRUE, offsetof(Vertex, rgba));
         gl.glEnableVertexArrayAttrib(m_vao, 3);
@@ -1733,7 +1733,7 @@ void main()
             gl.glVertexArrayAttribBinding(m_runVao, attr, attr < 5u ? 0u : 1u);
         }
         gl.glVertexArrayAttribFormat(m_runVao, 0, 2, GL_FLOAT, GL_FALSE, offsetof(Vertex, x));
-        gl.glVertexArrayAttribIFormat(m_runVao, 1, 1, GL_UNSIGNED_INT, offsetof(Vertex, z));
+        gl.glVertexArrayAttribFormat(m_runVao, 1, 1, GL_FLOAT, GL_FALSE, offsetof(Vertex, z));
         gl.glVertexArrayAttribFormat(m_runVao, 2, 4, GL_UNSIGNED_BYTE, GL_TRUE, offsetof(Vertex, rgba));
         gl.glVertexArrayAttribFormat(m_runVao, 3, 3, GL_FLOAT, GL_FALSE, offsetof(Vertex, s));
         gl.glVertexArrayAttribFormat(m_runVao, 4, 1, GL_FLOAT, GL_FALSE, offsetof(Vertex, fog));
@@ -3755,7 +3755,7 @@ void main()
                 const Target *col = m_drawColor;
                 const GSContext &c = m_keyState.context;
                 float qmin = m_vertices[0].q, qmax = m_vertices[0].q;
-                uint32_t zmin = m_vertices[0].z, zmax = m_vertices[0].z;
+                float zmin = m_vertices[0].z, zmax = m_vertices[0].z;
                 float smin = m_vertices[0].s, smax = m_vertices[0].s;
                 float tmin = m_vertices[0].t, tmax = m_vertices[0].t;
                 for (const Vertex &v : m_vertices)
@@ -3780,14 +3780,14 @@ void main()
                 }
                 std::fprintf(stderr,
                              "[gs:draw] n=%llu target=%dx%d %dx%d at (%d,%d) ztst=%u zw=%u tme=%d abe=%d tbp=%u tw=%u "
-                             "th=%u psm=%u fbp=%u q=%.4f..%.4f z=%u..%u st=(%.3f,%.3f)..(%.3f,%.3f) v=%zu rgba=%08x alpha=%llx "
+                             "th=%u psm=%u fbp=%u q=%.4f..%.4f z=%.2f..%.2f st=(%.3f,%.3f)..(%.3f,%.3f) v=%zu rgba=%08x alpha=%llx "
                              "test=%llx fbmsk=%08x tfx=%u tcc=%u area=%.0f clamp=%llx linear=%d\n",
                              (unsigned long long)++m_frameDrawIndex, col ? static_cast<int>(col->width) : 0,
                              col ? static_cast<int>(col->height) : 0, m_batchX1 - m_batchX0 + 1,
                              m_batchY1 - m_batchY0 + 1, m_batchX0, m_batchY0, (c.test >> 17) & 3u, c.zbuf.zmask,
                              m_keyState.prim.tme ? 1 : 0, m_keyState.prim.abe ? 1 : 0, c.tex0.tbp0, c.tex0.tw, c.tex0.th,
                              c.tex0.psm, c.frame.fbp, static_cast<double>(qmin), static_cast<double>(qmax),
-                             static_cast<unsigned>(zmin), static_cast<unsigned>(zmax), static_cast<double>(smin),
+                             static_cast<double>(zmin), static_cast<double>(zmax), static_cast<double>(smin),
                              static_cast<double>(tmin), static_cast<double>(smax), static_cast<double>(tmax),
                              m_vertices.size(), static_cast<unsigned>(m_vertices[0].rgba), static_cast<unsigned long long>(c.alpha),
                              static_cast<unsigned long long>(c.test), static_cast<unsigned>(c.frame.fbmsk),
@@ -4327,9 +4327,9 @@ void main()
             {
                 static_assert(sizeof(Vertex) == 32 && offsetof(Vertex, z) == 8 && offsetof(Vertex, rgba) == 12 &&
                               offsetof(Vertex, s) == 16 && offsetof(Vertex, fog) == 28);
-                const __m128d z = _mm_min_sd(_mm_max_sd(_mm_add_sd(_mm_load_sd(&v.z), _mm_set_sd(0.5)), _mm_setzero_pd()),
-                                             _mm_set_sd(4294967295.0));
-                const uint64_t zColor = static_cast<uint32_t>(_mm_cvttsd_si64(z)) | (static_cast<uint64_t>(rgba) << 32);
+                const __m128d z = _mm_min_sd(_mm_max_sd(_mm_load_sd(&v.z), _mm_setzero_pd()), _mm_set_sd(4294967295.0));
+                const uint64_t zColor = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_castps_si128(_mm_cvtsd_ss(_mm_setzero_ps(), z)))) |
+                                        (static_cast<uint64_t>(rgba) << 32);
                 const __m128 xy = _mm_sub_ps(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(&v.x))), offset);
                 _mm_storeu_si128(reinterpret_cast<__m128i *>(&to.x),
                                  _mm_unpacklo_epi64(_mm_castps_si128(xy), _mm_cvtsi64_si128(static_cast<long long>(zColor))));
@@ -4413,7 +4413,7 @@ void main()
             Vertex out{};
             out.x = v.x - ofx;
             out.y = v.y - ofy;
-            out.z = static_cast<uint32_t>(std::clamp(v.z + 0.5, 0.0, 4294967295.0));
+            out.z = static_cast<float>(std::clamp(v.z, 0.0, 4294967295.0));
             out.rgba = colorSource.r | (colorSource.g << 8) | (colorSource.b << 16) | (static_cast<uint32_t>(colorSource.a) << 24);
             if (state.prim.fst)
             {
