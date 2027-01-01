@@ -69,13 +69,21 @@ namespace ps2controls
         MenuDown, MenuLeft, MenuRight, MapTarget, SkipCutscene,
         // Appended after the menu keys so saved bindings keep their slots.
         VehicleLeanBack, VehicleLeanForward, ReleaseMouse, LookLeft, LookRight, Radio, SideMission,
-        ForkUp, ForkDown, kActionCount
+        ForkUp, ForkDown, MapLegend, kActionCount
     };
     const char *actionName(int action);
     void defaultKeys(int keys[kActionCount][2]);
     // Keys saved before looking left / right had keys of its own: E no longer
     // enters vehicles (F does), and the horn leaves Q.
     void migrateKeys(int keys[kActionCount][2]);
+    // Keys saved up to v0.1.22: the game's menus and the map now use the mouse
+    // and the left side of the keyboard (Esc, WASD) first. Only rows that still
+    // are the old defaults change; the old keys stay as the second ones, and a
+    // key the player gave another menu action stays with that one alone.
+    void migrateMenuKeys(int keys[kActionCount][2]);
+    // The action whose key the map's legend prompt names: MapLegend, or
+    // MenuAccept (which works there too) when that has no key.
+    int mapLegendPrompt();
     // Display name of a binding ("W", "Mouse Left", "-" for none).
     std::string bindingName(int binding);
     // Compact binding name for on-screen prompts ("W", "LMB", "ENTER",

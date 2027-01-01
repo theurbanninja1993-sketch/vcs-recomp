@@ -21,6 +21,7 @@
 
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_mods.h"
+#include "runtime/ps2_pad.h"
 
 #include "raylib.h"
 
@@ -226,7 +227,8 @@ namespace
     }
 
     // Keyboard: the action whose bound key each PS2 button's keycap shows.
-    int keyboardActionFor(int ps2Button)
+    // (The fonts' cells keep the menus' keys on the map: nothing there uses them.)
+    int keyboardActionFor(int ps2Button, bool cell = false)
     {
         // In the game's menus the keyboard uses the fixed menu actions, not
         // the gameplay bindings.
@@ -234,7 +236,7 @@ namespace
         {
             switch (ps2Button)
             {
-            case 14: return MenuAccept; // Cross
+            case 14: return !cell && ps2MapOpen() ? ps2controls::mapLegendPrompt() : MenuAccept; // Cross
             case 13:
             case 12: return MenuBack; // Circle / Triangle
             case 4: return MenuUp;
@@ -819,18 +821,18 @@ namespace
         const Ps2PromptArtTables &tables = promptTables();
         if (set == "keyboard")
         {
-            auto mixKeys = [&h](int ps2Button)
+            auto mixKeys = [&h](int ps2Button, bool cell)
             {
-                const int action = keyboardActionFor(ps2Button);
+                const int action = keyboardActionFor(ps2Button, cell);
                 for (int k = 0; k < 2; ++k)
                     mix(h, action != kNone ? ps2HostSettings().keys[action][k] : kNone);
             };
             mix(h, currentContext() == Menus); // the mouse prompts below
             for (size_t i = 0; i < tables.textureCount; ++i)
-                mixKeys(tables.textures[i].ps2Button);
+                mixKeys(tables.textures[i].ps2Button, false);
             for (size_t i = 0; i < tables.sheetCount; ++i)
                 for (size_t c = 0; c < tables.sheets[i].cellCount; ++c)
-                    mixKeys(tables.sheets[i].cells[c].ps2Button);
+                    mixKeys(tables.sheets[i].cells[c].ps2Button, true);
             for (const int action : helpCells(set))
                 mix(h, firstBinding(action));
             return h;
@@ -1052,7 +1054,7 @@ bool ps2PromptArtRefreshIfNeeded()
             // The map target: the mouse's left button (Space works too).
             if (ps2Button == 15 && ps2controls::currentContext() == ps2controls::Menus)
                 return makeKeycap("LMB", size, font);
-            return makeKeycap(bindingLabel(keyboardActionFor(ps2Button)), size, font);
+            return makeKeycap(bindingLabel(keyboardActionFor(ps2Button, cell)), size, font);
         }
         const int host = hostButtonForPs2(ps2Button, context);
         if (host == kNone)

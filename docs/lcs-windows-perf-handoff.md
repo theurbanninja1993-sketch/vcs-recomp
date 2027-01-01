@@ -2048,3 +2048,9 @@ Local commit, not pushed, not released. Work folders: /mnt/2TBSSD/tmp/claude-vcs
 - Nine: dot (default), Vice City, cross, cross with dot, ring, ring with dot, T shape, X, chevron. Shapes in ps2xRuntime/include/runtime/ps2_crosshair.h, shared by the picture (ps2_runtime.cpp) and a clickable preview on the gameplay page (ps2_debug_panel.cpp). Saved by index: new ones go at the end.
 - Checked on Linux, OpenGL: each style once in the game at 1080p (LCS or VCS), picked by click and by arrow in both menus and saved. Not tried: Vulkan, Windows, a controller in the list. Unit tests 479 of 479.
 - Size slider added the same day (crosshair_size, 0.5 to 3, default 1; the preview follows it). Checked at 0.5x, 2x (LCS) and 3x (VCS) in the game, dragged and saved in both menus.
+### 2027-01-01 Claude — DONE: map and menu keys on the left hand (owner's request), goes into v0.1.23; no open claims
+- New action "Map: legend on / off" (MapLegend, at the end of the enum, Tab; Cross, only while `ps2MapOpen()`); Enter still does it. Back: Esc first, Backspace second. Menu directions: WASD first, arrows second. The prompts show the first key. The right click is Cross in both games now (LCS sent Triangle = Back before; VCS flipped the flag itself).
+- Saved keys: keys_version 3, `migrateMenuKeys` changes only rows that still are the old defaults; Tab / Esc given to another menu action stay with it, and the legend prompt then names Enter.
+- Outside the menus Triangle's text in VCS names the enter-vehicle key, not Back.
+- Checked on a hidden screen, muted: LCS and VCS with the old saved keys / defaults / no legend key / Tab as the target / right mouse as the legend key; 480 unit tests, 0 failed. Not checked: Windows, controllers, play by the owner.
+- "Catch Me if You Can" popped in the owner's VCS test because the private try-next folders still had the v0.1.21 achievements.toml; replaced there. The repo's rule is the fixed one.

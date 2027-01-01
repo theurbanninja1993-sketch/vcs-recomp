@@ -949,13 +949,13 @@ namespace
     {
         namespace pc = ps2controls;
         // In the game's menus the keyboard uses the fixed menu actions: accept
-        // is Enter, back is Backspace (the pad sends Cross / Triangle), and the
-        // D-pad tokens are the arrow keys.
+        // is Enter, back is Esc (the pad sends Cross / Triangle), and the D-pad
+        // tokens are WASD; on the map Cross is the legend's key.
         if (pc::currentContext() == pc::Menus)
         {
             switch (ps2Button)
             {
-            case 14: return pc::MenuAccept; // Cross
+            case 14: return ps2MapOpen() ? pc::mapLegendPrompt() : pc::MenuAccept; // Cross
             case 13:
             case 12: return pc::MenuBack; // Circle / Triangle
             case 15: return pc::MapTarget; // Square: Target On/Off on the map
@@ -974,7 +974,7 @@ namespace
         case 14: return pc::MenuAccept; // Cross
         case 13: return pc::Fire; // Circle
         case 15: return driving ? pc::MoveBackward : pc::Jump; // Square
-        case 12: return pc::MenuBack; // Triangle
+        case 12: return pc::EnterVehicle; // Triangle
         case 10: return driving ? pc::Radio : pc::Interact; // L1
         case 1: return driving ? pc::Horn : pc::kNone; // L3
         case 11: return driving ? pc::Handbrake : pc::Aim; // R1
@@ -1041,6 +1041,7 @@ namespace
                 mix(s.gamepadMap[c][b]);
         mix(static_cast<int>(s.gamepadLayout));
         mix(ps2controls::currentContext());
+        mix(ps2MapOpen());
         return h;
     }
 
@@ -8429,6 +8430,12 @@ namespace
     // The mouse writes the selection itself, which is silent: the menu's next
     // frame (lcsMenuProcess) plays the sound the keys make.
     std::atomic<bool> g_lcsMenuMoveSound{false};
+    bool lcsMapOpen()
+    {
+        const uint8_t *rdram = g_lcsRdram.load(std::memory_order_acquire);
+        return rdram != nullptr && rdram[0x003D9CB4u] != 0u && !ps2RetryScreenIsOpen() && vcsRead32(rdram, 0x00634610u) == 1u &&
+               rdram[0x00634BC4u] != 0u && lcsNowMs() - g_lcsMapDrawnAtMs.load() < 150;
+    }
     bool lcsMapMouseHook(float dx, float dy, bool click)
     {
         const uint8_t *rdram = g_lcsRdram.load(std::memory_order_acquire);
@@ -8444,8 +8451,7 @@ namespace
             g_lcsPendingRow = {};
             return false;
         }
-        const bool interactive = tab == 1u && rdram[0x00634BC4u] != 0u;
-        if (interactive && lcsNowMs() - g_lcsMapDrawnAtMs.load() < 150)
+        if (lcsMapOpen())
         {
             // The map follows the mouse; a click places the target (Square).
             ps2PadSetMenuCursor(false, 0.0f, 0.0f);
@@ -8454,7 +8460,7 @@ namespace
             if (click)
                 ps2PadInjectPress(15, 4); // Square: the target
             if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT))
-                ps2PadInjectPress(12, 4); // Triangle: the legend on / off
+                ps2PadInjectPress(14, 4); // Cross: the legend on / off
             return true;
         }
         g_lcsCursorX = std::clamp(g_lcsCursorX + dx, 0.0f, 639.0f);
@@ -8753,7 +8759,6 @@ namespace
     std::atomic<float> g_vcsMapMouseX{0.0f}, g_vcsMapMouseY{0.0f};
     std::atomic<float> g_vcsMapWheel{0.0f};
     std::atomic<uint32_t> g_vcsMapPage{0};
-    std::atomic<bool> g_vcsMapToggleLegend{false};
     PS2Runtime::RecompiledFunction g_vcsOrigMapUpdate = nullptr;
     PS2Runtime::RecompiledFunction g_vcsOrigMenuUpdate = nullptr;
 
@@ -8779,6 +8784,14 @@ namespace
     bool vcsMenuWantsCapture()
     {
         return vcsPauseMenuOpen(g_vcsRdram.load(std::memory_order_acquire)) && !ps2RetryScreenIsOpen();
+    }
+
+    bool vcsMapOpen()
+    {
+        const uint8_t *rdram = g_vcsRdram.load(std::memory_order_acquire);
+        const uint32_t mapPage = g_vcsMapPage.load();
+        return mapPage != 0u && vcsMenuWantsCapture() && vcsRead32(rdram, kVcsFrontendManager + 0x28u) == 0u &&
+               mapPage == vcsMenuPage(rdram, false) && lcsNowMs() - g_vcsMapDrawnAtMs.load() < 150;
     }
 
     struct VcsMenuPointer
@@ -8819,9 +8832,7 @@ namespace
         const bool master = vcsRead32(rdram, kVcsFrontendManager + 0x28u) != 0u;
         if (static const bool s_trace = std::getenv("PS2X_VCS_MENU_TRACE") != nullptr; s_trace && (click || rightClick))
             std::cerr << "[menu] mouse click at " << x << "," << y << " (before this motion) master " << master << std::endl;
-        const uint32_t mapPage = g_vcsMapPage.load();
-        if (!master && mapPage == vcsMenuPage(rdram, false) && mapPage != 0u &&
-            lcsNowMs() - g_vcsMapDrawnAtMs.load() < 150)
+        if (vcsMapOpen())
         {
             ps2PadSetMenuCursor(false, 0.0f, 0.0f);
             // The input hook emits 448-line units. VCS uses a 272-line display.
@@ -8830,7 +8841,7 @@ namespace
             g_vcsMapMouseY.fetch_add(dy * kMapUnits);
             g_vcsMapWheel.fetch_add(wheel);
             if (rightClick)
-                g_vcsMapToggleLegend.store(true);
+                ps2PadInjectPress(14, 4); // Cross: the legend on / off
             if (click)
                 ps2PadInjectPress(15, 4); // native Target On/Off
             return true;
@@ -9167,24 +9178,12 @@ namespace
             g_vcsMapPage.store(vcsMenuPage(rdram, false));
         const float dx = g_vcsMapMouseX.exchange(0.0f), dy = g_vcsMapMouseY.exchange(0.0f);
         const float wheel = g_vcsMapWheel.exchange(0.0f);
-        const bool toggleLegend = g_vcsMapToggleLegend.exchange(false);
         static float zoomGoal = 0.0f;
         static float lastScale = 0.0f;
         if (!focused || now - last >= 150)
             zoomGoal = 0.0f;
         if (focused)
         {
-            if (toggleLegend)
-            {
-                const uint32_t menu = vcsRead32(rdram, kVcsMapMenu);
-                if (menu >= 0x00100000u && menu <= PS2_RAM_SIZE - 0x1Cu)
-                {
-                    const uint32_t legend = vcsRead32(rdram, menu + 0x14u) ^ 1u;
-                    constexpr uint32_t clearHelp = 0u;
-                    std::memcpy(rdram + menu + 0x14u, &legend, 4);
-                    std::memcpy(rdram + menu + 0x18u, &clearHelp, 4);
-                }
-            }
             MapView view{};
             std::memcpy(&view, rdram + page + kViewOffset, sizeof(view));
             const float halfWidth = static_cast<float>(vcsRead32(rdram, page + 0x18u)) * 0.5f;
@@ -13416,6 +13415,7 @@ namespace
             ps2RadioWheelRegister(wheel);
             ps2_stubs::setMemoryCardWriteGuard(&lcsCardWriteGuard);
             ps2SetMapMouseHook(&lcsMapMouseHook, &lcsMenuWantsCapture);
+            ps2SetMapOpenProbe(&lcsMapOpen);
             // Weapon wheel: dark segments in the wheel's tint, icons in one
             // colour: the DE's tan (owner choice).
             {
@@ -13624,7 +13624,10 @@ namespace
             if (g_vcsOrigMapUpdate && g_vcsOrigMenuUpdate &&
                 runtime.replaceFunction(0x0026BE00u, &vcsMapUpdate) &&
                 runtime.replaceFunction(0x003B5138u, &vcsMenuUpdate))
+            {
                 ps2SetMapMouseHook(&vcsMenuMouseHook, &vcsMenuWantsCapture);
+                ps2SetMapOpenProbe(&vcsMapOpen);
+            }
         }
         else
         {

@@ -364,6 +364,10 @@ private:
 using Ps2MapMouseHook = bool (*)(float dx, float dy, bool click);
 void ps2SetMapMouseHook(Ps2MapMouseHook hook);
 void ps2SetMapMouseHook(Ps2MapMouseHook hook, bool (*wantsCapture)());
+// Whether the pause menu's map itself has the keys (scroll, zoom, target,
+// legend), not the row of pages below it. A game override says so; any thread.
+void ps2SetMapOpenProbe(bool (*probe)());
+bool ps2MapOpen();
 // Whether the game's D-pad or left stick is being pushed (last pad read).
 bool ps2PadDirectionHeld();
 // A game override's request to press a PS2 button (bit: Select 0 .. Square

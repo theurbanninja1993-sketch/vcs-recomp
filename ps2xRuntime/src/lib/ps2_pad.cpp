@@ -68,6 +68,13 @@ std::atomic<int> g_ps2PadMarks{0};
 int ps2PadTakeMarks() { return g_ps2PadMarks.exchange(0); }
 Ps2MapMouseHook g_ps2MapMouseHook = nullptr;
 bool (*g_ps2MapWantsCapture)() = nullptr;
+static std::atomic<bool (*)()> g_mapOpenProbe{nullptr};
+void ps2SetMapOpenProbe(bool (*probe)()) { g_mapOpenProbe.store(probe, std::memory_order_release); }
+bool ps2MapOpen()
+{
+    bool (*probe)() = g_mapOpenProbe.load(std::memory_order_acquire);
+    return probe != nullptr && probe();
+}
 
 // PS2X_KEY_TEST=<key>:<first frame>:<last frame>;... (tests): keyboard keys, by
 // raylib's numbers, held down without a keyboard.
@@ -1342,6 +1349,8 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                 press(Triangle);
             if (held(pc::MapTarget))
                 press(Square); // the map's Target On/Off
+            if (held(pc::MapLegend) && ps2MapOpen())
+                press(Cross); // Legend On/Off
         }
         // Esc: in the game's menus it is Back (out of a page, then out of the
         // menu), elsewhere it opens the pause menu.

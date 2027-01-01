@@ -3376,7 +3376,7 @@ bool PS2DebugPanel::drawKeyboardPage()
             changed = true;
         }
     }
-    const auto keyTable = [&](const char *id, int first, int last)
+    const auto keyTable = [&](const char *id, int first, int last, int extra = pc::kNone)
     {
         if (!ImGui::BeginTable(id, 3, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_PadOuterX))
             return;
@@ -3384,9 +3384,10 @@ bool PS2DebugPanel::drawKeyboardPage()
         ImGui::TableSetupColumn("Key");
         ImGui::TableSetupColumn("Alternate");
         ImGui::TableHeadersRow();
-        for (int action = first; action <= last; ++action)
+        for (int at = first; at <= last + (extra != pc::kNone ? 1 : 0); ++at)
         {
-            if (first == 0 && action >= pc::MenuAccept && action <= pc::SkipCutscene)
+            const int action = at <= last ? at : extra;
+            if (first == 0 && ((action >= pc::MenuAccept && action <= pc::SkipCutscene) || action == pc::MapLegend))
                 continue; // the menu keys have their own section
             if (pc::forklift() == pc::kNone && (action == pc::ForkUp || action == pc::ForkDown))
                 continue; // Liberty City has none
@@ -3420,9 +3421,9 @@ bool PS2DebugPanel::drawKeyboardPage()
     menu::info("Choose a binding, then press a key or mouse button. A right click clears it.");
     keyTable("keys", 0, pc::kActionCount - 1);
     menu::section("Menu keys");
-    menu::info("For the game's own menus, apart from the keys above. The wheel zooms the map; Backspace goes back "
-               "and opens the map legend. Skip cutscene works during cutscenes only.");
-    keyTable("menu-keys", pc::MenuAccept, pc::SkipCutscene);
+    menu::info("For the game's own menus, apart from the keys above. On the map the wheel zooms, a left click "
+               "sets the target and a right click shows or hides the legend. Skip cutscene works during cutscenes only.");
+    keyTable("menu-keys", pc::MenuAccept, pc::SkipCutscene, pc::MapLegend);
     if (menu::action("Restore the default keys"))
     {
         pc::defaultKeys(settings.keys);
