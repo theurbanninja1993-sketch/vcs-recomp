@@ -6,6 +6,13 @@ Goal: LCS at a locked 60 fps with no stutter or audio crackle on the owner's lap
 (RTX 3050 Laptop, NVIDIA 617.42, internal scale 3x, frame interpolation off), like the
 VCS Windows port. Updated as work lands; newest state first.
 
+### 2027-01-01 Claude — LCS crash in "Bone Voyeur!" (lcs-recomp issue 4): FIXED on Linux in hidden runs, claims released; for v0.1.23
+
+- Files: `ps2xRuntime/src/lib/stories_tiles.cpp`, `ps2xRuntime/src/lib/game_overrides.cpp` (install calls), `ps2xRuntime/include/game_overrides.h`. Builds in `rel0122/inst/*Linux*`, -j4. Tests in `/mnt/2TBSSD/tmp/claude-vcs/voyeur`.
+- Found: the game has two draw buffers of 0xE6670 bytes (LCS 0x43EA90, 0x525100; VCS the same in its own place) and never checks for their end. With "High fidelity" the alley at the start of this mission needs more; the commands run over the interrupt callback table at 0x60E540. Every start of the mission dies with that setting, in v0.1.22 too. Fix: `storiesDrawBuffersInstall` (stories_tiles.cpp), two buffers of 4 MB above the 32 MB, both games, always on. `PS2X_DRAW_BUFFER=0` keeps the old ones, `PS2X_DRAW_BUFFER_LOG=1` prints each new largest use.
+- Most used in one frame there: 1184 KB with High fidelity, 946 KB with Ultra, 667 KB with the defaults; room was 922 KB. VCS at the start of the game: 295 KB, 398 KB with everything at its most.
+- Checks: before, 6 of 7 starts of the mission with High fidelity jumped to a wild address (v0.1.22 and ce6fa7d; the seventh had the extra hexagons off). After: 3 of 3 through the cutscene, the van and several pickups without a fault (OpenGL, Vulkan, smooth motion); defaults and Ultra, and VCS with defaults and everything on, without a fault at 100 %. Unit tests 480/480. The mission was started by a script poke, not played through. NOT known: the player's own settings; the report's log holds no fault line.
+
 ### 2026-12-31 Claude — CLAIM: player feedback on LCS (lcs-recomp issue 3, comment of 2026-12-31)
 
 - Files: `ps2xRuntime/src/lib/game_overrides.cpp`, `ps2_radio_wheel.cpp/.h`, `ps2_debug_panel.cpp`, `ps2_host_settings.cpp/.h`, `gs/gs_frontend.cpp`, `gs/gpu/gs_gpu_renderer.cpp/.h`, `gs/vk/vk_gs.cpp/.h`, `gs/vk/vk_shaders.inc`, `ps2xTest/src/ps2_gs_tests.cpp`. Builds: `rel0122/inst/*Linux*` (the released runner stays as `ps2EntryRunner.v0122`), -j4.

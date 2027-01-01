@@ -67,6 +67,7 @@ extern std::atomic<uint32_t> g_ps2DiscSpeed; // ps2_iop_host.cpp
 namespace ps2_game_overrides::detail
 {
     void lcsTilesInstall(PS2Runtime &runtime); // stories_tiles.cpp
+    void storiesDrawBuffersInstall(PS2Runtime &runtime, uint32_t begin, uint32_t send, uint32_t sendReturn); // stories_tiles.cpp
     // `picture` turns a prompt-atlas cell (ps2PromptHelpSlot) into the text that
     // draws it; without it every key and button is written out.
     std::string helpButtonText(const std::string &entry, const std::string &original, const std::string &set, int context,
@@ -5618,6 +5619,7 @@ namespace
             runtime.replaceFunction(0x0018F2D8u, &vcsSetViewWindow);
         if ((g_vcsOrigSetFarClip = runtime.lookupFunction(0x0018F400u)))
             runtime.replaceFunction(0x0018F400u, &vcsSetFarClip);
+        ps2_game_overrides::detail::storiesDrawBuffersInstall(runtime, 0x00317C38u, 0x00272268u, 0x00317A44u);
         if ((g_storiesOrigSetFog = runtime.lookupFunction(0x002F6008u)))
             runtime.replaceFunction(0x002F6008u, &storiesSetFog);
         if ((g_wideView.setFov = runtime.lookupFunction(0x002653E0u)))
@@ -13572,6 +13574,7 @@ namespace
         KeepNearest<0x0021DB60u, 0x00215780u, 1u, 0x003D5AECu, 0x0043BBF0u, 0x0043BD44u>::install(runtime);
         KeepNearest<0x001E0D78u, 0x002ECFD8u, 0u, 0x003D5AE8u, 0x0043BBF0u, 0x0043BD44u>::install(runtime);
         ps2_game_overrides::detail::lcsTilesInstall(runtime);
+        ps2_game_overrides::detail::storiesDrawBuffersInstall(runtime, 0x002B5698u, 0x00212680u, 0x002B54A4u);
         // Mouse-look port probe: identify the callers of candidate engine hooks.
         lcsInstallCallerTrace(runtime);
         // Alloc/InitIopHeap already use HLE bindings in the active LCS config.
