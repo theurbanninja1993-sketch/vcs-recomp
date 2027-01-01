@@ -140,10 +140,17 @@ horn. Every button can be changed on the same page, by what it does: on foot, in
 vehicle and in menus.
 
 **The camera in vehicles with the mouse** points where you aim it while the vehicle turns
-underneath. A second after you stop moving the mouse it drifts back behind the vehicle, as
-fast as you drive; parked, it stays where it is. *PC Options > Options > Keyboard > Camera in
-vehicles* has three other kinds: "Quick centering" (earlier versions), "Stays at its angle"
-(turns with the vehicle, never goes back) and "Free" (keeps its direction, never goes back).
+underneath, as in San Andreas. A second after you stop moving the mouse it drifts back behind
+the vehicle, as fast as you drive; parked, it stays where it is. After a look to the left or
+right it looks ahead again. *PC Options > Options > Keyboard > Camera in vehicles* has four
+other kinds: "Quick centering" (earlier versions), "Stays at its angle" (turns with the
+vehicle, never goes back), "Free" (keeps its direction, never goes back) and "GTA III and
+Vice City" (always behind the vehicle; only the look left / right keys turn it).
+
+**The camera on foot** (*Camera on foot*, on the same page): "Stories" faces the way you walk
+and turns you along with the camera at once; "GTA III and Vice City" always faces where the
+camera looks while you walk, with side and back steps; "San Andreas" faces the way you walk
+and leaves the camera free.
 
 **Drive-bys with keyboard and mouse** (with a sub-machine gun): turn the camera to one
 side with the mouse and hold fire; the game's side view stays until you let go. Or hold

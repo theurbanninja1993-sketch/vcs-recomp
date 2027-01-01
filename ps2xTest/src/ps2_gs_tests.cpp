@@ -4923,7 +4923,7 @@ void register_ps2_gs_tests()
                     appendU64(packet, 0ull);
                     appendU64(packet, 0ull);
                     appendU64(packet, (left + i * 40u) | (static_cast<uint64_t>((i & 1u) * 160u) << 32));
-                    appendU64(packet, static_cast<uint64_t>(depths[i]) << 4);
+                    appendU64(packet, static_cast<uint64_t>(depths[i])); // in sixteenths of a step
                 }
                 gs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
             };
@@ -4932,18 +4932,18 @@ void register_ps2_gs_tests()
                 std::vector<double> z;
                 for (size_t i = first; i < drawn.size(); ++i)
                     for (uint32_t v = i == first ? 0u : 2u; v < 3u; ++v)
-                        z.push_back(static_cast<double>(drawn[i].batch.vertices[v].z));
+                        z.push_back(static_cast<double>(drawn[i].batch.vertices[v].z) * 16.0);
                 return z;
             };
             strip(1600u, {31395u, 31394u, 31390u, 31388u, 31380u, 31370u});
             const size_t second = drawn.size();
             t.Equals(second, static_cast<size_t>(4), "four triangles");
-            strip(1600u, {31394u, 31392u, 31387u, 31389u, 31380u, 31368u});
-            t.IsTrue(depthsFrom(second) == std::vector<double>({31395.0, 31394.0, 31387.0, 31388.0, 31380.0, 31370.0}),
-                     "up to two steps away settle; three behind stays as it is");
+            strip(1600u, {31394u, 31391u, 31386u, 31389u, 31380u, 31368u});
+            t.IsTrue(depthsFrom(second) == std::vector<double>({31395.0, 31394.0, 31386.0, 31388.0, 31380.0, 31370.0}),
+                     "up to three sixteenths of a step away settle; four behind stays as it is");
             const size_t third = drawn.size();
-            strip(1601u, {31393u, 31394u, 31385u, 31388u, 31381u, 31370u});
-            t.IsTrue(depthsFrom(third) == std::vector<double>({31395.0, 31394.0, 31387.0, 31388.0, 31380.0, 31370.0}) &&
+            strip(1601u, {31393u, 31394u, 31384u, 31388u, 31381u, 31370u});
+            t.IsTrue(depthsFrom(third) == std::vector<double>({31395.0, 31394.0, 31386.0, 31388.0, 31380.0, 31370.0}) &&
                          drawn[third].batch.vertices[0].x == 100.0f,
                      "a sixteenth of a pixel aside is the same place, and moves there");
             const size_t fourth = drawn.size();
@@ -4951,6 +4951,10 @@ void register_ps2_gs_tests()
             t.IsTrue(depthsFrom(fourth) == std::vector<double>({31395.0, 31393.0, 31387.0, 31387.0, 31381.0, 31370.0}) &&
                          drawn[fourth].batch.vertices[0].x == 100.125f,
                      "two sixteenths are another place");
+            const size_t near = drawn.size();
+            strip(1700u, {0xFFFFFFu, 0x1000000u + 9u, 0xFFFFFEFu, 16u, 17u, 31u});
+            t.IsTrue(depthsFrom(near) == std::vector<double>({16777215.0, 16777216.0, 268435424.0, 16.0, 17.0, 31.0}),
+                     "large depths are cut to whole steps");
         });
 
         tc.Run("GS whole images written at once match images uploaded in pieces", [](TestCase &t)

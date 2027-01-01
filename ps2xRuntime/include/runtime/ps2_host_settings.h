@@ -69,13 +69,21 @@ namespace ps2controls
         MenuDown, MenuLeft, MenuRight, MapTarget, SkipCutscene,
         // Appended after the menu keys so saved bindings keep their slots.
         VehicleLeanBack, VehicleLeanForward, ReleaseMouse, LookLeft, LookRight, Radio, SideMission,
-        ForkUp, ForkDown, kActionCount
+        ForkUp, ForkDown, MapLegend, kActionCount
     };
     const char *actionName(int action);
     void defaultKeys(int keys[kActionCount][2]);
     // Keys saved before looking left / right had keys of its own: E no longer
     // enters vehicles (F does), and the horn leaves Q.
     void migrateKeys(int keys[kActionCount][2]);
+    // Keys saved up to v0.1.22: the game's menus and the map now use the mouse
+    // and the left side of the keyboard (Esc, WASD) first. Only rows that still
+    // are the old defaults change; the old keys stay as the second ones, and a
+    // key the player gave another menu action stays with that one alone.
+    void migrateMenuKeys(int keys[kActionCount][2]);
+    // The action whose key the map's legend prompt names: MapLegend, or
+    // MenuAccept (which works there too) when that has no key.
+    int mapLegendPrompt();
     // Display name of a binding ("W", "Mouse Left", "-" for none).
     std::string bindingName(int binding);
     // Compact binding name for on-screen prompts ("W", "LMB", "ENTER",
@@ -141,7 +149,7 @@ struct PS2HostSettings
     bool smoothMotion = false;
     int smoothMotionRate = 0; // pictures a second with it; 0: as many as the display refreshes
     int internalScale = 1;       // GPU renderer resolution multiplier (1 = native 640x448; 0 = Auto, from the window height)
-    bool fixTreeTransparency = false;
+    bool fixTreeTransparency = true; // see-through leaves do not hide what is drawn behind them
     // Which renderer draws the game (takes effect at the next start): OpenGL,
     // or the CPU rasterizer (exact, slow, no texture replacement or upscale).
     // Vulkan is experimental (native resolution, no texture packs; falls
@@ -180,12 +188,15 @@ struct PS2HostSettings
     bool highFidelity = false;    // "High fidelity": more than that, for high-end PCs; noPopIn is on too
     float mouseSensitivity = 1.0f;
     bool mouseInvertY = false;
-    int mouseVehicleCamera = 0;   // VehicleCameraMode: 0 natural, 1 quick centring, 2 keeps its angle to the vehicle, 3 keeps its direction
-    bool mouseTurnsPlayer = true; // on foot, mouse turns also turn a moving player (no skid stops)
+    int mouseVehicleCamera = 0;   // VehicleCameraMode: 0 as San Andreas, 1 quick centring, 2 keeps its angle to the vehicle, 3 keeps its
+                                  // direction, 4 as GTA III and Vice City
+    int footCamera = 0;           // FootCamera: 0 the player turns along with the mouse, 1 as GTA III and Vice City, 2 as San Andreas
     // Modern free aim: on foot with a gun, the aim button (right mouse; the
     // aim trigger on the Modern/Custom pad layouts) aims where the camera
     // looks, with a crosshair, instead of locking on (the PS2's R1).
     bool freeAim = true;
+    int crosshair = 0;            // free aim: which of kPs2Crosshairs (ps2_crosshair.h)
+    float crosshairSize = 1.0f;   // times its normal size, 0.5 to 3
     // Motion aiming with a DualSense / DualShock 4: turning the pad turns the
     // camera on foot. 1 = the camera turns exactly as far as the pad.
     enum class Gyro : int { Off = 0, Aiming = 1, Always = 2 };

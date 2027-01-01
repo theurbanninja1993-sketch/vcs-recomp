@@ -80,6 +80,7 @@ namespace ps2_game_overrides::detail
         constexpr uint32_t kSortedBytes = 0x18000u; // 8192 objects
         constexpr uint32_t kModelBase = kSortedBase + kSortedBytes;
         constexpr uint32_t kListBytes = 0x01000000u, kListBase = PS2_RAM_SIZE - kListBytes; // display lists
+        constexpr uint32_t kDrawBytes = 0x00400000u, kDrawBase = kListBase - 2u * kDrawBytes; // see storiesDrawBuffersInstall
 
         uint32_t load32(const uint8_t *p)
         {
@@ -383,7 +384,7 @@ namespace ps2_game_overrides::detail
 
             const auto place = [&](const std::vector<uint8_t> &bytes) -> uint32_t
             {
-                if (bytes.size() > kListBase - next)
+                if (bytes.size() > kDrawBase - next)
                     return 0u;
                 const uint32_t at = next;
                 std::memcpy(rdram + at, bytes.data(), bytes.size());
@@ -737,5 +738,75 @@ namespace ps2_game_overrides::detail
             if ((g_origUpdateHexagons = runtime.lookupFunction(0x001FE5F0u)))
                 runtime.replaceFunction(0x001FE5F0u, &updateHexagons);
         }
+    }
+
+    // ---- Room for a frame's drawing (both games) ------------------------------
+    // The games collect what a frame draws in one of two buffers of 0xE6670
+    // bytes, this + 0x20 + 0xE6670 * n: the DMA chain grows up from its start
+    // (this + 0x18), matrices and the like grow down from its end (+ 0x1C).
+    // Nothing checks whether they meet. With the longer view distances they do
+    // ("High fidelity" in the alley of LCS's "Bone Voyeur!"): the chain then
+    // runs over whatever follows the second buffer, in LCS the callbacks of the
+    // VBlank interrupt. So the buffers are above the game's 32 MB, 4 MB each.
+    //
+    //   begin: picks the buffer of the frame (n = frame & 1, kept in + 0x14, which
+    //          is -1 before) and sets both ends.
+    //   send(start, end): called at the end of the frame, where the start is worked
+    //          out again from n, with the return address below.
+    namespace
+    {
+        uint32_t g_drawSendReturn = 0u;
+        PS2Runtime::RecompiledFunction g_origBeginDraw = nullptr, g_origSendDraw = nullptr;
+        uint32_t g_drawStream = 0u;
+
+        void beginDraw(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t stream = getRegU32(ctx, 4);
+            const bool begins = guest32(rdram, stream + 0x14u) == 0xFFFFFFFFu;
+            g_origBeginDraw(rdram, ctx, runtime);
+            if (!begins)
+                return;
+            const uint32_t start = kDrawBase + (guest32(rdram, stream + 0x14u) & 1u) * kDrawBytes;
+            setGuest32(rdram, stream + 0x18u, start);
+            setGuest32(rdram, stream + 0x1Cu, start + kDrawBytes);
+            g_drawStream = stream;
+        }
+
+        void sendDraw(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t end = getRegU32(ctx, 5);
+            if (getRegU32(ctx, 31) == g_drawSendReturn && end >= kDrawBase && end < kListBase)
+            {
+                const uint32_t start = kDrawBase + (end - kDrawBase) / kDrawBytes * kDrawBytes;
+                SET_GPR_U32(ctx, 4, start);
+                // PS2X_DRAW_BUFFER_LOG=1: each new largest use (the games' own size is 922 KB).
+                if (static const bool s_log = std::getenv("PS2X_DRAW_BUFFER_LOG") != nullptr; s_log)
+                {
+                    static uint32_t s_most = 0u;
+                    const uint32_t up = end - start, down = start + kDrawBytes - guest32(rdram, g_drawStream + 0x1Cu);
+                    if (up + down > s_most + 0x2000u)
+                    {
+                        s_most = up + down;
+                        std::fprintf(stderr, "[draw] buffer: %u KB of %u KB (%u up, %u down)\n", s_most >> 10, kDrawBytes >> 10, up >> 10, down >> 10);
+                    }
+                }
+            }
+            g_origSendDraw(rdram, ctx, runtime);
+        }
+    }
+
+    void storiesDrawBuffersInstall(PS2Runtime &runtime, uint32_t begin, uint32_t send, uint32_t sendReturn)
+    {
+        // PS2X_DRAW_BUFFER=0: the games' own buffers (tests).
+        const char *const env = std::getenv("PS2X_DRAW_BUFFER");
+        if (PS2_RAM_SIZE == PS2_GUEST_RAM_SIZE || (env != nullptr && *env == '0'))
+            return;
+        g_origBeginDraw = runtime.lookupFunction(begin);
+        g_origSendDraw = runtime.lookupFunction(send);
+        if (!g_origBeginDraw || !g_origSendDraw)
+            return;
+        g_drawSendReturn = sendReturn;
+        runtime.replaceFunction(begin, &beginDraw);
+        runtime.replaceFunction(send, &sendDraw);
     }
 }

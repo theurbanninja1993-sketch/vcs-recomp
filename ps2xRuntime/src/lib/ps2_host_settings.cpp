@@ -1,5 +1,6 @@
 #include <cmath>
 #include "runtime/ps2_host_settings.h"
+#include "runtime/ps2_crosshair.h"
 
 #include "runtime/ps2_platform.h"
 
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 
 std::atomic<bool> g_ps2SettingsMenuOpen{false};
@@ -175,6 +177,31 @@ namespace ps2controls
                 key = KEY_H;
     }
 
+    void migrateMenuKeys(int keys[kActionCount][2])
+    {
+        int now[kActionCount][2];
+        defaultKeys(now);
+        static constexpr int kOld[][3] = {{MenuBack, KEY_BACKSPACE, kNone}, {MenuUp, KEY_UP, KEY_W}, {MenuDown, KEY_DOWN, KEY_S},
+                                          {MenuLeft, KEY_LEFT, KEY_A}, {MenuRight, KEY_RIGHT, KEY_D}};
+        const auto used = [&](int key, std::initializer_list<int> actions)
+        {
+            return std::any_of(actions.begin(), actions.end(), [&](int a) { return keys[a][0] == key || keys[a][1] == key; });
+        };
+        const bool escTaken = used(KEY_ESCAPE, {MenuAccept, MenuUp, MenuDown, MenuLeft, MenuRight, MapTarget});
+        for (const auto &[action, first, second] : kOld)
+            if (keys[action][0] == first && keys[action][1] == second && !(action == MenuBack && escTaken))
+                std::copy_n(now[action], 2, keys[action]);
+        // (Pause is Back in the menus.)
+        if (used(KEY_TAB, {Pause, MenuBack, MenuUp, MenuDown, MenuLeft, MenuRight, MapTarget}))
+            keys[MapLegend][0] = keys[MapLegend][1] = kNone;
+    }
+
+    int mapLegendPrompt()
+    {
+        const int(&legend)[2] = ps2HostSettings().keys[MapLegend];
+        return legend[0] != kNone || legend[1] != kNone ? MapLegend : MenuAccept;
+    }
+
     const char *actionName(int action)
     {
         static const char *kNames[kActionCount] = {
@@ -184,7 +211,7 @@ namespace ps2controls
             "Menu: left", "Menu: right", "Map: target", "Skip cutscene",
             "Vehicle: lean back (wheelie)", "Vehicle: lean forward (stoppie)", "Release the mouse (mouse look)",
             "Vehicle: look left", "Vehicle: look right", "Radio (hold: radio wheel)", "Side missions (taxi, vigilante ...)",
-            "Forklift: raise the forks", "Forklift: lower the forks"};
+            "Forklift: raise the forks", "Forklift: lower the forks", "Map: legend on / off"};
         return action >= 0 && action < kActionCount ? kNames[action] : "?";
     }
 
@@ -227,14 +254,17 @@ namespace ps2controls
         set(ReleaseMouse, KEY_LEFT_ALT);
         set(Pause, KEY_ESCAPE, KEY_P);
         set(MenuAccept, KEY_ENTER, KEY_KP_ENTER);
-        set(MenuBack, KEY_BACKSPACE);
-        // The menu keys: the arrows plus WASD (the menu context ignores the
+        set(MenuBack, KEY_ESCAPE, KEY_BACKSPACE);
+        // The menu keys: WASD plus the arrows (the menu context ignores the
         // gameplay bindings, so the movement keys need their own menu row).
-        set(MenuUp, KEY_UP, KEY_W);
-        set(MenuDown, KEY_DOWN, KEY_S);
-        set(MenuLeft, KEY_LEFT, KEY_A);
-        set(MenuRight, KEY_RIGHT, KEY_D);
-        set(MapTarget, KEY_SPACE); // Square on the map; Backspace is Triangle (back / legend)
+        // The prompts show the first of each: the map takes the mouse and the
+        // left hand, which need not move.
+        set(MenuUp, KEY_W, KEY_UP);
+        set(MenuDown, KEY_S, KEY_DOWN);
+        set(MenuLeft, KEY_A, KEY_LEFT);
+        set(MenuRight, KEY_D, KEY_RIGHT);
+        set(MapTarget, KEY_SPACE); // Square on the map
+        set(MapLegend, KEY_TAB);   // Cross on the map (MenuAccept works there too)
         set(SkipCutscene, KEY_ENTER, KEY_KP_ENTER); // Cross, like every GTA cutscene skip
     }
 
@@ -428,7 +458,7 @@ void ps2HostSettingsLoad()
             s.mouseSensitivity = std::clamp(std::strtof(v, nullptr), 0.05f, 20.0f);
         else if (key == "internal_scale")
             s.internalScale = std::clamp(std::atoi(v), 0, 4); // 0 = Auto
-        else if (key == "fix_tree_transparency")
+        else if (key == "tree_transparency") // was fix_tree_transparency, off unless asked for
             s.fixTreeTransparency = std::atoi(v) != 0;
         else if (key == "renderer")
             s.renderer = rendererFromName(value);
@@ -477,11 +507,17 @@ void ps2HostSettingsLoad()
         else if (key == "haze")
             s.haze = std::clamp(std::strtof(v, nullptr), 0.0f, 1.0f);
         else if (key == "mouse_vehicle_camera")
-            s.mouseVehicleCamera = std::clamp(std::atoi(v), 0, 3);
-        else if (key == "mouse_turns_player")
-            s.mouseTurnsPlayer = std::atoi(v) != 0;
+            s.mouseVehicleCamera = std::clamp(std::atoi(v), 0, 4);
+        else if (key == "foot_camera")
+            s.footCamera = std::clamp(std::atoi(v), 0, 2);
+        else if (key == "mouse_turns_player" && std::atoi(v) == 0) // up to v0.1.22
+            s.footCamera = 2;
         else if (key == "free_aim")
             s.freeAim = std::atoi(v) != 0;
+        else if (key == "crosshair")
+            s.crosshair = std::clamp(std::atoi(v), 0, kPs2CrosshairCount - 1);
+        else if (key == "crosshair_size")
+            s.crosshairSize = std::clamp(static_cast<float>(std::atof(v)), 0.5f, 3.0f);
         else if (key == "gyro")
             s.gyro = static_cast<PS2HostSettings::Gyro>(std::clamp(std::atoi(v), 0, 2));
         else if (key == "gyro_sensitivity")
@@ -617,6 +653,8 @@ void ps2HostSettingsLoad()
     }
     if (hadKeys && keysVersion < 2)
         ps2controls::migrateKeys(s.keys);
+    if (hadKeys && keysVersion < 3)
+        ps2controls::migrateMenuKeys(s.keys);
     if (std::getenv("PS2X_MODERN_DRIVING") && s.gamepadLayout == ps2controls::GamepadLayout::Classic)
     {
         s.gamepadLayout = ps2controls::GamepadLayout::Modern; // the old switch for trigger driving
@@ -914,7 +952,7 @@ void ps2HostSettingsSave()
         << "internal_scale=" << s.internalScale << "\n"
         << "vsync=" << (s.vsync ? 1 : 0) << "\n"
         << "pnach_cheats=" << (s.pnachCheats ? 1 : 0) << "\n"
-        << "fix_tree_transparency=" << (s.fixTreeTransparency ? 1 : 0) << "\n"
+        << "tree_transparency=" << (s.fixTreeTransparency ? 1 : 0) << "\n"
         << "renderer=" << rendererName(s.renderer) << "\n"
         << "flicker_filter=" << (s.flickerFilter ? 1 : 0) << "\n"
         << "vsync=" << (s.vsync ? 1 : 0) << "\n"
@@ -935,8 +973,10 @@ void ps2HostSettingsSave()
         << "mouse_sensitivity=" << s.mouseSensitivity << "\n"
         << "mouse_invert_y=" << (s.mouseInvertY ? 1 : 0) << "\n"
         << "mouse_vehicle_camera=" << s.mouseVehicleCamera << "\n"
-        << "mouse_turns_player=" << (s.mouseTurnsPlayer ? 1 : 0) << "\n"
+        << "foot_camera=" << s.footCamera << "\n"
         << "free_aim=" << (s.freeAim ? 1 : 0) << "\n"
+        << "crosshair=" << s.crosshair << "\n"
+        << "crosshair_size=" << s.crosshairSize << "\n"
         << "gyro=" << static_cast<int>(s.gyro) << "\n"
         << "gyro_sensitivity=" << s.gyroSensitivity << "\n"
         << "gyro_invert_y=" << (s.gyroInvertY ? 1 : 0) << "\n"
@@ -973,7 +1013,7 @@ void ps2HostSettingsSave()
         << "music_shuffle=" << (s.musicShuffle ? 1 : 0) << "\n"
         << "radio_off_enabled=" << (s.radioOffEnabled ? 1 : 0) << "\n"
         << "gamepad_layout=" << static_cast<int>(s.gamepadLayout) << "\n"
-        << "keys_version=2\n";
+        << "keys_version=3\n";
     out << "mods_disabled=";
     for (size_t i = 0; i < s.disabledMods.size(); ++i)
         out << (i ? "|" : "") << s.disabledMods[i];

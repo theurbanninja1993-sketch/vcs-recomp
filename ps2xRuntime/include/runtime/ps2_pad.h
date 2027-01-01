@@ -364,11 +364,19 @@ private:
 using Ps2MapMouseHook = bool (*)(float dx, float dy, bool click);
 void ps2SetMapMouseHook(Ps2MapMouseHook hook);
 void ps2SetMapMouseHook(Ps2MapMouseHook hook, bool (*wantsCapture)());
+// Whether the pause menu's map itself has the keys (scroll, zoom, target,
+// legend), not the row of pages below it. A game override says so; any thread.
+void ps2SetMapOpenProbe(bool (*probe)());
+bool ps2MapOpen();
 // Whether the game's D-pad or left stick is being pushed (last pad read).
 bool ps2PadDirectionHeld();
 // A game override's request to press a PS2 button (bit: Select 0 .. Square
 // 15) for that many pad reads, while the game's menus are up.
 void ps2PadInjectPress(int ps2ButtonBit, int frames);
+// A game override calls this every frame a scope, binoculars or camera view is
+// up: from then on the mouse wheel zooms it. Returns + to zoom in, - out, 0.
+int ps2PadScopeFrame();
+bool ps2PadScopeActive();
 // The same during play (not only in the game's menus).
 void ps2PadInjectGamePress(int ps2ButtonBit, int frames);
 // The menu mouse cursor (game screen units, 640 x 448): set by a game

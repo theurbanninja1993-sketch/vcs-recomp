@@ -235,6 +235,31 @@ void register_pad_input_tests()
             t.Equals(keys[pc::EnterVehicle][0], 70, "never without a key");
         });
 
+        tc.Run("menu keys saved up to v0.1.22: only the old defaults change", [](TestCase &t)
+               {
+            namespace pc = ps2controls;
+            int keys[pc::kActionCount][2];
+            pc::defaultKeys(keys);
+            keys[pc::MenuBack][0] = 259, keys[pc::MenuBack][1] = pc::kNone; // Backspace
+            keys[pc::MenuUp][0] = 265, keys[pc::MenuUp][1] = 87;            // the arrow, W
+            keys[pc::MenuDown][0] = 75, keys[pc::MenuDown][1] = pc::kNone;  // K: the player's own
+            pc::migrateMenuKeys(keys);
+            t.Equals(keys[pc::MenuBack][0], 256, "Esc");
+            t.Equals(keys[pc::MenuBack][1], 259, "and Backspace still");
+            t.Equals(keys[pc::MenuUp][0], 87, "W first");
+            t.Equals(keys[pc::MenuUp][1], 265, "then the arrow");
+            t.Equals(keys[pc::MenuDown][0], 75, "the player's own key stays");
+            t.Equals(keys[pc::MapLegend][0], 258, "Tab");
+            pc::defaultKeys(keys);
+            keys[pc::MapTarget][0] = 258;                                    // the player's Tab
+            keys[pc::MenuAccept][1] = 256;                                   // and Esc
+            keys[pc::MenuBack][0] = 259, keys[pc::MenuBack][1] = pc::kNone;
+            pc::migrateMenuKeys(keys);
+            t.Equals(keys[pc::MapTarget][0], 258, "their Tab stays the target");
+            t.Equals(keys[pc::MapLegend][0], pc::kNone, "and not the legend as well");
+            t.Equals(keys[pc::MenuBack][0], 259, "their Esc is not Back as well");
+        });
+
         tc.Run("the right stick counts as held past its rest offset", [](TestCase &t)
         {
             t.IsFalse(ps2StickHeld(0.05f, -0.06f), "a worn stick at rest");

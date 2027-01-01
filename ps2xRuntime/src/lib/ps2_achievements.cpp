@@ -606,7 +606,8 @@ static void traceWatchedAddresses(const uint8_t *rdram)
 }
 
 // PS2X_ACH_POKE=<seconds>:<hex address>=<value>;... (scripted tests) writes a 32-bit
-// word once, that long after the first frame; *<pointer>+<offset> follows a pointer.
+// word once, that long after the first frame; *<pointer>+<offset> follows a pointer, a second
+// +<offset> the one found there.
 static void pokeForTests(uint8_t *rdram, const char *spec)
 {
     static const double s_start = GetTime();
@@ -627,8 +628,11 @@ static void pokeForTests(uint8_t *rdram, const char *spec)
         uint32_t address = static_cast<uint32_t>(std::strtoul(at, &end, 16)) & PS2_RAM_MASK & ~3u;
         if (pointer)
         {
-            std::memcpy(&address, rdram + address, sizeof address);
-            address = (address + static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 16))) & PS2_RAM_MASK & ~3u;
+            while (*end == '+')
+            {
+                std::memcpy(&address, rdram + address, sizeof address);
+                address = (address + static_cast<uint32_t>(std::strtoul(end + 1, &end, 16))) & PS2_RAM_MASK & ~3u;
+            }
         }
         const uint32_t value = static_cast<uint32_t>(std::strtoul(item.c_str() + equals + 1, nullptr, 0));
         std::memcpy(rdram + address, &value, sizeof value);

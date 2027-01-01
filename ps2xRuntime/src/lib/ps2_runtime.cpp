@@ -9,6 +9,7 @@
 #include "runtime/ps2_mods.h"
 #include "runtime/ps2_music_station.h"
 #include "runtime/ps2_host_settings.h"
+#include "runtime/ps2_crosshair.h"
 #include "runtime/ps2_pad.h"
 #include "runtime/ps2_platform.h"
 #include "runtime/ps2_music_station.h"
@@ -5112,12 +5113,20 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         ps2RadioWheelDrawBackdrop(presentDraw, srcRect, dstRect); // only while the radio wheel is open
         if (g_ps2Crosshair.load(std::memory_order_relaxed))
         {
-            // Free aim: a single dot, white over a dark outline, sized to the
-            // picture.
-            const float cx = dstRect.x + dstRect.width * 0.5f, cy = dstRect.y + dstRect.height * 0.5f;
-            const float unit = std::max(1.0f, dstRect.height / 480.0f);
-            DrawCircleV(Vector2{cx, cy}, 2.5f * unit, Color{0, 0, 0, 170});
-            DrawCircleV(Vector2{cx, cy}, 1.5f * unit, Color{255, 255, 255, 235});
+            // Free aim's crosshair, sized to the picture (see ps2_crosshair.h).
+            struct
+            {
+                static Color shade(bool outline) { return outline ? Color{0, 0, 0, 150} : Color{255, 255, 255, 235}; }
+                void disc(float x, float y, float r, bool outline) { DrawCircleV(Vector2{x, y}, r, shade(outline)); }
+                void rect(float x0, float y0, float x1, float y1, bool outline) { DrawRectangleRec(Rectangle{x0, y0, x1 - x0, y1 - y0}, shade(outline)); }
+                void line(float x0, float y0, float x1, float y1, float w, bool outline) { DrawLineEx(Vector2{x0, y0}, Vector2{x1, y1}, w, shade(outline)); }
+                void ring(float x, float y, float inner, float outer, float from, float to, bool outline)
+                {
+                    DrawRing(Vector2{x, y}, inner, outer, from, to, to - from > 180.0f ? 72 : 24, shade(outline));
+                }
+            } canvas;
+            ps2DrawCrosshair(canvas, ps2HostSettings().crosshair, dstRect.x + dstRect.width * 0.5f, dstRect.y + dstRect.height * 0.5f,
+                             std::max(1.0f, dstRect.height / 480.0f) * std::clamp(ps2HostSettings().crosshairSize, 0.5f, 3.0f));
         }
         {
             // GPS route (LCS, PS2X_GPS_TARGET): points in the game's HUD space
