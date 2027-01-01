@@ -4437,13 +4437,16 @@ namespace
         uint32_t camera, forward; // TheCamera (position at +0x30) and its view direction (x, y)
         uint32_t pedPool, pedSize; // pedestrians only: pointer to their pool, bytes of one
         uint32_t pools[2];         // pointers to the pools of cars and of pedestrians (also drivers)
+        // Cars only, for the pool of pedestrians: bytes of one, where it keeps
+        // that it sits in a vehicle, and who made it (2: a script).
+        uint32_t person = 0u, seat = 0u, maker = 0u;
     };
     constexpr StoriesSpawner kLcsCars{0x003D56A0u, {0x003D56E0u, 0u}, 50u, 6u, 0x0043BD64u,
-                                      0x00148670u, 0x00212FE8u, 6u, 0x0043BBF0u, 0x0043BD44u, 0u, 0u, {0x003D5AECu, 0x003D5AE8u}};
+                                      0x00148670u, 0x00212FE8u, 6u, 0x0043BBF0u, 0x0043BD44u, 0u, 0u, {0x003D5AECu, 0x003D5AE8u}, 0xCD0u, 0x538u, 0x1ACu};
     constexpr StoriesSpawner kLcsPeds{0x003D7CDCu, {0x003D7CE8u, 0x003D7CECu}, 55u, 3u, 0x0043BD64u,
                                       0x00148C60u, 0x002EDE64u, 5u, 0x0043BBF0u, 0x0043BD44u, 0x003D5AE8u, 0xCD0u, {0u, 0x003D5AE8u}};
     constexpr StoriesSpawner kVcsCars{0x0048A968u, {0x0048A9A8u, 0u}, 30u, 3u, 0x006F4CA0u,
-                                      0x00267928u, 0x004308E0u, 6u, 0x006F44D0u, 0x006F4534u, 0u, 0u, {0x00487A98u, 0x00487A94u}};
+                                      0x00267928u, 0x004308E0u, 6u, 0x006F44D0u, 0x006F4534u, 0u, 0u, {0x00487A98u, 0x00487A94u}, 0xD20u, 0x480u, 0x8F4u};
     constexpr StoriesSpawner kVcsPeds{0x00487FF8u, {0x00488004u, 0x00488008u}, 55u, 3u, 0x006F4CA0u,
                                       0x00268048u, 0x002B1E3Cu, 7u, 0x006F44D0u, 0x006F4534u, 0x00487A94u, 0xD20u, {0u, 0x00487A94u}};
 
@@ -4460,6 +4463,28 @@ namespace
         for (uint32_t i = 0; i < count; ++i)
             free += (rdram[flags + i] & 0x80u) != 0u ? 1u : 0u;
         return free;
+    }
+
+    // Whether more drivers would leave too few entries that a mission can have:
+    // the free ones, and those of passers-by, who can be removed (ScriptRoom).
+    // People in vehicles and a script's own cannot.
+    bool storiesTooManySeated(const uint8_t *rdram, uint32_t pointer, uint32_t person, uint32_t seat, uint32_t maker)
+    {
+        constexpr uint32_t kForScripts = 20u;
+        const uint32_t pool = vcsRead32(rdram, pointer) & PS2_RAM_MASK;
+        if (pool == 0u || pool + 12u > PS2_RAM_SIZE)
+            return false;
+        const uint32_t entries = vcsRead32(rdram, pool) & PS2_RAM_MASK, flags = vcsRead32(rdram, pool + 4u) & PS2_RAM_MASK;
+        const uint32_t count = vcsRead32(rdram, pool + 8u);
+        if (count > 256u || flags + count > PS2_RAM_SIZE || entries + count * person > PS2_RAM_SIZE)
+            return false;
+        uint32_t stay = 0;
+        for (uint32_t i = 0; i < count; ++i)
+            stay += (rdram[flags + i] & 0x80u) == 0u &&
+                            (vcsRead32(rdram, entries + i * person + seat) != 0u || rdram[entries + i * person + maker] == 2u)
+                        ? 1u
+                        : 0u;
+        return stay + kForScripts > count;
     }
 
     // With fewer than 8 free entries in a pool the games delete the car or the
@@ -4500,6 +4525,142 @@ namespace
         {
             if ((original = runtime.lookupFunction(Test)))
                 runtime.replaceFunction(Test, &run);
+        }
+    };
+
+    // The games' pools look for a free entry from the one used last (+0xC), once
+    // round. A search that finds none stops with that index at the size (+8), and
+    // the next one starts behind it: it never meets the end again and takes
+    // whatever memory looks like a free entry. Pedestrians were made on top of
+    // the vehicles that way. Both games have the fault in every pool; it needs a
+    // full one. Here the next search starts at the first entry instead.
+    template<uint32_t... Searches>
+    struct PoolSearchInside
+    {
+        template<uint32_t Search>
+        struct One
+        {
+            static inline PS2Runtime::RecompiledFunction original = nullptr;
+            static void run(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                const uint32_t pool = getRegU32(ctx, 4) & PS2_RAM_MASK;
+                if (pool + 16u <= PS2_RAM_SIZE)
+                {
+                    const int32_t size = static_cast<int32_t>(vcsRead32(rdram, pool + 8u));
+                    if (size > 0 && static_cast<int32_t>(vcsRead32(rdram, pool + 12u)) >= size) // -1: not used yet
+                    {
+                        const int32_t end = size - 1;
+                        std::memcpy(rdram + pool + 12u, &end, sizeof(end));
+                    }
+                }
+                original(rdram, ctx, runtime);
+            }
+            static void install(PS2Runtime &runtime)
+            {
+                if ((original = runtime.lookupFunction(Search)))
+                    runtime.replaceFunction(Search, &run);
+            }
+        };
+        static void install(PS2Runtime &runtime)
+        {
+            (One<Searches>::install(runtime), ...);
+        }
+    };
+
+    // A mission may make a dozen people at once ("Bone Voyeur!" when Toni gets
+    // into the van). The games have no answer to a full pool: the script command
+    // goes on with no pedestrian and writes to address 0. With our longer
+    // distances the pools are much fuller than the missions were made for. So
+    // when a script asks for a pedestrian or a vehicle and few entries are left,
+    // the games' own function that makes room runs first, whatever the frame (it
+    // has its turn every 8th). It only takes passers-by and traffic.
+    struct ScriptRoom
+    {
+        uint32_t create;              // operator new of the kind, or the function a script command makes one with
+        uint32_t pool;                // pointer to its pool
+        uint32_t remove, frame, turn; // the function that makes room, the frame counter, its turn of 8
+        std::array<std::pair<uint32_t, uint32_t>, 4> scripts; // the script commands that create one: return addresses
+    };
+    constexpr ScriptRoom kLcsPedRoom{0x001D2DD0u, 0x003D5AE8u, 0x002ECF18u, 0x003D9B6Cu, 4u,
+                                     {{{0x0010DA48u, 0x0010FF2Cu}, {0x0010FF30u, 0x00111EBCu}, {0x0020A4A0u, 0x0020C594u}, {0x00225570u, 0x00228614u}}}};
+    constexpr ScriptRoom kLcsSeatRoom{0x002EF4D0u, 0x003D5AE8u, 0x002ECF18u, 0x003D9B6Cu, 4u,
+                                      {{{0x00189428u, 0x00189434u}, {0x00189648u, 0x00189654u}, {}, {}}}};
+    constexpr ScriptRoom kLcsCarRoom{0x00327978u, 0x003D5AECu, 0x002156B0u, 0x003D9B6Cu, 2u,
+                                     {{{0x0010DA48u, 0x0010FF2Cu}, {0x00228618u, 0x0022ACF4u}, {0x002251D8u, 0x0022540Cu}, {}}}};
+    constexpr ScriptRoom kVcsPedRoom{0x001EEC40u, 0x00487A94u, 0x002B0C00u, 0x004CD124u, 4u,
+                                     {{{0x004120D8u, 0x0041253Cu}, {0x004137E8u, 0x00413CCCu}, {0x00414820u, 0x00414CE4u}, {0x00417130u, 0x004175E4u}}}};
+    constexpr ScriptRoom kVcsSeatRoom{0x002B3CA0u, 0x00487A94u, 0x002B0C00u, 0x004CD124u, 4u,
+                                      {{{0x0041A7C8u, 0x0041A7D4u}, {0x0041AA08u, 0x0041AA14u}, {}, {}}}};
+    constexpr ScriptRoom kVcsCarRoom{0x003E68E0u, 0x00487A98u, 0x00433188u, 0x004CD124u, 2u,
+                                     {{{0x003D03B0u, 0x003D085Cu}, {0x003D40D8u, 0x003D4684u}, {0x00274740u, 0x002749B8u}, {}}}};
+
+    // Runs a game function without arguments to its end; the context is kept. A
+    // function that calls itself (deleting a model's frames does) is compiled as
+    // a jump, so it returns with `pc` in its own middle and leaves the rest to
+    // whoever runs the thread: here, this loop. Returns whether it finished.
+    bool storiesRunWhole(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t function, uint32_t sp)
+    {
+        const R5900Context saved = *ctx;
+        const uint32_t back = getRegU32(ctx, 31);
+        SET_GPR_U32(ctx, 29, sp);
+        ctx->pc = function;
+        struct Whole // no checkpoint cuts it short; ended however this is left
+        {
+            EeScheduler &scheduler;
+            explicit Whole(EeScheduler &s) : scheduler(s) { scheduler.beginHostCall(); }
+            ~Whole() { scheduler.endHostCall(); }
+        };
+        bool done = false;
+        {
+            const Whole whole(runtime->eeScheduler());
+            for (int i = 0; i < 100000 && !done && runtime->hasFunction(ctx->pc); ++i)
+            {
+                // (It may come back to the same place many times: parts side by side.)
+                runtime->lookupFunction(ctx->pc)(rdram, ctx, runtime);
+                done = ctx->pc == back && getRegU32(ctx, 29) == sp;
+            }
+        }
+        if (!done)
+            std::cerr << "[room] 0x" << std::hex << function << " stopped at 0x" << ctx->pc << std::dec << std::endl;
+        *ctx = saved;
+        return done;
+    }
+
+    template<const ScriptRoom &Room>
+    struct ScriptRoomHook
+    {
+        static inline PS2Runtime::RecompiledFunction original = nullptr;
+        static void run(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t from = getRegU32(ctx, 31);
+            bool script = false;
+            for (const auto &[first, last] : Room.scripts)
+                script = script || (from > first && from < last);
+            // PS2X_SCRIPT_ROOM=<entries> (research): another number; 0 never makes room.
+            static const char *const s_test = std::getenv("PS2X_SCRIPT_ROOM");
+            const uint32_t enough = s_test != nullptr ? static_cast<uint32_t>(std::strtoul(s_test, nullptr, 10))
+                                    : storiesTrafficDistance() > 1.0f ? 6u
+                                                                      : 1u; // the original's distances: only when there is none
+            if (const uint32_t before = script ? storiesPoolFree(rdram, Room.pool) : enough; before < enough)
+            {
+                const uint32_t frame = vcsRead32(rdram, Room.frame), turn = (frame & ~7u) | Room.turn;
+                std::memcpy(rdram + Room.frame, &turn, sizeof(turn));
+                storiesRunWhole(rdram, ctx, runtime, Room.remove, (getRegU32(ctx, 29) - 0x400u) & PS2_RAM_MASK & ~0xFu);
+                std::memcpy(rdram + Room.frame, &frame, sizeof(frame));
+                static uint32_t s_reports = 0;
+                if (s_reports < 40u)
+                {
+                    ++s_reports;
+                    std::cerr << "[room] a script makes a " << (Room.turn == 4u ? "pedestrian" : "vehicle") << ": " << before << " free, "
+                              << storiesPoolFree(rdram, Room.pool) << " after making room" << std::endl;
+                }
+            }
+            original(rdram, ctx, runtime);
+        }
+        static void install(PS2Runtime &runtime)
+        {
+            if ((original = runtime.lookupFunction(Room.create)))
+                runtime.replaceFunction(Room.create, &run);
         }
     };
 
@@ -4684,7 +4845,7 @@ namespace
                 for (const uint32_t pool : Spawner.pools)
                     if (pool != 0u && storiesPoolFree(rdram, pool) < 10u)
                         return false;
-                return true;
+                return Spawner.person == 0u || !storiesTooManySeated(rdram, Spawner.pools[1], Spawner.person, Spawner.seat, Spawner.maker);
             };
             if (!room())
             {
@@ -5641,6 +5802,11 @@ namespace
         StoriesSpawnHook<kVcsPeds>::install(runtime, 0x002B17A8u);
         KeepNearest<0x0043B4A0u, 0x00433274u, 1u, 0x00487A98u, 0x006F44D0u, 0x006F4534u>::install(runtime);
         KeepNearest<0x001FFA80u, 0x002B0CDCu, 0u, 0x00487A94u, 0x006F44D0u, 0x006F4534u>::install(runtime);
+        PoolSearchInside<0x004716A8u, 0x00472E68u, 0x00473108u, 0x00473CE0u, 0x004767B0u, 0x00478BF0u, 0x0047E7A0u, 0x0047E858u,
+                         0x0047ED00u>::install(runtime);
+        ScriptRoomHook<kVcsPedRoom>::install(runtime);
+        ScriptRoomHook<kVcsSeatRoom>::install(runtime);
+        ScriptRoomHook<kVcsCarRoom>::install(runtime);
         if ((g_vcsOrigLineOfSight = runtime.lookupFunction(0x001908C0u)))
             runtime.replaceFunction(0x001908C0u, &vcsLineOfSightHook);
         runtime.padBackend().setFreeAimProbe(&vcsFreeAimWeapon, runtime.memory().getRDRAM());
@@ -13573,6 +13739,10 @@ namespace
         StoriesSpawnHook<kLcsPeds>::install(runtime, 0x002ED880u);
         KeepNearest<0x0021DB60u, 0x00215780u, 1u, 0x003D5AECu, 0x0043BBF0u, 0x0043BD44u>::install(runtime);
         KeepNearest<0x001E0D78u, 0x002ECFD8u, 0u, 0x003D5AE8u, 0x0043BBF0u, 0x0043BD44u>::install(runtime);
+        PoolSearchInside<0x00113398u, 0x0013CB70u, 0x001F1908u, 0x0021F8D8u, 0x00224030u, 0x002EB280u, 0x002EC028u, 0x0032F150u>::install(runtime);
+        ScriptRoomHook<kLcsPedRoom>::install(runtime);
+        ScriptRoomHook<kLcsSeatRoom>::install(runtime);
+        ScriptRoomHook<kLcsCarRoom>::install(runtime);
         ps2_game_overrides::detail::lcsTilesInstall(runtime);
         ps2_game_overrides::detail::storiesDrawBuffersInstall(runtime, 0x002B5698u, 0x00212680u, 0x002B54A4u);
         // Mouse-look port probe: identify the callers of candidate engine hooks.
