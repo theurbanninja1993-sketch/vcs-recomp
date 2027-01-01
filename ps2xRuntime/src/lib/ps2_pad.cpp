@@ -130,6 +130,20 @@ void ps2PadInjectGamePress(int ps2ButtonBit, int frames)
     if (ps2ButtonBit >= 0 && ps2ButtonBit < 16)
         g_gameInjectFrames[ps2ButtonBit].store(frames, std::memory_order_relaxed);
 }
+// A scope, binoculars or camera view is up (game overrides, every frame it is):
+// the mouse wheel zooms it. Frames of zoom left: + in, - out.
+static std::atomic<double> g_scopeSeenAt{-10.0};
+static std::atomic<int> g_scopeZoomPulse{0};
+int ps2PadScopeFrame()
+{
+    if (GetTime() - g_scopeSeenAt.exchange(GetTime(), std::memory_order_relaxed) > 0.25)
+        g_scopeZoomPulse.store(0, std::memory_order_relaxed);
+    const int pulse = g_scopeZoomPulse.load(std::memory_order_relaxed);
+    if (pulse != 0)
+        g_scopeZoomPulse.fetch_add(pulse > 0 ? -1 : 1, std::memory_order_relaxed);
+    return pulse;
+}
+bool ps2PadScopeActive() { return GetTime() - g_scopeSeenAt.load(std::memory_order_relaxed) < 0.25; }
 static std::atomic<bool> g_menuCursorShown{false};
 static std::atomic<float> g_menuCursorX{0.0f}, g_menuCursorY{0.0f};
 static std::atomic<double> g_menuCursorAt{0.0};
@@ -1500,7 +1514,14 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             // Scroll wheel: opens the weapon wheel on foot and the radio wheel
             // in a vehicle (down = clockwise), or cycles weapons as before
             // (F2 > Gameplay Enhancements > Scroll wheel).
-            if (steps != 0 && (driving || settings.scrollOpensWheel))
+            if (steps != 0 && ps2PadScopeActive())
+            {
+                // The scope, binoculars or camera: each notch is a sixth of a second of zoom.
+                const int notch = settings.fps60 ? 10 : 5;
+                g_scopeZoomPulse.store(std::clamp(g_scopeZoomPulse.load(std::memory_order_relaxed) + steps * notch, -8 * notch, 8 * notch),
+                                       std::memory_order_relaxed);
+            }
+            else if (steps != 0 && (driving || (settings.scrollOpensWheel && settings.weaponWheel)))
                 g_wheelScrollPending.fetch_add(-steps, std::memory_order_relaxed);
             else if (m_weaponPulse == 0 && steps != 0)
                 m_weaponPulse = steps < 0 ? 4 : -4;

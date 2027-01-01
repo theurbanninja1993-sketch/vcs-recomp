@@ -653,6 +653,28 @@ void ps2RadioWheelScroll(int steps, bool mayOpen)
     if (steps == 0)
         return;
     mayOpen = mayOpen && g_available.load(std::memory_order_relaxed);
+    if (mayOpen && g_state == State::Idle && !ps2HostSettings().radioWheel && g_registered)
+    {
+        // Without the radio wheel the mouse wheel changes the station itself,
+        // both ways. The game takes a moment to tune: until then the next
+        // notch goes on from the one just asked for.
+        static int s_asked = -1;
+        static double s_askedAt = -10.0;
+        const double now = GetTime();
+        const int n = entryCount();
+        int at = now - s_askedAt < 1.5 && s_asked >= 0 ? s_asked : g_game.current ? entryIndexOf(g_game.current()) : -1;
+        if (at < 0)
+            return;
+        for (int i = std::abs(steps); i > 0; --i)
+            do
+                at = (at + (steps > 0 ? 1 : n - 1)) % n;
+            while (entryId(at) == kRadioWheelCustom && ps2MusicStationTrackCount() == 0u);
+        s_asked = at;
+        s_askedAt = now;
+        ps2RadioWheelChoose(entryId(at));
+        std::fprintf(stderr, "[radio wheel] mouse wheel: %s\n", entryName(at).c_str());
+        return;
+    }
     if (g_state == State::Idle && mayOpen && ps2HostSettings().radioWheel && g_registered)
     {
         g_state = State::Open;
@@ -684,7 +706,10 @@ bool ps2RadioWheelFilterL1(bool l1Down, bool driving, float stickX, float stickY
         g_selected = std::min(3, entryCount() - 1);
         return false;
     }
-    const bool enabled = ps2HostSettings().radioWheel && g_registered.load(std::memory_order_acquire);
+    // With the wheel switched off, a press asked for by ps2RadioWheelRequestTap
+    // (the mouse wheel's choice in VCS) is still played.
+    const bool tap = g_state == State::Tap || (g_state == State::Idle && g_tapRequest.load(std::memory_order_relaxed));
+    const bool enabled = (ps2HostSettings().radioWheel || tap) && g_registered.load(std::memory_order_acquire);
     if (!enabled || !driving || !g_available.load(std::memory_order_relaxed))
     {
         // Leaving the vehicle (or switching the option off) closes the wheel

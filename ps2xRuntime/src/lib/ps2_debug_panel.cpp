@@ -3388,7 +3388,13 @@ bool PS2DebugPanel::drawGameplayPage()
     changed |= menu::toggle("Free aim", &settings.freeAim);
     menu::help("On foot with a gun, the aim button aims where the camera looks (crosshair) instead of locking on. Keyboard "
                "and mouse and the Modern/Custom gamepad layouts; the Classic layout keeps the PS2 lock-on. The sniper rifle "
-               "keeps its scope: look with the mouse or the right stick, zoom with W and S.");
+               "keeps its scope: look with the mouse or the right stick, zoom with W and S or the mouse wheel.");
+    if (settings.freeAim)
+    {
+        static const char *const kCrosshairs[] = {"Dot", "Vice City"};
+        changed |= menu::choice("Crosshair", &settings.crosshair, kCrosshairs, 2);
+        menu::help("Vice City: a ring in four parts, like the one of the PC version.");
+    }
     changed |= menu::toggle("Mission retry", &settings.missionRetry);
     menu::help("When a mission fails (also wasted / busted), a screen asks whether to retry it. Confirm takes you back to the "
                "mission's start marker and the game starts it again from the beginning. It appears once you can move again "
@@ -3442,7 +3448,8 @@ bool PS2DebugPanel::drawGameplayPage()
             settings.scrollOpensWheel = scrollMode == 0;
             changed = true;
         }
-        menu::help("On foot. In a vehicle the mouse wheel opens the radio wheel.");
+        menu::help("On foot. In a vehicle the mouse wheel opens the radio wheel, or changes the station while that is off; "
+                   "in a scope or the camera it zooms.");
     }
     int iconColour = 0, iconHighlight = 0;
     bool defaultTwoTone = false;

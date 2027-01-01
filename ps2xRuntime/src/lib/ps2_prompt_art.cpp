@@ -24,6 +24,8 @@
 
 #include "raylib.h"
 
+#include "ps2_prompt_font.inc"
+
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -426,15 +428,6 @@ namespace
     {
         static const Font s_font = []()
         {
-            static const char *kPaths[] = {
-                "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/TTF/DejaVuSans.ttf",
-                "C:/Windows/Fonts/segoeuib.ttf",
-                "C:/Windows/Fonts/arialbd.ttf",
-                "C:/Windows/Fonts/segoeui.ttf",
-            };
             Font none{};
             if (!IsWindowReady())
                 return none; // raylib not initialised yet
@@ -445,13 +438,11 @@ namespace
                 codepoints[count++] = c;
             for (int c = 0x2190; c <= 0x2193; ++c)
                 codepoints[count++] = c;
-            for (const char *path : kPaths)
-                if (FileExists(path))
-                {
-                    Font font = LoadFontEx(path, promptArtSize(), codepoints, count);
-                    if (font.texture.id != 0)
-                        return font;
-                }
+            // Our own: systems keep theirs in different places, or have none.
+            const Font font = LoadFontFromMemory(".ttf", kPromptFont, static_cast<int>(sizeof(kPromptFont)), promptArtSize(),
+                                                 codepoints, count);
+            if (font.texture.id != 0)
+                return font;
             return none;
         }();
         return s_font;

@@ -5113,11 +5113,32 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         if (g_ps2Crosshair.load(std::memory_order_relaxed))
         {
             // Free aim: a single dot, white over a dark outline, sized to the
-            // picture.
+            // picture. Or, as on the PC version of Vice City, a ring in four
+            // parts with short marks inside (drawn here, none of the game's art).
             const float cx = dstRect.x + dstRect.width * 0.5f, cy = dstRect.y + dstRect.height * 0.5f;
             const float unit = std::max(1.0f, dstRect.height / 480.0f);
-            DrawCircleV(Vector2{cx, cy}, 2.5f * unit, Color{0, 0, 0, 170});
-            DrawCircleV(Vector2{cx, cy}, 1.5f * unit, Color{255, 255, 255, 235});
+            if (ps2HostSettings().crosshair == 1)
+            {
+                const auto ring = [&](float grow, Color colour)
+                {
+                    for (int i = 0; i < 4; ++i)
+                    {
+                        const float from = 90.0f * static_cast<float>(i) + 17.0f - grow * 4.0f, to = 90.0f * static_cast<float>(i + 1) - 17.0f + grow * 4.0f;
+                        DrawRing(Vector2{cx, cy}, (9.5f - grow) * unit, (11.0f + grow) * unit, from, to, 24, colour);
+                        const float a = (90.0f * static_cast<float>(i)) * DEG2RAD;
+                        const Vector2 way{std::cos(a), std::sin(a)};
+                        DrawLineEx(Vector2{cx + way.x * (4.5f - grow) * unit, cy + way.y * (4.5f - grow) * unit},
+                                   Vector2{cx + way.x * (8.5f + grow) * unit, cy + way.y * (8.5f + grow) * unit}, (1.2f + grow * 2.0f) * unit, colour);
+                    }
+                };
+                ring(0.7f, Color{0, 0, 0, 120});
+                ring(0.0f, Color{255, 255, 255, 235});
+            }
+            else
+            {
+                DrawCircleV(Vector2{cx, cy}, 2.5f * unit, Color{0, 0, 0, 170});
+                DrawCircleV(Vector2{cx, cy}, 1.5f * unit, Color{255, 255, 255, 235});
+            }
         }
         {
             // GPS route (LCS, PS2X_GPS_TARGET): points in the game's HUD space

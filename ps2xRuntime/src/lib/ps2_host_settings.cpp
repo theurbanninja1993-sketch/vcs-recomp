@@ -484,6 +484,8 @@ void ps2HostSettingsLoad()
             s.footCamera = 2;
         else if (key == "free_aim")
             s.freeAim = std::atoi(v) != 0;
+        else if (key == "crosshair")
+            s.crosshair = std::clamp(std::atoi(v), 0, 1);
         else if (key == "gyro")
             s.gyro = static_cast<PS2HostSettings::Gyro>(std::clamp(std::atoi(v), 0, 2));
         else if (key == "gyro_sensitivity")
@@ -939,6 +941,7 @@ void ps2HostSettingsSave()
         << "mouse_vehicle_camera=" << s.mouseVehicleCamera << "\n"
         << "foot_camera=" << s.footCamera << "\n"
         << "free_aim=" << (s.freeAim ? 1 : 0) << "\n"
+        << "crosshair=" << s.crosshair << "\n"
         << "gyro=" << static_cast<int>(s.gyro) << "\n"
         << "gyro_sensitivity=" << s.gyroSensitivity << "\n"
         << "gyro_invert_y=" << (s.gyroInvertY ? 1 : 0) << "\n"

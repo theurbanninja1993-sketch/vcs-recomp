@@ -369,6 +369,10 @@ bool ps2PadDirectionHeld();
 // A game override's request to press a PS2 button (bit: Select 0 .. Square
 // 15) for that many pad reads, while the game's menus are up.
 void ps2PadInjectPress(int ps2ButtonBit, int frames);
+// A game override calls this every frame a scope, binoculars or camera view is
+// up: from then on the mouse wheel zooms it. Returns + to zoom in, - out, 0.
+int ps2PadScopeFrame();
+bool ps2PadScopeActive();
 // The same during play (not only in the game's menus).
 void ps2PadInjectGamePress(int ps2ButtonBit, int frames);
 // The menu mouse cursor (game screen units, 640 x 448): set by a game
