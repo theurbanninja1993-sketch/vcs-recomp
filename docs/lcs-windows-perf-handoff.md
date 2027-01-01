@@ -2054,3 +2054,7 @@ Local commit, not pushed, not released. Work folders: /mnt/2TBSSD/tmp/claude-vcs
 - Outside the menus Triangle's text in VCS names the enter-vehicle key, not Back.
 - Checked on a hidden screen, muted: LCS and VCS with the old saved keys / defaults / no legend key / Tab as the target / right mouse as the legend key; 480 unit tests, 0 failed. Not checked: Windows, controllers, play by the owner.
 - "Catch Me if You Can" popped in the owner's VCS test because the private try-next folders still had the v0.1.21 achievements.toml; replaced there. The repo's rule is the fixed one.
+### 2027-01-01 Claude — v0.1.23-test2 builds (owner OK to prepare; nothing pushed, tagged or published)
+- DONE, build slots free. Commit ce6fa7d, version name `0.1.23-test2`, work folder `rel0123b` (results in `all.log`, checksums in `sha.txt`). All four fresh installs built through their setup windows (VCS Linux 351 s, Windows 521 s; LCS 293 s and 419 s) and played at ~100 % speed, no fault lines.
+- 5 more Windows starts each under Wine: LCS 5 of 5, VCS 4 of 5; VCS start 1 was again cut off by the 200 s limit, 139 s of preparing before the game began (as with test1).
+- Windows builds under Wine, hidden and muted (`keys2-win.sh`): crosshair while aiming, map legend by Tab, back by Esc, old saved keys moved over, no achievement popped. NOT run: a real Windows PC, controllers in the hand, Vulkan, a mission played through, owner play.
