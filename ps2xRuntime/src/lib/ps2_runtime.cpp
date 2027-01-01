@@ -9,6 +9,7 @@
 #include "runtime/ps2_mods.h"
 #include "runtime/ps2_music_station.h"
 #include "runtime/ps2_host_settings.h"
+#include "runtime/ps2_crosshair.h"
 #include "runtime/ps2_pad.h"
 #include "runtime/ps2_platform.h"
 #include "runtime/ps2_music_station.h"
@@ -5112,33 +5113,20 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
         ps2RadioWheelDrawBackdrop(presentDraw, srcRect, dstRect); // only while the radio wheel is open
         if (g_ps2Crosshair.load(std::memory_order_relaxed))
         {
-            // Free aim: a single dot, white over a dark outline, sized to the
-            // picture. Or, as on the PC version of Vice City, a ring in four
-            // parts with short marks inside (drawn here, none of the game's art).
-            const float cx = dstRect.x + dstRect.width * 0.5f, cy = dstRect.y + dstRect.height * 0.5f;
-            const float unit = std::max(1.0f, dstRect.height / 480.0f);
-            if (ps2HostSettings().crosshair == 1)
+            // Free aim's crosshair, sized to the picture (see ps2_crosshair.h).
+            struct
             {
-                const auto ring = [&](float grow, Color colour)
+                static Color shade(bool outline) { return outline ? Color{0, 0, 0, 150} : Color{255, 255, 255, 235}; }
+                void disc(float x, float y, float r, bool outline) { DrawCircleV(Vector2{x, y}, r, shade(outline)); }
+                void rect(float x0, float y0, float x1, float y1, bool outline) { DrawRectangleRec(Rectangle{x0, y0, x1 - x0, y1 - y0}, shade(outline)); }
+                void line(float x0, float y0, float x1, float y1, float w, bool outline) { DrawLineEx(Vector2{x0, y0}, Vector2{x1, y1}, w, shade(outline)); }
+                void ring(float x, float y, float inner, float outer, float from, float to, bool outline)
                 {
-                    for (int i = 0; i < 4; ++i)
-                    {
-                        const float from = 90.0f * static_cast<float>(i) + 17.0f - grow * 4.0f, to = 90.0f * static_cast<float>(i + 1) - 17.0f + grow * 4.0f;
-                        DrawRing(Vector2{cx, cy}, (9.5f - grow) * unit, (11.0f + grow) * unit, from, to, 24, colour);
-                        const float a = (90.0f * static_cast<float>(i)) * DEG2RAD;
-                        const Vector2 way{std::cos(a), std::sin(a)};
-                        DrawLineEx(Vector2{cx + way.x * (4.5f - grow) * unit, cy + way.y * (4.5f - grow) * unit},
-                                   Vector2{cx + way.x * (8.5f + grow) * unit, cy + way.y * (8.5f + grow) * unit}, (1.2f + grow * 2.0f) * unit, colour);
-                    }
-                };
-                ring(0.7f, Color{0, 0, 0, 120});
-                ring(0.0f, Color{255, 255, 255, 235});
-            }
-            else
-            {
-                DrawCircleV(Vector2{cx, cy}, 2.5f * unit, Color{0, 0, 0, 170});
-                DrawCircleV(Vector2{cx, cy}, 1.5f * unit, Color{255, 255, 255, 235});
-            }
+                    DrawRing(Vector2{x, y}, inner, outer, from, to, to - from > 180.0f ? 72 : 24, shade(outline));
+                }
+            } canvas;
+            ps2DrawCrosshair(canvas, ps2HostSettings().crosshair, dstRect.x + dstRect.width * 0.5f, dstRect.y + dstRect.height * 0.5f,
+                             std::max(1.0f, dstRect.height / 480.0f));
         }
         {
             // GPS route (LCS, PS2X_GPS_TARGET): points in the game's HUD space

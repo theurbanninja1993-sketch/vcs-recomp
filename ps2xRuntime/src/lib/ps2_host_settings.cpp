@@ -1,5 +1,6 @@
 #include <cmath>
 #include "runtime/ps2_host_settings.h"
+#include "runtime/ps2_crosshair.h"
 
 #include "runtime/ps2_platform.h"
 
@@ -485,7 +486,7 @@ void ps2HostSettingsLoad()
         else if (key == "free_aim")
             s.freeAim = std::atoi(v) != 0;
         else if (key == "crosshair")
-            s.crosshair = std::clamp(std::atoi(v), 0, 1);
+            s.crosshair = std::clamp(std::atoi(v), 0, kPs2CrosshairCount - 1);
         else if (key == "gyro")
             s.gyro = static_cast<PS2HostSettings::Gyro>(std::clamp(std::atoi(v), 0, 2));
         else if (key == "gyro_sensitivity")

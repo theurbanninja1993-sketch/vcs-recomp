@@ -11,6 +11,7 @@
 #include "runtime/ps2_weapon_wheel.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_host_settings.h"
+#include "runtime/ps2_crosshair.h"
 #include "runtime/ps2_pad.h"
 #include "runtime/ps2_prompt_art.h"
 #include "runtime/ps2_music_station.h"
@@ -2391,6 +2392,59 @@ namespace
         }
         ImGui::Spacing();
     }
+
+    // Every crosshair in its real size, the chosen one framed, the others fainter.
+    bool drawCrosshairPreview(int &chosen)
+    {
+        struct
+        {
+            ImDrawList *draw;
+            float alpha;
+            ImU32 shade(bool outline) const { return ImGui::GetColorU32(outline ? ImVec4(0, 0, 0, 0.6f * alpha) : ImVec4(1, 1, 1, 0.92f * alpha)); }
+            void disc(float x, float y, float r, bool outline) { draw->AddCircleFilled(ImVec2(x, y), r, shade(outline)); }
+            void rect(float x0, float y0, float x1, float y1, bool outline) { draw->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), shade(outline)); }
+            void line(float x0, float y0, float x1, float y1, float w, bool outline)
+            {
+                draw->PathLineTo(ImVec2(x0, y0)); // (AddLine would shift it by half a pixel)
+                draw->PathLineTo(ImVec2(x1, y1));
+                draw->PathStroke(shade(outline), 0, w);
+            }
+            void ring(float x, float y, float inner, float outer, float from, float to, bool outline)
+            {
+                const bool whole = to - from >= 360.0f;
+                draw->PathArcTo(ImVec2(x, y), (inner + outer) * 0.5f, from * DEG2RAD, to * DEG2RAD, whole ? 72 : 24);
+                if (whole)
+                    draw->_Path.pop_back(); // closed below
+                draw->PathStroke(shade(outline), whole ? ImDrawFlags_Closed : 0, outer - inner);
+            }
+        } canvas{ImGui::GetWindowDrawList(), 1.0f};
+        const float unit = std::max(1.0f, static_cast<float>(GetScreenHeight()) / 480.0f);
+        const float cell = std::round(30.0f * unit);
+        const int before = chosen;
+        const int perRow = std::max(1, static_cast<int>((ImGui::GetContentRegionAvail().x + 4.0f) / (cell + 4.0f)));
+        for (int i = 0; i < kPs2CrosshairCount; ++i)
+        {
+            if (i % perRow != 0)
+                ImGui::SameLine(0.0f, 4.0f);
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            ImGui::Dummy(ImVec2(cell, cell));
+            const bool hovered = ImGui::IsItemHovered();
+            if (hovered)
+                ImGui::SetTooltip("%s", kPs2Crosshairs[i]);
+            if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+                chosen = i;
+            if (chosen == i && i != before)
+                ps2menu::sound(ps2menu::Cue::Select);
+            // On a dark tile: the menu of VCS is light.
+            const ImVec2 end(at.x + cell, at.y + cell);
+            canvas.draw->AddRectFilled(at, end, IM_COL32(40, 44, 52, 235), 2.0f * unit);
+            if (i == before)
+                canvas.draw->AddRect(at, end, ImGui::GetColorU32(ImGuiCol_CheckMark), 2.0f * unit, 0, 1.5f * unit);
+            canvas.alpha = i == before || hovered ? 1.0f : 0.6f;
+            ps2DrawCrosshair(canvas, i, at.x + cell * 0.5f, at.y + cell * 0.5f, unit);
+        }
+        return chosen != before;
+    }
 }
 
 void PS2DebugPanel::draw(PS2Runtime &runtime)
@@ -3391,9 +3445,12 @@ bool PS2DebugPanel::drawGameplayPage()
                "keeps its scope: look with the mouse or the right stick, zoom with W and S or the mouse wheel.");
     if (settings.freeAim)
     {
-        static const char *const kCrosshairs[] = {"Dot", "Vice City"};
-        changed |= menu::choice("Crosshair", &settings.crosshair, kCrosshairs, 2);
-        menu::help("Vice City: a ring in four parts, like the one of the PC version.");
+        changed |= menu::choice("Crosshair", &settings.crosshair, kPs2Crosshairs, kPs2CrosshairCount);
+        menu::help("What marks the point aimed at. Vice City is like the one of the PC version. Below: all of them, in the size "
+                   "they have in the game; click one to pick it.");
+        menu::beginPlain("crosshair-preview");
+        changed |= drawCrosshairPreview(settings.crosshair);
+        menu::endPlain();
     }
     changed |= menu::toggle("Mission retry", &settings.missionRetry);
     menu::help("When a mission fails (also wasted / busted), a screen asks whether to retry it. Confirm takes you back to the "

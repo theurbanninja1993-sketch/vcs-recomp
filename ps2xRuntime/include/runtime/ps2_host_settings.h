@@ -187,7 +187,7 @@ struct PS2HostSettings
     // aim trigger on the Modern/Custom pad layouts) aims where the camera
     // looks, with a crosshair, instead of locking on (the PS2's R1).
     bool freeAim = true;
-    int crosshair = 0;            // free aim: 0 a dot, 1 a ring in four parts as on the PC version of Vice City
+    int crosshair = 0;            // free aim: which of kPs2Crosshairs (ps2_crosshair.h)
     // Motion aiming with a DualSense / DualShock 4: turning the pad turns the
     // camera on foot. 1 = the camera turns exactly as far as the pad.
     enum class Gyro : int { Off = 0, Aiming = 1, Always = 2 };
