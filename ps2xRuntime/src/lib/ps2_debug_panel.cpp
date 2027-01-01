@@ -2424,9 +2424,19 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
     if (!settingsOpen)
         m_menuShown = false; // opens at its first page again
     const std::vector<Ps2AchievementPopup> popups = ps2AchievementsPopups();
+    static bool s_drewLastFrame = false;
     if (!m_visible && !settingsOpen && !showHint && !showTrack && popups.empty())
     {
+        s_drewLastFrame = false;
         return;
+    }
+    // Keys and buttons are only passed on while something is drawn. Those let go
+    // in between would count as held: the Esc that closed the menu then also
+    // answered the next question with "Cancel", as soon as it opened.
+    if (!std::exchange(s_drewLastFrame, true))
+    {
+        ImGui::GetIO().ClearInputKeys();
+        ImGui::GetIO().ClearInputMouse();
     }
 
     // The runtime draws the settings menu's cursor.
@@ -3684,7 +3694,7 @@ bool PS2DebugPanel::drawAchievementsPage(PS2Runtime &runtime)
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Keep", size) || ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight))
+        if (ImGui::Button("Keep", size) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
             ImGui::CloseCurrentPopup();
         ImGui::SetItemDefaultFocus();
         ImGui::EndPopup();
@@ -3898,7 +3908,7 @@ void PS2DebugPanel::drawSettingsMenu(PS2Runtime &runtime)
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Cancel", size) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+        if (ImGui::Button("Cancel", size) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
             ImGui::CloseCurrentPopup();
         ImGui::SetItemDefaultFocus();
         ImGui::EndPopup();
