@@ -2394,7 +2394,7 @@ namespace
     }
 
     // Every crosshair in its real size, the chosen one framed, the others fainter.
-    bool drawCrosshairPreview(int &chosen)
+    bool drawCrosshairPreview(int &chosen, float size)
     {
         struct
         {
@@ -2419,7 +2419,7 @@ namespace
             }
         } canvas{ImGui::GetWindowDrawList(), 1.0f};
         const float unit = std::max(1.0f, static_cast<float>(GetScreenHeight()) / 480.0f);
-        const float cell = std::round(30.0f * unit);
+        const float cell = std::round(std::max(30.0f, 26.0f * size) * unit);
         const int before = chosen;
         const int perRow = std::max(1, static_cast<int>((ImGui::GetContentRegionAvail().x + 4.0f) / (cell + 4.0f)));
         for (int i = 0; i < kPs2CrosshairCount; ++i)
@@ -2441,7 +2441,7 @@ namespace
             if (i == before)
                 canvas.draw->AddRect(at, end, ImGui::GetColorU32(ImGuiCol_CheckMark), 2.0f * unit, 0, 1.5f * unit);
             canvas.alpha = i == before || hovered ? 1.0f : 0.6f;
-            ps2DrawCrosshair(canvas, i, at.x + cell * 0.5f, at.y + cell * 0.5f, unit);
+            ps2DrawCrosshair(canvas, i, at.x + cell * 0.5f, at.y + cell * 0.5f, unit * size);
         }
         return chosen != before;
     }
@@ -3448,8 +3448,10 @@ bool PS2DebugPanel::drawGameplayPage()
         changed |= menu::choice("Crosshair", &settings.crosshair, kPs2Crosshairs, kPs2CrosshairCount);
         menu::help("What marks the point aimed at. Vice City is like the one of the PC version. Below: all of them, in the size "
                    "they have in the game; click one to pick it.");
+        changed |= menu::slider("Crosshair size", &settings.crosshairSize, 0.5f, 3.0f, "%.1fx");
+        menu::help("1.0x is the normal size. It also grows with the picture, so it looks the same at every resolution.");
         menu::beginPlain("crosshair-preview");
-        changed |= drawCrosshairPreview(settings.crosshair);
+        changed |= drawCrosshairPreview(settings.crosshair, settings.crosshairSize);
         menu::endPlain();
     }
     changed |= menu::toggle("Mission retry", &settings.missionRetry);

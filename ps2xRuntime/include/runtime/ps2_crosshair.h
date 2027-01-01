@@ -13,7 +13,7 @@ inline constexpr int kPs2CrosshairCount = static_cast<int>(sizeof(kPs2Crosshairs
 
 // Canvas: disc(x, y, radius, outline), rect(x0, y0, x1, y1, outline),
 // line(x0, y0, x1, y1, width, outline) and ring(x, y, inner, outer, fromDegrees,
-// toDegrees, outline). unit: 1/480 of the picture's height, at least 1.
+// toDegrees, outline). unit: 1/480 of the picture's height, at least 1, times the size chosen.
 template <class Canvas>
 void ps2DrawCrosshair(Canvas &canvas, int style, float x, float y, float unit)
 {

@@ -5126,7 +5126,7 @@ UpdateTexture(s_synthTex, s_synthPixels.data());
                 }
             } canvas;
             ps2DrawCrosshair(canvas, ps2HostSettings().crosshair, dstRect.x + dstRect.width * 0.5f, dstRect.y + dstRect.height * 0.5f,
-                             std::max(1.0f, dstRect.height / 480.0f));
+                             std::max(1.0f, dstRect.height / 480.0f) * std::clamp(ps2HostSettings().crosshairSize, 0.5f, 3.0f));
         }
         {
             // GPS route (LCS, PS2X_GPS_TARGET): points in the game's HUD space

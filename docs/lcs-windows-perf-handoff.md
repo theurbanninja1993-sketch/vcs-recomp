@@ -2047,3 +2047,4 @@ Local commit, not pushed, not released. Work folders: /mnt/2TBSSD/tmp/claude-vcs
 ### 2027-01-01 Claude — DONE: more crosshairs for free aim (owner's request), goes into v0.1.23; claim released
 - Nine: dot (default), Vice City, cross, cross with dot, ring, ring with dot, T shape, X, chevron. Shapes in ps2xRuntime/include/runtime/ps2_crosshair.h, shared by the picture (ps2_runtime.cpp) and a clickable preview on the gameplay page (ps2_debug_panel.cpp). Saved by index: new ones go at the end.
 - Checked on Linux, OpenGL: each style once in the game at 1080p (LCS or VCS), picked by click and by arrow in both menus and saved. Not tried: Vulkan, Windows, a controller in the list. Unit tests 479 of 479.
+- Size slider added the same day (crosshair_size, 0.5 to 3, default 1; the preview follows it). Checked at 0.5x, 2x (LCS) and 3x (VCS) in the game, dragged and saved in both menus.
